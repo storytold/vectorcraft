@@ -8,15 +8,22 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
+pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
 pub mod corners;
+pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
@@ -64,7 +71,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -75,6 +82,13 @@ pub mod rastersettings;
 mod reach;
 pub mod recolor;
 pub mod repeater;
+pub mod repeater_path;
+pub mod repeater_radial;
+pub mod repeater_recursion;
+pub mod repeater_scatter;
+pub mod repeater_shapes;
+pub mod repeater_sources;
+pub mod repeater_template;
 pub mod resample;
 pub mod selection;
 pub mod separated;
@@ -104,7 +118,7 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -119,13 +133,19 @@ pub use graph::{
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
-pub use live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, MeshPoint};
+pub use live::{
+    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
+    GradientMesh, MeshPoint,
+};
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
 pub use node::changed_nodes;
-pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
+pub use node::ellipse_arc_with_anchors;
+pub use node::{
+    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
@@ -162,6 +182,8 @@ mod artboard;
 mod canvas_range;
 mod document;
 mod document_ext;
+mod materials;
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;
@@ -174,6 +196,7 @@ mod units;
 #[doc(hidden)]
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
+pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
 #[cfg(test)]
 use document_ext::free_id;
@@ -184,8 +207,17 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
+
+/// The emitted identifier for a native object after an SVG Source ID edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvgSourceId {
+    pub node: NodeId,
+    /// The sanitized name or custom SVG ID used when this assignment was retained.
+    pub base: String,
+    pub id: String,
+}
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
@@ -265,6 +297,9 @@ pub struct Document {
     pub template: bool,
     #[serde(default)]
     pub units: Unit,
+    /// Optional measurement defaults for new dimensions in this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_measurement: Option<dimension::DimensionMeasurement>,
     /// The rulers' zero point in document coordinates. Moving it changes measurements, never art.
     #[serde(default, skip_serializing_if = "skip::is_default")]
     pub ruler_origin: Point,
@@ -279,6 +314,14 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// The implicit Normal character fill. An absent value is the original RGB black.
+    /// Keep the actual color across non-converting color-mode changes and convert it with the art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_char_default_color: Option<vectorcraft_color::Color>,
+    /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
+    /// as before.
+    #[serde(default, skip_serializing_if = "skip::is_default")]
+    pub canvas: CanvasKind,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
@@ -291,6 +334,9 @@ pub struct Document {
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
+    /// Materials available in this document. Applied surfaces are copied into the 3D effect.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "materials::read_materials")]
+    pub materials: Shared<Vec<MaterialPreset>>,
     /// Character styles (besides the built-in [Normal Character Style], which may be redefined here).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub char_styles: Shared<Vec<TextStyleDef>>,
@@ -352,6 +398,9 @@ pub struct Document {
     /// Foreign data preserved on round-trip.
     #[serde(default, skip_serializing_if = "skip::is_empty_map")]
     pub unknown: Shared<serde_json::Map<String, serde_json::Value>>,
+    /// Named Repeater geometry saved with this drawing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_styles: Shared<std::collections::BTreeMap<String, repeater::RepeaterGrid>>,
     /// Transparency panel → Page Isolated Blending: the page is an isolated transparency group,
     /// so top-level blend modes don't blend with what lies under the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -423,6 +472,9 @@ pub struct Document {
     /// given) SVG export links with `<script>` elements, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svg_scripts: Vec<String>,
+    /// Existing IDs the SVG Source draft kept, alongside the objects' name or custom ID inputs.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "document::read_svg_source_ids")]
+    svg_source_ids: Shared<Vec<SvgSourceId>>,
     /// Effect › SVG Filters: the SVG filters the document holds (at most [`SvgFilter::MAX`]), in
     /// the order the submenu lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -448,6 +500,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
+    /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
+    /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo
+    /// history's included. Never saved.
+    #[serde(skip)]
+    pub plugins_evaluated: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.

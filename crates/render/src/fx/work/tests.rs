@@ -1,0 +1,293 @@
+use std::sync::Arc;
+
+use craft_geom::{Affine, Rect, shapes};
+use serde_json::{Value, json};
+use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, Symbol, SymbolNineSlice};
+
+use crate::fx::renderer::silhouettes;
+use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
+use crate::{RenderOptions, Rendered, Renderer};
+
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+/// A 100 by 60 document whose symbol "Square" is a black square of 20 points.
+fn doc() -> Document {
+    let mut d = Document::new(100.0, 60.0);
+    let art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    d
+}
+
+/// Adds an instance of "Square" at (`x`, 10) above the other art, in a group with `effects`
+/// when there are any.
+fn add(d: &mut Document, x: f64, effects: &[(&str, Value)]) {
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((x, 10.0)) });
+    if !effects.is_empty() {
+        n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+    }
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, usize::MAX, n).unwrap();
+}
+
+fn blur() -> (&'static str, Value) {
+    ("blur.gaussian", json!({"radius": 1}))
+}
+
+fn shadow() -> (&'static str, Value) {
+    ("stylize.dropShadow", json!({"x": 2, "y": 2, "blur": 2, "opacity": 75}))
+}
+
+fn rasterize() -> (&'static str, Value) {
+    ("rasterize", json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144}))
+}
+
+fn plain() -> RenderOptions {
+    RenderOptions { background: None, artboards: false, ..Default::default() }
+}
+
+/// `d` drawn by `r` in a frame whose symbol allowance has room for `room` more objects.
+fn draw(r: &mut Renderer, d: &Document, room: u64, opts: &RenderOptions) -> Rendered {
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - room);
+    let out = r.render(d, 100, 60, Affine::IDENTITY, opts);
+    SYMBOL_START.set(start);
+    out
+}
+
+/// Whether the plain instance at `x` drew.
+fn drew(out: &Rendered, x: u32) -> bool {
+    out.pixel(x + 10, 20) == BLACK
+}
+
+/// A filtered raster reused from its cache charges the symbols in it again, so a later symbol is
+/// left out of the second frame as it is of the first.
+#[test]
+fn a_reused_pixel_raster_charges_its_symbols_again() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[blur()]);
+    add(&mut d, 60.0, &[]);
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, 1, &plain());
+    assert!(!drew(&cold, 60), "the blurred instance takes the last of the allowance");
+    let warm = draw(&mut r, &d, 1, &plain());
+    assert_eq!(drew(&warm, 60), drew(&cold, 60), "both frames admit the same symbols");
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "the reused raster charges its instance");
+    assert!(warm.pixels == cold.pixels);
+}
+
+/// A drop shadow reused from its cache charges the symbols of its silhouette again.
+#[test]
+fn a_reused_shadow_charges_its_symbols_again() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[shadow()]);
+    add(&mut d, 60.0, &[]);
+    let mut r = Renderer::new();
+    // One for the silhouette and one for the instance over its shadow.
+    let cold = draw(&mut r, &d, 2, &plain());
+    assert!(!drew(&cold, 60), "the shadowed instance takes the last of the allowance");
+    let before = silhouettes();
+    let warm = draw(&mut r, &d, 2, &plain());
+    assert_eq!(silhouettes(), before, "the second frame reuses the shadow");
+    assert_eq!(drew(&warm, 60), drew(&cold, 60), "both frames admit the same symbols");
+    assert!(warm.pixels == cold.pixels);
+}
+
+/// A raster drawn without a symbol for lack of room is not reused in a frame with room for it.
+#[test]
+fn a_raster_that_left_out_a_symbol_is_drawn_again_when_there_is_room() {
+    for effect in [blur(), shadow()] {
+        let mut d = doc();
+        add(&mut d, 10.0, std::slice::from_ref(&effect));
+        let mut r = Renderer::new();
+        let empty = draw(&mut r, &d, 0, &plain());
+        assert!(!empty.pixels.is_empty());
+        assert!(empty.pixels.iter().all(|&v| v == 0), "{}: no room for the instance", effect.0);
+        let warm = draw(&mut r, &d, 10, &plain());
+        let fresh = draw(&mut Renderer::new(), &d, 10, &plain());
+        assert!(warm.pixels == fresh.pixels, "{}: the raster is drawn again with its instance", effect.0);
+    }
+}
+
+/// A raster whose symbols no longer fit what is left of the allowance is drawn again without them.
+#[test]
+fn a_raster_whose_symbols_do_not_fit_is_not_reused() {
+    for effect in [blur(), shadow()] {
+        let mut d = doc();
+        add(&mut d, 10.0, std::slice::from_ref(&effect));
+        let mut r = Renderer::new();
+        draw(&mut r, &d, 10, &plain());
+        let warm = draw(&mut r, &d, 0, &plain());
+        assert!(!warm.pixels.is_empty());
+        assert!(warm.pixels.iter().all(|&v| v == 0), "{}: a fresh frame has no room for the instance", effect.0);
+    }
+}
+
+/// A shadow over another one is drawn again when the lower one is drawn without its symbols, also
+/// when it starts from the same allowance itself.
+#[test]
+fn a_shadow_over_one_that_lost_its_symbols_is_drawn_again() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[shadow(), shadow()]);
+    let mut r = Renderer::new();
+    // The first shadow's silhouette takes the last of the allowance, so the second one's holds
+    // the first shadow alone.
+    let cold = draw(&mut r, &d, 1, &plain());
+    assert!(cold.pixels.iter().any(|&v| v != 0), "the first shadow draws");
+    let warm = draw(&mut r, &d, 0, &plain());
+    assert!(warm.pixels.iter().all(|&v| v == 0), "a fresh frame has no room for the instance");
+}
+
+/// The image that a Rasterize before a shadow makes is drawn once in a frame and charged once,
+/// also when the shadow is reused and the content over it draws the image again.
+#[test]
+fn a_rasterize_image_under_a_reused_shadow_is_charged_once() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[rasterize(), shadow()]);
+    add(&mut d, 60.0, &[]);
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, 2, &plain());
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "one for the image and one for the later instance");
+    assert!(drew(&cold, 60), "the later instance fits");
+    let before = silhouettes();
+    let warm = draw(&mut r, &d, 2, &plain());
+    assert_eq!(silhouettes(), before, "the second frame reuses the shadow");
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "the reused shadow and the image over it charge one instance");
+    assert!(warm.pixels == cold.pixels, "the later instance draws again");
+
+    // With room for the image alone, the content over a reused shadow still draws it.
+    let mut d = doc();
+    add(&mut d, 10.0, &[rasterize(), shadow()]);
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, 1, &plain());
+    let warm = draw(&mut r, &d, 1, &plain());
+    assert!(drew(&warm, 10), "the image over the shadow draws");
+    assert!(warm.pixels == cold.pixels);
+}
+
+/// A shadow over content that draws a cached raster charges the symbols of that raster as often
+/// when both are reused as when both were made.
+#[test]
+fn nested_reused_rasters_charge_their_symbols_as_often_as_new_ones() {
+    let mut d = doc();
+    add(&mut d, 10.0, &[blur()]);
+    let layer = Some(d.layers[0].id);
+    let inner = d.children_mut(layer).unwrap().remove(0);
+    let mut outer = Node::group(d.alloc_id(), vec![inner]);
+    outer.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow().1, visible: true }];
+    d.insert(layer, 0, outer).unwrap();
+    let mut r = Renderer::new();
+    draw(&mut r, &d, 1_000, &plain());
+    let cold = r.symbol_nodes;
+    for frame in ["second", "third"] {
+        draw(&mut r, &d, 1_000, &plain());
+        assert_eq!(r.symbol_nodes, cold, "the {frame} frame charges the same symbols");
+    }
+}
+
+/// Repeated bands spend the frame's extra symbol allowance again when their raster is reused.
+#[test]
+fn a_reused_banded_raster_charges_its_repeated_bands_again() {
+    use crate::fx::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let mut d = doc();
+    add(&mut d, 10.0, &[rasterize()]);
+    add(&mut d, 60.0, &[rasterize()]);
+    let opts = RenderOptions { rasterize_bands: true, ..plain() };
+    // Each image of about 40 by 40 pixels takes several bands.
+    let budget = RASTERIZE_BUDGET.replace(800.0);
+    let extra = BAND_EXTRA_SYMBOL_START.get();
+    let mut probe = Renderer::new();
+    draw(&mut probe, &d, 1_000, &opts);
+    let each = probe.band_extra_symbol_nodes / 2;
+    BAND_EXTRA_SYMBOL_START.set(MAX_SYMBOL_NODES - each);
+    let mut r = Renderer::new();
+    let mut frame = || {
+        let before = RASTERIZED_FROM_FRAME.get();
+        let out = draw(&mut r, &d, 1_000, &opts);
+        (out, RASTERIZED_FROM_FRAME.get() - before)
+    };
+    let (cold, cold_from_frame) = frame();
+    let (warm, warm_from_frame) = frame();
+    BAND_EXTRA_SYMBOL_START.set(extra);
+    RASTERIZE_BUDGET.set(budget);
+    assert!(each > 0, "each image repeats its instance in several bands");
+    assert_eq!(cold_from_frame, 1, "the second image draws at frame resolution");
+    assert_eq!(warm_from_frame, cold_from_frame, "the reused image leaves the second one the same allowance");
+    assert!(warm.pixels == cold.pixels);
+}
+
+/// A frame that moves a kept raster with its object charges its symbols once: the drawing that
+/// compares the content with the kept one leaves the allowance as it was.
+#[test]
+fn a_raster_moved_with_its_object_charges_its_symbols_once() {
+    for effects in [vec![blur()], vec![shadow()], vec![rasterize(), shadow()]] {
+        // Copies of one document, whose rasters read the same symbols.
+        let base = doc();
+        let at = |x: f64| {
+            let mut d = base.clone();
+            add(&mut d, x, &effects);
+            d
+        };
+        let live = RenderOptions { interacting: true, ..plain() };
+        let mut r = Renderer::new();
+        draw(&mut r, &at(10.0), 1_000, &live);
+        let still = r.symbol_nodes;
+        draw(&mut r, &at(13.0), 1_000, &live);
+        assert!(r.stats.moved > 0, "{effects:?}: the raster moves with the object");
+        assert_eq!(r.symbol_nodes, still, "{effects:?}: the frame of the move charges the same symbols");
+        draw(&mut r, &at(13.5), 1_000, &live);
+        assert_eq!(r.symbol_nodes, still, "{effects:?}: so does one that compares the content");
+    }
+}
+
+/// A 9-slice instance whose placed art is kept from an earlier frame needs the same room as one
+/// placed for the first time, though its art holds fewer objects than placing it allows for: a
+/// frame draws the same with a renderer that kept the art as with a new one. So does a blurred
+/// raster, whether it was made while the art was placed or from the kept art.
+#[test]
+fn a_kept_nine_slice_instance_needs_the_room_of_a_new_one() {
+    let mut base = doc();
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let bar = Node::path(base.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let art = Arc::new(Node::group(base.alloc_id(), vec![Arc::new(bar)]));
+    base.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: art.clone() });
+    base.set_symbol_nine_slice("Bar", Some(SymbolNineSlice::default()));
+    // Too narrow for both outer columns at their own width: the middle one is empty, and the
+    // gradient bar is not drawn in it.
+    let xf = Affine::translate((60.0, 10.0)) * Affine::scale_non_uniform(0.25, 1.0);
+    let map = base.symbol_slice_map("Bar", xf).unwrap();
+    let (most, count) = (map.most_placed(&art, &base), map.place(&art, &base).count_with_masks() as u64);
+    assert!(count < most, "placing makes {count} objects of at most {most}");
+    // One renderer draws every document: the first places the art, and the others draw the art
+    // kept from it. The plain frames use no raster, so the last document's is made from kept art.
+    let mut r = Renderer::new();
+    let kept =
+        |r: &Renderer| -> Vec<Arc<Node>> { r.placed_arts.used_in(r.stamp).filter(|e| e.slice.is_some()).filter_map(|e| e.placed.clone()).collect() };
+    let mut placed: Option<Arc<Node>> = None;
+    for effects in [vec![blur()], vec![], vec![blur()]] {
+        let mut d = base.clone();
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bar".into(), xf });
+        if !effects.is_empty() {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        }
+        let layer = Some(d.layers[0].id);
+        d.insert(layer, usize::MAX, n).unwrap();
+        let first = draw(&mut r, &d, most, &plain());
+        assert!(first.pixels.iter().any(|&v| v != 0), "{effects:?}: the instance fits");
+        let charged = r.symbol_nodes;
+        let art = kept(&r);
+        assert_eq!(art.len(), 1, "{effects:?}: the frame draws art that is kept");
+        assert!(placed.is_none_or(|p| Arc::ptr_eq(&p, &art[0])), "{effects:?}: placed for the first document");
+        placed = Some(art[0].clone());
+        let again = draw(&mut r, &d, most, &plain());
+        assert!(again.pixels == first.pixels, "{effects:?}: the kept art fits the same room");
+        assert_eq!(r.symbol_nodes, charged, "{effects:?}: and charges the same objects");
+        let fresh = draw(&mut Renderer::new(), &d, most - 1, &plain());
+        assert!(fresh.pixels.iter().all(|&v| v == 0), "{effects:?}: a new renderer has no room for the instance");
+        let warm = draw(&mut r, &d, most - 1, &plain());
+        assert!(warm.pixels == fresh.pixels, "{effects:?}: nor has one that kept its art");
+    }
+}

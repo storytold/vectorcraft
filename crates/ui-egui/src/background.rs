@@ -235,7 +235,15 @@ pub struct Background {
     pub(crate) save_cancel_line: Option<u64>,
     /// The completing job's starting generation and pending line, and the refusal's generation.
     displaced_status: Option<(u64, String, u64)>,
+    /// Lookups started with [`look_up`] that have not reported.
+    lookups: Vec<(Receiver<Lookup>, Lost)>,
 }
+
+/// What a [`look_up`] found, applied to the app on the UI thread.
+pub(crate) type Lookup = Box<dyn FnOnce(&mut VectorcraftApp) + Send>;
+
+/// Applied on the UI thread in place of a [`look_up`]'s result when it gives none.
+pub(crate) type Lost = Box<dyn FnOnce(&mut VectorcraftApp)>;
 
 impl Background {
     /// Is a job reading document `uid` still running?
@@ -261,6 +269,11 @@ impl Background {
     /// Hide the saves in progress from the progress window (they go on) → how many there were.
     pub fn hide_saves(&mut self) -> usize {
         self.hide(Kind::Save)
+    }
+
+    /// Has a [`look_up`] not reported yet?
+    pub(crate) fn looking_up(&self) -> bool {
+        !self.lookups.is_empty()
     }
 
     /// Is a job of `kind` in progress that can still be canceled?
@@ -415,10 +428,51 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
     r.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
+/// Run `work`, a lookup on disk, on a job of its own under the automation roots in force now; what it
+/// returns is applied on the UI thread by the first [`poll`] after it ends. [`wait_all`] does not wait
+/// for it. When it panics, or the host drops its job without running it, `lost` is applied instead.
+pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) {
+    let (tx, rx) = channel();
+    let scope = ScopeHandle::capture();
+    app.jobs().spawn(
+        name,
+        Box::new(move || {
+            if let Ok(found) = scope.run(|| vectorcraft_engine::guard::catch_panic(work)) {
+                // The app may have quit meanwhile: nothing to hand it to.
+                let _ = tx.send(found);
+            }
+        }),
+    );
+    app.background.lookups.push((rx, lost));
+}
+
 /// Apply the results that arrived (each frame).
 pub fn poll(app: &mut VectorcraftApp) {
     while let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
         finish(app, done);
+    }
+    let mut ended: Vec<Lost> = vec![];
+    for (rx, lost) in std::mem::take(&mut app.background.lookups) {
+        match rx.try_recv() {
+            Ok(found) => ended.push(found),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lost),
+            Err(std::sync::mpsc::TryRecvError::Empty) => app.background.lookups.push((rx, lost)),
+        }
+    }
+    for f in ended {
+        f(app);
+    }
+}
+
+/// Apply every [`look_up`]'s result, waiting for those still running.
+#[cfg(test)]
+pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
+    while !app.background.lookups.is_empty() {
+        let (rx, lost) = app.background.lookups.remove(0);
+        match rx.recv() {
+            Ok(found) => found(app),
+            Err(_) => lost(app),
+        }
     }
 }
 

@@ -204,29 +204,60 @@ impl Rasterize {
     /// points across it. Does nothing when the sizes don't match.
     #[allow(clippy::too_many_arguments)]
     pub fn compose(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, image: &[u8], cols: usize, rows: usize, rect: Rect) {
+        self.compose_part(data, w, h, 0, space, image, (cols, rows), (0, 0), (rect, cols, rows));
+    }
+
+    /// Draw into `data` rows `first_row`.. of the raster `space` describes, `w` × `h` premultiplied
+    /// RGBA8 pixels, from one part of an image: `image` is `cols` × `rows` premultiplied RGBA8
+    /// pixels at column `col0` and row `row0` of a `whole_cols` × `whole_rows` image covering
+    /// `whole` in the document. Each point finds its image pixel in whole-image coordinates and
+    /// a turned view takes as many points across a raster pixel as the whole image needs, so the
+    /// rows match those of [`Self::compose`] of the whole image wherever they read only this part.
+    /// Points outside the part are transparent. Does nothing when the sizes don't match, the part
+    /// lies outside the image or the rows run past `usize::MAX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_part(
+        &self,
+        data: &mut [u8],
+        w: usize,
+        h: usize,
+        first_row: usize,
+        space: &PixelSpace,
+        image: &[u8],
+        (cols, rows): (usize, usize),
+        (col0, row0): (usize, usize),
+        (whole, whole_cols, whole_rows): (Rect, usize, usize),
+    ) {
         let (px, rest) = data.as_chunks_mut::<4>();
         let (src, src_rest) = image.as_chunks::<4>();
         let fits = |n: usize, w: usize, h: usize, rest: usize| w > 0 && h > 0 && rest == 0 && w.checked_mul(h) == Some(n);
-        if !(fits(px.len(), w, h, rest.len()) && fits(src.len(), cols, rows, src_rest.len()) && rect.width() > 0.0 && rect.height() > 0.0) {
+        let inside = col0.checked_add(cols).is_some_and(|c| c <= whole_cols)
+            && row0.checked_add(rows).is_some_and(|r| r <= whole_rows)
+            && first_row.checked_add(h).is_some();
+        if !(fits(px.len(), w, h, rest.len()) && fits(src.len(), cols, rows, src_rest.len()) && inside && whole.width() > 0.0 && whole.height() > 0.0)
+        {
             return;
         }
-        let (sx, sy) = (cols as f64 / rect.width(), rows as f64 / rect.height());
-        // Document → image pixels.
-        let to_image = |p: Point| ((p.x - rect.x0) * sx, (p.y - rect.y0) * sy);
+        let (sx, sy) = (whole_cols as f64 / whole.width(), whole_rows as f64 / whole.height());
+        // Document → whole-image pixels.
+        let to_image = |p: Point| ((p.x - whole.x0) * sx, (p.y - whole.y0) * sy);
+        let (c0, r0) = (col0 as f64, row0 as f64);
+        let (c1, r1) = (c0 + cols as f64, r0 + rows as f64);
         let at = |i: f64, j: f64| {
-            (i >= 0.0 && j >= 0.0 && i < cols as f64 && j < rows as f64).then(|| src.get(j as usize * cols + i as usize).copied()).flatten()
+            (i >= c0 && j >= r0 && i < c1 && j < r1).then(|| src.get((j - r0) as usize * cols + (i - c0) as usize).copied()).flatten()
         };
         let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
-        // Points across a raster pixel in a turned view: about one an image pixel.
-        let n = (space.px * sx.max(sy)).ceil().clamp(1.0, 8.0) as usize;
+        // Points across a raster pixel in a turned view: about one an image pixel. A rect that
+        // carries rounding from the image's grid takes the count of the exact rect.
+        let n = (space.px * sx.max(sy) * (1.0 - 1e-9)).ceil().clamp(1.0, 8.0) as usize;
         for (k, p) in px.iter_mut().enumerate() {
-            let (x, y) = ((k % w) as f64, (k / w) as f64);
+            let (x, y) = ((k % w) as f64, (first_row + k / w) as f64);
             let mut acc = [0.0f64; 4];
             let weight = if straight {
                 let (a, b) = (to_image(space.to_doc * Point::new(x, y)), to_image(space.to_doc * Point::new(x + 1.0, y + 1.0)));
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-                let (i0, i1) = (u0.floor().max(0.0), u1.ceil().min(cols as f64));
-                let (j0, j1) = (v0.floor().max(0.0), v1.ceil().min(rows as f64));
+                let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
+                let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
                 let mut j = j0;
                 while j < j1 {
                     let mut i = i0;
@@ -273,6 +304,24 @@ impl Rasterize {
     /// Rasterize with anti-aliasing off and image pixels at least a raster pixel wide.
     /// `source_anti_alias` says whether the source was drawn with smooth edges.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, self.color_model);
+    }
+
+    /// Resample coverage on the Bitmap grid while retaining the input alpha for the live cutoff.
+    pub fn apply_bitmap_coverage(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, RasterColorModel::Document);
+    }
+
+    /// Sample the image on this Rasterize grid and convert the result to the requested color model.
+    fn apply_in_model(
+        &self,
+        data: &mut [u8],
+        (w, h): (usize, usize),
+        space: &PixelSpace,
+        bounds: Rect,
+        source_anti_alias: bool,
+        color_model: RasterColorModel,
+    ) {
         let cell = self.cell(space.line);
         let (px, rest) = data.as_chunks_mut::<4>();
         if w == 0 || h == 0 || !rest.is_empty() || w.checked_mul(h) != Some(px.len()) || !(cell.is_finite() && cell > 0.0 && space.px > 0.0) {
@@ -371,14 +420,14 @@ impl Rasterize {
             let shared = |v: [u8; 4]| if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };
             if !self.white {
                 *p = match made {
-                    Some(v) => shared(self.color_model.convert_pixel(v, false, false)),
+                    Some(v) => shared(color_model.convert_pixel(v, false, false)),
                     // Only anti-aliased art includes image-edge coverage before the Bitmap cutoff.
                     None if wide == 1.0 && share < 1.0 && self.color_model == RasterColorModel::Bitmap => {
                         let v = if source_anti_alias { p.map(|c| (f64::from(c) / share).round().min(255.0) as u8) } else { *p };
-                        shared(self.color_model.convert_pixel(v, false, false))
+                        shared(color_model.convert_pixel(v, false, false))
                     }
                     // A raster pixel wider than the image's shows the share of it that is black.
-                    None => self.color_model.convert_pixel(*p, false, wide < 1.0),
+                    None => color_model.convert_pixel(*p, false, wide < 1.0),
                 };
                 continue;
             }
@@ -388,7 +437,7 @@ impl Rasterize {
             // White goes under the art first, over the image's share of the pixel, then the color
             // model applies, as in Object › Rasterize.
             let under = ((255.0 * share).round() as u8).saturating_sub(p[3]);
-            *p = self.color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
+            *p = color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
         }
     }
 }

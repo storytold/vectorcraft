@@ -400,10 +400,14 @@ impl TextObject {
         let lead = st.effective_leading();
         Rect::new(0.0, -st.size * 0.8, w.max(1.0), -st.size * 0.8 + lead * lines.len().max(1) as f64)
     }
+    /// The bounds in document space. Area type's frame and type on a path's path, when `xf` turns or
+    /// slants them, are measured as the document has them; otherwise their box is carried by `xf`.
     pub fn bounds(&self) -> Option<Rect> {
         match &self.kind {
-            TextKind::Area { frame } => frame.bounds().map(|b| self.xf.transform_rect_bbox(b)),
-            TextKind::OnPath { path, .. } => path.bounds().map(|b| self.xf.transform_rect_bbox(b)),
+            TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => {
+                let [_, b, c, ..] = self.xf.as_coeffs();
+                if b == 0.0 && c == 0.0 { path.bounds().map(|bounds| self.xf.transform_rect_bbox(bounds)) } else { transformed_bounds(path, self.xf) }
+            }
             TextKind::Point => Some(self.xf.transform_rect_bbox(self.cached_bounds.unwrap_or_else(|| self.estimate_bounds()))),
         }
     }
@@ -475,6 +479,20 @@ impl TextObject {
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {
         self.char_stroke_outset().max(self.char_fill_paint_outset())
+    }
+    /// The radius, in document space, of a circle around each point of the glyphs that holds the
+    /// margins the visual bounds take for the character paint, drawn through `h` for type in
+    /// perspective. Placing the type by a further transform grows those margins at most by this
+    /// radius times the transform's largest stretch ([`crate::image_quad::max_stretch`]).
+    pub(crate) fn char_paint_radius(&self, h: Option<&craft_geom::Homography>) -> f64 {
+        use std::f64::consts::SQRT_2;
+        // Contour fill margins are measured for a square rather than a circle.
+        let fill = self.char_fill_outset() * SQRT_2;
+        let stretch = crate::image_quad::max_stretch(self.xf);
+        match h {
+            Some(h) => self.projected_char_stroke_outsets(h).hypot().max(fill * stretch.max(1.0)),
+            None => self.runs.iter().map(|r| r.style.stroke_outset()).fold(fill, f64::max) * stretch,
+        }
     }
     /// Character stroke caps, joins and outward gradient fills in the text's local space.
     pub fn char_paint_reach_local(&self) -> f64 {
@@ -722,16 +740,23 @@ impl crate::Document {
             st.warichu_gap = num("warichuGap").unwrap_or(st.warichu_gap);
             st.warichu_scale = num("warichuScale").unwrap_or(st.warichu_scale);
             st.keep_dimensions_in_range();
-            // Lines is a whole number: a stored number outside the range, or with a fraction,
-            // becomes the nearest whole number within it.
-            if let Some(old) = def.attrs.get_mut("warichuLines")
-                && old.is_number()
-                && old.as_u64().is_none_or(|v| !super::WARICHU_LINES.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
-            {
-                let (lo, hi) = (*super::WARICHU_LINES.start(), *super::WARICHU_LINES.end());
-                let v = old.as_f64().filter(|v| v.is_finite()).map_or(2.0, |v| v.round().clamp(f64::from(lo), f64::from(hi)));
-                // Within 1..6 after the clamp, so the cast keeps the value.
-                *old = (v as u8).into();
+            // Lines and the Line Breaking Options are whole numbers: a stored number outside the
+            // range, or with a fraction, becomes the nearest whole number within it.
+            let whole = [
+                ("warichuLines", super::WARICHU_LINES, 2.0),
+                ("warichuCharsBefore", super::WARICHU_BREAK_CHARS, 1.0),
+                ("warichuCharsAfter", super::WARICHU_BREAK_CHARS, 1.0),
+            ];
+            for (key, range, default) in whole {
+                if let Some(old) = def.attrs.get_mut(key)
+                    && old.is_number()
+                    && old.as_u64().is_none_or(|v| !range.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
+                {
+                    let (lo, hi) = (*range.start(), *range.end());
+                    let v = old.as_f64().filter(|v| v.is_finite()).map_or(default, |v| v.round().clamp(f64::from(lo), f64::from(hi)));
+                    // Within the range's u8 bounds after the clamp, so the cast keeps the value.
+                    *old = (v as u8).into();
+                }
             }
             let kept = [
                 ("warichuGap", Some(st.warichu_gap)),
@@ -822,6 +847,21 @@ fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bo
     }
     g.contour = Some(contour);
     Ok(true)
+}
+
+/// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a
+/// subpath of one anchor counts as that anchor's point.
+fn transformed_bounds(path: &PathData, xf: Affine) -> Option<Rect> {
+    let of_subpath = |sp: &craft_geom::SubPath| {
+        let segments = (0..sp.segment_count()).map(|i| {
+            let c = xf * sp.segment(i);
+            // A segment whose transformed handles lie on its anchors is a line (`SubPath::segment_is_line`).
+            let line = c.p1.distance(c.p0) <= craft_geom::EPS && c.p2.distance(c.p3) <= craft_geom::EPS;
+            craft_geom::path::segment_bounds(if line { kurbo::Line::new(c.p0, c.p3).into() } else { c.into() })
+        });
+        segments.reduce(|a, b| a.union(b)).or_else(|| sp.anchors.first().map(|a| Rect::from_points(xf * a.p, xf * a.p)))
+    };
+    path.subpaths.iter().filter_map(of_subpath).reduce(|a, b| a.union(b))
 }
 
 /// Does `xf` keep angles and scale every direction alike, without flattening? The canvas paints

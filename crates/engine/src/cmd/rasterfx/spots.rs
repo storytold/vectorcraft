@@ -11,7 +11,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
 use vectorcraft_doc::inks::{spot_color, visit_node_colors};
 use vectorcraft_doc::separated::MAX_PLATES;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 /// The spot inks some art is painted with.
@@ -110,7 +110,10 @@ impl Found {
         let shown = own
             && match &n.kind {
                 NodeKind::PlacedDocument(_) => false,
-                NodeKind::Text(t) => t.runs.iter().all(|r| self.paint(d, &r.style.fill) && self.paint(d, &r.style.stroke)),
+                NodeKind::Text(t) => {
+                    n.type_path_shape().is_none_or(|frame| self.visit(d, &frame, false))
+                        && t.runs.iter().all(|r| self.paint(d, &r.style.fill) && self.paint(d, &r.style.stroke))
+                }
                 NodeKind::SymbolInstance { symbol, .. } => {
                     e.symbol_overrides
                         .iter()
@@ -205,9 +208,11 @@ fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<S
 
 /// Make the shadows, glows and images of `n` and its members leave no ink on a spot plate.
 fn uncolor(d: &Document, n: &mut Node, white: &mut BTreeMap<String, ImageBlob>) {
-    n.appearance.effects.iter_mut().for_each(uncolor_effect);
-    for item in &mut n.appearance.items {
-        item.effects_mut().iter_mut().for_each(uncolor_effect);
+    uncolor_appearance(&mut n.appearance);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(frame) = &mut t.type_path_paint
+    {
+        uncolor_appearance(frame);
     }
     let colorized = n.extras().colorize.as_deref().and_then(Paint::color).is_some()
         && match &n.kind {
@@ -231,6 +236,13 @@ fn uncolor(d: &Document, n: &mut Node, white: &mut BTreeMap<String, ImageBlob>) 
     }
     for c in n.children_mut().into_iter().flatten() {
         uncolor(d, Arc::make_mut(c), white);
+    }
+}
+
+fn uncolor_appearance(appearance: &mut Appearance) {
+    appearance.effects.iter_mut().for_each(uncolor_effect);
+    for item in &mut appearance.items {
+        item.effects_mut().iter_mut().for_each(uncolor_effect);
     }
 }
 

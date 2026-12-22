@@ -33,6 +33,45 @@ struct WrittenSymbol {
     nodes: u64,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct SymbolKey {
+    name: String,
+    appearance: SymbolAppearance,
+    nesting: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SymbolAppearance {
+    Base,
+    Sampled([u32; 3]),
+    Scaled(u64),
+}
+
+impl SymbolAppearance {
+    /// The instance art that can be shared, independent of placement.
+    fn of(inst: &Node) -> Option<Self> {
+        if !inst.extras().symbol_overrides.is_empty() || vectorcraft_brush::stain(inst).is_some() {
+            return None;
+        }
+        let scale = inst.art_stroke_scale();
+        match (scale != 1.0, inst.extras().repeater_color.is_some()) {
+            (false, false) => Some(Self::Base),
+            (false, true) => sampled_symbol_ink(inst).map(Self::Sampled),
+            (true, false) => Some(Self::Scaled(scale.to_bits())),
+            (true, true) => None,
+        }
+    }
+}
+
+/// The exact Lab components used by a generated Repeater color. Other stored paints
+/// can require placement-specific work and stay in the existing per-instance path.
+fn sampled_symbol_ink(node: &Node) -> Option<[u32; 3]> {
+    let Paint::Solid { color: vectorcraft_color::Color::Lab { l, a, b }, swatch: None, tint } = node.extras().repeater_color.as_deref()? else {
+        return None;
+    };
+    (*tint == 1.0 && [*l, *a, *b].iter().all(|value| value.is_finite())).then(|| [l.to_bits(), a.to_bits(), b.to_bits()])
+}
+
 /// Which instance transforms paint a symbol's art exactly as the def under that transform (the
 /// canvas transforms the art's geometry alone: stroke weights, effects, patterns and unlinked
 /// masks stay put).
@@ -50,6 +89,15 @@ pub(crate) struct Reuse {
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
 const MAX_SYMBOL_NEST: u32 = 8;
+
+/// Whether writing this art can try to place another symbol, whose output depends on depth.
+fn has_symbol_placements(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || vectorcraft_doc::live::is_live(n)
+        || n.extras().mask.as_ref().is_some_and(|m| has_symbol_placements(&m.art))
+        || n.children().into_iter().flatten().any(|child| has_symbol_placements(child))
+}
 
 /// Gradient placement and outside-aligned stroke masks need the shape's geometric box.
 /// Solid colours and patterns do not, so avoid walking their path geometry for a box.
@@ -122,20 +170,16 @@ struct NestedStrokes {
 
 /// Find the symbol's own strokes and the nested strokes that can depend on placement. Visit each
 /// symbol once per placement mode and stretch state.
-fn nested_strokes<'d>(
-    doc: &Document,
-    find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
-    symbol: &'d vectorcraft_doc::Symbol,
-) -> NestedStrokes {
+fn nested_strokes<'d>(doc: &Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &Node) -> NestedStrokes {
     let mut found = NestedStrokes::default();
-    let mut visited = HashSet::from([(symbol.name.as_str(), None, false)]);
-    let mut pending = VecDeque::from([(&*symbol.art, None, false, 0)]);
+    let mut visited = HashSet::new();
+    let mut pending = VecDeque::from([(art, None, false, 0)]);
     while let Some((art, is_inline, stretched, depth)) = pending.pop_front() {
         let mut enqueue = |name: &str, is_inline: bool, xf: Affine| {
             let stretched = stretched || !is_similarity(xf) || (is_inline && !is_similarity(doc.symbol_natural_xf(name)));
             if depth < MAX_SYMBOL_NEST
                 && let Some(s) = find(name)
-                && visited.insert((s.name.as_str(), Some(is_inline), stretched))
+                && visited.insert((s.name.as_str(), is_inline, stretched))
             {
                 pending.push_back((&*s.art, Some(is_inline), stretched, depth + 1));
             }
@@ -212,15 +256,27 @@ impl Reuse {
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
-    pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &Node) -> Self {
+    pub(crate) fn of<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: &'d Node) -> Self {
         let mut r = Self { scales: true, ..Self::RIGID };
-        r.scan(doc, find, art, 0);
+        r.scan(doc, find, art, 0, false, &mut HashSet::new());
         r
     }
 
     /// Narrow down to what `n` (inside symbols nested `depth` deep) allows, including its type
-    /// path's stroke weights, brush orientation and visible stack and row effects.
-    fn scan<'d>(&mut self, doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, n: &Node, depth: u32) {
+    /// path's stroke weights, brush orientation and visible stack and row effects. `inline` is
+    /// set inside the art of an inline graphic.
+    fn scan<'d>(
+        &mut self,
+        doc: &'d Document,
+        find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
+        n: &'d Node,
+        depth: u32,
+        inline: bool,
+        seen: &mut HashSet<(&'d str, u32, bool)>,
+    ) {
+        if !self.moves {
+            return;
+        }
         let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
         let text_patterns = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke)));
         let unlinked_mask = n.extras().mask.as_ref().is_some_and(|m| !m.linked);
@@ -229,7 +285,7 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
-        for ap in node_appearances(n) {
+        for ap in node_appearances(n).filter(|_| !inline) {
             if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
                 (self.turns, self.scales) = (false, false);
             }
@@ -256,25 +312,63 @@ impl Reuse {
             | NodeKind::Mesh(_)
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
-            | NodeKind::Intertwine { .. } => (self.turns, self.scales) = (false, false),
-            NodeKind::Image(_) if n.is_distorted_image() => (self.turns, self.scales) = (false, false),
+            | NodeKind::Intertwine { .. }
+                if !inline =>
+            {
+                (self.turns, self.scales) = (false, false);
+            }
+            NodeKind::Image(_) if !inline && n.is_distorted_image() => (self.turns, self.scales) = (false, false),
+            NodeKind::Text(text) => {
+                // Inline graphics scale with the placement, including their own strokes.
+                for art in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                    self.scan_symbol(doc, find, &art.symbol, depth + 1, true, seen);
+                }
+            }
             NodeKind::SymbolInstance { symbol, .. } => {
                 // A scale reaching an instance of a symbol with 9-slice guides changes how its
                 // cells are sized.
                 if doc.symbol_nine_slice(symbol).is_some() {
                     self.scales = false;
                 }
-                if let Some(s) = find(symbol) {
-                    self.scan(doc, find, &s.art, depth + 1);
+                let overrides = &n.extras().symbol_overrides;
+                if overrides.iter().flat_map(|part| [part.fill.as_ref(), part.stroke.as_ref()]).flatten().any(pattern) {
+                    *self = Self::NONE;
+                    return;
                 }
+                // An override can enable a stroke absent from the painted definition.
+                // Its weight stays fixed under scaling, and its brush can stay page-aligned.
+                if overrides.iter().any(|part| part.stroke.as_ref().is_some_and(|paint| !paint.is_none())) {
+                    self.scales = false;
+                    self.turns = false;
+                }
+                self.scan_symbol(doc, find, symbol, depth + 1, false, seen);
             }
             _ => {}
         }
         if let Some(m) = &n.extras().mask {
-            self.scan(doc, find, &m.art, depth);
+            self.scan(doc, find, &m.art, depth, inline, seen);
         }
         for c in n.children().into_iter().flatten() {
-            self.scan(doc, find, c, depth);
+            self.scan(doc, find, c, depth, inline, seen);
+        }
+    }
+
+    /// Restrictions only remove reuse options, so each definition contributes once per depth.
+    /// A deeper visit still matters because its children can exceed the nesting limit.
+    fn scan_symbol<'d>(
+        &mut self,
+        doc: &'d Document,
+        find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>,
+        name: &'d str,
+        depth: u32,
+        inline: bool,
+        seen: &mut HashSet<(&'d str, u32, bool)>,
+    ) {
+        if self.moves
+            && seen.insert((name, depth, inline))
+            && let Some(symbol) = find(name)
+        {
+            self.scan(doc, find, &symbol.art, depth, inline, seen);
         }
     }
 
@@ -317,6 +411,11 @@ fn contour_art(n: &Node) -> bool {
     used
 }
 
+/// The editable path marker for the first element that `allowed` lets carry it.
+fn editable_marker(slot: &mut bool, allowed: bool) -> String {
+    if allowed && std::mem::take(slot) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() }
+}
+
 /// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
 /// more than one, each a clip group of a triangle and one and the same image, or that image masked
 /// by a triangle (Preserve Shape Using Transparency)?
@@ -341,19 +440,21 @@ fn image_pieces(children: &[std::sync::Arc<Node>]) -> bool {
 
 /// Art about to be written moved by `m.inverse()` (a symbol instance's): map what the canvas
 /// leaves on the page by `m` first, so it stays there. That is every pattern paint's placement
-/// and the art of unlinked opacity masks.
-fn pin_to_page(n: &mut Node, m: Affine) {
+/// and the art of the opacity masks that do not move with their objects, as `outer`, the scope
+/// around `n`, says.
+fn pin_to_page(n: &mut Node, m: Affine, outer: vectorcraft_doc::pattern::MaskScope) {
+    let scope = outer.at(n);
     vectorcraft_doc::pattern::transform_pattern_paints(n, m);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        let linked = mask.linked;
+        let moves = scope.moves(mask);
         let art = std::sync::Arc::make_mut(&mut mask.art);
-        if !linked {
+        if !moves {
             art.transform(m, false);
         }
-        pin_to_page(art, m);
+        pin_to_page(art, m, scope.mask_art());
     }
     for c in n.children_mut().into_iter().flatten() {
-        pin_to_page(std::sync::Arc::make_mut(c), m);
+        pin_to_page(std::sync::Arc::make_mut(c), m, scope);
     }
 }
 
@@ -432,6 +533,23 @@ impl Writer<'_> {
         self.shape_with_path_data(n, |_| d.as_str(), None, &[path], ShapePaint { rule: FillRule::NonZero, bounds: Some(bounds), stroke_scale });
     }
 
+    /// Whether a group of appearance items can carry the object's editable path, and whether a
+    /// native fill carries it.
+    fn editable_geometry(&self, n: &Node, tag: &str, items: &[(&AppearanceItem, &AppearanceItem)], bounds: Option<Rect>) -> (bool, bool) {
+        let editable = self.opts.editor_markers
+            && !self.anonymous
+            && !self.suppress_identity
+            && tag == "path"
+            && n.appearance.effects.is_empty()
+            && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
+        let native_fill = editable
+            && items.iter().any(|(item, _)| match item {
+                AppearanceItem::Fill(fill) => pixel_gradient(&fill.paint, true).zip(bounds).is_none(),
+                AppearanceItem::Stroke(_) => false,
+            });
+        (editable, native_fill)
+    }
+
     /// Returns the fill, stroke, and paint order properties for a single SVG element.
     fn simple_shape_props(&mut self, items: &[(&AppearanceItem, &AppearanceItem)], fills: usize, rule: FillRule, bounds: Option<Rect>) -> Props {
         let mut p = Props::new();
@@ -486,6 +604,25 @@ impl Writer<'_> {
         (paint_stroke, paint_from_local, paint_box)
     }
 
+    /// The clean outline of plain stroke `s` whose gradient is an image, in local space and already
+    /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
+    /// outline is then clipped to its side.
+    fn image_stroke_region(
+        &self,
+        s: &StrokeLayer,
+        placed: Option<&BezPath>,
+        plan_xf: Affine,
+        bp: &mut Option<BezPath>,
+        paths: &[&PathData],
+        rule: FillRule,
+    ) -> Option<BezPath> {
+        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        match placed {
+            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+        }
+    }
+
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
     fn shape_with_path_data<'p>(
         &mut self,
@@ -519,8 +656,8 @@ impl Writer<'_> {
                 (AppearanceItem::Stroke(s), AppearanceItem::Stroke(original)) if !clear_contour(i) => match stroke_scale {
                     Some(scale) => paths
                         .first()
-                        .map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, original, &mut bp, paths))),
-                    None => Some(self.stroke_plan(s, original, &mut bp, paths)),
+                        .map(|path| glyph_stroke_plan(path, rule, s, scale).unwrap_or_else(|| self.stroke_plan(s, original, &mut bp, paths, rule))),
+                    None => Some(self.stroke_plan(s, original, &mut bp, paths, rule)),
                 },
                 _ => None,
             })
@@ -549,6 +686,9 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        // The group keeps the object's ID and classes. A native fill, or a native stroke when
+        // there is no native fill, carries its single editable path.
+        let (mut editable_geometry, native_fill) = self.editable_geometry(n, tag, &items, bounds);
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone.
@@ -577,7 +717,8 @@ impl Writer<'_> {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
                         let a = self.attrs(&p);
-                        self.line(&format!("<{tag}{geom}{a}/>"));
+                        let editable = editable_marker(&mut editable_geometry, true);
+                        self.line(&format!("<{tag}{geom}{editable}{a}/>"));
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {
@@ -616,12 +757,15 @@ impl Writer<'_> {
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written { stroke: w, placed })) => {
-                    let d = w.side.map_or("", |_| path_data(self));
-                    let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
-                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
-                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
+                    let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
+                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let sided = w.side.filter(|_| region.is_none());
+                    let d = sided.map_or("", |_| path_data(self));
+                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
+                    let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
                     let paint_reach = |outline: &BezPath| {
                         let b = craft_geom::kurbo::Shape::bounding_box(outline);
@@ -632,7 +776,9 @@ impl Writer<'_> {
                         (WrittenShape::Fill(outlines), _) if outlines.is_empty() => {}
                         (WrittenShape::Stroke { width }, Some((g, b))) => {
                             // The stroke's outline clips the gradient's image.
-                            let outline = if let Some(line) = &placed {
+                            let outline = if let Some(region) = region {
+                                region
+                            } else if let Some(line) = &placed {
                                 plan_xf.inverse() * stroke::line_outline(line, s, *width, OUTLINE_TOLERANCE)
                             } else {
                                 let bp = bp.get_or_insert_with(|| doc_path(paths));
@@ -658,7 +804,8 @@ impl Writer<'_> {
                             self.stroke_props(&paint_stroke, *width, paint_box, &mut p);
                             p.extend(blend);
                             let a = self.attrs(&p);
-                            self.line(&format!("<{tag}{geom}{a}{side}/>"));
+                            let editable = editable_marker(&mut editable_geometry, !native_fill);
+                            self.line(&format!("<{tag}{geom}{editable}{a}{side}/>"));
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
@@ -807,16 +954,16 @@ impl Writer<'_> {
     /// are fills and strokes that [`Self::shape`] doesn't write (hidden, unpainted or zero-width).
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
-    /// symbol's art once, and at each instance's overridden art once.
+    /// shared symbol appearance at its shallowest visited depth.
     fn holds_raster(&self, n: &Node) -> bool {
-        let mut stack: Vec<std::sync::Arc<Node>> = vec![];
-        let mut symbols: std::collections::HashSet<(String, Option<vectorcraft_doc::NodeId>)> = std::collections::HashSet::new();
+        let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
+        let mut symbols = HashMap::new();
         let paints = |i: &AppearanceItem| match i {
             AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
             AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
         };
         // Whether `n` itself has one; else its members, symbol art or expanded art go on the stack.
-        let mut visit = |n: &Node, stack: &mut Vec<std::sync::Arc<Node>>| {
+        let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
             if !(n.visible || self.opts.hidden_layers) {
                 return false;
             }
@@ -828,26 +975,41 @@ impl Writer<'_> {
             if vectorcraft_doc::live::is_live(n) {
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 if !vectorcraft_doc::live::is_live(&g) {
-                    stack.push(std::sync::Arc::new(g));
+                    stack.push((std::sync::Arc::new(g), nesting));
                     return false;
                 }
             }
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                let custom = !n.extras().symbol_overrides.is_empty();
-                if symbols.insert((symbol.clone(), custom.then_some(n.id)))
-                    && let Some(s) = self.symbol_lookup.symbol(symbol)
-                {
-                    stack.push(if custom { std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n)) } else { s.art.clone() });
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && nesting <= MAX_SYMBOL_NEST
+                && let Some(s) = self.symbol_lookup.symbol(symbol)
+            {
+                let appearance = SymbolAppearance::of(n);
+                // Resolved copies of a nested definition can retain its authored IDs even
+                // when they paint differently. Only share visits with the same effective art.
+                if appearance.is_none_or(|key| {
+                    let shallowest = symbols.entry((symbol.clone(), key)).or_insert(u32::MAX);
+                    if nesting >= *shallowest {
+                        return false;
+                    }
+                    *shallowest = nesting;
+                    true
+                }) {
+                    let art = if appearance == Some(SymbolAppearance::Base) {
+                        s.art.clone()
+                    } else {
+                        std::sync::Arc::new(vectorcraft_brush::instance_art(&s.art, n))
+                    };
+                    stack.push((art, nesting + 1));
                 }
             }
-            stack.extend(n.children().into_iter().flatten().cloned());
+            stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
             false
         };
-        if visit(n, &mut stack) {
+        if visit(n, self.symbol_nest, &mut stack) {
             return true;
         }
-        while let Some(c) = stack.pop() {
-            if visit(&c, &mut stack) {
+        while let Some((c, nesting)) = stack.pop() {
+            if visit(&c, nesting, &mut stack) {
                 return true;
             }
         }
@@ -933,7 +1095,8 @@ impl Writer<'_> {
     /// how far brush art can paint past its brushed strokes (`16 × w + 8` for the widest brushed
     /// stroke `w`, as the canvas allows for it), and the most that one of its members or its
     /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
-    /// symbol's art reach by name once measured, so art used many times is measured once. A live
+    /// symbol's art reach by name once measured, so art used many times is measured once. An
+    /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
     /// object is measured as the art it is written as: expanded on its own, as [`Self::node`]
     /// expands it, so with the same limits. `None` when `n`, its members or its symbol's art hold
     /// type, or nest deeper than [`MAX_REACH_DEPTH`].
@@ -1004,6 +1167,7 @@ impl Writer<'_> {
                     r
                 }
             };
+            let art = if vectorcraft_doc::symbol_overrides::scales_art_strokes(n) { art * n.art_stroke_scale().max(1.0) } else { art };
             // The art's reach, measured in symbol space, as far as the instance can stretch it.
             let [xx, xy, yx, yy, _, _] = xf.as_coeffs();
             inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
@@ -1351,7 +1515,7 @@ impl Writer<'_> {
                 }
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
-            NodeKind::Path { path, rule, .. } => {
+            NodeKind::Path { path, rule, live, clipping, .. } => {
                 if path.is_empty() {
                     return;
                 }
@@ -1365,7 +1529,9 @@ impl Writer<'_> {
                 let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, xf, dashed);
+                let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
+                // A native path shown in SVG Source must keep an editable d attribute.
+                let basic = (!editable).then(|| self.basic_shape(path, xf, dashed)).flatten();
                 let paint = ShapePaint { rule: *rule, bounds: export_shape_bounds(n), stroke_scale: None };
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
@@ -1487,7 +1653,7 @@ impl Writer<'_> {
                             self.instance_xf = Affine::IDENTITY;
                             self.stroke_instance_xf = stroke_xf * moved.inverse();
                         } else {
-                            pin_to_page(&mut art, moved.inverse());
+                            pin_to_page(&mut art, moved.inverse(), Default::default());
                         }
                     }
                     self.line(&format!("<g{id}{a}>"));
@@ -1512,6 +1678,10 @@ impl Writer<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                let written = vectorcraft_effects::WrittenArt { hidden: self.opts.hidden_layers, masks: !self.tiny(), ..Default::default() };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 // A distorted image inside instances that scale it is cut as finely on the page as
                 // one placed directly.
@@ -1531,25 +1701,34 @@ impl Writer<'_> {
         }
     }
 
-    /// The id of the `<symbol>` def instance `inst` can `<use>` with transform `xf` (the `<use>`'s
-    /// own: the instance's transform after those of the instances it sits in), written on first
-    /// use. `None` when the instance needs its own copy of the art: stained by its fill, or moved
-    /// by a transform under which the def would not look as the canvas paints it ([`Reuse`]).
-    /// When trimming, check stroke placement even when writing into a transformed definition.
+    /// The reusable SVG definition for this symbol's base, sampled Lab or stroke-scaled art, which
+    /// instance `inst` can `<use>` with transform `xf` (the `<use>`'s own: the instance's
+    /// transform after those of the instances it sits in), written on first use. Instances whose
+    /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
+    /// art. When trimming, check stroke placement even when writing into a transformed definition.
     fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
-        if self.tiny() || vectorcraft_brush::stain(inst).is_some() || !inst.extras().symbol_overrides.is_empty() {
+        if self.tiny() {
             return None;
         }
+        let appearance = SymbolAppearance::of(inst)?;
+        let modified_art = || (appearance != SymbolAppearance::Base).then(|| vectorcraft_brush::instance_art(&sym.art, inst));
+        let nesting = (appearance != SymbolAppearance::Base
+            && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
+        .then_some(self.symbol_nest);
+        let key = SymbolKey { name: sym.name.clone(), appearance, nesting };
         let trim = stroke::trims_inner_lobes();
-        if !self.symbols.contains_key(&sym.name) {
+        let mut painted = None;
+        if !self.symbols.contains_key(&key) {
+            painted = modified_art();
             let lookup = &self.symbol_lookup;
             let find = |name: &str| lookup.symbol(name);
-            let reuse = Reuse::of(self.doc, &find, &sym.art);
-            let nested_strokes = if trim { nested_strokes(self.doc, &find, sym) } else { NestedStrokes::default() };
-            self.symbols.insert(sym.name.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            let art = painted.as_ref().unwrap_or(&sym.art);
+            let reuse = Reuse::of(self.doc, &find, art);
+            let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
         }
-        let def = self.symbols.get(&sym.name)?;
+        let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
             return None;
         }
@@ -1582,15 +1761,22 @@ impl Writer<'_> {
         }
         // The art in symbol space, as its own picture: no knockout around it, and no object ids
         // (every instance shows it).
-        let id = self.unique_id(&sanitize_id(&sym.name));
+        let mut suggested_id = sanitize_id(&sym.name);
+        match appearance {
+            SymbolAppearance::Base => {}
+            SymbolAppearance::Sampled(_) => suggested_id.push_str("-repeater"),
+            SymbolAppearance::Scaled(bits) => suggested_id.push_str(&format!("-stroke-{bits:x}")),
+        }
+        let id = self.unique_id(&suggested_id);
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
+        let painted = painted.or_else(modified_art);
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
-        let art = self.detached(3, |w| w.node(&sym.art));
+        let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&sym.art)));
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
         if filter_dependent {
@@ -1601,8 +1787,8 @@ impl Writer<'_> {
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
-        // The symbol's name, when the id had to differ from it, comes back on import.
-        let name = if id == sym.name {
+        // Restore the base symbol's name on import. Modified art has its own name.
+        let name = if appearance != SymbolAppearance::Base || id == sym.name {
             String::new()
         } else if valid_xml_value(&sym.name) {
             format!(" data-name=\"{}\"", xml_attr_escape(&sym.name))
@@ -1613,7 +1799,7 @@ impl Writer<'_> {
         self.def(1, &format!("<symbol id=\"{id}\"{name} overflow=\"visible\">"));
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
-        if let Some(def) = self.symbols.get_mut(&sym.name) {
+        if let Some(def) = self.symbols.get_mut(&key) {
             def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes });
         }
         Some(id)
@@ -1660,6 +1846,99 @@ mod path_format_tests {
     use craft_geom::shapes;
     use vectorcraft_color::Color;
     use vectorcraft_doc::Appearance;
+
+    fn inline_refs(names: &[&str]) -> Node {
+        use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+        let style = CharStyle::default();
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", style.clone());
+        text.runs = names
+            .iter()
+            .map(|name| TextRun::inline(InlineArt { symbol: (*name).into(), scale: 1.0, baseline_shift: 0.0, bounds: None }, style.clone()))
+            .collect();
+        Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))
+    }
+
+    /// In an instance's art, a graph's copy of a design keeps its unlinked mask over it, and an
+    /// unlinked mask outside a graph is held where it lies on the page.
+    #[test]
+    fn unlinked_masks_of_graph_design_copies_move_with_an_instance() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        for in_graph in [true, false] {
+            let mut mask = OpacityMask::new(square(3), true);
+            mask.linked = false;
+            let mut copy = square(2);
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut art = Node::group(NodeId(1), vec![Arc::new(copy)]);
+            art.extras_mut().graph = in_graph.then(Box::default);
+            pin_to_page(&mut art, Affine::translate((-40.0, 0.0)), Default::default());
+            let mask = &art.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+            let x = if in_graph { 0.0 } else { -40.0 };
+            assert_eq!(mask.geometric_bounds(), Some(Rect::new(x, 0.0, x + 10.0, 10.0)), "in a graph {in_graph}");
+        }
+    }
+
+    #[test]
+    fn reuse_scans_shared_inline_definitions_once_per_depth() {
+        let mut doc = Document::new(100.0, 100.0);
+        for level in 0..MAX_SYMBOL_NEST {
+            let next = (level + 1).to_string();
+            let art = if level + 1 == MAX_SYMBOL_NEST {
+                Node::path(
+                    doc.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                    Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+                )
+            } else {
+                inline_refs(&[next.as_str(); 3])
+            };
+            doc.symbols.push(vectorcraft_doc::Symbol { name: level.to_string(), art: std::sync::Arc::new(art), dynamic: false });
+        }
+        let lookups = std::cell::Cell::new(0);
+        let find = |name: &str| {
+            lookups.set(lookups.get() + 1);
+            doc.symbols.iter().find(|symbol| symbol.name == name)
+        };
+        let reuse = Reuse::of(&doc, &find, &inline_refs(&["0", "0", "missing", "missing"]));
+        assert!(reuse.allows(Affine::scale(2.0)), "shallow shared art remains reusable");
+        assert!(lookups.get() <= doc.symbols.len() + 1, "shared and missing definitions need only one lookup per depth");
+
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "deep".into(), art: std::sync::Arc::new(inline_refs(&["0"])), dynamic: false });
+        let reuse = Reuse::of(&doc, &|name| doc.symbols.iter().find(|symbol| symbol.name == name), &inline_refs(&["0", "deep"]));
+        assert!(!reuse.allows(Affine::IDENTITY), "a shallow visit must not hide a deeper branch that exceeds the limit");
+    }
+
+    #[test]
+    fn inline_graphics_keep_nested_ordinary_symbol_scaling_restrictions() {
+        use vectorcraft_doc::{Symbol, SymbolNineSlice};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let panel = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let mut stroked = panel.clone();
+        stroked.id = doc.alloc_id();
+        stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        for (name, art) in [("Panel", panel), ("Holder", holder), ("Stroke", stroked)] {
+            doc.symbols.push(Symbol { name: name.into(), art: std::sync::Arc::new(art), dynamic: false });
+        }
+        doc.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let find = |name: &str| doc.symbols.iter().find(|symbol| symbol.name == name);
+        let scale = Affine::scale(2.0);
+        let direct = inline_refs(&["Panel", "Stroke"]);
+        assert!(Reuse::of(&doc, &find, &direct).allows(scale));
+        let nested = inline_refs(&["Holder"]);
+        let reuse = Reuse::of(&doc, &find, &nested);
+        assert!(reuse.allows(Affine::IDENTITY));
+        assert!(!reuse.allows(scale), "scaling must preserve the fixed corners of the nested ordinary symbol");
+    }
 
     #[test]
     fn glyph_stroke_requests_fallback_when_scaled_width_overflows() {
@@ -1857,7 +2136,7 @@ mod stroke_placement_tests {
         let find = |name: &str| symbols.iter().find(|s| s.name == name);
         stroke::with_trim_inner_lobes(true, || {
             NESTED_STROKE_VISITS.set(0);
-            let nested = nested_strokes(&Document::new(100.0, 100.0), &find, &symbols[0]);
+            let nested = nested_strokes(&Document::new(100.0, 100.0), &find, &symbols[0].art);
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });

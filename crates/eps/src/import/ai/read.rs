@@ -31,6 +31,8 @@
 //! - Variables: the variable library, XML nodes of the `/Document` dictionary: its variables, data
 //!   sets, active data set and lock, without bindings; a note gives how many entries were left out
 //!   ([`VariableRead`]).
+//! - Asset Export: the `/Document` dictionary's collection of assets naming objects by the ids
+//!   their dictionaries carry, read by [`assets`].
 //! - Objects on Path: a group whose objects' dictionaries carry ids, and a record of the
 //!   `/Document` dictionary naming them, read by [`on_path`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -71,7 +73,11 @@
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
-//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. In
+//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. An
+//!   image's matrix there, like a gradient's, is written about the canvas point of art space's
+//!   origin (the template box's), not in art space (`Reader::image_space`), in Illustrator's data
+//!   and in VectorCraft's that says so (`%%VectorCraftPatternRasterSpace: CanvasOrigin`); others
+//!   are read in the tile's own space, where VectorCraft's earlier saves have it. In
 //!   the version 7 form (§3.4) a list
 //!   of layers follows the tile, `[ (colors) @ (tile) & … ] E`, each layer's tile read from its
 //!   string with the colors' state (`_ &`: the tile's box filled). A fill or stroke with one:
@@ -142,6 +148,7 @@ use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
 use crate::ps;
 
 mod art;
+mod assets;
 mod containers;
 mod directives;
 mod document;
@@ -168,12 +175,11 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
-pub(crate) use types::LINKED_PREVIEWS;
 pub(crate) use types::MAX_NODES;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
-pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, LINKED_PLACEHOLDERS, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{PlacedEps, PlacedPage, STYLES_UNREAD};
+pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
+pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -182,6 +188,8 @@ mod legacy_text;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
+// The `.ai` writer writes the Asset Export collection within these.
+pub(crate) use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSET_MEMBERS, MAX_TAGGED as MAX_ASSET_TAGGED};
 
 /// What the editing data holds: the document of its art, and where its art space is.
 #[derive(Debug)]
@@ -205,6 +213,10 @@ pub struct Structure {
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
     /// The names of text objects, by their slot's id.
     pub slot_names: HashMap<NodeId, String>,
+    /// The frames of area type and the paths of type on a path that text objects carry
+    /// ([`super::frames::object_frame`]), by their slot's id: in art space (y up), and in the symbol's
+    /// space (y down) for a text object of a symbol's art. `None` for one that can't be read.
+    pub slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
     /// clips the group ([`clip_by_type`]).
@@ -283,7 +295,7 @@ pub(super) fn remember_xml_id(xml_ids: &mut HashMap<String, Option<NodeId>>, byt
 /// [`read_in`], names that aren't UTF-8 read as Windows-1252.
 #[cfg(test)]
 pub fn read(data: &[u8], large_canvas: bool) -> Result<Structure, String> {
-    read_in(data, large_canvas, NameEncoding::default())
+    read_in(data, large_canvas, NameEncoding::default()).map(|structure| *structure)
 }
 
 /// Read the structure of the editing data `data`, applying the file's `%AI24_LargeCanvasScale` only
@@ -291,38 +303,51 @@ pub fn read(data: &[u8], large_canvas: bool) -> Result<Structure, String> {
 /// keep the reduced one, which the PDF import reads as it is (#2031). Names that aren't UTF-8
 /// (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes,
 /// symbols, variables and data sets) are read in `names`, each with a warning.
-pub fn read_in(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Structure, String> {
+pub fn read_in(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     read_with(data, large_canvas, false, names)
 }
 
 /// [`read_in`] for a file whose page art replaces the objects the reader doesn't read (see
 /// [`Reader::unread_box`]): an image past the hard limits ([`raster::Limits`]) is then such an
 /// object, where [`read_in`] leaves it out with a note.
-pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Structure, String> {
+pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     read_with(data, large_canvas, true, names)
 }
 
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
-pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Structure, String> {
-    let mut r = Reader::with_names(data, names);
+pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, names);
     r.legacy_ai = true;
     r.read_as(large_canvas, page_art)
 }
 
-fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Structure, String> {
-    Reader::with_names(data, names).read_as(large_canvas, page_art)
+fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    Reader::boxed(data, names).read_as(large_canvas, page_art)
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// [`Self::with_names`] on the heap. An included EPS file is read while the reader of the file
+    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    #[inline(never)]
+    fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
+        Box::new(Self::with_names(data, encoding))
+    }
+
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
     /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self, large_canvas: bool, page_art: bool) -> Result<Structure, String> {
+    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
         self.large_canvas = large_canvas.then_some(1.0);
         self.page_art = page_art;
         self.run()?;
-        self.finish()
+        self.finish_boxed()
+    }
+
+    /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
+    #[inline(never)]
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+        (*self).finish().map(Box::new)
     }
 }
 
@@ -338,9 +363,9 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
 /// aren't UTF-8.
-pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Structure, String> {
+pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
-    let mut r = Reader::with_names(data, names);
+    let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
@@ -349,7 +374,7 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     }
     r.run()?;
     r.program_header(header);
-    r.finish()
+    r.finish_boxed()
 }
 
 /// The names the gradients and patterns of the editing data `data` get in the document
@@ -528,6 +553,8 @@ struct Reader<'a> {
     variables: VariableRead,
     /// The Objects on Path records of the `/Document` dictionary and the ids of the objects.
     on_path: on_path::OnPath,
+    /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
+    assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -558,6 +585,9 @@ struct Reader<'a> {
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`) came since: its name and opacity mask still follow.
     image_tail: bool,
+    /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
+    /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
+    mask_tail: bool,
     nodes: usize,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
@@ -590,6 +620,8 @@ struct Reader<'a> {
     symbol: Option<SymbolHead>,
     /// Depth shared by pattern and symbol readers.
     subreader_depth: usize,
+    /// The operator just read ends the placed file ([`Reader::end_place`]).
+    place_ended: bool,
     pending_unread_fill: bool,
     pending_unread_stroke: bool,
     /// The header's bounding boxes and template box.
@@ -712,6 +744,13 @@ struct Reader<'a> {
     obj_hidden: bool,
     /// The names of text objects, by their slot's id.
     slot_names: HashMap<NodeId, String>,
+    /// The painted frame just read, of the text object whose dictionary is open, and whether its art
+    /// sets a transparency of its own.
+    painted_frame: Option<(Node, bool)>,
+    /// [`Self::painted_frame`] of each text object, by its slot's id.
+    painted_frames: HashMap<NodeId, (Node, bool)>,
+    /// [`Structure::slot_frames`].
+    slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
     /// [`Structure::xml_ids`].
@@ -739,6 +778,13 @@ struct Reader<'a> {
     canvas_scale: f64,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
+    /// The header's `%%Creator` names Illustrator.
+    illustrator_creator: bool,
+    /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
+    pattern_raster_canvas: bool,
+    /// This reader reads a pattern's definition whose images are written about the canvas point of
+    /// art space's origin ([`Reader::image_space`]): Illustrator's data, and VectorCraft's that says so.
+    tile_images_about_canvas: bool,
     /// `%AI5_RulerUnits` from the header (Illustrator 7 spec table 3, plus centimeters and pixels).
     ruler_units: Option<u8>,
     /// This reader reads a pattern's definition (see [`Reader::define_pattern`]).
@@ -863,6 +909,7 @@ impl<'a> Reader<'a> {
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
+            assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,
@@ -879,6 +926,7 @@ impl<'a> Reader<'a> {
             foreign_data: None,
             after_object: false,
             image_tail: false,
+            mask_tail: false,
             nodes: 0,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
@@ -894,6 +942,7 @@ impl<'a> Reader<'a> {
             symbols_checked: false,
             symbol: None,
             subreader_depth: 0,
+            place_ended: false,
             pending_unread_fill: false,
             pending_unread_stroke: false,
             bbox: None,
@@ -949,6 +998,9 @@ impl<'a> Reader<'a> {
             done: false,
             obj_hidden: false,
             slot_names: HashMap::new(),
+            painted_frame: None,
+            painted_frames: HashMap::new(),
+            slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
@@ -961,6 +1013,9 @@ impl<'a> Reader<'a> {
             page_art: false,
             canvas_scale: 1.0,
             symbols_own_size: false,
+            illustrator_creator: false,
+            pattern_raster_canvas: false,
+            tile_images_about_canvas: false,
             ruler_units: None,
             pattern: None,
             pattern_tiles: HashMap::new(),

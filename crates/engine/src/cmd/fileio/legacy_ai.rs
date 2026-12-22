@@ -121,9 +121,11 @@ const FLATTENED: &str = "transparent images (see-through pixels, an enabled opac
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 
-/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
+    save_options(cmd, f, doc, p).map(drop)
+}
+
+fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, vectorcraft_eps::HiddenObjects, bool, Vec<usize>)> {
     let n = doc.artboards.len();
     if n == 0 {
         return Err(bad(cmd, "the document has no artboard"));
@@ -132,12 +134,20 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let (hidden, outline_text) = (hidden_objects(cmd, p)?, outline_text(cmd, p)?);
     let picked: ArtboardPick = super::encode::options(&named(f), p)?;
     let boards = picked.resolve(n).map_err(|e| bad(cmd, e))?.unwrap_or_else(|| (0..n).collect());
+    Ok((mode, hidden, outline_text, boards))
+}
+
+/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
+/// `range`; default all).
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+    let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
         enc.warnings.push(SEPARATE.to_string());
     }
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     for b in boards {
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
@@ -152,6 +162,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         }
         if raster.patterns_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        }
+        if raster.effects_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
         }
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
@@ -183,6 +196,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
+        note(&mut enc.warnings, w);
+    }
+    if let Some(w) = super::super::rasterfx::rasterize_band_warning(band_fallbacks) {
         note(&mut enc.warnings, w);
     }
     Ok(enc)
@@ -327,8 +343,9 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     let mut without = with.clone();
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::new();
-    let shown = r.render_region(&with, region, scale, true);
-    let under = r.render_region(&without, region, scale, true);
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let shown = r.render_region_with(&with, region, scale, &opts);
+    let under = r.render_region_with(&without, region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);

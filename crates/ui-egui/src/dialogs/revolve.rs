@@ -220,6 +220,12 @@ impl Rows<'_> {
         self.range(key, label, range, decimals, UnitKind::Degrees)
     }
 
+    /// A Rotation X, Y or Z row: a typed angle keeps a thousandth of a degree, and the arrow keys, wheel and scrub
+    /// step by `step` degrees.
+    fn rotation(&self, key: &str, label: &'static str, range: (f64, f64), step: f64) -> Param {
+        self.degrees(key, label, range, ROTATION_DECIMALS).arrow_step(step)
+    }
+
     fn percent(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
         self.range(key, label, range, 1, UnitKind::Percent)
     }
@@ -455,6 +461,9 @@ fn differs_from(fields: &DialogFields, defaults: &serde_json::Map<String, Value>
     })
 }
 
+/// The decimals the Rotation X, Y and Z rows keep: a thousandth of a degree, so a typed 35.264° stays as typed.
+const ROTATION_DECIMALS: u32 = 3;
+
 /// Revolve's Rotation page: shape, view and the advanced settings.
 fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let mut advanced = vec![rows.plain("segments", tl!("Segments"), (8.0, 128.0), 0)];
@@ -473,9 +482,9 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         cap,
         Param::section(tl!("View")),
         presets_row(),
-        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
-        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
-        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
+        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 0.1),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -493,7 +502,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.degrees(key, name, (-180.0, 180.0), 2));
+        out.push(rows.rotation(key, name, (-180.0, 180.0), 0.01));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
@@ -729,7 +738,7 @@ pub(super) fn set_light_value(fields: &mut DialogFields, key: &str, value: Value
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
         let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
-        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).show(ui);
+        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color("__lightPick", color);
         }
@@ -777,7 +786,11 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
                 let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
-                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders).show(ui);
+                let mut rows = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders);
+                if let Some(drawn) = cx.drawn_colors() {
+                    rows = rows.drawn_colors(drawn);
+                }
+                let out = rows.show(ui);
                 cx.gesture(&out.events);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);

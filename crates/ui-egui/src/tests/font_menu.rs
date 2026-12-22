@@ -48,31 +48,89 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
 }
 
+#[test]
+fn the_font_sample_text_choice_is_shared_and_saved() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let before = picker_settings(&app);
+    assert!(before.sample_text.is_none());
+    let mut after = before.clone();
+    after.sample_text = Some("alphabet".to_owned());
+    crate::font_menu::store_picker_settings(&mut app, &before, after);
+    assert_eq!(picker_settings(&app).sample_text.as_deref(), Some("alphabet"));
+    let restored: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+    assert_eq!(restored.font_sample_text.as_deref(), Some("alphabet"));
+}
+
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {
-    // PLAN: assumed `craft::ui::testing::Fixture` (`new(|ui| ..)`, `settle()`, `texts() -> Vec<String>`) and
-    // `craft::ui::runtime::Env::of(ui)`; `ContentPainterCx::new(painter, env, ink)` is public (content.rs:43).
-    use craft::ui::primitives::ContentPainterCx;
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::SurfaceKind;
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
     use craft::ui::testing::Fixture;
+
     let mut fixture = Fixture::new(|ui| {
-        let env = Env::of(ui);
-        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
-        let at = ui.max_rect();
-        let (top, bottom) = (
-            egui::Rect::from_min_size(at.min, egui::vec2(160.0, 24.0)),
-            egui::Rect::from_min_size(at.min + egui::vec2(0.0, 40.0), egui::vec2(160.0, 24.0)),
-        );
-        // Japanese text in a Latin font, and the generic sample itself.
-        crate::font_menu::paint_family_sample(&cx, top, "Source Serif 4", "Regular", Some("雅楽"), false);
-        crate::font_menu::paint_family_sample(&cx, bottom, "Source Serif 4", "Regular", None, false);
+        let requests = [(0, Some("雅楽")), (1, None)];
+        let source = keyed(&requests, |(index, _)| *index);
+        List::<usize>::new("Example Font List").show_items(ui, &source, &mut |index, row| {
+            let text = requests.get(*index).and_then(|(_, text)| *text);
+            let text = crate::font_menu::covered_sample(row, "Source Serif 4", "Regular", text);
+            ListRow::new(format!("Row {index}")).thumb_aspect(ThumbSize::Medium, ThumbAspect::new(8, 1), move |cx, rect| {
+                crate::font_menu::paint_family_sample(cx, rect, "Source Serif 4", "Regular", text, false);
+            })
+        });
     });
+    let info = craft::host::AppInfo { id: "font-sample-test", name: "Font Sample Test", version: "1" };
+    fixture.host(std::sync::Arc::new(craft::host::Host::builder(info).jobs(std::sync::Arc::new(craft::host::InlineJobs)).build()));
     fixture.settle();
     let texts = fixture.texts();
     assert!(!texts.iter().any(|t| t.text == "雅楽"), "no glyphs from another font: {texts:?}");
     assert_eq!(texts.iter().filter(|t| t.text == "Sample").count(), 2, "both runs are the generic sample: {texts:?}");
+}
+
+/// A variable face whose axis tag starts with a space (` wgh`, against the OpenType tag rules) draws its sample at its
+/// own coordinates on that axis: the font lists draw each family's sample as they open, and such a tag closed the app
+/// (#12440). The Bold instance's sample is wider than the Regular one's, since the face widens `l` towards its heaviest
+/// weight.
+#[test]
+fn a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space() {
+    use craft::ui::primitives::ContentPainterCx;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::SurfaceKind;
+    use craft::ui::testing::Fixture;
+    use vectorcraft_text::test_fonts::{SPACE_AXIS_TAG_FAMILY, space_axis_tag_font};
+
+    if !crate::testing::in_own_process("tests::font_menu::a_sample_draws_in_a_face_whose_axis_tag_starts_with_a_space") {
+        return;
+    }
+    let db = FontDb::global();
+    db.add_font(space_axis_tag_font().expect("the test font builds"));
+    let bold = db.face(SPACE_AXIS_TAG_FAMILY, "Bold").expect("the Bold instance is listed");
+    assert_eq!(bold.variations(), [(*b" wgh", 700.0)], "the sample's face is set on the axis with the odd tag");
+    assert!(db.face(SPACE_AXIS_TAG_FAMILY, "Regular").expect("the Regular face").variations().is_empty(), "Regular is the default");
+    let rows = [
+        egui::Rect::from_min_size(egui::pos2(10.0, 60.0), egui::vec2(300.0, 24.0)),
+        egui::Rect::from_min_size(egui::pos2(10.0, 100.0), egui::vec2(300.0, 24.0)),
+    ];
+    let mut fixture = Fixture::new(move |ui| {
+        let env = Env::of(ui);
+        let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+        crate::font_menu::paint_family_sample(&cx, rows[0], SPACE_AXIS_TAG_FAMILY, "Regular", None, false);
+        crate::font_menu::paint_family_sample(&cx, rows[1], SPACE_AXIS_TAG_FAMILY, "Bold", None, false);
+    });
+    fixture.settle();
+    let samples: Vec<(f32, egui::Rect)> = fixture
+        .frame_clipped_shapes()
+        .into_iter()
+        .filter_map(|(_, shape)| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sample" => Some((text.pos.y, text.galley.mesh_bounds)),
+            _ => None,
+        })
+        .collect();
+    let [(regular_y, regular), (bold_y, bold)] = samples[..] else { panic!("both rows draw the sample: {samples:?}") };
+    assert!(regular_y < bold_y, "the Regular sample is in the first row: {samples:?}");
+    assert!(regular.is_positive() && bold.is_positive(), "the samples are drawn with glyphs: {samples:?}");
+    assert!(bold.width() > regular.width(), "the Bold sample is drawn at 700 on ` wgh`: {samples:?}");
 }
 
 /// A face whose line box sits far from its glyphs (an ascent of 0.8 em over a descent of 3.2 em, so the baseline is near
@@ -622,9 +680,8 @@ fn a_wheel_run_that_moves_its_range_on_to_the_next_frame_stays_one_run() {
 }
 
 /// A wheel run over the family field while typing is in progress previews and sets the family on the whole
-/// selected range, the characters just typed included, with Real-time Drawing on and with it off, when the
-/// typed characters are not yet in the document as the run starts. With Real-time Drawing on, the picker's
-/// sample reads the typed characters before the run starts.
+/// selected range, the characters just typed included, with Real-time Drawing on and with it off. The
+/// picker's sample reads the typed characters before the run starts.
 #[test]
 fn a_wheel_run_during_typing_reaches_the_typed_characters() {
     for real_time in [true, false] {
@@ -642,11 +699,9 @@ fn a_wheel_run_during_typing_reaches_the_typed_characters() {
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
         assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
-        assert_eq!(frame_text(&app, id), if real_time { "AbCd" } else { "Ab" }, "the document holds the typing only with Real-time Drawing on");
+        assert_eq!(frame_text(&app, id), "AbCd", "the document holds the typing (real-time drawing {real_time})");
         app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-        if real_time {
-            assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters while the typing lasts");
-        }
+        assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters (real-time drawing {real_time})");
         let gesture = GestureId::new(1);
         apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
         apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
@@ -673,4 +728,26 @@ fn show_samples_on_white_is_a_saved_preference_the_menus_follow() {
     assert!(saved.font_samples_on_white, "saved and read back");
     let older: vectorcraft_engine::Prefs = serde_json::from_str("{}").unwrap();
     assert!(!older.font_samples_on_white, "preferences saved before it read as off");
+}
+
+/// The Contextual Task Bar hangs under the selection, and a live font preview changes the selected type's width: the
+/// bar, and the font list open from it, stay where they were while the preview shows, and follow the type again once it ends.
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_previews() {
+    use crate::canvas::task_bar::offered;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    selected_inter(&mut app);
+    let view = app.view_mut().unwrap();
+    view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let bounds = app.selection_bounds().unwrap();
+    assert_ne!(bounds.x1, before[1].x, "the preview resized the type");
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the bar stays under where the type was");
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "and through the next family's preview");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the type is back as it was");
+    apply_family(&mut app, set("Inter", "Source Serif 4"), None);
+    assert_ne!(offered(&mut app).unwrap().anchor, before, "a pick moves the bar with the type");
 }

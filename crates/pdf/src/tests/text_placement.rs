@@ -264,7 +264,7 @@ const PARAGRAPH_TEXT: &str = "The quick brown fox jumps over the lazy dog and ru
 /// starts them, the glyphs of each where it draws them.
 #[test]
 fn text_positioning_and_the_ctm_put_type_where_the_file_draws_it() {
-    let lines = ["Line one", "Line two", "Line three"];
+    let lines = ["Line one\nLine two\nLine three"];
     for (content, entries, want) in [
         ("BT /F1 24 Tf 20 50 Td (Hello World) Tj ET", "", &["Hello World"][..]),
         ("BT /F1 1 Tf 24 0 0 24 20 50 Tm (Hello World) Tj ET", "", &["Hello World"]),

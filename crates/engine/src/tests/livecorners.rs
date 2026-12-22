@@ -1485,19 +1485,134 @@ fn dragging_selected_anchors_keeps_the_corners_live() {
     assert!(after.x0 < before.x0 - 10.0 && (after.x1 - before.x1).abs() < 1e-6, "{before:?} -> {after:?}");
 }
 
+/// Make path `id` draw `path` with the live shape `live`, as a file can hold them.
+fn put_shape(s: &mut Session, id: NodeId, path: craft_geom::PathData, live: LiveShape) {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path: drawn, live: slot, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
+    *drawn = path;
+    *slot = Some(Box::new(live));
+}
+
+/// A sheared 100 × 60 rectangle with a 10 pt radius at twice its size, so 20 pt in the document, or
+/// a quarter of each corner's largest radius, and a corner of each kind. Its level sides are on half
+/// points, where the pixel grid puts a 1 pt stroke.
+fn sheared_rectangle(radii_relative: bool) -> LiveShape {
+    let radius = if radii_relative { 0.25 } else { 10.0 };
+    let xf = Affine::new([2.0, 0.0, 1.0, 2.0, 10.0, 10.5]);
+    LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [radius; 4], kinds: SHEARED_KINDS, radii_relative, xf }
+}
+
+/// The corner kinds of [`sheared_rectangle`].
+const SHEARED_KINDS: [CornerKind; 4] = [CornerKind::Round, CornerKind::InvertedRound, CornerKind::Chamfer, CornerKind::Round];
+
+/// The path an earlier version saved for an absolute `live` rectangle: its corners cut before its
+/// transform, so a shear skews them.
+fn skewed_path(live: &LiveShape) -> craft_geom::PathData {
+    let LiveShape::Rectangle { w, h, radii, kinds, radii_relative: false, xf } = live else { panic!("{live:?}") };
+    craft_geom::shapes::rectangle_with_corners(craft_geom::Rect::new(0.0, 0.0, *w, *h), *radii, *kinds).transformed(*xf)
+}
+
+/// Moving an anchor of a sheared rectangle moves its uncut corner and keeps every corner live at
+/// its radius, as on a path with the same outline, in one undo step. One saved with skewed
+/// corners is cut again with circular ones.
+#[test]
+fn moving_an_anchor_of_a_sheared_rectangle_keeps_the_corners_live() {
+    for (relative, skewed) in [(false, false), (false, true), (true, false)] {
+        for command in ["path.moveAnchor", "path.moveAnchors"] {
+            let case = format!("{command}, relative: {relative}, skewed: {skewed}");
+            let (mut s, id) = session();
+            let live = sheared_rectangle(relative);
+            let drawn = if skewed { skewed_path(&live) } else { live.to_path() };
+            assert_eq!(drawn != live.to_path(), skewed, "{case}");
+            put_shape(&mut s, id, drawn.clone(), live.clone());
+            let delta = craft_geom::Vec2::new(-20.0, 5.0);
+            let target = drawn.subpaths[0].anchors[0].p + delta;
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+            let params = if command == "path.moveAnchor" {
+                json!({"id": id.0, "anchor": 0, "x": target.x, "y": target.y})
+            } else {
+                json!({"dx": delta.x, "dy": delta.y, "interpolate": false})
+            };
+            let undo = s.doc().unwrap().history.undo.len();
+            s.execute(command, &params).unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+            let mut base = live.sheared_rectangle_outline().unwrap().0;
+            let corner = base.anchor_mut(0, 0).unwrap();
+            *corner = corner.transform(Affine::translate(delta));
+            let radii = vec![if relative { 0.25 } else { 20.0 }; 4];
+            let want = LiveShape::Path { base, radii, kinds: SHEARED_KINDS.to_vec(), radii_relative: relative };
+            assert_eq!(node_path(&s, id), (want.to_path(), Some(want)), "{case}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(node_path(&s, id), (drawn, Some(live)), "{case}");
+        }
+    }
+}
+
+/// Adding an anchor on a side of a sheared rectangle, or removing a corner, keeps the other
+/// corners live at the radius they draw and their kind, also on one with relative radii or saved
+/// with skewed corners.
+#[test]
+fn adding_and_removing_anchors_of_a_sheared_rectangle_keeps_the_corners_live() {
+    // Each corner's kind and drawn radius, in outline order.
+    let drawn_corners = |s: &Session, id: NodeId| -> Vec<(CornerKind, f64)> {
+        let lc = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        lc.corners.iter().map(|c| (lc.kind(c.index), lc.drawn_radius(c.index))).collect()
+    };
+    let same =
+        |a: &[(CornerKind, f64)], b: &[(CornerKind, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
+    for (relative, skewed) in [(false, false), (false, true), (true, false)] {
+        let case = format!("relative: {relative}, skewed: {skewed}");
+        let (mut s, id) = session();
+        let live = sheared_rectangle(relative);
+        let drawn = if skewed { skewed_path(&live) } else { live.to_path() };
+        put_shape(&mut s, id, drawn.clone(), live);
+        let mut want_corners = drawn_corners(&s, id);
+        let seg = segment_between(&s, id, 0, 1);
+        let want = drawn.subpaths[0].segment(seg).eval(0.5);
+        let r = s.execute("path.insertAnchor", &json!({"id": id.0, "segment": seg, "t": 0.5})).unwrap();
+        assert!(r.get("warning").is_none(), "{case}, {r}");
+        let ai = usize::try_from(r["anchor"].as_u64().unwrap()).unwrap();
+        let (path, _) = node_path(&s, id);
+        assert!(path.subpaths[0].anchors[ai].p.distance(want) < 1e-6, "{case}");
+        let got = drawn_corners(&s, id);
+        assert!(same(&got, &want_corners), "{case}, {got:?} vs {want_corners:?}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node_path(&s, id).0, drawn);
+        let (_, ai) = corner_anchors(&s, id, &[1]).into_iter().next().unwrap();
+        s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": ai})).unwrap();
+        want_corners.remove(1);
+        let got = drawn_corners(&s, id);
+        assert!(same(&got, &want_corners), "{case}, {got:?} vs {want_corners:?}");
+    }
+}
+
+/// A nudge of a pixel-aligned sheared rectangle saved with skewed corners that the pixel-grid snap
+/// takes back records no undo step and leaves its saved path as it is.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_keeps_a_saved_sheared_rectangle() {
+    let (mut s, id) = session();
+    s.execute("object.setPixelAligned", &json!({"ids": [id.0]})).unwrap();
+    let live = sheared_rectangle(false);
+    put_shape(&mut s, id, skewed_path(&live), live);
+    let top: Vec<[usize; 2]> = corner_anchors(&s, id, &[0, 1]).into_iter().map(|(si, ai)| [si, ai]).collect();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": top, "mode": "set"})).unwrap();
+    let (doc, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 0.2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.doc().unwrap().doc, doc);
+}
+
+/// Moving an anchor of a rectangle saved with an uneven scale, or flattened by a shear, edits the
+/// drawn path and makes it a plain path.
 #[test]
 fn moving_an_anchor_of_a_distorted_rectangle_edits_the_drawn_path() {
-    for xf in [Affine::scale_non_uniform(2.0, 1.0), Affine::new([1.0, 0.0, 0.5, 1.0, 10.0, 10.0])] {
+    for xf in [Affine::scale_non_uniform(2.0, 1.0), Affine::new([1.0, 0.0, 0.5, 0.0, 10.0, 10.0])] {
         for command in ["path.moveAnchor", "path.moveAnchors"] {
             let (mut s, id) = session();
             let live = LiveShape::Rectangle { w: 50.0, h: 60.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf };
-            let mut expected = live.to_path();
-            {
-                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-                let NodeKind::Path { path, live: slot, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
-                *path = expected.clone();
-                *slot = Some(Box::new(live));
-            }
+            let mut expected = skewed_path(&live);
+            put_shape(&mut s, id, expected.clone(), live);
             let delta = craft_geom::Vec2::new(-20.0, 5.0);
             let a = expected.anchor_mut(0, 0).unwrap();
             *a = a.transform(Affine::translate(delta));
@@ -1865,4 +1980,44 @@ fn an_added_anchor_keeps_a_relative_radius_at_its_length() {
     assert!(matches!(n.live_shape(), Some(LiveShape::Path { radii_relative: true, .. })), "{:?}", n.live_shape());
     let lc = LiveCorners::of(n).unwrap();
     assert!((lc.drawn_radius(0) - drawn).abs() < 1e-9, "{} vs {drawn}", lc.drawn_radius(0));
+}
+
+/// #12608: a rounded rectangle saved sheared (its arcs cut before the shear) is cut again on its
+/// outline in the document when its radius is set to the one it already has, so the edit is a
+/// change with an undo step, not skipped as one that changes nothing.
+#[test]
+fn setting_the_same_radius_on_a_saved_sheared_rectangle_cuts_circular_corners() {
+    let (mut s, id) = session();
+    let shear = Affine::translate((10.0, 10.0)) * Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    let saved = LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf: shear };
+    let circular = saved.to_path();
+    let old_path =
+        craft_geom::shapes::rectangle_with_corners(craft_geom::Rect::new(0.0, 0.0, 100.0, 60.0), [10.0; 4], Default::default()).transformed(shear);
+    assert_ne!(old_path, circular);
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, live: Some(live), .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not live") };
+        **live = saved;
+        *path = old_path;
+    }
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let undo = steps(&s);
+    run(&mut s, json!({"ids": [id.0], "radius": 10}));
+    assert_eq!(steps(&s), undo + 1, "the corners are cut again");
+    let (path, live) = node_path(&s, id);
+    assert!(matches!(&live, Some(LiveShape::Rectangle { radii, xf, .. }) if *radii == [10.0; 4] && *xf == shear), "{live:?}");
+    assert_eq!(path, circular);
+    run(&mut s, json!({"ids": [id.0], "radius": 10}));
+    assert_eq!(steps(&s), undo + 1, "the corrected corners need no further edit");
+    // A sheared rectangle with no radius stays as it is when its radius is set to 0.
+    let plain = LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf: shear };
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, live: Some(live), .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not live") };
+        **live = plain.clone();
+        *path = live.to_path();
+    }
+    let undo = steps(&s);
+    run(&mut s, json!({"ids": [id.0], "radius": 0}));
+    assert_eq!((steps(&s), node_path(&s, id).1), (undo, Some(plain)));
 }

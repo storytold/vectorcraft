@@ -400,6 +400,116 @@ fn three_instances_give_one_symbol_and_three_uses() {
     assert!(boxes.iter().any(|b| (b.x0 - 90.0).abs() < 1e-3 && (b.y0 - 30.0).abs() < 1e-3), "{boxes:?}");
 }
 
+#[test]
+fn nested_instances_with_scaled_art_strokes_share_their_svg_symbol() {
+    let mut d = symbol_doc(4.0, &[]);
+    let children = [Affine::IDENTITY, Affine::translate((30.0, 0.0))]
+        .map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf })));
+    let pair = Node::group(d.alloc_id(), children.into());
+    d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(pair) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(nested) });
+    let outer = instance(&mut d, "Outer", Affine::translate((30.0, 60.0)));
+    d.node_mut(outer.id).unwrap().scale_art_strokes(2.0);
+
+    let svg = export(&d, &ExportOptions::default());
+    let tree = resvg::usvg::roxmltree::Document::parse(&svg).unwrap();
+    let mut child_defs = tree.descendants().filter(|n| n.has_tag_name("symbol") && n.descendants().any(|art| art.has_tag_name("rect")));
+    let child = child_defs.next().expect("scaled child definition");
+    assert!(child_defs.next().is_none(), "{svg}");
+    let id = child.attribute("id").unwrap();
+    let href = format!("#{id}");
+    let child_uses =
+        tree.descendants().filter(|n| n.has_tag_name("use") && n.attribute(("http://www.w3.org/1999/xlink", "href")) == Some(href.as_str()));
+    assert_eq!(child_uses.count(), 2, "{svg}");
+    assert!(child.descendants().any(|n| n.has_tag_name("rect") && n.attribute("stroke-width") == Some("8")), "{svg}");
+}
+
+#[test]
+fn copies_with_matching_sampled_colors_share_their_svg_symbol() {
+    let mut d = symbol_doc(1.0, &[]);
+    let same_ink = Color::lab(30.0, 12.0, -6.0);
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().repeater_color = Some(Box::new(Paint::solid(same_ink)));
+    d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(nested) });
+    instance(&mut d, "Holder", Affine::translate((30.0, 60.0)));
+    for (x, color) in [(80.0, same_ink), (130.0, Color::lab(70.0, 5.0, 6.0))] {
+        let node = instance(&mut d, "My Mark", Affine::translate((x, 60.0)));
+        d.node_mut(node.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(color)));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 3, "{svg}");
+    assert_eq!(svg.matches("<use ").count(), 4, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+    let mut d = symbol_doc(4.0, &[]);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols[0].dynamic = true;
+    let mut nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    nested.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(nested), dynamic: false });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((120.0, 60.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<use ").count(), 1, "{svg}");
+    assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.002);
+}
+
+#[test]
+fn sampled_inline_symbol_scaling_preserves_stroke_width() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
+
+    let mut d = symbol_doc(4.0, &[]);
+    let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 2.0, baseline_shift: 0.0, bounds: None });
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
+    for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
+        let stamp = instance(&mut d, "Inline Holder", xf);
+        d.node_mut(stamp.id).unwrap().extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::lab(30.0, 12.0, -6.0))));
+    }
+    d.resolve_inline_art();
+    let svg = export(&d, &ExportOptions::default());
+    // Inline graphics scale their strokes with the placement, so the scaled copy shares the
+    // sampled definition, whose inline art keeps its own weight.
+    assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"4\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
+    let mut d = symbol_doc(1.0, &[]);
+    let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
+    let leaf = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
+    let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+    held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
+    // The first placement reaches nesting 8, where the sampled symbol can be written but its
+    // child cannot. The matching page-level placement has room for the whole definition.
+    for level in 0..8 {
+        let name = format!("Holder {level}");
+        d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
+        held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+    }
+    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
+    instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
+    let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
+    d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
+
+    let svg = export(&d, &ExportOptions::default());
+    let rendered = resvg_render(&svg, 200, 120);
+    let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
+    assert_eq!(red_at(30), 255, "the deep placement omits its child");
+    assert!(red_at(130) < 150, "the shallow placement draws its child: {svg}");
+}
+
 /// 2,000 symbols, then two named "Mark" (a red square with a black stroke, then a blue one) and
 /// "Holder", holding an instance of "Mark". Instances: "Mark" moved, "Mark" stretched (written as
 /// its own art) and "Holder". With `second` the blue square's symbol is named that instead.
@@ -856,17 +966,21 @@ fn path_data(svg: &str) -> Vec<String> {
 }
 
 /// The paths of the outline the canvas draws for `stroke` along `arc` placed by `xf` (its weight
-/// scaled with it), exported with `opts`.
+/// scaled with it), exported with `opts`. A plain placed stroke is written as its clean outline,
+/// or as its line's outline when that can't be made.
 fn placed_stroke_paths(arc: &craft_geom::BezPath, stroke: &vectorcraft_doc::StrokeLayer, xf: Affine, opts: &ExportOptions) -> Vec<String> {
     use craft_geom::PathData;
-    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline};
+    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline, written_region};
 
     let mut placed_stroke = stroke.clone();
     placed_stroke.width *= xf.determinant().abs().sqrt();
     let placed = xf * arc.clone();
-    let outlines = match for_writer(&placed, &placed_stroke).shape {
+    let outlines = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
         WrittenShape::Fill(outlines) => outlines,
-        WrittenShape::Stroke { width } => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
+        WrittenShape::Stroke { width } => match written_region(&PathData::from_bezpath(&placed), FillRule::NonZero, &placed_stroke) {
+            Some(region) => vec![region.to_bezpath()],
+            None => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
+        },
     };
     let mut expected = Document::new(400.0, 400.0);
     for outline in outlines {
@@ -1034,7 +1148,7 @@ fn stretched_inline_graphic_trims_in_placed_space() {
         let arc = path.to_bezpath();
         assert!(!loses_inner_lobe(&arc, &stroke));
         stroke.width *= xf.determinant().abs().sqrt();
-        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), &stroke).shape else { panic!("the placed arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&(xf * arc), FillRule::NonZero, &stroke).shape else { panic!("the placed arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
 
         let mut expected = Document::new(600.0, 400.0);
@@ -1089,7 +1203,7 @@ fn inline_graphics_keep_nested_instance_stroke_placement() {
     with_trim_inner_lobes(true, || {
         let tiny = ExportOptions { profile: Profile::Tiny12, ..opts.clone() };
         let paths = |svg: &str| svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect::<Vec<_>>();
-        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), &stroke).shape else { panic!("the tight arc trims") };
+        let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), FillRule::NonZero, &stroke).shape else { panic!("the tight arc trims") };
         let [outline] = outlines.as_slice() else { panic!("the fixture has one stroke outline") };
         let mut expected = Document::new(400.0, 400.0);
         let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
