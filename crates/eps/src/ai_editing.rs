@@ -495,13 +495,58 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 /// and its opacity masks' art too ([`baked_masks`]); `None` when nothing changes. The fills, strokes
 /// and effects of layers and groups are baked without their template sublayers
 /// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
-/// sublayers are kept as the effects show them on the canvas. Those that an effect joins into one
-/// shape with the other art are left out.
+/// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
+/// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
+/// other art, and those in a blend, envelope or repeat, are left out.
 fn baked(doc: &Document) -> Option<Document> {
     let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
-    let full = baked_whole(doc)?;
-    let printed = baked_whole(&printed).unwrap_or(printed);
-    Some(with_template_sublayers(full, printed, doc))
+    let mut full = baked_whole(doc)?;
+    // Each copy holds the template sublayers that the one before it leaves out.
+    let mut copies = vec![printed];
+    while let Some(next) = copies.last().and_then(|copy| with_outer_template_sublayers(copy, doc)) {
+        copies.push(next);
+    }
+    for copy in copies.into_iter().rev() {
+        let copy = baked_whole(&copy).unwrap_or(copy);
+        full = with_template_sublayers(full, copy, doc);
+    }
+    Some(full)
+}
+
+/// `copy`, which is `doc` with some of its template sublayers emptied, with the art of these layers
+/// back, but for the template sublayers in them that a fill, stroke or effect inside them reads; `None`
+/// when they hold none of those. A layer inside an object with an effect gets all its art back: the
+/// box of that art can decide where the effect puts it.
+fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Document> {
+    // `placed`: an effect of an object that holds `whole` can move it.
+    fn filled(copy: &Arc<Node>, whole: &Arc<Node>, placed: bool, nested: &mut bool) -> Option<Arc<Node>> {
+        if Arc::ptr_eq(copy, whole) {
+            return None;
+        }
+        if Templates::emptied(copy) {
+            let mut layer = whole.clone();
+            if !placed {
+                Document::empty_template_sublayers(std::slice::from_mut(&mut layer));
+            }
+            *nested |= !Arc::ptr_eq(&layer, whole);
+            return Some(layer);
+        }
+        let placed = placed || whole.appearance.effects.iter().any(|e| e.visible);
+        let mut new = Node::clone(copy);
+        for (c, whole) in new.children_mut()?.iter_mut().zip(whole.children()?) {
+            if let Some(layer) = filled(c, whole, placed, nested) {
+                *c = layer;
+            }
+        }
+        Some(Arc::new(new))
+    }
+    let (mut next, mut nested) = (copy.clone(), false);
+    for (root, whole) in next.art_roots_mut().zip(doc.art_roots()) {
+        if let Some(new) = filled(root, whole, false, &mut nested) {
+            *root = new;
+        }
+    }
+    nested.then_some(next)
 }
 
 /// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
@@ -533,7 +578,7 @@ impl Templates<'_> {
         if n.is_template() && n.id.0 < end {
             self.layers.entry(n.id).or_insert_with(|| n.clone());
         }
-        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind {
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
             for c in children {
                 self.find(c, end);
             }
@@ -553,9 +598,12 @@ impl Templates<'_> {
 
     /// `n` with each emptied template layer in it replaced by the layer kept under its id, and
     /// without the others; `None` when it holds none. Another template layer keeps its art, which
-    /// can hold emptied ones.
+    /// can hold emptied ones. Those in a blend, envelope or repeat stay empty: with their art, the
+    /// object would place its steps and copies otherwise than the pages do.
     fn put_back(&mut self, n: &Node) -> Option<Arc<Node>> {
-        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
+            return None;
+        };
         let mut any = false;
         let mut held = Vec::with_capacity(children.len());
         for c in children {
@@ -584,7 +632,7 @@ impl Templates<'_> {
 }
 
 /// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
-/// sublayers of `full`, which is `doc` baked whole, in their places. Of the copies that an
+/// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
 /// effect makes of a template layer, the lowest one is kept: the farthest from the original.
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
     // `full` has the resources of all the placed art; the art of `printed` can add images.

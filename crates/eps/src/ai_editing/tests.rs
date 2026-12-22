@@ -1995,8 +1995,8 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
     }
 }
 
-/// A layer with a fill or an effect inside a template layer: its own template sublayer keeps its
-/// art, and the layer's appearance is baked without it.
+/// A layer with a fill or an effect inside a template layer, also one that is itself in a filled
+/// layer: its own template sublayer keeps its art, and the layer's appearance is baked without it.
 #[test]
 fn template_sublayers_inside_a_template_layer_keep_their_art() {
     /// The boxes of the paths in `n`, in order: those outside the layer `Notes`, then those in it.
@@ -2010,7 +2010,25 @@ fn template_sublayers_inside_a_template_layer_keep_their_art() {
             boxes(c, in_notes, found);
         }
     }
-    for look in [None, Some(serde_json::json!({"scaleH": 50, "scaleV": 50}))] {
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    // The template layer inside a layer that a Transform effect scales keeps its art together.
+    let mut doc = Document::new(100.0, 80.0);
+    let art = Arc::new(dressed(&mut doc, None, true));
+    let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+    if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+        (*children, *template) = (vec![art], true);
+    }
+    let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+    around.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: half.clone(), visible: true });
+    *around.children_mut().unwrap() = vec![Arc::new(outer)];
+    doc.layers = vec![Arc::new(around)];
+    let mut found = [vec![], vec![]];
+    boxes(&baked(&doc).unwrap().layers[0], false, &mut found);
+    let (green, blue) = (found[0].last().unwrap(), found[1].last().unwrap());
+    let apart = [blue[0] - green[0], blue[1] - green[1]];
+    assert!((apart[0] - 25.0).abs() < 1e-6 && (apart[1] - 15.0).abs() < 1e-6, "the squares at half their distance: {apart:?}");
+
+    for (look, in_filled) in [(None, false), (Some(half.clone()), false), (None, true), (Some(half), true)] {
         let [[art, notes], [without, empty]] = [true, false].map(|drawn| {
             let mut doc = Document::new(100.0, 80.0);
             let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
@@ -2018,18 +2036,43 @@ fn template_sublayers_inside_a_template_layer_keep_their_art() {
             if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
                 (*children, *template) = (vec![art], true);
             }
+            if in_filled {
+                let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+                around.appearance.set_fill(solid(Color::rgb(1.0, 1.0, 0.0)));
+                *around.children_mut().unwrap() = vec![Arc::new(outer)];
+                outer = around;
+            }
             doc.layers = vec![Arc::new(outer)];
             let baked = baked(&doc).unwrap();
             let mut found = [vec![], vec![]];
             boxes(&baked.layers[0], false, &mut found);
             found
         });
-        assert_eq!(art, without, "{look:?}: the layer's appearance");
-        assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}: the template sublayer's art");
+        assert!(!art.is_empty(), "{look:?}, in a filled layer {in_filled}: the layer's art");
+        assert_eq!(art, without, "{look:?}, in a filled layer {in_filled}: the layer's appearance");
+        assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}, in a filled layer {in_filled}: the template sublayer's art");
         if look.is_none() {
             assert_eq!(notes, [[60.0, 40.0, 80.0, 60.0]]);
         }
     }
+}
+
+/// The template sublayer of a filled layer keeps its art inside an Intertwine object, whose members keep
+/// their order.
+#[test]
+fn a_template_sublayer_in_an_intertwine_object_keeps_its_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    let members = std::mem::take(art.children_mut().unwrap());
+    let ids: Vec<NodeId> = members.iter().map(|n| n.id).collect();
+    let twined = Node::new(doc.alloc_id(), NodeKind::Intertwine { children: members });
+    let id = twined.id;
+    art.children_mut().unwrap().push(Arc::new(twined));
+    doc.layers = vec![Arc::new(art)];
+    let baked = baked(&doc).unwrap();
+    let held = baked.node(id).unwrap().children().unwrap();
+    assert_eq!(held.iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    assert!(held[1].is_template() && held[1].visible && held[1].children().unwrap().len() == 1, "the template sublayer's art");
 }
 
 /// The objects of a template sublayer that is put back have ids that no other object has, and the
