@@ -1939,6 +1939,14 @@ impl RepeatSpec {
         }
         let (bounds, _) = self.budget_source_bounds(&count);
         let source = self.source_in_frame(grid, bounds, &count).ok().flatten()?;
+        // The copies of a hex grid fit its cell only by the art itself. The layout can run out of the
+        // work to measure it after the cell was fitted, since it measures along the document's axes too.
+        // With the hex grid turned off the copies keep no even gap and may fit an estimate, so that a
+        // hex grid of art that grew too complex can still be turned off.
+        let hex = grid.hex.is_some() && grid.geometry == RepeaterGeometry::Grid;
+        if hex && symbols.is_some_and(SymbolBoxes::geometric_work_limit_hit) {
+            return None;
+        }
         let (path, rule) = self.layout_outline(grid)?;
         crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).map(|copies| copies.len())
     }
@@ -3862,15 +3870,26 @@ mod tests {
             let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
             grid.hex = Some(Default::default());
             let grid = grid.clone();
-            let symbols = doc.symbol_boxes().with_exact_geometry();
-            assert!(outer.source_bounds_with(&grid, &symbols).is_some());
-            let spent = doc.symbol_boxes().with_exact_geometry();
-            spent.charge_repeat_measurement(crate::MAX_SYMBOL_NODES).unwrap();
-            assert_eq!(outer.source_bounds_with(&grid, &spent), None);
+            let spent = || {
+                let symbols = doc.symbol_boxes().with_exact_geometry();
+                symbols.charge_repeat_measurement(crate::MAX_SYMBOL_NODES).unwrap();
+                symbols
+            };
+            assert!(outer.source_bounds_with(&grid, &doc.symbol_boxes()).is_some());
+            assert_eq!(outer.source_bounds_with(&grid, &spent()), None);
+            // The layout is checked with the work it takes itself.
+            assert!(outer.repeater_fit_count(Some(&doc.symbol_boxes())).is_some());
+            assert_eq!(outer.repeater_fit_count(Some(&spent())), None);
+            // The hex grid can still be turned off.
+            let mut off = (*grid).clone();
+            off.turn_hex_off();
+            outer.kind = RepeatKind::Repeater(Box::new(off));
+            assert!(outer.repeater_fit_count(Some(&spent())).is_some());
             // Without a hex grid the shapes measure by the square, which takes no work.
-            let spent = doc.symbol_boxes().with_exact_geometry();
-            spent.charge_repeat_measurement(crate::MAX_SYMBOL_NODES).unwrap();
-            assert!(outer.source_bounds_with(&RepeaterGrid { hex: None, ..(*grid).clone() }, &spent).is_some());
+            let plain = RepeaterGrid { hex: None, ..(*grid).clone() };
+            assert!(outer.source_bounds_with(&plain, &spent()).is_some());
+            outer.kind = RepeatKind::Repeater(Box::new(plain));
+            assert!(outer.repeater_fit_count(Some(&spent())).is_some());
         }
     }
 
