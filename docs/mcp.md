@@ -2846,7 +2846,8 @@ its paragraph spells them out in `/ActualText`, without ruby readings and overse
 pattern tile or brush art isn't in the tree, nor are links, and type that a geometry effect turned into paths is an
 artifact. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
-files refuse tagging. PDF presets do not keep it, and `tagged` refuses `null`. A tagged file isn't checked against an
+files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
+nothing, so give `tagged` to the export instead. `tagged` refuses `null`. A tagged file isn't checked against an
 accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
 (https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf).
 Images follow the `compression` settings of their kind (`color`, `gray`, or `mono` for black-and-white images): above
@@ -2868,7 +2869,8 @@ selected rendering intent leaves the values unchanged and produces a warning. If
 source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
 cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
-When `tagged` is true, the result includes `tagged: true` alongside `settings` and in the `changed` list.
+When `tagged` is true, the result includes `tagged: true` alongside `settings`, and the `changed` list has the entry
+`{"option": "tagged", "value": true}`.
 The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
 visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
 desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another
@@ -16873,7 +16875,8 @@ other in a loop.
 Press Quality, Smallest File Size and the PDF/X presets, `builtIn: true`; `supported` says the writer produces the
 preset's standard) and the saved ones, each with its `description` and `settings`. `pdf.preset.save {name?,
 newName?, description?, preset?, …document.exportPdf options}` creates or changes a saved preset (a change starts from
-the preset's own settings; `newName` renames it; built-in presets are read-only; passwords are never stored);
+the preset's own settings; `newName` renames it; built-in presets are read-only; passwords are never stored; `tagged`
+is refused);
 `pdf.preset.delete {name}` deletes one. `pdf.preset.export {names?, path?}` writes them as a `.vcpdfpresets` JSON file
 (without `path` it returns `data`), and `pdf.preset.import {path? | data? | dataBase64?, replace?}` adds a file's
 presets (names in use get a number unless `replace`). Saved presets work as `preset`

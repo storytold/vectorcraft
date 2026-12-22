@@ -1482,8 +1482,10 @@ fn saving_tagged_pdf13_without_artboards_writes_nothing() {
 #[test]
 fn a_pdf_preset_refuses_tagged() {
     let mut s = session(1);
-    let e = s.execute("pdf.preset.save", &json!({"name": "Mine", "tagged": true})).unwrap_err().to_string();
-    assert!(e.contains("doesn't keep `tagged`"), "{e}");
+    for tagged in [true, false] {
+        let e = s.execute("pdf.preset.save", &json!({"name": "Mine", "tagged": tagged})).unwrap_err().to_string();
+        assert!(e.contains("doesn't keep `tagged`"), "{tagged}: {e}");
+    }
     assert!(s.prefs.pdf_presets.is_empty(), "nothing is saved");
 }
 

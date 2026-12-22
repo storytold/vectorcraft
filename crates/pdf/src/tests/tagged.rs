@@ -116,7 +116,9 @@ impl<'a> File<'a> {
                     (page, self.refer(&self.objects[&page].dict, b"Contents"))
                 };
                 let key = self.objects[&holder].dict.int(b"StructParents").unwrap();
-                let Obj::Array(parents) = &nums[2 * usize::try_from(key).unwrap() + 1] else { panic!("{nums:?}") };
+                let at = 2 * usize::try_from(key).unwrap();
+                let [Obj::Int { value, .. }, Obj::Array(parents)] = &nums[at..at + 2] else { panic!("{nums:?}") };
+                assert_eq!(*value, key, "the parent tree entry has the holder's key");
                 assert!(matches!(parents[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == *number));
                 let all = self.content(stream);
                 let start = format!("/P <</MCID {id}>> BDC\n");
