@@ -1,0 +1,1 @@
+Type copied from a scaled type object, and type pasted into one, keeps the pattern tiles, placed gradients, contour distances, strokes and dashes of its characters at the size they are drawn at. Under an uneven scale strokes, dashes and contour distances take the mean of the two scales. Test: `crates/doc/src/text/tests.rs`. Headline numbers unchanged.

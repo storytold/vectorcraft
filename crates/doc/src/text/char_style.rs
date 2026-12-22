@@ -1,5 +1,6 @@
 use super::para_style::ParaDirection;
 use super::{Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use crate::color::ContourGradient;
 
 /// Character attributes (the Character panel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -788,7 +789,8 @@ impl CharStyle {
     /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
-    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0.
+    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. A contour
+    /// gradient's distance past [`ContourGradient::MAX_DISTANCE`] becomes that distance.
     pub fn keep_dimensions_in_range(&mut self) {
         let default = Self::default();
         let within = |v: f64, or: f64| if v > 0.0 { v.min(crate::MAX_COORD) } else { or };
@@ -813,6 +815,14 @@ impl CharStyle {
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
+        for paint in [&mut self.fill, &mut self.stroke] {
+            if let Paint::Gradient(g) = paint
+                && let Some(contour) = &mut g.contour
+                && contour.distance > ContourGradient::MAX_DISTANCE
+            {
+                contour.distance = ContourGradient::MAX_DISTANCE;
+            }
+        }
     }
     /// Do the characters draw a stroke (a paint and a positive weight)?
     pub fn has_stroke(&self) -> bool {

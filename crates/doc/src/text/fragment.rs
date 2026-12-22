@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ParaStyle, RubySpan, TextObject, TextRun, TextStyleScale};
+use super::object::transform_placed_paint;
+use super::{Affine, Paint, ParaStyle, RubySpan, TextObject, TextRun, TextStyleScale};
 
 /// A copied range of type: its styled runs with the paragraph attributes and the ruby they had.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,8 +42,10 @@ impl TypeFragment {
         self.runs.extend(next.runs);
     }
 
-    /// The fragment with its sizes, strokes, indents, spacing and tab stops multiplied by `scale`;
-    /// `None` when a size can't be represented. `vertical`: the lines run top to bottom.
+    /// The fragment with its sizes, strokes, pattern tiles, placed gradients, indents, spacing and
+    /// tab stops multiplied by `scale`; `None` when a size can't be represented. Stroke weights,
+    /// dashes and contour distances take the mean of an uneven scale. `vertical`: the lines run top
+    /// to bottom.
     fn scaled(mut self, scale: TextStyleScale, vertical: bool) -> Option<Self> {
         if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) {
             return Some(self);
@@ -52,11 +55,24 @@ impl TypeFragment {
             let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
             if (rounded - v).abs() <= v.abs() * 1e-9 { rounded } else { v }
         };
+        let across = scale.points * scale.horizontal;
+        let paint_scale = Affine::scale_non_uniform(across, scale.points);
+        // The mean of the two scales, written so that an even scale stays exact.
+        let mean = scale.points * scale.horizontal.sqrt();
         for run in &mut self.runs {
             let mut st = TextObject::scaled_char_style(&run.style, scale)?;
-            st.stroke_width = near(st.stroke_width * scale.points);
+            st.stroke_width = near(st.stroke_width * mean);
             if let Some(d) = &mut st.stroke_dash {
-                d.scale(scale.points);
+                d.scale(mean);
+            }
+            for paint in [&mut st.fill, &mut st.stroke] {
+                transform_placed_paint(paint, paint_scale);
+                if let Paint::Gradient(g) = paint
+                    && let Some(mut contour) = g.contour()
+                {
+                    contour.distance = near(contour.distance * mean);
+                    g.contour = Some(contour);
+                }
             }
             st.leading = st.leading.map(near);
             for v in [&mut st.size, &mut st.baseline_shift, &mut st.tcy_up_down, &mut st.tcy_left_right, &mut st.warichu_gap, &mut st.h_scale] {
@@ -67,7 +83,6 @@ impl TypeFragment {
                 inline.baseline_shift = near(inline.baseline_shift * scale.points);
             }
         }
-        let across = scale.points * scale.horizontal;
         let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
         for para in &mut self.paras {
             let level = para.list.map_or(0.0, |l| l.level_indent());
@@ -94,7 +109,8 @@ impl TypeFragment {
 
 impl TextObject {
     /// `f`, copied from this object, at the size it has in the document: the object's scale is
-    /// taken into its character dimensions, paragraph distances and inline offsets.
+    /// taken into its character dimensions, strokes and paints, paragraph distances and inline
+    /// offsets.
     pub fn fragment_to_document(&self, f: TypeFragment) -> TypeFragment {
         self.style_scale().and_then(|s| f.clone().scaled(s, self.vertical)).unwrap_or(f)
     }

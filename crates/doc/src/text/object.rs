@@ -839,7 +839,7 @@ impl crate::Document {
 /// fitted, and a contour gradient's distance stays as it is ([`scale_contour`]). Under an uneven
 /// `a` a conic, diamond or freeform gradient takes the nearest placement, as an object's own paints
 /// do ([`crate::Appearance::transform_gradients`]).
-fn transform_placed_paint(paint: &mut Paint, a: Affine) {
+pub(super) fn transform_placed_paint(paint: &mut Paint, a: Affine) {
     match paint {
         Paint::Gradient(g) => g.transform(a),
         Paint::Pattern { xf, .. } => *xf = a * *xf,

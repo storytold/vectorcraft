@@ -416,6 +416,41 @@ fn scale_text_attributes_keeps_character_strokes_and_pattern_tiles() {
     }
 }
 
+/// A Type tool Copy from scaled type holds point type whose pattern tiles and strokes have the size
+/// they are drawn at, with a contour distance that draws.
+#[test]
+fn copied_type_keeps_the_drawn_size_of_paints_and_strokes_as_art() {
+    use crate::cmd::clipboard::Clipboard;
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    for (sx, sy) in [(200, 200), (300, 100)] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        contour.contour = Some(ContourGradient { distance: ContourGradient::MAX_DISTANCE, direction: ContourDirection::Inward });
+        style.stroke = Paint::Gradient(Box::new(contour));
+        style.stroke_width = 2.0;
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy, "strokes": false})).unwrap();
+        let clip = Clipboard::of_type(s.doc().unwrap(), id, None).unwrap();
+        let NodeKind::Text(copied) = &clip.nodes[0].kind else { panic!("expected text") };
+        let tiles = |t: &TextObject| match &t.runs[0].style.fill {
+            Paint::Pattern { xf, .. } => (t.xf * *xf).as_coeffs(),
+            p => panic!("not a pattern: {p:?}"),
+        };
+        for (a, b) in tiles(copied).into_iter().zip(tiles(&text(&s, id))).take(4) {
+            near(a, b);
+        }
+        near(copied.runs[0].style.stroke_width, 2.0);
+        let Paint::Gradient(g) = &copied.runs[0].style.stroke else { panic!("expected a gradient") };
+        assert!(g.contour().unwrap().valid());
+    }
+}
+
 /// Scale Text Attributes bakes a horizontal stretch into the Horizontal Scale: tracked type stays
 /// where the stretch drew it, as tracking is measured in the em the Horizontal Scale draws
 /// (`vectorcraft_text::spacing_scale`). It used to lose the stretch's share of the tracking.
