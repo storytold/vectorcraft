@@ -52,6 +52,30 @@ fn switching_documents_dismisses_text_styles_row_menus() {
     }
 }
 
+/// A style just made is scrolled into view where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_a_made_style() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..60 {
+        app.run("charStyle.new", json!({"name": format!("Style {i}")})).unwrap();
+    }
+    let mut panel = Panel::measured(app, |app, ui| show(app, ui, Kind::Char));
+    panel.exact_window(egui::vec2(280.0, 300.0));
+    let in_view = |panel: &Panel, name: &str| panel.shows(name) && panel.in_view(name);
+    // One of the two ends of the list is outside the view, whichever the panel starts at.
+    let made = if in_view(&panel, "Style 59") { "Style 0" } else { "Style 59" };
+    assert!(!in_view(&panel, made), "{made} starts outside the list's view");
+    highlight_made(&mut panel.app(), Kind::Char, vec![made.to_string()]);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(in_view(&panel, made), "the list scrolls to {made}");
+}
+
 // PLAN: assumed type-w19 items reachable through `super::*`: `run_action(app, kind, action)`,
 // `StylesPanel { highlight: Vec<String>, .. }` and `StylesPanels { char, para, made }` at
 // `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> &[String]`, `TextStyleAction`, and a

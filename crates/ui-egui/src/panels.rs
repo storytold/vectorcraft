@@ -1669,6 +1669,18 @@ pub(crate) fn held_size<R>(ui: &mut Ui, held: &mut HeldSize, body: impl FnOnce(&
     out
 }
 
+/// Whether `ui` runs only to measure its content, which a container (a panel's group in the dock) does before the run
+/// that shows it. The framework scrolls to no row, opens no name field and moves no key focus in such a run.
+pub(crate) fn measuring(ui: &Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// Takes the one-time request in `slot` (a row to scroll to, a name field to open) in the run that shows the panel. A
+/// [`measuring`] run leaves it for that run.
+pub(crate) fn take_request<T: Default>(ui: &Ui, slot: &mut T) -> T {
+    if measuring(ui) { T::default() } else { std::mem::take(slot) }
+}
+
 /// Where a live control's gesture stands this pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Live {

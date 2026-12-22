@@ -433,6 +433,22 @@ fn highlight_commands_ask_the_framework_to_focus_the_field_by_key() {
     }
 }
 
+/// A Highlight command focuses its field where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_focuses_the_highlighted_field() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX", "size": 12})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    assert!(!panel.focused("Tracking"));
+    highlight(&mut panel.app(), Field::Tracking).unwrap();
+    panel.frame();
+    assert!(panel.focused("Tracking"), "the Tracking field has the focus");
+    assert_eq!(panel.app().character_focus, None, "the request is taken");
+}
+
 /// A number field of the character controls, by name, and the attribute of a character it sets.
 type CharacterField = (&'static str, fn(&CharStyle) -> f64);
 

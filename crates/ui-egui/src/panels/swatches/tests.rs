@@ -2397,6 +2397,34 @@ fn selecting_art_scrolls_to_its_swatch() {
     app.ui.swatches_panel = model;
 }
 
+/// The tiles scroll to the selected art's swatch where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_the_arts_swatch() {
+    let mut app = app();
+    let colors: Vec<String> = (0..400).map(|i| format!("#{:02x}{:02x}{:02x}", i % 256, (i / 2) % 256, 128)).collect();
+    app.run("swatch.new", json!({ "colors": colors })).unwrap();
+    app.run("swatch.new", json!({"name": "Last Ink", "color": "#123456", "spot": true})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [id], "swatch": "Last Ink"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "White"})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    panel.exact_window(vec2(280.0, 400.0));
+    panel.frame();
+    assert!(!panel.shows("Last Ink") || !panel.in_view("Last Ink"), "the swatch starts outside the tiles' view");
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.shows("Last Ink") && panel.in_view("Last Ink"), "the tiles scroll to the art's swatch");
+    let swatch = panel.rect("Last Ink").center();
+    panel.scroll_at(swatch, 2000.0);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(!panel.shows("Last Ink") || !panel.in_view("Last Ink"), "scrolling away is kept while the selection stays");
+}
+
 #[test]
 fn unchanged_art_selection_keeps_the_panels_selection() {
     let mut app = app();

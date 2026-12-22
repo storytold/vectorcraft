@@ -5,13 +5,14 @@
 //! to a command shows the command's label and a click here reaches the app as it does in production.
 
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     collections::HashMap,
     rc::Rc,
 };
 
 use craft::behavior::PartRef;
-use craft::ui::contract::Role;
+use craft::ui::contract::{Role, ShowContainer as _};
+use craft::ui::layout_components::Stack;
 use craft::ui::runtime::frame::take_output;
 use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
@@ -91,6 +92,21 @@ impl Panel {
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
     pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         Self::with_paint(app, draw, false)
+    }
+
+    /// [`Panel::new`] in a container that runs `draw` once to measure it before each run that shows it, as the dock
+    /// does.
+    pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        let measured = Rc::new(Cell::new(false));
+        let ran = Rc::clone(&measured);
+        let panel = Self::showing(app, move |app, ui| {
+            Stack::new().fill().show(ui, |ui, _| {
+                ran.set(ran.get() || crate::panels::measuring(ui));
+                draw(app, ui);
+            });
+        });
+        assert!(measured.get(), "the container measures the panel");
+        panel
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
