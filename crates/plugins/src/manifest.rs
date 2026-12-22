@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, WRITES_API,
 };
 use crate::translations::Translations;
 use crate::{Error, Result};
@@ -762,6 +762,9 @@ pub struct Manifest {
     /// empty, every kind it reads stays read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "write_names")]
     pub writes: Vec<String>,
+    /// The typed input kinds a filter may explicitly delete with `{"id": …, "delete": true}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "delete_input_names")]
+    pub delete_inputs: Vec<String>,
     /// The parts of the document a run is given in `_context.document`, by
     /// [`ContextSection::name`]: only a filter, or a live effect with `commands` (for its command
     /// runs), at `api` 3 or later whose `permissions` list `doc.read` lists them. Left out or empty,
@@ -861,6 +864,7 @@ impl Manifest {
             input_scope: InputScope::Selection,
             output_kinds: Vec::new(),
             writes: Vec::new(),
+            delete_inputs: Vec::new(),
             context: Vec::new(),
             params: Vec::new(),
             extensions: Vec::new(),
@@ -964,7 +968,8 @@ impl Manifest {
         self.validate_inputs()?;
         self.validate_scope(self.input_scope, false)?;
         self.validate_output_kinds()?;
-        self.validate_writes()?;
+        self.validate_typed_output("writes", &self.writes, WRITES_API)?;
+        self.validate_typed_output("deleteInputs", &self.delete_inputs, DELETE_INPUTS_API)?;
         self.validate_context()?;
         if self.paint_output && (self.kind != Kind::Effect || self.api < 2) {
             return Err(Error::Manifest("`paintOutput` is only for a live effect (`kind` \"effect\") at `api` 2".into()));
@@ -1199,33 +1204,32 @@ impl Manifest {
         Ok(())
     }
 
-    /// `writes` names each [`InputKind`] at most once, each one `inputs` lists, and only a filter at
-    /// `api` 3 or later lists any, with a `permissions` list that holds `doc.read` and `doc.write`.
-    fn validate_writes(&self) -> Result<()> {
-        if self.writes.is_empty() {
+    /// A filter can write or delete only a typed kind it reads, and must have document write
+    /// permission. Each kind is listed once.
+    fn validate_typed_output(&self, key: &str, kinds: &[String], level: u32) -> Result<()> {
+        if kinds.is_empty() {
             return Ok(());
         }
         if self.kind != Kind::Filter {
-            return Err(Error::Manifest("only a filter declares `writes`".into()));
+            return Err(Error::Manifest(format!("only a filter declares `{key}`")));
         }
-        for (i, name) in self.writes.iter().enumerate() {
+        for (i, name) in kinds.iter().enumerate() {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if InputKind::parse(name).is_none() {
-                return Err(Error::Manifest(format!("`writes` names an unknown object kind `{shown}`: use type, image or symbolInstance")));
+                return Err(Error::Manifest(format!("`{key}` names an unknown object kind `{shown}`: use type, image or symbolInstance")));
             }
-            if self.writes.get(..i).is_some_and(|before| before.contains(name)) {
-                return Err(Error::Manifest(format!("`writes` lists `{shown}` twice")));
+            if kinds[..i].contains(name) {
+                return Err(Error::Manifest(format!("`{key}` lists `{shown}` twice")));
             }
             if !self.inputs.contains(name) {
-                return Err(Error::Manifest(format!("`writes` lists `{shown}`, which `inputs` doesn't list")));
+                return Err(Error::Manifest(format!("`{key}` lists `{shown}`, which `inputs` doesn't list")));
             }
         }
-        if self.api < WRITES_API {
-            return Err(Error::Manifest(format!("`writes` needs `api` {WRITES_API} or later")));
+        if self.api < level {
+            return Err(Error::Manifest(format!("`{key}` needs `api` {level} or later")));
         }
-        let listed = |p: Permission| self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == p.name()));
-        if !listed(Permission::DocWrite) {
-            return Err(Error::Manifest("`writes` needs the permission `doc.write`".into()));
+        if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == Permission::DocWrite.name())) {
+            return Err(Error::Manifest(format!("`{key}` needs the permission `doc.write`")));
         }
         Ok(())
     }
@@ -1312,6 +1316,11 @@ impl Manifest {
     /// The kinds among those it reads that it may change (`writes`).
     pub fn write_kinds(&self) -> Vec<InputKind> {
         self.writes.iter().filter_map(|n| InputKind::parse(n)).collect()
+    }
+
+    /// The kinds among those it reads that it may explicitly delete (`deleteInputs`).
+    pub fn delete_kinds(&self) -> Vec<InputKind> {
+        self.delete_inputs.iter().filter_map(|n| InputKind::parse(n)).collect()
     }
 
     /// An exporter or an importer lists 1 to [`MAX_EXTENSIONS`] distinct extensions of 1 to 16
@@ -1510,7 +1519,15 @@ fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
 
 /// Reads `writes` as [`input_names`] reads `inputs`.
 fn write_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
-    let wrong = || serde::de::Error::custom("`writes` must be a list of object kinds: type, image or symbolInstance");
+    typed_output_names(d, "writes")
+}
+
+fn delete_input_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    typed_output_names(d, "deleteInputs")
+}
+
+fn typed_output_names<'de, D: serde::Deserializer<'de>>(d: D, key: &str) -> std::result::Result<Vec<String>, D::Error> {
+    let wrong = || serde::de::Error::custom(format!("`{key}` must be a list of object kinds: type, image or symbolInstance"));
     match Value::deserialize(d)? {
         Value::Null => Ok(Vec::new()),
         Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
@@ -2051,7 +2068,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":8}"#, "`api` is 8; this host implements plug-in API levels 1 to 7"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
@@ -2085,6 +2102,30 @@ mod tests {
         manifest["commands"][0].as_object_mut().unwrap().remove("inputScope");
         manifest["permissions"] = serde_json::json!([]);
         assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs the permission"));
+    }
+
+    #[test]
+    fn typed_filter_deletion_manifest_checks_api_kinds_and_document_permissions() {
+        let valid = serde_json::json!({
+            "id": "delete", "name": "Delete", "kind": "filter", "api": DELETE_INPUTS_API,
+            "permissions": ["doc.read", "doc.write"],
+            "inputs": ["type", "image", "symbolInstance"],
+            "deleteInputs": ["type", "image", "symbolInstance"]
+        });
+        let parse = |value: &Value| Manifest::parse(value.to_string().as_bytes());
+        assert_eq!(parse(&valid).unwrap().delete_kinds(), InputKind::ALL);
+        for (key, value, reason) in [
+            ("api", serde_json::json!(DELETE_INPUTS_API - 1), "`deleteInputs` needs `api`"),
+            ("permissions", serde_json::json!(["doc.read"]), "`deleteInputs` needs the permission `doc.write`"),
+            ("deleteInputs", serde_json::json!(["type", "type"]), "`deleteInputs` lists `type` twice"),
+            ("inputs", serde_json::json!(["image", "symbolInstance"]), "which `inputs` doesn't list"),
+            ("deleteInputs", serde_json::json!(["layer"]), "unknown object kind `layer`"),
+        ] {
+            let mut manifest = valid.clone();
+            manifest[key] = value;
+            let err = parse(&manifest).unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     /// An importer at `api` 4 lists the kinds it returns besides paths (`outputKinds`), each once;

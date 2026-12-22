@@ -1089,6 +1089,8 @@ fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let shapes_only = selects_shapes_only(s, p)?;
     let reps = repeat_targets(s, p, "object.repeat.release")?;
+    // The last Repeater released, with its settings as they are before the edit takes it apart.
+    let remembered = super::repeater::last::of(s, &reps);
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut selected = vec![];
@@ -1109,6 +1111,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(selected);
         Ok(out)
     })?;
+    super::repeater::last::remember(s, remembered);
     Ok(ids_json(&ids))
 }
 
