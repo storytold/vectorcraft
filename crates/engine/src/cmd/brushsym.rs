@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Linked",
             ["Object"],
             None,
-            "{ids?|id?, dx?, dy?} create a linked copy offset from the selected artwork (dx and dy default to the Paste Offset preference, in points); a single symbol instance keeps its existing definition; other artwork becomes a shared static symbol, and both instances use it. The new instance is selected, and the operation is one undo step. Edit the shared artwork with symbol.edit or make one instance independent with symbol.breakLink → {name, original, id}",
+            "{ids?|id?, dx?, dy?} create a linked copy offset from the selected artwork (dx and dy default to the Paste Offset preference, in points); a single symbol instance keeps its existing definition; other artwork becomes a shared static symbol, and both instances use it. The selected objects keep their order in the symbol, and its instance takes the frontmost one's place in the stacking order, as object.group places its group, so an unselected object between two of them ends up behind it; an object in a compound path or compound shape stands for the outermost one it is in, and a clipping path without its clip group is an error. The new instance is selected, and the operation is one undo step. Edit the shared artwork with symbol.edit or make one instance independent with symbol.breakLink → {name, original, id}",
             has_selection,
             symbol_duplicate_linked
         ),
@@ -432,12 +432,15 @@ fn set_unknown(s: &mut Session, key: &str, v: Option<Value>) -> Result<()> {
 
 /// The selection as one art node (a group for several objects), ids kept.
 pub(crate) fn selection_art(s: &Session, p: &Value) -> Result<Option<Node>> {
-    let d = &s.doc()?.doc;
-    let ids = roots(s, p)?;
+    Ok(art_of(&s.doc()?.doc, &roots(s, p)?))
+}
+
+/// The objects `ids` as one art node (a group for several objects, in the order of `ids`), ids kept.
+fn art_of(d: &Document, ids: &[NodeId]) -> Option<Node> {
     let nodes: Vec<Node> = ids.iter().filter_map(|id| d.node(*id).cloned()).collect();
-    Ok(match nodes.len() {
+    match nodes.len() {
         0 => None,
         1 => nodes.into_iter().next(),
         _ => Some(Node::group(NodeId(0), nodes.into_iter().map(Arc::new).collect())),
-    })
+    }
 }

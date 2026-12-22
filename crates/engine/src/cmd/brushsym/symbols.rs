@@ -2,9 +2,11 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FillLayer, HALF, Node, NodeId, NodeKind, Paint, Point, Result,
-    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, bad, brush, color_param, ids_json, json,
-    name_param, number_or, ok, remove_each, roots, selection_art, separate, set_unknown, str_param, switch_or,
+    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, art_of, bad, brush,
+    color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, selection_art, separate, set_unknown,
+    str_param, switch_or,
 };
+use crate::cmd::edit::roots_in_paint_order;
 
 // ---------- symbols ----------
 
@@ -341,7 +343,14 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
 /// Create a second linked instance, converting ordinary selected art to a static symbol when needed.
 pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.duplicateLinked";
-    let ids = roots(s, p)?;
+    // The objects are taken in paint order, and one in a compound path or compound shape, at any
+    // depth, as that compound, which does not draw instances inside it. Layers are left out before
+    // the objects on them are looked at.
+    let listed = named_ids(p)?.map_or_else(|| selected_roots(s), Ok)?;
+    let d = &s.doc()?.doc;
+    let objects = listed.iter().filter_map(|id| d.node(*id)).filter(|n| !n.is_layer());
+    let owners: Vec<NodeId> = objects.map(|n| appearance_owner(d, n).id).collect();
+    let ids = roots_in_paint_order(d, &owners);
     let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
     let st = s.doc()?;
     let existing = match ids.as_slice() {
@@ -354,7 +363,11 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     let (name, art) = match &existing {
         Some((_, name)) => (name.clone(), None),
         None => {
-            let mut art = selection_art(s, p)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+            // A symbol instance gives a clip group or clipping layer nothing to clip with.
+            if ids.iter().any(|id| crate::cmd::flatten::in_clipping_path(&st.doc, *id)) {
+                return Err(bad(C, "a clipping path can't become a linked symbol: select the clip group, or release its mask"));
+            }
+            let mut art = art_of(&st.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
             crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
             (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?))
         }
@@ -1572,6 +1585,79 @@ mod tests {
         assert!(!matches!(d.node(unlinked).unwrap().kind, NodeKind::SymbolInstance { .. }));
         assert!(matches!(d.node(original).unwrap().kind, NodeKind::SymbolInstance { .. }));
         assert!(matches!(d.node(copy).unwrap().kind, NodeKind::SymbolInstance { .. }));
+    }
+
+    /// Objects listed front to back with their layer, one of them twice, keep their stacking order in the symbol,
+    /// and the instance goes where the frontmost one was, in front of the unselected object
+    /// between them, as Group places its group.
+    #[test]
+    fn linked_duplicates_of_listed_ids_keep_the_stacking_order() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let [back, between, front, above] = [50, 60, 70, 80].map(|x| {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 30, "height": 30})).unwrap();
+            session.doc().unwrap().selection.objects[0]
+        });
+        let layer = session.doc().unwrap().doc.layers[0].id;
+        let result = session.execute("symbol.duplicateLinked", &json!({"ids": [layer.0, front.0, back.0, front.0]})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        let lefts: Vec<f64> = d.symbols[0].art.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().x0).collect();
+        assert_eq!(lefts.len(), 2, "each listed object is taken once");
+        assert!(lefts[0] < lefts[1], "the back object stays behind the front one: {lefts:?}");
+        let place = |id| d.position(id).unwrap().1;
+        assert!(place(between) < place(original) && place(original) < place(above));
+    }
+
+    /// A listed path in a compound path nested in another stands for the outer one, so the instance
+    /// goes on the layer and not inside a compound, where it would not be drawn.
+    #[test]
+    fn a_linked_duplicate_of_a_compound_member_takes_the_outermost_compound() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let (layer, compound, member) = {
+            let d = Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+            let mut rect = |x: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 30.0, 70.0));
+                Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default())
+            };
+            let (inner_art, loose) = (rect(50.0), rect(90.0));
+            let member = inner_art.id;
+            let mut compound = |children: Vec<Node>| {
+                let kind = NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: craft_geom::FillRule::NonZero };
+                Node::new(d.alloc_id(), kind)
+            };
+            let inner = compound(vec![inner_art]);
+            let outer = compound(vec![inner, loose]);
+            let layer = d.layers[0].id;
+            (layer, d.insert(Some(layer), usize::MAX, outer).unwrap(), member)
+        };
+        let result = session.execute("symbol.duplicateLinked", &json!({"ids": [member.0]})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        assert!(d.node(compound).is_none(), "the outer compound became the instance");
+        assert!(matches!(d.symbols[0].art.kind, NodeKind::Compound { .. }));
+        assert_eq!(d.position(original).unwrap().0, Some(layer));
+    }
+
+    /// A clipping path is refused and the document stays as it was; its whole clip group is taken.
+    #[test]
+    fn a_linked_duplicate_of_a_clipping_path_is_refused() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids = [50, 60].map(|x| {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 30, "height": 30})).unwrap();
+            session.doc().unwrap().selection.objects[0].0
+        });
+        session.execute("select.set", &json!({"ids": ids})).unwrap();
+        let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let before = session.doc().unwrap().doc.clone();
+        let clip = before.node(group).unwrap().children().unwrap()[0].id;
+        let err = session.execute("symbol.duplicateLinked", &json!({"ids": [clip.0]})).unwrap_err().to_string();
+        assert!(err.contains("a clipping path can't become a linked symbol"), "{err}");
+        assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "nothing changed");
+        session.execute("symbol.duplicateLinked", &json!({"ids": [group.0]})).unwrap();
+        assert!(session.doc().unwrap().doc.symbols[0].art.clips());
     }
 
     #[test]
