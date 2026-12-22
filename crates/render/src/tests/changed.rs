@@ -1093,19 +1093,63 @@ fn drag_bounds_cover_a_hairline_on_a_type_path() {
     assert_drag_bounds_cover_leftmost_ink(&old, below, 100.0);
 }
 
+/// Drag bounds cover an inline miter and fall back to a whole frame for inline stroked type.
+#[test]
+fn drag_bounds_cover_a_hairline_in_an_inline_graphic() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    let art = Node::path(old.alloc_id(), PathData::single(SubPath::new(anchors, false)), appearance);
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+
+    let style = CharStyle { size: old.symbol_art_bounds("Mark").unwrap().height(), ..Default::default() };
+    let mut t = TextObject::point(Point::new(4000.0, 4000.0), "", style.clone());
+    t.runs[0] = TextRun::inline(InlineArt::new("Mark"), style);
+    let text = old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::Text(Box::new(t)))).unwrap();
+    let mut cache_bounds = |t: &mut TextObject| {
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    };
+    old.resolve_inline_art_with(&mut cache_bounds);
+
+    let px = 100.0;
+    let leftmost = assert_drag_bounds_cover_leftmost_ink(&old, below, px);
+    let stored = Renderer::new().bounds_of(&old.symbol_boxes(), old.node_arc(text).unwrap()).unwrap();
+    assert!(leftmost > 0.0 && leftmost + 1.0 < stored.x0 / px, "the tip at x {leftmost} extends past {stored:?}");
+
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "A", style);
+    cache_bounds(&mut t);
+    old.symbols[0].art = Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))));
+    old.resolve_inline_art_with(&mut cache_bounds);
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), px);
+    assert!(around.above[0].x0 / px <= -1e9, "inline stroked type needs a whole frame");
+}
+
 /// Check the last object above the moved rectangle against its rendered left edge.
-fn assert_drag_bounds_cover_leftmost_ink(old: &Document, below: NodeId, px: f64) {
+fn assert_drag_bounds_cover_leftmost_ink(old: &Document, below: NodeId, px: f64) -> f64 {
     let new = moved_by(old, &[below], (4.0, 3.0));
     let moved = moved_rigidly(old, &new).unwrap();
     let mut r = Renderer::new();
     let view = Affine::scale(1.0 / px);
     let around = r.drawn_around(&new, &moved, &RenderOptions::default(), px);
     let bounds = view.transform_rect_bbox(*around.above.last().unwrap());
+    assert!(bounds.x0.abs() < 1e9, "the bounds fit in drag layers");
     let alone = RenderOptions { hidden: [below].into_iter().collect(), ..Default::default() };
     let rendered = r.render(&new, W, H, view, &alone);
     let inked = rendered.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, rgba)| rgba[3] != 0);
     let leftmost = inked.map(|(i, _)| i % W as usize).min().expect("the type draws") as f64;
     assert!(bounds.x0 <= leftmost + 1.0, "the type draws from x {leftmost}, outside {bounds:?}");
+    leftmost
 }
 
 /// The rendered tip of a hairline miter fits in the drag bounds at a distant zoom, both when the

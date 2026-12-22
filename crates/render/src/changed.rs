@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, SymbolBoxes};
 
 use crate::placed_document::{LayerMode, enter_layer};
 
@@ -252,6 +252,7 @@ pub struct DrawnAround {
     /// The box of what moved. None when it draws nothing.
     pub art: Option<Rect>,
     /// The box of each object that did not move, drawn after the first object that did.
+    /// A box too large for drag layers calls for a whole frame.
     pub above: Vec<Rect>,
     /// More than two translucent paints of what moved draw over each other somewhere, by their
     /// boxes, or there are more than 256 of them. Drawn on their own first and then over the rest,
@@ -292,12 +293,12 @@ impl crate::Renderer {
         DrawnAround { art: around.art, above: around.above, stacked: around.translucent.stacked }
     }
 
-    /// The box of `n` (`Renderer::bounds_of`), grown by how far its strokes can paint past it
-    /// where they are drawn wider than they are stored ([`widened_reach`]).
+    /// The box of `n`, grown by its widened strokes, including those in inline graphics.
+    /// When the reach cannot be measured, the box is too large for drag layers.
     fn drawn_box(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) -> Option<Rect> {
         let b = self.bounds_of(symbols, n)?;
         let stored = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::fx::has_fx(n) && !crate::fx::has_object_fx(n);
-        let (reach, _) = widened_reach(n, stored, symbols, around.px, Affine::IDENTITY, &mut around.symbol_reach);
+        let (reach, _) = widened_reach(n, stored, symbols, around.px, Affine::IDENTITY, &mut around.symbol_reach, 0);
         Some(b.inflate(reach, reach))
     }
 
@@ -369,10 +370,9 @@ const MOST_SYMBOL_REACHES: usize = 4096;
 /// A finite reach too large to draw in drag layers.
 const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
 
-/// How far past the bounds of `n` its strokes can paint, in points, where the renderer draws them
-/// wider than they are stored, so they show at `px` points per device pixel
-/// (`renderer::min_display_width`), and whether that reach depends on placement.
-fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Affine, known: &mut SymbolReach) -> (f64, bool) {
+/// How far widened strokes can paint past `n` at `px` points per pixel, and whether that reach
+/// depends on placement. Inline graphics with placement-dependent reach give `UNMEASURED_REACH`.
+fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Affine, known: &mut SymbolReach, inline_depth: u32) -> (f64, bool) {
     use crate::renderer::{crop_reach, min_display_width};
 
     let mut reach: f64 = 0.0;
@@ -382,6 +382,7 @@ fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Aff
         reach = reach.max(path_reach(&m.appearance, stored, px));
         match &m.kind {
             NodeKind::Text(t) => {
+                shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), None)));
                 if m.extras().perspective.is_none()
                     && let Some(appearance) = t.type_path_appearance()
                 {
@@ -398,32 +399,42 @@ fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Aff
                     reach = reach.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
                 }
             }
-            NodeKind::SymbolInstance { symbol, xf } => shown.push((symbol.as_str(), *xf)),
+            NodeKind::SymbolInstance { symbol, xf } => shown.push((symbol.as_str(), Some(*xf))),
             _ => {}
         }
     });
-    for (name, instance) in shown {
+    for (name, placement) in shown {
+        let inline = placement.is_none();
         let by_xf = known.by_name.get(name);
         if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&None)) {
             reach = reach.max(*r);
             continue;
         }
-        let xf = (xf * instance).with_translation(Vec2::ZERO);
+        // Inline placement comes from layout. Any placement can measure a fixed reach.
+        let xf = placement.map_or(Affine::IDENTITY, |instance| xf * instance).with_translation(Vec2::ZERO);
         let [a, b, c, d, ..] = xf.as_coeffs();
         let key = Some([a, b, c, d].map(f64::to_bits));
         let (of_symbol, depends) = if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&key)) {
             (*r, true)
         } else {
-            if known.measured >= MOST_SYMBOL_REACHES {
+            // Symbol depth checks follow instances. Bound recursion through inline graphics too.
+            let depth = inline_depth + u32::from(inline);
+            if known.measured >= MOST_SYMBOL_REACHES || depth > MAX_INLINE_DEPTH {
+                if symbols.symbol(name).is_none() {
+                    continue;
+                }
                 return (UNMEASURED_REACH, true);
             }
             known.measured += 1;
             let (r, depends) = symbols
-                .measure_art(name, |art| widened_reach(art, false, symbols, px, xf, known))
+                .measure_art(name, |art| widened_reach(art, false, symbols, px, xf, known, depth))
                 .unwrap_or_else(|| (if symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
             known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { None }, r);
             (r, depends)
         };
+        if inline && depends {
+            return (UNMEASURED_REACH, false);
+        }
         reach = reach.max(of_symbol);
         depends_on_placement |= depends;
     }
