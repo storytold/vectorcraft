@@ -407,6 +407,52 @@ fn art_brush_edge_across_a_corner_does_not_run_on() {
     }
 }
 
+/// Art with a kink of its own at the corner, whose edges would only meet far away, stays within the
+/// room the renderer and the exports leave for brush art ([`reach`]).
+#[test]
+fn art_brush_points_stay_within_the_room_left_for_them() {
+    let diamond = [(0.0, 10.0), (50.0, 0.0), (100.0, 10.0), (50.0, 20.0)].map(Point::from);
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&diamond, true));
+    let art = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut st = stroke(5.0);
+    st.brush = Some("a".into());
+    let bp = bent_line(60.0, 36.0, 36.0);
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art, ArtScale::Stretch), &bp, &st);
+    let mut n = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&bp), Appearance::default());
+    n.appearance.items = vec![AppearanceItem::Stroke(st)];
+    let room = n.visual_bounds().unwrap().inflate(reach(&n), reach(&n));
+    assert!(room.union(bounds(&out)) == room, "the art is within {room:?}: {:?}", bounds(&out));
+}
+
+/// A linked opacity mask bends with the art, so its edges count toward the limit past which corners
+/// are joined straight, on the art itself and on an object inside it.
+#[test]
+fn art_brush_counts_a_masks_edges_at_the_corners() {
+    // 600 right-angled steps of 4 pt under art 2 pt tall: a point is √2 from its corner.
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    for i in 1..=600 {
+        bp.line_to((f64::from((i + 1) / 2) * 4.0, f64::from(i / 2) * 4.0));
+    }
+    let masked = |edges: usize, inside: bool| {
+        let across = (0..edges).map(|i| Point::new(if i % 4 == 1 || i % 4 == 2 { 10.0 } else { 0.0 }, (i / 2) as f64 / edges as f64));
+        let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&across.collect::<Vec<_>>(), true)]);
+        let mask = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut art = rect_art(10.0, 2.0);
+        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        if inside { Node::group(NodeId(0), vec![std::sync::Arc::new(art)]) } else { art }
+    };
+    for inside in [false, true] {
+        let points = |edges: usize| {
+            let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(masked(edges, inside), ArtScale::Stretch), &bp, &stroke(1.0));
+            // The first corner is at (4, 0) and turns down the page, so its point is up and right.
+            reaches(&points_of(&out), (5.0, -1.0), 1e-3)
+        };
+        assert!(points(4), "inside: {inside}; a mask with few edges leaves the art its points");
+        assert!(!points(800), "inside: {inside}; with too many edges the corners are joined straight");
+    }
+}
+
 /// Every corner of a closed path gets its point, the one before its closing line included, apart
 /// from the corner where the art starts and ends.
 #[test]

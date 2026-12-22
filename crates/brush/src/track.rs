@@ -8,7 +8,7 @@
 use craft_geom::{BezPath, PathEl, Point, Vec2};
 
 /// Turn angle (degrees) above which a vertex is a corner.
-pub const CORNER_DEG: f64 = 30.0;
+pub use vectorcraft_doc::brush_room::CORNER_DEG;
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -25,9 +25,10 @@ pub struct Track {
     pub tangents: Vec<Vec2>,
     /// Is the vertex a corner (turn > [`CORNER_DEG`])? Open ends are never corners.
     pub corner: Vec<bool>,
-    /// Does the path itself turn by more than [`CORNER_DEG`] at the vertex, where two of its
-    /// elements meet? Two chords of a tight curve can make a `corner` where the path has none.
-    path_corner: Vec<bool>,
+    /// The cosine of the path's own turn at the vertex where that is over [`CORNER_DEG`], where two
+    /// of its elements meet, else 1. Two chords of a tight curve can make a `corner` where the path
+    /// has none.
+    path_turn: Vec<f64>,
     /// Does the segment come from flattening a curve (rather than from a line of the path)?
     pub curved: Vec<bool>,
     /// How far (radians) a curved segment's end tangents may turn from its direction for `frame`
@@ -68,29 +69,14 @@ fn held_within(t: Vec2, limits: [Option<(Vec2, f64)>; 2]) -> Vec2 {
     Vec2::new(t.x * cos - t.y * sin, t.x * sin + t.y * cos)
 }
 
-/// The directions `el` leaves `from` and arrives in; `None` when it has no length.
-fn end_directions(from: Point, el: PathEl, start: Point) -> Option<(Vec2, Vec2)> {
-    let pts = match el {
-        PathEl::MoveTo(_) => return None,
-        PathEl::LineTo(p) => [from, from, p, p],
-        PathEl::QuadTo(a, p) => [from, a, a, p],
-        PathEl::CurveTo(a, b, p) => [from, a, b, p],
-        PathEl::ClosePath => [from, from, start, start],
-    };
-    let far = |a: Point, b: Point| a.distance(b) > 1e-9;
-    let leaves = pts.iter().find(|&&p| far(p, pts[0]))?;
-    let arrives = pts.iter().rev().find(|&&p| far(p, pts[3]))?;
-    Some((unit(*leaves - pts[0]), unit(pts[3] - *arrives)))
-}
-
 /// One vertex of a flattened subpath.
 struct RawVertex {
     p: Point,
     /// The tolerance the segment ending here was flattened with when it comes from a curve, and
     /// `None` when it is a line of the path.
     curve_tol: Option<f64>,
-    /// [`Track::path_corner`].
-    path_corner: bool,
+    /// [`Track::path_turn`].
+    path_turn: f64,
 }
 
 /// Left-hand normal in y-down document space (for a path running +x it points +y).
@@ -104,24 +90,24 @@ impl Track {
         // `ends_curve[k]`: the flattening tolerance of the segment ending at vertex `k`, when it
         // comes from a curve.
         let mut ends_curve: Vec<Option<f64>> = Vec::with_capacity(raw.len());
-        let mut path_corner: Vec<bool> = Vec::with_capacity(raw.len());
+        let mut path_turn: Vec<f64> = Vec::with_capacity(raw.len());
         for v in raw {
             // A duplicate vertex adds no segment, so it is dropped with its tolerance.
             if pts.last().is_some_and(|q| q.distance(v.p) < 1e-9) {
-                if let Some(c) = path_corner.last_mut() {
-                    *c |= v.path_corner;
+                if let Some(c) = path_turn.last_mut() {
+                    *c = c.min(v.path_turn);
                 }
                 continue;
             }
             pts.push(v.p);
             ends_curve.push(v.curve_tol);
-            path_corner.push(v.path_corner);
+            path_turn.push(v.path_turn);
         }
         let mut closing_curve = None;
         if closed && pts.len() > 2 && pts[0].distance(pts[pts.len() - 1]) < 1e-9 {
             pts.pop();
             closing_curve = ends_curve.pop().flatten();
-            path_corner.pop();
+            path_turn.pop();
         }
         if pts.len() < 2 {
             return None;
@@ -130,7 +116,7 @@ impl Track {
         if closed {
             pts.push(pts[0]);
             ends_curve.push(closing_curve);
-            path_corner.push(false);
+            path_turn.push(1.0);
         }
         let nseg = pts.len() - 1;
         let curve_tol: Vec<Option<f64>> = (0..nseg).map(|i| ends_curve.get(i + 1).copied().flatten()).collect();
@@ -214,7 +200,7 @@ impl Track {
             }
             *t = held_within(*t, sides.map(|j| j.map(|j| (dirs[j], turn[j]))));
         }
-        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, path_corner, curved, turn, source_origin })
+        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, path_turn, curved, turn, source_origin })
     }
 
     pub fn len(&self) -> f64 {
@@ -256,7 +242,7 @@ impl Track {
     /// The corners of the path strictly between the arc lengths `s0` and `s1`, in order: the vertex
     /// and its arc length.
     pub(crate) fn path_corners_between(&self, s0: f64, s1: f64) -> Vec<(usize, f64)> {
-        let flags = self.corner.iter().zip(&self.path_corner).map(|(a, b)| *a && *b);
+        let flags = self.corner.iter().zip(&self.path_turn).map(|(a, turn)| *a && *turn < 1.0);
         flags.zip(&self.cum).enumerate().filter(|&(_, (c, &s))| c && s > s0 + 1e-9 && s < s1 - 1e-9).map(|(i, (_, &s))| (i, s)).collect()
     }
 
@@ -325,6 +311,13 @@ impl Track {
     pub fn map(&self, s: f64, d: f64) -> Point {
         let (p, t) = self.frame(s);
         p + normal(t) * d
+    }
+
+    /// Where vertex `i` is, and how many times as far from the path as its edges the art's point at
+    /// the path's turn there is ([`vectorcraft_doc::brush_room::point_at`]).
+    pub(crate) fn corner_point(&self, i: usize) -> (Point, f64) {
+        let turn = self.path_turn.get(i).copied().unwrap_or(1.0);
+        (self.verts.get(i).copied().unwrap_or_default(), vectorcraft_doc::brush_room::point_at(turn))
     }
 
     /// [`Self::map`] for the part of the track between vertices `lo` and `hi`: an `s` at or past
@@ -424,18 +417,18 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     // long curve as `craft_geom::flatten` describes.
     let in_curve = std::cell::Cell::new(None);
     let (last, start) = (std::cell::Cell::new(Point::ZERO), std::cell::Cell::new(Point::ZERO));
-    // The direction the path arrives at `last` in, and whether the element being flattened leaves
-    // it at a corner.
-    let (arrived, turned) = (std::cell::Cell::new(None::<Vec2>), std::cell::Cell::new(false));
+    // The direction the path arrives at `last` in, and the [`Track::path_turn`] where
+    // the element being flattened leaves it.
+    let (arrived, turned) = (std::cell::Cell::new(None::<Vec2>), std::cell::Cell::new(1.0));
     let cos_limit = CORNER_DEG.to_radians().cos();
     let source = bp.iter().inspect(|el| {
         let from = last.get();
         if let PathEl::MoveTo(_) = el {
             arrived.set(None);
         }
-        turned.set(false);
-        if let Some((leaves, arrives)) = end_directions(from, *el, start.get()) {
-            turned.set(arrived.get().is_some_and(|a| a.dot(leaves) < cos_limit));
+        turned.set(1.0);
+        if let Some((leaves, arrives)) = vectorcraft_doc::brush_room::end_directions(from, *el, start.get()) {
+            turned.set(arrived.get().map(|a| a.dot(leaves)).filter(|turn| *turn < cos_limit).unwrap_or(1.0));
             arrived.set(Some(arrives));
         }
         let (curve, to) = match *el {
@@ -456,19 +449,19 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     craft_geom::flatten(source, tol, |el| {
         if els.len() < MAX_FLATTENED {
             // Only an element's first line starts where it met the one before.
-            els.push((el, in_curve.get(), turned.take()));
+            els.push((el, in_curve.get(), turned.replace(1.0)));
         }
     });
     for (el, curve_tol, turned) in els {
-        if turned && let Some(v) = cur.last_mut() {
-            v.path_corner = true;
+        if let Some(v) = cur.last_mut() {
+            v.path_turn = v.path_turn.min(turned);
         }
         match el {
             PathEl::MoveTo(p) => {
                 flush(&mut cur, false, &mut out);
-                cur.push(RawVertex { p, curve_tol: None, path_corner: false });
+                cur.push(RawVertex { p, curve_tol: None, path_turn: 1.0 });
             }
-            PathEl::LineTo(p) => cur.push(RawVertex { p, curve_tol, path_corner: false }),
+            PathEl::LineTo(p) => cur.push(RawVertex { p, curve_tol, path_turn: 1.0 }),
             PathEl::ClosePath => flush(&mut cur, true, &mut out),
             _ => {}
         }

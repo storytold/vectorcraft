@@ -25,7 +25,7 @@ use std::sync::Arc;
 use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer, brush_room};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -1902,8 +1902,8 @@ pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
     stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
 }
 
-/// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
-/// stroke of `n` (at least 1), when `n` has a visible brushed stroke with a paint; 0 when it has
+/// How far brush art can paint past the visual box of `n`: the [`brush_room::room`] of its widest
+/// stroke at the corners its brushed strokes turn at ([`brush_room::tip`]), when `n` has a visible brushed stroke with a paint; 0 when it has
 /// none, as a brushed stroke without a paint draws no brush art. Drawable type-path strokes count too.
 /// This is the room the renderer and
 /// the exports leave for brush art when they cull.
@@ -1915,7 +1915,7 @@ pub fn reach(n: &Node) -> f64 {
         return 0.0;
     }
     let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-    16.0 * w + 8.0
+    brush_room::room(w, brush_room::tip(n))
 }
 
 /// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and

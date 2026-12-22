@@ -723,7 +723,7 @@ impl Node {
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
-                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(symbol, self.art_stroke_scale()));
+                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(symbol, *xf, self.art_stroke_scale()));
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {

@@ -149,9 +149,10 @@ fn the_pieces_brush_width_is_measured_once_for_a_symbol() {
         |d: &mut Document, x: f64| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Painted".into(), xf: Affine::translate((x, 0.0)) });
     let (a, b) = (instance(&mut d, 0.0), instance(&mut d, 30.0));
     let symbols = d.symbol_boxes();
-    assert_eq!(crate::brush_fx::pad(&symbols, &a), 168.0, "16 × the piece's 10 pt + 8");
+    let room = crate::brush_fx::pad(&symbols, &a);
+    assert!(room >= 168.0 * 2f64.sqrt() - 1e-6, "16 × the piece's 10 pt + 8, out to the points of its corners: {room}");
     let measured = symbols.art_measured();
-    assert_eq!(crate::brush_fx::pad(&symbols, &b), 168.0);
+    assert_eq!(crate::brush_fx::pad(&symbols, &b), room);
     assert_eq!(symbols.art_measured(), measured);
     vectorcraft_plugins::registry::remove(ID);
 }

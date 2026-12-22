@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
+use vectorcraft_doc::brush_room;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 
 use super::super::pathops::with_trim_param;
@@ -472,17 +473,18 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them (`16 × max(width, 1) + 8`, as the renderer culls a brushed path), and for
+    /// paint past them ([`brush_room::room`], as the renderer culls a brushed path), and for
     /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
     /// draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
+        let tip = brush_room::tip(n);
         let brush_pad = n
             .appearance
             .items
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(brush_room::room(s.width, tip)),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);

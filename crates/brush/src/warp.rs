@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
+use vectorcraft_doc::brush_room::{self, MAX_MITER_DEG};
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
@@ -35,10 +36,6 @@ const MAX_ANCHORS: usize = 2_000_000;
 const MAX_WALK: usize = 10_000;
 /// Points on each side of the box an Auto-Sliced pattern brush corner masks its tiles with.
 const MASK_STEPS: usize = 32;
-/// Turn (degrees) between two edges of bent art above which they are not run on to a point at a
-/// corner of the path. The `.ai` files this was read from draw a point up to 168° and none from
-/// 173°; the figure between is ours.
-const MAX_MITER_DEG: f64 = 170.0;
 
 /// Crossings of art outlines and corners of the path that get a point, along one subpath. Past it
 /// (a path with thousands of corners under art with long edges) the corners are joined straight,
@@ -59,6 +56,11 @@ struct Warp<'a> {
     /// Art x, in order, where the map jumps from one side of a corner of the path to the other.
     /// Each of them is in `breaks` too.
     corners: &'a [f64],
+    /// For each of `corners`, where it is on the path and how far a point there is for its turn
+    /// ([`Track::corner_point`]).
+    points: &'a [(Point, f64)],
+    /// The room left for brush art along a path without corners ([`brush_room::room`]).
+    room: f64,
     source_origin: Vec2,
 }
 
@@ -122,7 +124,7 @@ fn warp_path(p: &PathData, f: Bend<'_>, warp: Warp<'_>) -> PathData {
             subs.push(fit);
             continue;
         }
-        let mapped = mapped_chords(&dense, f, sp.closed);
+        let mapped = mapped_chords(&dense, f, sp.closed, warp);
         if mapped.len() >= 2 {
             subs.push(SubPath::polyline(&mapped, sp.closed));
         }
@@ -132,7 +134,7 @@ fn warp_path(p: &PathData, f: Bend<'_>, warp: Warp<'_>) -> PathData {
 
 /// The points of [`densified`] through `f`, with the point two sides run on to ([`miter`]) where
 /// the outline goes from one part to another.
-fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool) -> Vec<Point> {
+fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool, warp: Warp<'_>) -> Vec<Point> {
     // Each point in art space, bent, and its part.
     let pts: Vec<(Point, Point, usize)> = dense.iter().map(|&(p, part)| (p, f(p, part), part)).filter(|(_, q, _)| q.is_finite()).collect();
     let mut out = Vec::with_capacity(pts.len());
@@ -140,7 +142,7 @@ fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool) -> Vec<Poi
         out.push(a);
         let next = if closed && i + 1 == pts.len() { 0 } else { i + 1 };
         let Some(&(_, b, after)) = pts.get(next) else { break };
-        if part.abs_diff(after) != 1 {
+        if part == after {
             continue;
         }
         // The nearest point apart from the end itself gives the direction there, unless the
@@ -154,10 +156,25 @@ fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool) -> Vec<Poi
             && !same_x(p.0.x, art.x)
             && !same_x(q.0.x, art.x)
         {
-            out.extend(miter((a, a - p.1), (b, q.1 - b)));
+            out.extend(corner_point(warp, (part, after), (a, a - p.1), (b, q.1 - b)));
         }
     }
     out
+}
+
+/// The point ([`miter`]) an outline that ends part `from` at `a` and starts part `to` at `b` runs to
+/// at the corner between them. None where it is out of the room left for brush art, as where the
+/// art has a kink of its own at the corner: the canvas and the exports would cut it off. Art
+/// taller than that room is cut off already, and its points may be half as far again as its edges
+/// put them.
+fn corner_point(warp: Warp<'_>, (from, to): (usize, usize), a: (Point, Vec2), b: (Point, Vec2)) -> Option<Point> {
+    if from.abs_diff(to) != 1 {
+        return None;
+    }
+    let &(at, factor) = warp.points.get(from.min(to))?;
+    let edge = a.0.distance(at).max(b.0.distance(at));
+    let most = if edge > warp.room { 1.5 * edge } else { warp.room };
+    miter(a, b).filter(|q| q.distance(at) <= most * factor * (1.0 + 1e-9))
 }
 
 /// The point outside a corner where an edge that ends at `a` going `ta` and one that starts at `b`
@@ -189,14 +206,19 @@ fn part_at(x: f64, corners: &[f64]) -> usize {
     corners.partition_point(|&c| c < x || same_x(c, x))
 }
 
-/// How many times the outlines under `n` cross `corners` (art x, in order), counted to `most`.
+/// How many times the outlines under `n` cross `corners` (art x, in order), those of the linked
+/// opacity masks that bend with it ([`map_mask`]) included, counted to a little past `most`.
 fn corner_cuts(n: &Node, corners: &[f64], most: usize) -> usize {
+    if corners.is_empty() {
+        return 0;
+    }
     let mut cuts = 0;
-    n.walk(&mut |c| {
-        for sp in c.path_data().into_iter().flat_map(|p| &p.subpaths) {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        for sp in n.path_data().into_iter().flat_map(|p| &p.subpaths) {
             for i in 0..sp.segment_count() {
                 if cuts > most {
-                    return;
+                    return cuts;
                 }
                 let c = sp.segment(i);
                 let xs = [c.p0.x, c.p1.x, c.p2.x, c.p3.x];
@@ -204,7 +226,9 @@ fn corner_cuts(n: &Node, corners: &[f64], most: usize) -> usize {
                 cuts += crossed(corners, lo, hi).len();
             }
         }
-    });
+        stack.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+        stack.extend(n.extras().mask.as_ref().filter(|m| m.linked).map(|m| m.art.as_ref()));
+    }
     cuts
 }
 
@@ -403,9 +427,7 @@ fn fitted(sp: &SubPath, f: Bend<'_>, tol: f64, most: usize, warp: Warp<'_>) -> O
             continue;
         }
         let (a, b) = (end(i, true)?, end(next, false)?);
-        if now.abs_diff(after) == 1
-            && let Some(tip) = miter(a, b)
-        {
+        if let Some(tip) = corner_point(warp, (now, after), a, b) {
             bp.line_to(tip);
         }
         // A closed subpath's last join ends on its first anchor, where `close_path` takes it.
@@ -695,6 +717,8 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             corners: &[],
+            points: &[],
+            room: 0.0,
             source_origin: t.source_origin,
         },
     )
@@ -708,6 +732,8 @@ struct Marks<'a> {
     /// The corners of the path (vertices of the track and their arc lengths) where the art's
     /// outlines run on to a point.
     corners: &'a [(usize, f64)],
+    /// [`Warp::room`].
+    room: f64,
 }
 
 /// [`bend`], with the cross scale at arc length `s` multiplied by `widen(s)` (0..=1). The strokes
@@ -722,6 +748,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         vertices.clear();
         corners.clear();
     }
+    let points: Vec<(Point, f64)> = vertices.iter().map(|&v| t.corner_point(v)).collect();
     let f = |p: Point, part: usize| {
         let s = along.at(p.x - x0);
         let lo = part.checked_sub(1).and_then(|i| vertices.get(i)).copied().unwrap_or(0);
@@ -752,6 +779,8 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             corners: &corners,
+            points: &points,
+            room: marks.room,
             source_origin: t.source_origin,
         },
     )
@@ -822,7 +851,7 @@ fn art_runs(t: &Track) -> Vec<(f64, f64)> {
 }
 
 /// The art on [s0, s1] of `t`, `cross` across where `widen` (0..=1, by arc length) is 1. `marks`
-/// are the arc lengths of the recorded pen samples, in order. At each corner of the path within
+/// gives the pen samples and the room for brush art. At each corner of the path within
 /// the run the art's outer edges run on until they meet ([`miter`]).
 fn art_on_run(
     t: &Track,
@@ -831,7 +860,7 @@ fn art_on_run(
     (art, b): (&Node, Rect),
     cross: f64,
     widen: &dyn Fn(f64) -> f64,
-    marks: &[f64],
+    marks: Marks<'_>,
 ) -> Option<Node> {
     let l = s1 - s0;
     if l <= 1e-9 {
@@ -858,7 +887,7 @@ fn art_on_run(
     // With Overlap each run ends at the corners, so there are none within it.
     let (from, to) = along.span();
     let corners = if a.overlap { vec![] } else { t.path_corners_between(from, to) };
-    bend_widened(t, art, b, along, cross, widen, Marks { pen: marks, corners: &corners })
+    bend_widened(t, art, b, along, cross, widen, Marks { corners: &corners, ..marks })
 }
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
@@ -888,9 +917,10 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             Some(m) if light != heavy && width > 0.0 => pen_marks(stroke, m, l),
             _ => vec![],
         };
+        let marks = Marks { pen: &marks, corners: &[], room: brush_room::room(weight, 1.0) };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &widen, &marks) {
+            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &widen, marks) {
                 out.push(n);
             }
         }
@@ -1081,7 +1111,7 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
         AlongMap::linear(tile.1.width(), s0, s1),
         mid,
         &|s| k(s) / mid,
-        Marks { pen: marks.unwrap_or_default(), corners: &[] },
+        Marks { pen: marks.unwrap_or_default(), ..Default::default() },
     )
 }
 
@@ -1381,7 +1411,17 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
         warp_node(
             art,
             &|p, _| f(p),
-            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], corners: &[], source_origin: t.source_origin },
+            Warp {
+                flat_tol,
+                max_du,
+                doc_tol: flat_tol * k,
+                width_scale: k,
+                breaks: &[],
+                corners: &[],
+                points: &[],
+                room: 0.0,
+                source_origin: t.source_origin,
+            },
         )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
@@ -1785,7 +1825,7 @@ mod tests {
 
     /// A warp at one tolerance with no breaks.
     fn plain(tol: f64, max_du: f64) -> Warp<'static> {
-        Warp { flat_tol: tol, max_du, doc_tol: tol, width_scale: 1.0, breaks: &[], corners: &[], source_origin: Vec2::ZERO }
+        Warp { flat_tol: tol, max_du, doc_tol: tol, width_scale: 1.0, breaks: &[], corners: &[], points: &[], room: 0.0, source_origin: Vec2::ZERO }
     }
 
     /// Art that can only be drawn as chords gets its point at a corner of the path too, on the
@@ -1799,8 +1839,8 @@ mod tests {
         let t = tracks(&bp, 0.05).remove(0);
         let f = |p: Point, part: usize| t.map_between(p.x, p.y, if part == 0 { (0, 1) } else { (1, 2) });
         let outline = SubPath::polyline(&[(0.0, 2.0), (0.0, -2.0), (10.0, -2.0), (10.0, 2.0)].map(Point::from), true);
-        let warp = Warp { breaks: &[5.0], corners: &[5.0], ..plain(0.25, 100.0) };
-        let chords = mapped_chords(&densified(&outline, warp).expect("the outline flattens"), &f, true);
+        let warp = Warp { breaks: &[5.0], corners: &[5.0], points: &[t.corner_point(1)], room: 24.0, ..plain(0.25, 100.0) };
+        let chords = mapped_chords(&densified(&outline, warp).expect("the outline flattens"), &f, true, warp);
         assert!(chords.iter().any(|p| p.distance(Point::new(2.0, 2.0)) < 1e-6), "the outer edges meet at (2, 2): {chords:?}");
     }
 

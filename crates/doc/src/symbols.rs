@@ -11,7 +11,7 @@ use craft_geom::{Affine, Point, Rect};
 use crate::image_quad::max_stretch;
 use crate::pattern::MIN_GRID_PITCH;
 use crate::symbol_nine_slice::transformed;
-use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol};
+use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol, brush_room};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
 /// ([`SymbolBoxes::art`]), and in [`Node::geometric_bounds`]: the 20 × 20 square around the origin
@@ -81,6 +81,9 @@ pub(crate) struct ArtBox {
     /// of a symbol an instance in it shows (times the instance's [`Node::art_stroke_scale`]):
     /// `None` when no object there has one.
     pub(crate) brush: Option<f64>,
+    /// How far out the corners those strokes turn at can send brush art ([`crate::brush_room::tip`]),
+    /// as the instances in the art place them: 1 without any.
+    pub(crate) brush_tip: f64,
     /// Whether the art holds an instance of a symbol with 9-slice guides, or of a symbol whose art
     /// holds one at any depth.
     pub(crate) sliced: bool,
@@ -1019,6 +1022,19 @@ impl<'a> SymbolBoxes<'a> {
         self.art(name)?.brush
     }
 
+    /// How far out the corners the brushed strokes in the art of the symbol named `name` turn at can
+    /// send brush art ([`crate::brush_room::tip`]), those in the art of the symbols its instances
+    /// show included. 1 when there are none.
+    pub fn brush_tip(&self, name: &str) -> f64 {
+        self.art(name).map_or(1.0, |a| a.brush_tip)
+    }
+
+    /// The most `tip`, of brushed strokes in the art of the symbol named `name`, can be in an
+    /// instance placed with `xf`. 9-slice guides stretch parts of the art more than others.
+    pub fn placed_brush_tip(&self, name: &str, tip: f64, xf: Affine) -> f64 {
+        if self.doc.symbol_nine_slice(name).is_some() { brush_room::sharpened(tip) } else { brush_room::placed_tip(tip, xf) }
+    }
+
     /// The width `measure` gives for the symbol named `name`, measured once for these boxes for each
     /// `kind`, which names what `measure` measures. `measure` may call this again for other names.
     pub fn measured_width(&self, kind: &'static str, name: &str, measure: impl FnOnce() -> Option<f64>) -> Option<f64> {
@@ -1031,17 +1047,18 @@ impl<'a> SymbolBoxes<'a> {
         w
     }
 
-    /// How far the visual box of an instance of the symbol named `name` grows in boxes made by
-    /// [`Self::with_brush_art`]: `16 × max(w × k, 1) + 8` for the widest brushed stroke `w`
-    /// found by [`Self::brush_width`] and the instance's stroke scale `k` ([`Node::art_stroke_scale`]).
+    /// How far the visual box of an instance of the symbol named `name`, placed with `xf`, grows in
+    /// boxes made by [`Self::with_brush_art`]: the [`crate::brush_room::room`] of the widest brushed
+    /// stroke found by [`Self::brush_width`] times the instance's stroke scale `k`
+    /// ([`Node::art_stroke_scale`]), at the corners found by [`Self::brush_tip`].
     /// This matches the renderer's cull bounds padding for a brushed path (`brush_fx::cull_bounds`
     /// in vectorcraft-render). Returns 0 in other boxes, while symbol art is measured, and when
     /// the art has no brushed stroke.
-    pub(crate) fn scaled_brush_pad(&self, name: &str, k: f64) -> f64 {
+    pub(crate) fn scaled_brush_pad(&self, name: &str, xf: Affine, k: f64) -> f64 {
         if !self.brush_art.get() {
             return 0.0;
         }
-        self.brush_width(name).map_or(0.0, |w| 16.0 * (w * k).max(1.0) + 8.0)
+        self.brush_width(name).map_or(0.0, |w| brush_room::room(w * k, self.placed_brush_tip(name, self.brush_tip(name), xf)))
     }
 
     /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
@@ -1470,6 +1487,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let char_reach = crate::live::max_char_reach(art, symbols);
     let mut effects = false;
     let mut brush: Option<f64> = None;
+    let mut brush_tip: f64 = 1.0;
     let mut sliced = false;
     let mut has_transformed_placements = false;
     let mut rebuilds_when_scaled = false;
@@ -1491,6 +1509,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
             };
         }
         legacy_corners |= has_legacy_corners(n);
+        brush_tip = brush_tip.max(brush_room::tip(n));
         // The object's own fills, strokes and effects, and those of the type path that type
         // outside perspective draws behind its characters.
         let type_path = match &n.kind {
@@ -1514,6 +1533,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
                 if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
                 }
+                brush_tip = brush_tip.max(symbols.placed_brush_tip(symbol, symbols.brush_tip(symbol), *xf));
                 sliced |= nested.sliced;
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
@@ -1547,6 +1567,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         scales_art_strokes,
         effects,
         brush,
+        brush_tip,
         sliced,
         reshaped,
         unclipped: unclipped_reach(art, symbols).and_then(|(b, r)| Some((b.filter(finite)?, r))),
@@ -2661,6 +2682,26 @@ mod tests {
         scaled.scale_art_strokes(2.0);
         let b = scaled.visual_bounds_with(&plain).unwrap();
         assert_eq!(scaled.visual_bounds_with(&brushed), Some(b.inflate(40.0, 40.0)));
+    }
+
+    /// The point brush art runs to at a corner in a symbol's art is in the box of its instances, and
+    /// an instance squeezed one way, which makes the corner sharper, leaves room for a longer one.
+    #[test]
+    fn boxes_with_brush_art_leave_room_for_points_at_corners() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut angle = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+        angle.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+        symbol(&mut d, "Angle", vec![angle]);
+        let inner = instance(&mut d, "Angle", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![inner]);
+        let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let pad = |n: &Node| n.visual_bounds_with(&plain).unwrap().x0 - n.visual_bounds_with(&brushed).unwrap().x0;
+        for name in ["Angle", "Holder"] {
+            let turned = instance(&mut d, name, Affine::rotate(0.4) * Affine::scale(0.5));
+            assert!((pad(&turned) - 24.0 * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(&turned));
+            let squeezed = instance(&mut d, name, Affine::scale_non_uniform(1.0, 0.1));
+            assert!(pad(&squeezed) > 24.0 / (84f64).to_radians().cos(), "{name}, squeezed: {}", pad(&squeezed));
+        }
     }
 
     #[test]

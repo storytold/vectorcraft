@@ -17,7 +17,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -208,22 +208,24 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 }
 
 /// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
+/// of symbol instance `n`: the [`brush_room::room`] of the widest stroke of `n` when it
 /// has a visible brushed stroke with a paint and of the objects in that art that have one
 /// ([`SymbolBoxes::brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
+/// ([`crate::fx::painted_brush_width`]), at the corners those strokes turn at, and 0 when neither
+/// has one. An instance that scales the
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
 /// is [`vectorcraft_brush::reach`], which the exports leave too.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let own = vectorcraft_brush::reach(n);
     let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
+        NodeKind::SymbolInstance { symbol, xf } => {
             let widths = symbols.brush_width(symbol).into_iter().chain(crate::fx::painted_brush_width(symbols, symbol));
-            widths.reduce(f64::max).map(|w| (w * n.art_stroke_scale()).max(1.0))
+            let tip = || symbols.placed_brush_tip(symbol, symbols.brush_tip(symbol).max(crate::fx::painted_brush_tip(symbols, symbol)), *xf);
+            widths.reduce(f64::max).map(|w| brush_room::room(w * n.art_stroke_scale(), tip()))
         }
         _ => None,
     };
-    art.map_or(own, |w| own.max(16.0 * w + 8.0))
+    art.map_or(own, |room| own.max(room))
 }
 
 pub use vectorcraft_brush::instance_art;

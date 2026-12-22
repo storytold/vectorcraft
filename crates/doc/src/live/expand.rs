@@ -1077,7 +1077,7 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
             {
                 let k = c.art_stroke_scale();
                 let reach = if s.art_strokes() { art.placed_reach(s.placed_stretch(symbol, *xf), k) } else { 0.0 };
-                o = o.max(reach + s.scaled_brush_pad(symbol, k));
+                o = o.max(reach + s.scaled_brush_pad(symbol, *xf, k));
             }
         });
     }

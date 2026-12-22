@@ -365,6 +365,31 @@ pub(crate) fn painted_brush_width(symbols: &SymbolBoxes, symbol: &str) -> Option
     })
 }
 
+/// How far out the corners the brushed strokes of the pieces [`painted_brush_width`] looks at turn at
+/// can send brush art ([`vectorcraft_doc::brush_room::tip`]), as the instances in the art place
+/// them. 1 without any; measured once for `symbols` too.
+pub(crate) fn painted_brush_tip(symbols: &SymbolBoxes, symbol: &str) -> f64 {
+    use vectorcraft_doc::brush_room;
+    let tip = symbols.measured_width("painted brush tip", symbol, || {
+        if !symbols.has_effects(symbol) {
+            return None;
+        }
+        let mut tip: f64 = 1.0;
+        symbols.measure_art(symbol, |art| {
+            art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+                    tip = tip.max(symbols.placed_brush_tip(symbol, painted_brush_tip(symbols, symbol), *xf));
+                }
+                if let Some(pieces) = painted_art(symbols, n) {
+                    each_brushed_piece(&pieces, &mut |p| tip = tip.max(brush_room::tip(p)));
+                }
+            })
+        });
+        Some(tip)
+    });
+    tip.unwrap_or(1.0)
+}
+
 /// Does `item` paint (as [`Renderer::paint_items`] draws it)?
 fn paints(item: &AppearanceItem) -> bool {
     item.visible() && !item.paint().is_none()
