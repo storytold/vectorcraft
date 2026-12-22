@@ -243,6 +243,46 @@ fn a_report_on_the_document_leaves_out_instances_of_template_art() {
     }
 }
 
+/// The bounds of a transparent sublayer take in a symbol instance in it by the symbol's art, and leave
+/// out an instance whose symbol holds only a template sublayer.
+#[test]
+fn a_sublayer_is_measured_by_the_art_its_symbol_instances_draw() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, NodeKind, Symbol};
+
+    for (template, width) in [(true, 20.0), (false, 150.0)] {
+        let mut s = session();
+        s.edit("Art", |d, _| {
+            let mut square = |at: f64, size: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + size, at + size));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+            };
+            let (near, held) = (square(10.0, 20.0), square(0.0, 60.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { template: is_template, children, .. } = &mut notes.kind {
+                (*is_template, *children) = (template, vec![held]);
+            }
+            let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+            art.children_mut().unwrap().push(Arc::new(notes));
+            d.symbols.push(Symbol { name: "Notes".into(), art: Arc::new(art), dynamic: false });
+            let xf = craft_geom::Affine::translate((100.0, 100.0));
+            let far = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf });
+            let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", LayerColor::Preset(2));
+            sublayer.opacity = 0.5;
+            *sublayer.children_mut().unwrap() = vec![near, Arc::new(far)];
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, sublayer)?;
+            Ok(())
+        })
+        .unwrap();
+        let v = preview(&mut s, json!({"highlight": "transparentObjects"}));
+        let regions = v["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 1, "template sublayer: {template}");
+        assert_eq!(regions[0]["bounds"], json!({"x": 10.0, "y": 10.0, "width": width, "height": width}), "template sublayer: {template}");
+    }
+}
+
 /// A transparent blend, envelope, repeat or Intertwine object of symbol instances counts when the
 /// symbol has art outside its template sublayers. The boundary of a Repeater is not art it draws.
 #[test]

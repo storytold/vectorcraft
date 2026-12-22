@@ -269,6 +269,21 @@ impl Document {
         }
     }
 
+    /// Put an empty group, which has no box, in place of each symbol instance, blend, envelope and
+    /// repeat in `layers` that holds no art, going by this document's symbols. They draw nothing, but
+    /// an instance of a symbol without art measures as a default square.
+    pub fn empty_artless_objects(&self, layers: &mut [Arc<Node>]) {
+        let changed: Vec<Option<Arc<Node>>> = {
+            let (symbols, mut known) = (self.symbol_boxes(), std::collections::HashMap::new());
+            layers.iter().map(|n| with_artless_objects_emptied(&symbols, n, &mut known)).collect()
+        };
+        for (layer, new) in layers.iter_mut().zip(changed) {
+            if let Some(new) = new {
+                *layer = new;
+            }
+        }
+    }
+
     /// The roots of every tree of the document's art: the layers, symbol definitions, graph designs,
     /// pattern swatches, the original of the pattern being edited and [`Self::mounted_art`].
     /// Opacity masks hang off nodes in these trees.
