@@ -3783,10 +3783,10 @@ fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
 fn an_export_to_artboard_files_does_not_replace_a_lossy_source_unacknowledged() {
     let d = std::env::temp_dir().join(format!("vc-lossy-boards-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    let source = d.join("shot-Second.png");
+    let source = d.join("shot-Second.svg");
     std::fs::write(&source, b"the original").unwrap();
     let mut s = Session::new();
-    s.execute("document.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
     s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap();
     {
         let st = s.doc_mut().unwrap();
@@ -3796,12 +3796,12 @@ fn an_export_to_artboard_files_does_not_replace_a_lossy_source_unacknowledged() 
         doc.artboards[0].name = "First".into();
         doc.artboards[1].name = "Second".into();
     }
-    let path = d.join("shot.png").to_string_lossy().into_owned();
-    let e = s.execute("document.export", &json!({"format": "png", "path": path, "range": "all"})).unwrap_err().to_string();
+    let path = d.join("shot.svg").to_string_lossy().into_owned();
+    let e = s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all"})).unwrap_err().to_string();
     assert!(e.contains("left things out"), "{e}");
     assert_eq!(std::fs::read(&source).unwrap(), b"the original");
-    assert!(!d.join("shot-First.png").exists(), "nothing is written before the check");
-    s.execute("document.export", &json!({"format": "png", "path": path, "range": "all", "acknowledgeLoss": true})).unwrap();
+    assert!(!d.join("shot-First.svg").exists(), "nothing is written before the check");
+    s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all", "acknowledgeLoss": true})).unwrap();
     assert_ne!(std::fs::read(&source).unwrap(), b"the original");
     std::fs::remove_dir_all(d).ok();
 }
