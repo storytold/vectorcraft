@@ -206,6 +206,21 @@ mod tests {
     }
 
     #[test]
+    fn custom_mojikumi_rtl_pair_spacing_moves_the_second_drawn_letter() {
+        use MojikumiClass::WesternLetter;
+        let mut text = TextObject::point(Point::ZERO, "אב", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.justify = Justify::Left;
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("RTL gap".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, WesternLetter, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 2);
+        let separation = |glyphs: &[crate::PositionedGlyph]| glyphs[1].origin.x - glyphs[0].origin.x;
+        assert!((separation(&custom.glyphs) - separation(&original.glyphs) - 5.0).abs() < 0.01);
+    }
+
+    #[test]
     fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
         let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority });
         let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];

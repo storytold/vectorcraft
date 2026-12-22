@@ -2251,3 +2251,16 @@ fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
     assert_eq!(end(&[Some(0.0), Some(0.0), None, None]), 1);
     assert_eq!(end(&[Some(1.0), Some(1.0), None, None]), 3);
 }
+
+#[test]
+fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
+    use crate::composer::CustomSpacing;
+    let glyphs = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 10.0, 'A')]);
+    let cands = candidates("A A", &glyphs, None, Kinsoku::None);
+    let flex = [Flex::default(), Flex { word: (2.0, 1.0), ..Flex::default() }, Flex::default()];
+    let custom = [CustomSpacing::default(), CustomSpacing { pair: Some((0.0, 0.0)), ..CustomSpacing::default() }, CustomSpacing::default()];
+    let params = Params { justify_last: true, ragged: false, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
+    let lines = |custom: &[CustomSpacing]| compose(&glyphs, &|_| 24.5, &|_| 0.0, &|_| 0.0, &cands, (&flex, custom), &params);
+    assert_eq!(lines(&[]), Some(vec![(3, false)]));
+    assert_ne!(lines(&custom), Some(vec![(3, false)]));
+}
