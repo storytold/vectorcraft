@@ -113,6 +113,12 @@ impl AutomationRoots {
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
+        self.check_resolved(path, access).map(drop)
+    }
+
+    /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
+    /// roots. Looked up again, `path` may lead to a place that was not checked.
+    pub(crate) fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
         let roots = self.of(access);
         if roots.is_empty() {
             return Err(refused(roots, path, access));
@@ -123,7 +129,7 @@ impl AutomationRoots {
         if !remote {
             let resolved = resolve(path)?;
             if roots.iter().any(|r| inside(&resolved, &r.resolved)) {
-                return Ok(());
+                return Ok(resolved);
             }
         }
         Err(refused(roots, path, access))
@@ -825,6 +831,30 @@ fn inside(path: &Path, root: &Path) -> bool {
 /// compares them?
 pub(crate) fn path_inside(path: &Path, root: &Path) -> bool {
     inside(path, root)
+}
+
+/// Are `a` and `b`, both with their links followed, one folder? Their paths are the same, or both
+/// exist with one identity: the device and inode on Unix, the volume and file index on Windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    (inside(a, b) && inside(b, a)) || same_identity(a, b)
+}
+
+#[cfg(unix)]
+fn same_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    identity(a).is_some_and(|a| identity(b) == Some(a))
+}
+
+#[cfg(windows)]
+fn same_identity(a: &Path, b: &Path) -> bool {
+    ::same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix), not(windows)))]
+fn same_identity(_: &Path, _: &Path) -> bool {
+    false
 }
 
 fn same_component(a: Component, b: Component) -> bool {

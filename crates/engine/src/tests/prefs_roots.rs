@@ -53,6 +53,32 @@ fn holds(v: &Value, path: &str) -> bool {
     v.to_string().contains(&path.replace('\\', "\\\\"))
 }
 
+/// The place recorded with a folder a confined caller sets is the one its roots allowed, also when
+/// a link has taken the folder's place since they were asked.
+#[cfg(unix)]
+#[test]
+fn the_recorded_place_of_a_folder_is_the_one_the_roots_allowed() {
+    let base = folder("recorded");
+    let shared = base.join("in").join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let real = std::fs::canonicalize(&shared).unwrap();
+    let roots = AutomationRoots::new(&[&base.join("in")], &[]).unwrap();
+    let before = Prefs::default();
+    let mut next = Prefs { fonts_folder: text(&shared), plugins_folder: text(&shared), ..Prefs::default() };
+    confine(roots.as_ref(), || {
+        let (refused, allowed) = before.keep_folders(&mut next);
+        assert!(refused.is_empty(), "{refused:?}");
+        std::fs::remove_dir(&shared).unwrap();
+        std::os::unix::fs::symlink(base.join("out"), &shared).unwrap();
+        before.note_confined_folders(&mut next, &allowed);
+    });
+    let saved = next.to_json();
+    for record in crate::cmd::prefscmds::CONFINED_FOLDERS {
+        assert_eq!(saved[record]["real"], json!(real), "{record}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn prefs_commands_leave_out_folders_outside_the_read_root() {
     // `prefs.set` and `prefs.reset` load the Additional Plug-ins Folder this session names.

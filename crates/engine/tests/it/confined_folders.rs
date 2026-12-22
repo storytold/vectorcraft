@@ -111,6 +111,18 @@ fn a_plugins_folder_a_confined_client_set_follows_no_link_out_after_a_restart() 
     let wider = AutomationRoots::new(&[&dir], &[]).unwrap();
     confine(wider.as_ref(), || next.execute("plugin.reload", &json!({}))).unwrap();
     assert_eq!(installed(), [true, false], "and under roots that hold the file the link leads to");
+    // The same folder under other names, loaded by the person and under the wider roots, then its
+    // failed file on its own.
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    for name in [root.join("..").join("in").join("plugins"), alias] {
+        for roots in [None, wider.as_ref()] {
+            confine(roots, || next.execute("plugin.reload", &json!({"path": name}))).unwrap();
+            assert_eq!(installed(), [true, false], "loaded as {}", name.display());
+            confine(roots, || next.execute("plugin.retry", &json!({}))).unwrap();
+            assert_eq!(installed(), [true, false], "retried in {}", name.display());
+        }
+    }
 
     set(&mut next, "pluginsFolder", "");
     set(&mut next, "pluginsFolder", &folder);
@@ -151,8 +163,16 @@ fn a_folder_a_confined_client_set_is_not_read_once_it_is_elsewhere() {
     for record in ["fontsFolderConfined", "pluginsFolderConfined"] {
         moved[record]["real"] = json!(std::fs::canonicalize(&outside).unwrap());
     }
-    let kept = restarted(moved);
+    let mut kept = restarted(moved);
     assert_eq!(read(), (false, false), "elsewhere, it is not read");
+    let mut names = vec![root.join("..").join("in").join("shared").to_string_lossy().into_owned()];
+    if cfg!(windows) {
+        names.extend([text.to_uppercase(), text.replace('\\', "/")]);
+    }
+    for name in names {
+        assert!(kept.execute("plugin.reload", &json!({"path": name})).is_err(), "nor when it is loaded as {name}");
+        assert_eq!(read(), (false, false), "{name}");
+    }
     assert_eq!((kept.prefs.fonts_folder.as_str(), kept.prefs.plugins_folder.as_str()), (text.as_str(), text.as_str()), "the preferences stay");
 
     let mut older = saved;
@@ -183,5 +203,44 @@ fn no_request_sees_or_sets_the_record_of_who_set_a_folder() {
     assert!(e.contains("fontsFolderConfined"), "{e}");
     assert!(s.prefs.fonts_folder_confined.is_some());
     set(&mut s, "fontsFolder", "");
-    assert!(s.prefs.fonts_folder_confined.is_none(), "cleared with the folder");
+    assert_eq!(s.prefs.to_json()["fontsFolderConfined"], json!({"folder": "", "real": "", "lifted": true}), "lifted with the folder");
+}
+
+/// A saved record about another folder than the saved preference, as when two windows saved one
+/// each, does not say who chose the folder: it isn't read until it is set again.
+#[test]
+fn a_folder_saved_with_another_folders_record_is_not_read() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("confined-folder-other-record");
+    let folder = dir.join("shared");
+    std::fs::create_dir_all(&folder).unwrap();
+    let id = "test.confined.record";
+    std::fs::write(folder.join("record.wasm"), plugin(id)).unwrap();
+    let text = folder.to_string_lossy().into_owned();
+    let read = || (vectorcraft_text::user_font_dirs() == [folder.clone()], registry::get(id).is_some());
+
+    let mut s = Session::new();
+    for key in ["fontsFolder", "pluginsFolder"] {
+        set_confined(&mut s, &dir, key, &text);
+    }
+    let mut saved = s.prefs.to_json();
+    for record in ["fontsFolderConfined", "pluginsFolderConfined"] {
+        saved[record] = json!({"folder": dir.join("own"), "real": "", "lifted": true});
+    }
+    let next = restarted(saved);
+    assert_eq!(read(), (false, false), "a record about another folder");
+    let mut next = restarted(next.prefs.to_json());
+    assert_eq!(read(), (false, false), "and after the next start");
+
+    for key in ["fontsFolder", "pluginsFolder"] {
+        set(&mut next, key, "");
+        set(&mut next, key, &text);
+    }
+    assert_eq!(read(), (true, true), "set again, it is read");
+    let mut last = restarted(next.prefs.to_json());
+    assert_eq!(read(), (true, true), "after a restart too");
+    for key in ["fontsFolder", "pluginsFolder"] {
+        set(&mut last, key, "");
+    }
+    registry::remove(id);
 }

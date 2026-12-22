@@ -383,7 +383,7 @@ pub struct Prefs {
     /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
     /// are listed and used as if installed (#683); empty for none.
     pub fonts_folder: String,
-    /// Set while the folder in `fonts_folder` was chosen by a caller confined to automation roots.
+    /// Set once a caller confined to automation roots chose the folder in `fonts_folder`.
     /// Not a preference a caller sets or sees: [`Session::apply_prefs`](crate::Session::apply_prefs)
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -735,20 +735,33 @@ pub struct Prefs {
 /// A folder preference's value chosen by a caller confined to automation roots, saved with the
 /// preferences: after a restart too, the app reads only what is inside the folder, not what links
 /// in it lead to elsewhere.
+///
+/// Once a preference has had such a value it keeps a record, which names the folder it is about. A
+/// saved record about another folder than the saved preference (two windows saved one each) shows
+/// that who chose the folder isn't known, and the folder is not read until it is set again.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConfinedFolder {
-    /// The preference's value, trimmed: with another value, this says nothing about it.
+    /// The preference's value, trimmed.
     folder: String,
     /// Where the folder was when it was chosen, its links followed. Empty when that is not known.
     real: String,
+    /// The folder was set without roots after a confined caller had set one: it isn't confined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lifted: bool,
 }
 
 impl ConfinedFolder {
-    /// `folder`, trimmed, as a confined caller chooses it now.
-    pub(crate) fn chosen(folder: &str) -> Self {
-        let real = crate::file_access::resolve(folder).ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_default();
-        Self { folder: folder.to_string(), real }
+    /// `folder`, trimmed, as a confined caller chooses it; `real`: where the check of its roots
+    /// found it.
+    pub(crate) fn chosen(folder: &str, real: Option<&std::path::Path>) -> Self {
+        let real = real.and_then(|p| p.to_str()).unwrap_or_default();
+        Self { folder: folder.to_string(), real: real.to_string(), lifted: false }
+    }
+
+    /// `folder`, trimmed, set without roots in place of a folder a confined caller chose.
+    pub(crate) fn lifted(folder: &str) -> Self {
+        Self { folder: folder.to_string(), real: String::new(), lifted: true }
     }
 
     /// Whether this is about the preference value `folder`, trimmed.
@@ -757,9 +770,24 @@ impl ConfinedFolder {
     }
 
     /// The roots to read the folder with: they refuse the folder itself once a link leads it
-    /// elsewhere.
-    pub(crate) fn roots(&self) -> std::sync::Arc<crate::file_access::AutomationRoots> {
-        crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real))
+    /// elsewhere, and when where it was is not known. `None`: it isn't confined, or no folder is
+    /// set.
+    pub(crate) fn roots(&self) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        (!self.lifted && !self.folder.is_empty()).then(|| crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real)))
+    }
+
+    /// [`ConfinedFolder::roots`] when `folder` is this folder, however its path is written: with
+    /// `..` parts, through a link, or in other letter case where that names the same folder. A path
+    /// that can't be looked up may be this folder, so it gets the roots too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_for(&self, folder: &str) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{resolve, same_folder};
+        let roots = self.roots()?;
+        let same = |given: std::path::PathBuf| {
+            same_folder(&given, std::path::Path::new(&self.real)) || resolve(&self.folder).is_ok_and(|now| same_folder(&given, &now))
+        };
+        let other = !self.is_for(folder) && resolve(folder).is_ok_and(|given| !same(given));
+        (!other).then_some(roots)
     }
 }
 

@@ -109,8 +109,10 @@ file dialog, and everything done with the mouse and keyboard, work as usual. The
 folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
-reads only what is inside it, not what links in it lead to, until the person clears the field in Preferences, chooses
-OK and sets the folder again. The app's own folders
+reads only what is inside it, not what links lead to outside it, until the person clears the field in Preferences,
+chooses OK and sets the folder again. When the saved preferences no longer show who chose such a folder, for example
+after two open windows or an earlier version saved different folders, the app does not read it until it is set again
+in the same way. The app's own folders
 (preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race.

@@ -4,6 +4,8 @@
 //! [`PREF_SPECS`] is the single source of truth for every preference: its category, section,
 //! label and value kind. The Preferences dialog renders from it and `prefs.set` validates with it.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
@@ -757,44 +759,58 @@ impl Prefs {
 
     /// Put back the folders `next` sets in place of these preferences' that the automation roots
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
-    /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
-    fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
+    /// → why each was refused, and where the roots found each new folder they allow, its links
+    /// followed ([`Prefs::folders_mut`]'s order). Nothing is refused without roots, nor a folder
+    /// cleared or kept.
+    pub(crate) fn keep_folders(&self, next: &mut Prefs) -> (Vec<String>, [Option<PathBuf>; 4]) {
+        let mut refused = vec![];
+        let mut allowed = [const { None }; 4];
         let Some(roots) = crate::file_access::current() else {
-            return vec![];
+            return (refused, allowed);
         };
         let mut before = self.clone();
-        let mut refused = vec![];
-        for ((old, _), (new, access)) in before.folders_mut().into_iter().zip(next.folders_mut()) {
+        for (((old, _), (new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
             let folder = new.trim();
             if folder.is_empty() || folder == old.trim() {
                 continue;
             }
-            if let Err(e) = access.iter().try_for_each(|a| roots.check(folder, *a)) {
-                refused.push(e);
-                *new = old.clone();
+            match access.iter().map(|a| roots.check_resolved(folder, *a)).collect::<std::result::Result<Vec<_>, _>>() {
+                Ok(found) => *allowed = found.into_iter().next(),
+                Err(e) => {
+                    refused.push(e);
+                    *new = old.clone();
+                }
             }
         }
-        refused
+        (refused, allowed)
     }
 
     /// Record in `next`, which replaces these preferences, whether a confined caller chose its fonts
-    /// and plug-ins folders. A new folder set under automation roots is recorded; one set without
-    /// roots is not, unless `next` holds the record saved with it (the preferences read at startup).
+    /// and plug-ins folders. A new folder set under automation roots is recorded with the place in
+    /// `allowed` where they found it ([`Prefs::keep_folders`]). One set without roots lifts an
+    /// earlier record, unless `next` holds the record saved with it (the preferences read at
+    /// startup). A saved record about another folder leaves the folder confined with no known place.
     /// A folder kept as it was keeps its record, whoever sets the preferences.
-    fn note_confined_folders(&self, next: &mut Prefs) {
-        let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>| {
+    pub(crate) fn note_confined_folders(&self, next: &mut Prefs, allowed: &[Option<PathBuf>; 4]) {
+        let confined = crate::file_access::current().is_some();
+        let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>, real: &Option<PathBuf>| {
             let folder = new.trim();
-            if folder == old.trim() {
-                record.clone_from(old_record);
-            } else if crate::file_access::current().is_some() {
-                *record = Some(ConfinedFolder::chosen(folder));
-            }
-            if folder.is_empty() || record.as_ref().is_some_and(|r| !r.is_for(folder)) {
-                *record = None;
-            }
+            // A request passes on the record these preferences hold: any other was read with `next`.
+            let saved = record.take().filter(|r| Some(r) != old_record.as_ref());
+            let saved = saved.map(|r| if r.is_for(folder) { r } else { ConfinedFolder::chosen(folder, None) });
+            *record = if folder == old.trim() {
+                old_record.clone().or(saved)
+            } else if saved.is_some() {
+                saved
+            } else if confined && !folder.is_empty() {
+                Some(ConfinedFolder::chosen(folder, real.as_deref()))
+            } else {
+                old_record.as_ref().map(|_| ConfinedFolder::lifted(folder))
+            };
         };
-        note(&self.fonts_folder, &self.fonts_folder_confined, &next.fonts_folder, &mut next.fonts_folder_confined);
-        note(&self.plugins_folder, &self.plugins_folder_confined, &next.plugins_folder, &mut next.plugins_folder_confined);
+        let [fonts, plugins, ..] = allowed;
+        note(&self.fonts_folder, &self.fonts_folder_confined, &next.fonts_folder, &mut next.fonts_folder_confined, fonts);
+        note(&self.plugins_folder, &self.plugins_folder_confined, &next.plugins_folder, &mut next.plugins_folder_confined, plugins);
     }
 
     /// The [`folder_check`] of each folder preference in `values`. An empty value (the default
@@ -863,10 +879,11 @@ impl Session {
     fn apply_prefs_with_trimming(&mut self, mut p: Prefs, publish: bool) {
         // However they are set (a dialog driven by automation too), the folders stay inside the
         // automation roots in force: a refused one keeps its value.
-        for e in self.prefs.keep_folders(&mut p) {
+        let (refused, allowed) = self.prefs.keep_folders(&mut p);
+        for e in refused {
             log::warn!("{e}");
         }
-        self.prefs.note_confined_folders(&mut p);
+        self.prefs.note_confined_folders(&mut p, &allowed);
         // Tool settings saved by an earlier version are updated once.
         p.migrate_tool_settings();
         // Saved gradient presets get names no built-in preset or other saved one has.
@@ -933,9 +950,10 @@ impl Session {
         if fonts_folder_changed {
             let folder = self.prefs.fonts_folder.trim();
             // A folder an automation caller chose is read without following its links out of it, in
-            // later sessions too. It isn't read at all when it is now a link to another folder.
-            let confined = self.prefs.fonts_folder_confined.as_ref();
-            let moved = confined.and_then(|c| c.roots().check(folder, crate::file_access::Access::Read).err());
+            // later sessions too. It isn't read at all when it is now a link to another folder, or
+            // when where it was is not known.
+            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
+            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
             if let Some(e) = &moved {
                 log::warn!("the Additional Fonts Folder is not read: {e}");
             }
@@ -1213,7 +1231,7 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     let document_units = switch_or(p, "documentUnits", true, "prefs.set")?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad("prefs.set", e))?;
-    if let Some(e) = s.prefs.keep_folders(&mut next).into_iter().next() {
+    if let Some(e) = s.prefs.keep_folders(&mut next).0.into_iter().next() {
         return Err(EngineError::Other(e));
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
