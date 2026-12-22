@@ -1199,6 +1199,79 @@ fn art_bounds_without_template_layers_leave_out_what_draws_nothing() {
     }
 }
 
+/// Instances of a symbol that holds only template art are left out of those bounds in groups and
+/// Intertwine objects as in layers, whether or not the template layer is hidden and empty already.
+/// The steps of a blend, the copies of a repeat and the cells of a symbol with 9-slice guides are
+/// placed by the boxes of the instances in them, so these are measured as the picture places them.
+#[test]
+fn art_bounds_without_template_layers_leave_out_artless_instances_at_any_depth() {
+    for emptied in [false, true] {
+        for holder in ["layer", "group", "shaper group", "intertwine", "group in intertwine", "blend", "repeat", "9-slice symbol"] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut path = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (square, template_art) = (path(0.0), path(500.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            notes.visible = !emptied;
+            if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                *template = true;
+                children.extend((!emptied).then_some(template_art));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(notes)]));
+            d.symbols.push(Symbol { name: "Notes".into(), art, dynamic: false });
+            let xf = Affine::translate((700.0, 0.0));
+            let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf }));
+            let members = vec![instance, square];
+            let shown = match holder {
+                "layer" => members,
+                "group" => vec![Arc::new(Node::group(d.alloc_id(), members))],
+                "shaper group" => {
+                    // A Shaper group's first child is not measured, whatever it is.
+                    let mut group = Node::group(d.alloc_id(), members);
+                    group.extras_mut().shaper = Some(Box::default());
+                    vec![Arc::new(group)]
+                }
+                "intertwine" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: members }))],
+                "group in intertwine" => {
+                    let children = vec![Arc::new(Node::group(d.alloc_id(), members))];
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children }))]
+                }
+                "blend" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: members, spec: Box::default() }))],
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: members })))]
+                }
+                _ => {
+                    let art = Arc::new(Node::group(d.alloc_id(), members));
+                    d.symbols.push(Symbol { name: "Sliced".into(), art, dynamic: false });
+                    d.set_symbol_nine_slice("Sliced", Some(SymbolNineSlice::default()));
+                    let xf = Affine::scale_non_uniform(2.0, 1.0);
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf }))]
+                }
+            };
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let bounds = d.art_bounds_without_template_layers();
+            if matches!(holder, "blend" | "repeat" | "9-slice symbol") {
+                assert_eq!(bounds, d.without_template_sublayers().art_bounds(), "{holder}, template layer emptied: {emptied}");
+            } else {
+                assert_eq!(bounds, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "{holder}, template layer emptied: {emptied}");
+            }
+        }
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]
