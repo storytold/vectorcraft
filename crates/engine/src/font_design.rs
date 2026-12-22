@@ -653,13 +653,17 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ul_unicode_range_4: ranges[3],
         ..Default::default()
     };
-    let post = Post {
-        version: Version16Dot16::VERSION_3_0,
-        italic_angle: Fixed::from_i32(i32::from(angle)),
-        underline_position: (-100).into(),
-        underline_thickness: 50.into(),
-        ..Default::default()
+    let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
+        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
+        let names =
+            [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
+        Post::new_v2(names)
+    } else {
+        Post { version: Version16Dot16::VERSION_3_0, ..Default::default() }
     };
+    post.italic_angle = Fixed::from_i32(i32::from(angle));
+    post.underline_position = (-100).into();
+    post.underline_thickness = 50.into();
     let maxp = Maxp {
         num_glyphs: count,
         max_points: Some(points as u16),
@@ -1055,12 +1059,16 @@ mod tests {
         }
         // A fractional outline that survives nominal quantization must also survive at the
         // narrow endpoint. Scaling the raw fractions first would collapse both x coordinates.
-        letters.named_glyphs.insert("A.alt".into(), (Rect::new(1.34, 0., 1.51, 700.).to_path(0.1), 700));
-        let bytes = compile_otf(&letters, "Narrow Variation Test", "")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
-        let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing narrow alternate")?;
-        assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
-        assert!(face.glyph_bounding_box(alt).is_some_and(|bounds| bounds.x_max > bounds.x_min));
+        for (left, right) in [(1.34, 1.51), (2., 3.), (-3., -2.)] {
+            letters.named_glyphs.insert("A.alt".into(), (Rect::new(left, 0., right, 700.).to_path(0.1), 700));
+            let bytes = compile_otf(&letters, "Narrow Variation Test", "")?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing narrow alternate")?;
+            assert_eq!(face.glyph_index_by_name("A.alt"), Some(alt));
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+            assert_eq!(face.glyph_hor_advance(alt), Some(525));
+            assert!(face.glyph_bounding_box(alt).is_some_and(|bounds| bounds.x_max > bounds.x_min), "{left} to {right}");
+        }
 
         let invalid = Features {
             variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],

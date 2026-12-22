@@ -318,16 +318,27 @@ impl Selection {
     /// objects around every one of them leave the selection, and the objects inside those take
     /// their place. Returns whether the selection changed.
     pub fn expand_to_each(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        if self.objects.is_empty() {
+            return false;
+        }
         // The objects around each id, outermost first.
+        let ids: Vec<_> = ids.into_iter().collect();
+        // Large part selections can cover much of a document. Look up the paths together
+        // while still following the requested order, rather than looking each id up separately.
+        // On a cold document, ancestry builds the reusable lookup cache on its first lookup.
+        let paths = (ids.len() > 1 && doc.has_lookup_cache()).then(|| doc.index_paths(ids.iter().copied()));
         let chains: Vec<(NodeId, Vec<NodeId>)> = ids
             .into_iter()
             .filter_map(|id| {
-                let mut chain = doc.ancestry(id)?;
+                let mut chain = match &paths {
+                    Some(paths) => doc.ancestry_at(paths.get(&id)?)?,
+                    None => doc.ancestry(id)?,
+                };
                 chain.pop();
                 Some((id, chain))
             })
             .collect();
-        if chains.is_empty() || self.objects.is_empty() {
+        if chains.is_empty() {
             return false;
         }
         let selected: HashSet<NodeId> = self.objects.iter().copied().collect();

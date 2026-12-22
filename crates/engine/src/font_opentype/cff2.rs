@@ -63,14 +63,19 @@ impl Design {
 }
 
 fn design(path: &BezPath, advance: u16, combination: u8) -> Result<Design, String> {
-    let width = if combination & WIDTH_AXIS != 0 { 1. + WIDTH } else { 1. };
+    let narrow = combination & WIDTH_AXIS != 0;
+    let width = if narrow { 1. + WIDTH } else { 1. };
     let slant = if combination & SLANT_AXIS != 0 { shear() } else { 0. };
     let advance = (f64::from(advance) * width).round() as i32;
     if path.is_empty() {
         return Ok(Design { verbs: Vec::new(), points: Vec::new(), metrics: [advance, 0, advance] });
     }
     let transformed = Affine::new([width, 0., slant, 1., 0., 0.]) * path;
-    let (outline, bounds) = crate::font_formats::cubic_outline_and_bounds(&transformed)?;
+    let (outline, bounds) = if combination != 0 {
+        crate::font_formats::transformed_cubic_outline_and_bounds(path, &transformed)?
+    } else {
+        crate::font_formats::cubic_outline_and_bounds(&transformed)?
+    };
     let mut verbs = Vec::new();
     let mut points = Vec::new();
     for element in outline.iter() {
@@ -104,10 +109,18 @@ fn designs(path: &BezPath, advance: u16, enabled: u8) -> Result<BTreeMap<u8, Des
         .collect()
 }
 
-fn authored(letters: &Letters, character: char, advance: u16, enabled: u8) -> Result<BTreeMap<u8, Design>, String> {
-    let (path, _) = &letters[&character];
-    let (path, _) = crate::font_formats::positioned_cubic_outline(path, letters.plan.bearing_offset(character))?;
-    designs(&path, advance, enabled)
+fn authored_outline(path: &BezPath, bearing_offset: i32) -> Result<BezPath, String> {
+    let (outline, _) = crate::font_formats::positioned_cubic_outline(path, bearing_offset)?;
+    crate::font_formats::check_cubic_topology(path, &outline)?;
+    for (source, rounded) in path.subpaths().zip(outline.subpaths()) {
+        if rounded.area() == 0.
+            && crate::font_design::has_fill(&BezPath::from_vec(source.to_vec()))?
+            && !crate::font_design::has_fill(&BezPath::from_vec(rounded.to_vec()))?
+        {
+            return Err("A variable OTF contour cannot preserve its fill on the font grid.".into());
+        }
+    }
+    Ok(outline)
 }
 
 fn weight_region(start: F2Dot14, peak: F2Dot14, end: F2Dot14) -> AxisRegion {
@@ -210,17 +223,22 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
     variations(plan, &space, None, &mut regions, &mut space_glyph)?;
     glyphs.push(space_glyph);
     let mut caret_variations = BTreeMap::new();
-    for (&character, (_, advance)) in letters.iter() {
-        let base = authored(letters, character, *advance, enabled).map_err(|error| format!("{error}\n{character}"))?;
+    for (&character, (path, advance)) in letters.iter() {
+        let outline = authored_outline(path, plan.bearing_offset(character)).map_err(|error| format!("{error}\n{character}"))?;
+        let base = designs(&outline, *advance, enabled).map_err(|error| format!("{error}\n{character}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
         variations(plan, &base, None, &mut regions, &mut glyph)?;
         if let Some(&heavy) = plan.masters.get(&character) {
             let mut add_master = |master, weight| {
-                if !crate::font_design::matching_master_winding(&letters[&character].0, &letters[&master].0) {
+                let (master_path, master_advance) = &letters[&master];
+                let master_outline = authored_outline(master_path, plan.bearing_offset(master))?;
+                if !crate::font_design::matching_master_winding(path, master_path)
+                    || !crate::font_design::matching_master_winding(&outline, &master_outline)
+                {
                     return Err(format!("Match the winding of corresponding weight contours.\n{character}={master}"));
                 }
-                let width = if plan.anchors.attaches(character) { *advance } else { letters[&master].1 };
-                let design = authored(letters, master, width, enabled)?;
+                let width = if plan.anchors.attaches(character) { *advance } else { *master_advance };
+                let design = designs(&master_outline, width, enabled)?;
                 variations(plan, &base, Some((&design, weight)), &mut regions, &mut glyph).map_err(|error| format!("{error}\n{character}={master}"))
             };
             let mut start = normalized_weight(400);
@@ -257,7 +275,7 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         glyphs.push(glyph);
     }
     for (name, (path, advance)) in &letters.named_glyphs {
-        let (path, _) = crate::font_formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?;
+        let path = authored_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?;
         let base = designs(&path, *advance, enabled).map_err(|error| format!("{error}\n{name}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
         variations(plan, &base, None, &mut regions, &mut glyph)?;

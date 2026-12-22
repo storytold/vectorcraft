@@ -2935,6 +2935,43 @@ mod tests {
     }
 
     #[test]
+    fn variable_otf_keeps_a_thin_contour_alongside_wider_art() -> Result<(), String> {
+        let mut glyphs = sample();
+        let mut alternate = craft_geom::Rect::new(100., 0., 200., 200.).to_path(0.1);
+        alternate.extend(craft_geom::Rect::new(2., 400., 3., 700.).to_path(0.1));
+        glyphs.named_glyphs.insert("A.alt".into(), (alternate, 700));
+        Features {
+            width_axis: true,
+            variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("A.alt".into()) }],
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Narrow Alternate", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let alternate = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing named alternate")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        let points = outline_points(&face, alternate)?;
+        let upper: Vec<_> = points.iter().filter(|(_, y)| *y > 300.).map(|(x, _)| *x).collect();
+        let left = upper.iter().copied().reduce(f32::min).ok_or("Missing upper contour")?;
+        let right = upper.iter().copied().reduce(f32::max).ok_or("Missing upper contour")?;
+        assert!(right > left, "the upper contour retains positive width");
+        assert!(points.iter().any(|(x, y)| *x > 50. && *y < 250.), "the wider lower contour stays in place");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_rejects_weight_master_winding_that_changes_on_the_grid() -> Result<(), String> {
+        let outer = "M-20,-20 L-20,20 L20,20 L20,-20 Z";
+        let base = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1,2 L1,3 Z")).map_err(|error| error.to_string())?;
+        let heavy = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1.49,2 L1.51,3 Z")).map_err(|error| error.to_string())?;
+        let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
+        Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Weight Counter", "", "otf").expect_err("rounding reverses the heavy counter");
+        assert!(error.contains("winding"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn intermediate_master_reaches_its_fixed_point_weight_peak() -> Result<(), String> {
         let mut glyphs = sample();
         Features { weight_masters: "A=B".into(), intermediate_masters: BTreeMap::from([(407, "A=C".into())]), ..Default::default() }

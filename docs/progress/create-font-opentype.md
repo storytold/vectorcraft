@@ -1,1 +1,1 @@
-Type > Create Font previews and exports ligatures, alternates and color layers in TTF, OTF, WOFF and WOFF2. These formats also support variable weights from 400 to 900. Variable OTF stores authored cubic outlines with CFF2 and advance variations in HVAR. Width-only scaling also supplies side-bearing maps; weight and slant use the selected cubic outline for side bearings.
+Type > Create Font previews and exports ligatures, alternates and color layers in TTF, OTF, WOFF and WOFF2. TTF, WOFF and WOFF2 also support variable weights from 400 to 900.

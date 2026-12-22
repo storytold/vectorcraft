@@ -30,8 +30,9 @@
 //! name being typed to save a preset (absent when not saving).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::{Arc, OnceLock};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
 use craft::host::PickRequest;
@@ -604,7 +605,13 @@ pub(super) fn cached_artboard_thumb(
 /// thumbnails.
 fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec<Option<TextureHandle>>) {
     let Some(st) = app.session.active() else { return (None, Vec::new()) };
-    let shown = Shown { key: (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()), reverts: st.reverts, doc: Arc::clone(&st.doc) };
+    let shown = Shown {
+        key: (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()),
+        reverts: st.reverts,
+        doc: Arc::clone(&st.doc),
+        artboards: OnceLock::new(),
+        assets: OnceLock::new(),
+    };
     let thumbs = (0..shown.doc.artboards.len()).map(|i| artboard_thumb(app, ctx, i)).collect();
     (Some(shown), thumbs)
 }
@@ -616,6 +623,15 @@ struct Shown {
     /// Which contents of this tab were shown; File Revert preserves its uid.
     reverts: u64,
     doc: Arc<Document>,
+    /// Display names and key indexes, built only when their tab is shown. They belong to this document snapshot.
+    artboards: OnceLock<Items<u64>>,
+    assets: OnceLock<AssetItems>,
+}
+
+struct AssetItems {
+    items: Items<u64>,
+    /// Positions in `Document::assets`, keeping the picture-only shelf in panel order.
+    positions: Vec<usize>,
 }
 
 /// The saved presets, plug-in registry revision, and profile catalog generation that affect how
@@ -876,7 +892,7 @@ impl ExportForScreensDialog {
                 self.items_focus == Some(id)
                     || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
             });
-        let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
+        let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
         let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
         if interrupted {
             strip = strip.request_focus(FocusRequest::Take);
@@ -940,8 +956,8 @@ impl ExportForScreensDialog {
         let Some(shown) = &self.doc else { return };
         let doc = &shown.doc;
         let mut on = boards(doc.artboards.len(), fields);
-        let items = Items(doc.artboards.iter().map(|a| (u64::from(a.id), a.name.clone())).collect());
-        let caption = |at: usize| format!("{}  {}", at + 1, items.0.get(at).map_or("", |(_, name)| name.as_str()));
+        let items = shown.artboards.get_or_init(|| Items::new(doc.artboards.iter().map(|a| (u64::from(a.id), a.name.clone())).collect()));
+        let caption = |at: usize| format!("{}  {}", at + 1, items.rows.get(at).map_or("", |(_, name)| name.as_str()));
         let thumbs = &self.thumbs;
         // The artboard keeps its proportions, centered in the tile or the row's thumbnail.
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| match thumbs.get(at).cloned().flatten() {
@@ -955,7 +971,7 @@ impl ExportForScreensDialog {
         let checked = |at: usize| on.get(at).copied().unwrap_or(false);
         let shelf = Shelf {
             tab: "artboards",
-            items: &items,
+            items,
             enabled: text(fields, "select") != "full",
             reveal: None,
             caption: &caption,
@@ -990,19 +1006,22 @@ impl ExportForScreensDialog {
     fn asset_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
         let (key, reverts, doc) = (shown.key, shown.reverts, &*shown.doc);
-        let assets: Vec<_> = picture_assets(doc).collect();
         let mut on = checked_assets(Some(doc), fields);
         let checked_ids: HashSet<_> = on.iter().copied().collect();
-        let items = Items(assets.iter().map(|a| (a.id, a.name.clone())).collect());
-        let caption = |at: usize| items.0.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
+        let AssetItems { items, positions } = shown.assets.get_or_init(|| {
+            let (rows, positions) =
+                doc.assets.iter().enumerate().filter(|(_, a)| a.format_3d.is_none()).map(|(at, a)| ((a.id, a.name.clone()), at)).unzip();
+            AssetItems { items: Items::new(rows), positions }
+        });
+        let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
-            if let Some(a) = assets.get(at) {
+            if let Some(a) = positions.get(at).and_then(|at| doc.assets.get(*at)) {
                 crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
             }
         };
-        let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
+        let checked = |at: usize| items.rows.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
-        let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
+        let shelf = Shelf { tab: "assets", items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
         self.items_view_rect = picks.view_rect;
         if picks.rename_began {
@@ -1482,31 +1501,42 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
 }
 
 /// Items keyed by `K`, with their names, in display order.
-struct Items<K>(Vec<(K, String)>);
+struct Items<K> {
+    rows: Vec<(K, String)>,
+    by_key: HashMap<K, usize>,
+}
 
-impl<K: Copy + PartialEq> Items<K> {
+impl<K: Copy + Eq + Hash> Items<K> {
+    fn new(rows: Vec<(K, String)>) -> Self {
+        let mut by_key = HashMap::with_capacity(rows.len());
+        for (at, (key, _)) in rows.iter().enumerate() {
+            by_key.entry(*key).or_insert(at);
+        }
+        Self { rows, by_key }
+    }
+
     /// The name of the item `key`, "" when there is none.
     fn name(&self, key: K) -> String {
-        self.0.iter().find(|(k, _)| *k == key).map(|(_, name)| name.clone()).unwrap_or_default()
+        self.by_key.get(&key).map(|&at| self.rows[at].1.clone()).unwrap_or_default()
     }
 }
 
-impl<K: Copy + PartialEq + Send + Sync + 'static> DisplayOrder<K> for Items<K> {
+impl<K: Copy + Eq + Hash + Send + Sync + 'static> DisplayOrder<K> for Items<K> {
     fn len(&self) -> usize {
-        self.0.len()
+        self.rows.len()
     }
 
     fn key(&self, at: usize) -> K {
-        self.0[at].0
+        self.rows[at].0
     }
 
     fn index_of(&self, key: &K) -> Option<usize> {
-        self.0.iter().position(|(k, _)| k == key)
+        self.by_key.get(key).copied()
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|(_, name)| Cow::Borrowed(name.as_str()))
+        self.rows.get(at).map(|(_, name)| Cow::Borrowed(name.as_str()))
     }
 }
 
-impl<K: Copy + PartialEq + Send + Sync + 'static> ItemSource<K> for Items<K> {}
+impl<K: Copy + Eq + Hash + Send + Sync + 'static> ItemSource<K> for Items<K> {}
