@@ -95,7 +95,7 @@ impl FontDb {
                     continue;
                 }
                 let carried = bound.contains(&(family, style));
-                let version = run.style.font_version.as_deref().filter(|_| !carried && run.style.font_postscript.is_some());
+                let version = run.style.font_version.as_deref().filter(|_| run.style.font_postscript.is_some());
                 let (found, face_names) = matches.entry((family, style, version)).or_insert_with(|| {
                     self.resolve(family, style).map_or((FontMatch::Missing, vec![]), |(face, found)| {
                         let face = if version.is_some() && found == FontMatch::Exact {
@@ -108,7 +108,8 @@ impl FontDb {
                 });
                 let other_face = run.style.font_postscript.as_ref().filter(|name| !face_names.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
                 let (list, name) = match (*found, carried, other_face) {
-                    (FontMatch::Exact, false, Some(name)) => (&mut out.other_faces, format!("{name} ({family} {style})")),
+                    // An exact installed face wins over a bound file font in `file_faces`.
+                    (FontMatch::Exact, _, Some(name)) => (&mut out.other_faces, format!("{name} ({family} {style})")),
                     (FontMatch::Exact, _, _) => continue,
                     (FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Missing, false, _) => (&mut out.missing, family.to_string()),
@@ -264,6 +265,15 @@ mod tests {
         assert_eq!(db.add_font(alternate), 1);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[1]).kind else { panic!("text") };
         t.runs[0].style.font_version = Some("2.0".into());
+        let font = FileFont { family: "Unavtest Sans".into(), style: "Regular".into(), key: "carried-version".into() };
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![font], "Body")));
+        let glyph = FileGlyph { ch: 'B', outline: Rect::new(0.0, 0.0, 400.0, 700.0).to_path(0.1), advance: 500.0 };
+        let info = FileFontInfo { family: "Unavtest Sans".into(), style: "Regular".into(), ..Default::default() };
+        d.images.insert("carried-version".into(), ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap()));
+        assert!(db.bind_document_file_fonts(&mut d).is_empty());
+        let NodeKind::Text(t) = &d.layers[1].kind else { panic!("text") };
+        assert!(t.file_fonts.as_ref().unwrap().face("carried-version").is_some());
+        assert!(db.file_faces(t).is_empty());
         let fonts = db.unavailable_fonts(&d);
         assert!(fonts.other_faces.iter().any(|face| face == "UnavtestSans-Regular (Unavtest Sans Regular)"), "{fonts:?}");
     }
