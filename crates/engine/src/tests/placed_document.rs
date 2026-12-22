@@ -2922,6 +2922,202 @@ fn expand_expands_a_placed_document_in_a_symbol_instances_art() {
     assert_eq!(placed, 0, "the placed document in the art is expanded");
 }
 
+/// Expand Envelope on an envelope around a placed document brings what the art shows into the
+/// document: the pattern, the image, the symbol in an opacity mask, the brush and the swatch,
+/// under free names where the document has others of those names, as one undo step.
+#[test]
+fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::{AppearanceItem, ImageBlob, ImageObject, OpacityMask, PatternDef, Symbol};
+
+    const GREEN: [u8; 3] = [0, 160, 0];
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let spot = |name: &str, [r, g, b]: [u8; 3]| Swatch { name: name.into(), paint: Paint::solid(Color::rgb8(r, g, b)), global: true, spot: true };
+    let tile = |id: u64, c: [u8; 3]| PatternDef::new("Tile", vec![Arc::new(rect(id, 0.0, 200.0, look(c)))]);
+    let nib = |i: usize| vectorcraft_brush::Brush { name: "Nib".into(), ..vectorcraft_brush::defaults()[i].clone() };
+    let give = |d: &mut Document, brush: usize| {
+        let mut brushes = vectorcraft_brush::library(d);
+        brushes.push(nib(brush));
+        vectorcraft_brush::store(d, &brushes);
+    };
+
+    // Four strips: a brushed one linked to swatches, one of a pattern, an image, and a path in an
+    // unlinked opacity mask of a symbol instance.
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.extend([spot("Ink", RED), spot("Plate", RED)]);
+    d.patterns.push(tile(800, BLUE));
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(rect(900, 75.0, 100.0, look([255; 3]))) });
+    give(&mut d, 0);
+    let linked = |name: &str| Paint::Solid { color: Color::rgb8(RED[0], RED[1], RED[2]), swatch: Some(name.into()), tint: 1.0 };
+    let mut brushed = Appearance::basic(linked("Ink"), linked("Plate"), 1.0);
+    for item in &mut brushed.items {
+        if let AppearanceItem::Stroke(stroke) = item {
+            stroke.brush = Some("Nib".into());
+        }
+    }
+    let mut patterned = look(BLUE);
+    patterned.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let bytes = crate::tests_links::png(25, 50, GREEN);
+    let image = ImageObject {
+        key: "photo".into(),
+        width: 25,
+        height: 50,
+        xf: craft_geom::Affine::translate((50.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.images.insert("photo".into(), ImageBlob::new("image/png", bytes));
+    let mut masked = rect(4, 75.0, 100.0, look(BLUE));
+    let star = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    // The mask's groups have the ids of the document's first objects, such as the envelope's.
+    let groups = (6..40).chain(1..5).map(|id| Arc::new(Node::group(NodeId(id), vec![])));
+    let mut mask = OpacityMask::new(Node::group(NodeId(40), std::iter::once(Arc::new(star)).chain(groups).collect()), true);
+    mask.linked = false;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let layer = d.layers[0].id;
+    let art = [rect(1, 0.0, 25.0, brushed), rect(2, 25.0, 50.0, patterned), Node::new(NodeId(3), NodeKind::Image(Box::new(image))), masked];
+    for (i, mut n) in art.into_iter().enumerate() {
+        n.id = NodeId(500 + i as u64);
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    d.raise_next_id(1000);
+    let dir = Folder::new("placed-envelope-expand");
+    let src = dir.file("strips.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    // The document has something else under each name but "Plate".
+    let mut s = session();
+    parent_star(&mut s);
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.swatches.push(spot("Ink", GREEN));
+    host.patterns.push(tile(801, RED));
+    give(host, 1);
+    let id = place(&mut s, &src);
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    let mut path = Node::path(NodeId(502), shapes::rectangle(Rect::new(110.0, 110.0, 120.0, 120.0)), look(GREEN));
+    path.name = Some("Host".into());
+    host.insert(Some(host.layers[0].id), usize::MAX, path).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, 502]})).unwrap();
+    let envelope = NodeId(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap());
+    // The brush, the pattern and the mask stay as they are on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    // The envelope's opacity mask, white over all of it, has the id of an object of the file.
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    let white = Node::path(NodeId(501), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), look([255; 3]));
+    host.node_mut(envelope).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(NodeId(502)).unwrap().name.as_deref(), Some("Host"));
+    let mut used = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(doc.node(envelope).unwrap(), &mut |n| {
+        assert!(ids.insert(n.id), "two objects have the id {:?}", n.id);
+        match &n.kind {
+            NodeKind::Image(im) => {
+                assert!(doc.images.contains_key(&im.key), "{}", im.key);
+                used.insert("image".to_owned());
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                used.insert(format!("symbol {symbol}"));
+            }
+            _ => {}
+        }
+        for item in &n.appearance.items {
+            match item.paint() {
+                Paint::Pattern { pattern, .. } => used.insert(format!("pattern {pattern}")),
+                Paint::Solid { swatch: Some(name), .. } => used.insert(format!("swatch {name}")),
+                _ => false,
+            };
+            if let AppearanceItem::Stroke(stroke) = item
+                && let Some(brush) = &stroke.brush
+            {
+                used.insert(format!("brush {brush}"));
+            }
+        }
+    });
+    let want = ["brush Nib 2", "image", "pattern Tile 2", "swatch Plate", "symbol Star 2"];
+    assert_eq!(used.iter().map(String::as_str).collect::<Vec<_>>(), want, "Ink keeps its color without a link");
+    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Star 2"]);
+    assert!(doc.pattern("Tile 2").is_some());
+    assert_eq!((doc.swatch("Ink"), doc.swatch("Plate")), (Some(&spot("Ink", GREEN)), Some(&spot("Plate", RED))));
+    let brushes = vectorcraft_brush::library(doc);
+    let kind = |name: &str| brushes.iter().find(|b| b.name == name).map(|b| &b.kind);
+    assert_eq!((kind("Nib"), kind("Nib 2")), (Some(&nib(1).kind), Some(&nib(0).kind)));
+    // The art has no id of an object outside it.
+    doc.symbols.iter().flat_map(|s| [s.art.id]).chain(doc.layers.iter().map(|l| l.id)).for_each(|id| assert!(!ids.contains(&id), "{id:?}"));
+    assert!(ids.iter().all(|id| id.0 < doc.peek_next_id()));
+    // The placement covers (150, 125) to (250, 175).
+    let shown = picture(&s);
+    for (x, want) in [(162, RED), (187, BLUE), (212, GREEN), (237, BLUE)] {
+        let got = picture_at(&shown, x, 150);
+        assert!(near(got, want), "at {x}: {got:?}");
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
+    assert_eq!((doc.symbols.len(), doc.swatch("Plate")), (1, None), "one undo step");
+}
+
+/// A rectangle from `x0` to `x1`, 50 pt high.
+fn rect(id: u64, x0: f64, x1: f64, look: Appearance) -> Node {
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 50.0)), look)
+}
+
+/// Expand Envelope and Expand on an envelope around a placed document that places another one bring
+/// in the image of the inner file. A symbol whose art the envelope bends does not join the document.
+#[test]
+fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_one() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for command in ["object.envelope.expand", "object.expand"] {
+        let dir = Folder::new("placed-envelope-nested");
+        let (photo, card) = (dir.file("photo.vectorcraft"), dir.file("card.vectorcraft"));
+        let mut d = Document::new(100.0, 50.0);
+        let bytes = crate::tests_links::png(100, 50, BLUE);
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", bytes));
+        let image = vectorcraft_doc::ImageObject {
+            key: "photo".into(),
+            width: 100,
+            height: 50,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(NodeId(900), NodeKind::Image(Box::new(image)));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(art) });
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Photo".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+        write(&photo, &vectorcraft_format::save_file(&d));
+        let mut s = session();
+        place(&mut s, &photo);
+        save(&mut s, &card);
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = place(&mut s, &card);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "{command}");
+        let mut images = 0;
+        doc.walk(|n| match &n.kind {
+            NodeKind::Image(im) => {
+                images += 1;
+                assert!(doc.images.contains_key(&im.key), "{command}: {}", im.key);
+            }
+            NodeKind::SymbolInstance { .. } => panic!("{command}: a symbol instance stays"),
+            _ => {}
+        });
+        assert!(images > 0, "{command}");
+        assert!(near(centre_colour(doc), BLUE), "{command}: {:?}", centre_colour(doc));
+        assert!(!doc.symbols.iter().any(|s| s.name.contains("Photo")), "{command}: its art is drawn, not the symbol");
+    }
+}
+
 /// The document at 1 px per point over white, as RGBA rows.
 fn picture(s: &Session) -> Vec<u8> {
     vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels

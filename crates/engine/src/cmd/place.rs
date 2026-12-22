@@ -46,6 +46,7 @@ pub(crate) mod dcs;
 mod doc;
 pub(crate) mod document;
 pub(crate) mod docx;
+pub(super) mod live_art;
 mod rtf;
 pub(super) mod text;
 

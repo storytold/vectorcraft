@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, Symbol};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -105,32 +105,39 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
+/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
+fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
+    appearance_graphic_refs(appearance, f);
+    appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));
+    for item in &mut appearance.items {
+        if let AppearanceItem::Stroke(stroke) = item
+            && let Some(brush) = &mut stroke.brush
+        {
+            f(Ref::Brush(brush));
+        }
+    }
+}
+
 /// Every resource reference in `n` and its descendants.
 fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
     each_mut(n, &mut |n| {
-        appearance_graphic_refs(&mut n.appearance, f);
-        for it in &mut n.appearance.items {
-            match it {
-                AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
-                AppearanceItem::Stroke(st) => {
-                    paint_refs(&mut st.paint, f);
-                    if let Some(brush) = &mut st.brush {
-                        f(Ref::Brush(brush));
-                    }
-                }
-            }
-        }
+        appearance_refs(&mut n.appearance, f);
+        vectorcraft_doc::swatches::node_paints_mut(n).for_each(|p| paint_refs(p, f));
         match &mut n.kind {
             NodeKind::Text(t) => {
-                for r in &mut t.runs {
-                    paint_refs(&mut r.style.fill, f);
-                    paint_refs(&mut r.style.stroke, f);
-                    if let Some(inline) = &mut r.inline {
-                        f(Ref::Symbol(&mut inline.symbol));
-                    }
+                if let Some(path) = t.type_path_paint.as_deref_mut() {
+                    appearance_refs(path, f);
+                }
+                for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    f(Ref::Symbol(&mut inline.symbol));
                 }
                 if let Some(fonts) = &mut t.file_fonts {
                     fonts.map_keys(|key| f(Ref::Image(key, false)));
+                }
+            }
+            NodeKind::Mesh(mesh) => {
+                for point in mesh.points.iter_mut().filter(|p| p.swatch.is_some()) {
+                    f(Ref::Swatch(&mut point.swatch));
                 }
             }
             NodeKind::Image(im) => {
@@ -152,6 +159,9 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
                 .flat_map(|override_| [&mut override_.fill, &mut override_.stroke])
                 .flatten()
                 .for_each(|paint| paint_refs(paint, f));
+            if let Some(graph) = extras.graph.as_deref_mut() {
+                vectorcraft_doc::swatches::graph_paints_mut(graph).for_each(|paint| paint_refs(paint, f));
+            }
         }
         // A color-masked image's masked pixels come along, and the key they were made from
         // follows the image's.
@@ -898,6 +908,96 @@ fn map_renamed_raster_keys(
     Ok(rasters)
 }
 
+/// Equal font bytes can reuse an existing image entry whose runtime lease is still empty.
+/// Transfer the validated lease of `blob` too: cached text nodes hold only weak references.
+fn share_file_font(target: &mut ImageBlob, blob: &ImageBlob) {
+    if blob.mime != vectorcraft_doc::FILE_FONT_MIME {
+        return;
+    }
+    let owner = blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(face) = owner.as_ref().filter(|face| std::ptr::eq(face.bytes(), blob.bytes.as_slice()) || face.bytes() == blob.bytes.as_slice()) {
+        *target.file_font.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(face.clone());
+    }
+}
+
+/// The placed documents that `nodes`, art of `d`, show, one for each key, those in the art of the
+/// symbols, patterns and brushes they use included.
+pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocument> {
+    let mut nodes = nodes.to_vec();
+    let (used, brushes, ..) = collect_resources(d, &mut nodes, false);
+    let mut placed = BTreeMap::new();
+    let mut visit = |n: &Node| {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                placed.entry(p.key.clone()).or_insert_with(|| (**p).clone());
+            }
+        });
+    };
+    nodes.iter().for_each(&mut visit);
+    d.symbols.iter().filter(|s| used.symbols.contains(&s.name)).for_each(|s| visit(&s.art));
+    d.patterns.iter().filter(|p| used.patterns.contains(&p.name)).flat_map(|p| &p.art).for_each(|n| visit(n));
+    brushes.iter().filter(|b| used.brushes.contains(&b.name)).flat_map(|b| b.art()).for_each(&mut visit);
+    placed.into_values().collect()
+}
+
+/// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
+/// added to, under the names they have there.
+pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
+    let composites = src.composite_fonts.len() > dst.composite_fonts.len();
+    let (used, src_brushes, families, dimension_families) = collect_resources(src, std::slice::from_mut(n), composites);
+    // The ids of the art added to `src` stay out of those `dst` gives out.
+    dst.raise_next_id(src.peek_next_id());
+    for name in &used.images {
+        let Some(blob) = src.images.get(name) else { continue };
+        match dst.images.get_mut(name) {
+            Some(target) => share_file_font(target, blob),
+            None => {
+                dst.images.insert(name.clone(), blob.clone());
+            }
+        }
+    }
+    for name in &used.symbols {
+        if !dst.symbols.iter().any(|s| s.name == *name)
+            && let Some(symbol) = src.symbols.iter().find(|s| s.name == *name)
+        {
+            dst.symbols.push(symbol.clone());
+            SymbolOptions::of(src, name).give(dst, name);
+        }
+    }
+    for name in &used.patterns {
+        if dst.pattern(name).is_none()
+            && let Some(pattern) = src.pattern(name)
+        {
+            dst.patterns.push(pattern.clone());
+        }
+    }
+    for name in &used.swatches {
+        if dst.swatch(name).is_none()
+            && let Some(swatch) = src.swatch(name)
+        {
+            dst.swatches.push(swatch.clone());
+        }
+    }
+    let mut brushes = vectorcraft_brush::library(dst);
+    let had = brushes.len();
+    for name in &used.brushes {
+        if !brushes.iter().any(|b| b.name == *name)
+            && let Some(brush) = src_brushes.iter().find(|b| b.name == *name)
+        {
+            brushes.push(brush.clone());
+        }
+    }
+    if brushes.len() > had {
+        vectorcraft_brush::store(dst, &brushes);
+    }
+    let named =
+        |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
+    let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
+    if !fonts.is_empty() {
+        dst.composite_fonts = dst.composite_fonts.iter().cloned().chain(fonts).collect::<Vec<_>>().into();
+    }
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
@@ -1026,17 +1126,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     }
     dst.images.extend(copies(&images).into_iter().filter_map(|(old, new)| src.images.get(old).map(|blob| (new.to_string(), blob.clone()))));
     dst.images.extend(copies(&rasters).into_iter().map(|(old, new)| (new.to_string(), renamed_images[old].clone())));
-    // Equal font bytes can reuse an existing image entry whose runtime lease is still empty.
-    // Transfer the validated source lease too: cached text nodes hold only weak references.
     for (old, (new, copy)) in &images {
-        if *copy {
-            continue;
-        }
-        let Some(blob) = src.images.get(old).filter(|b| b.mime == vectorcraft_doc::FILE_FONT_MIME) else { continue };
-        let Some(target) = new.as_ref().and_then(|key| dst.images.get_mut(key)) else { continue };
-        let owner = blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(face) = owner.as_ref().filter(|face| std::ptr::eq(face.bytes(), blob.bytes.as_slice()) || face.bytes() == blob.bytes.as_slice()) {
-            *target.file_font.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(face.clone());
+        if !*copy && let (Some(blob), Some(target)) = (src.images.get(old), new.as_ref().and_then(|key| dst.images.get_mut(key))) {
+            share_file_font(target, blob);
         }
     }
     for (old, new) in copies(&symbols) {

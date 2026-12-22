@@ -22409,6 +22409,12 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
+A placed document inside the envelope becomes its file's art, or its preview when the file cannot be read. The images,
+symbols, patterns, swatches, brushes and composite fonts that the art uses join the document. Where the document has a
+different one of the same name, the new one gets a free name (`Star 2`), and a color linked to a swatch that the
+document defines differently keeps its color without the link. Both commands fail and change nothing when these
+resources can't join the document, when placed documents in the envelope contain each other or are placed in one
+another more than 8 files deep, or when more than 256 nested placed documents need to be read.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

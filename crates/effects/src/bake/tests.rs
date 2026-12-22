@@ -2061,7 +2061,7 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
         let read = (symbols.clone(), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
         vectorcraft_doc::placed_document::prime(p, Default::default(), read);
     };
-    read(&inner.within(&outer), Node::group(NodeId(0), vec![Arc::new(grid(distorted_repeater(900)))]));
+    read(&inner.within(&outer, &Document::new(0.0, 0.0)), Node::group(NodeId(0), vec![Arc::new(grid(distorted_repeater(900)))]));
     read(&outer, Node::new(NodeId(830), NodeKind::PlacedDocument(Box::new(inner))));
     let outer = Node::new(NodeId(840), NodeKind::PlacedDocument(Box::new(outer)));
     assert!(found(&Document::new(0.0, 0.0), &outer), "in a placed document of a placed document");

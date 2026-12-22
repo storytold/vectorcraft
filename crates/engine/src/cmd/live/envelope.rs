@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
@@ -348,26 +350,48 @@ pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: 
 
 /// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
-/// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
-/// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
-/// effect that the distorted content replaces could not be applied in full.
+/// generated pieces get ids of their own, and so does the art of placed documents, whose resources
+/// join `d` ([`with_placed_art`](super::super::place::live_art::with_placed_art)). An error, with
+/// the envelope unchanged, when Distort Appearance needs the outline of a stroke too complex to
+/// outline completely, when a geometry effect that the distorted content replaces could not be
+/// applied in full, or when the resources of a placed document can't join `d`.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
+    use vectorcraft_render::effects::{expanded_live_group, fresh_ids_with, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    let doc = &*d;
+    // The ids of the envelope's objects, those in mask art included, and 0, of generated objects.
+    let mut own = HashSet::from([NodeId(0)]);
+    vectorcraft_doc::swatches::walk_with_masks(&n, &mut |n| {
+        own.insert(n.id);
+    });
+    let placed = super::super::place::live_art::with_placed_art(d, &n, &own, "object.envelope.expand")?;
+    let doc = placed.as_ref().unwrap_or(&*d);
+    // The composite fonts that came with the placed documents draw their type.
+    let lent = placed.as_ref().map(|doc| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
     let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
         .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
+    drop(lent);
     keep_own_look(&n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
     }
+    // The ids that the objects of placed documents and symbols have in their files and symbols.
+    let mut foreign = HashSet::new();
+    if let Some(placed) = &placed {
+        super::super::place::adopt::copy_added(d, placed, &mut g);
+        vectorcraft_doc::swatches::walk_with_masks(&g, &mut |n| {
+            if !own.contains(&n.id) {
+                foreign.insert(n.id);
+            }
+        });
+    }
     fix_ids(d, &mut g);
     // Outlined type's emoji take their pixels into the document.
     d.adopt_pixels(&mut g);
     // Outlined type repeats its object's id on its pieces.
-    vectorcraft_render::effects::fresh_ids(d, &mut g, &mut Default::default());
+    let masks = (!foreign.is_empty()).then(|| foreign.clone());
+    fresh_ids_with(d, &mut g, &mut foreign, masks.as_ref(), &mut |_, _| {});
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }

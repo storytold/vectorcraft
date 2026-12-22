@@ -156,17 +156,18 @@ impl PlacedDocument {
         if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
             return None;
         }
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes })) {
+        let prefix = doc.map_or_else(|| prefix(&self.key), |d| d.placed_prefix(&self.key));
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes, prefix: &prefix })) {
             g.id = n.id;
             return Some(g);
         }
-        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
+        Some(self.art_node(n, &read, xf, &prefix, scoped_brushes.then_some(self.key.as_str())))
     }
 
-    /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
-    /// key of its own ([`Self::art_read`]).
-    pub fn within(&self, outer: &PlacedDocument) -> PlacedDocument {
-        PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
+    /// This object as it is in the art that `outer` shows, which prepared document `doc` keeps
+    /// under a key of its own ([`Self::art_read`]).
+    pub fn within(&self, outer: &PlacedDocument, doc: &Document) -> PlacedDocument {
+        PlacedDocument { key: format!("{}{}", doc.placed_prefix(&outer.key), self.key), ..self.clone() }
     }
 
     /// The effective read and brush scope used by live expansion.
@@ -188,7 +189,7 @@ impl PlacedDocument {
             return None;
         }
         let mut art = (*read.art).clone();
-        rename_resources(&mut art, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
+        rename_resources(&mut art, &doc.placed_prefix(&self.key), scoped_brushes.then_some(self.key.as_str()));
         if origin != craft_geom::Vec2::ZERO {
             rebase_mounted_art(&mut art, origin);
         }
@@ -233,6 +234,8 @@ pub struct FileArt<'a> {
     /// The transform from the file's coordinates to those of the placed document.
     pub xf: Affine,
     scoped_brushes: bool,
+    /// What the names of the file's resources start with in [`Self::art`].
+    pub prefix: &'a str,
 }
 
 /// Gives the art a placed document shows, placed by [`FileArt::xf`]; `None` places the file's art
@@ -244,7 +247,7 @@ impl FileArt<'_> {
     /// adds them.
     pub fn art(&self) -> Node {
         let mut art = (*self.read.art).clone();
-        rename_resources(&mut art, &prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()));
+        rename_resources(&mut art, self.prefix, self.scoped_brushes.then_some(self.placed.key.as_str()));
         art
     }
 
@@ -256,7 +259,7 @@ impl FileArt<'_> {
         }
         let mut d = doc.clone();
         Arc::make_mut(&mut d.placed_reads.files).insert(self.placed.key.clone(), Some(self.read.clone()));
-        add_resources(&mut d, &self.read.doc, &self.placed.key, &prefix(&self.placed.key));
+        add_resources(&mut d, &self.read.doc, &self.placed.key, self.prefix);
         Cow::Owned(d)
     }
 }
@@ -694,6 +697,8 @@ pub(crate) struct PlacedReads {
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
+    /// The art in `files` names this document's own resources ([`Document::give_placed_art`]).
+    own_names: bool,
 }
 
 impl PlacedReads {
@@ -1144,6 +1149,22 @@ impl Document {
             }
         }
         incomplete
+    }
+
+    /// Make the placed documents of `key` show `art`, in the coordinates of the file `read` holds,
+    /// instead of the file's own art; nothing without either. The art names this document's
+    /// resources, which `resources` holds too, and is given without renaming them. For a document
+    /// without art mounted by [`Self::mount_placed_resources`].
+    pub fn give_placed_art(&mut self, key: String, art: Option<(&ReadDocument, Node)>, resources: &Arc<Document>) {
+        let read = art.map(|(read, art)| Arc::new(ReadDocument { art: Arc::new(art), doc: resources.clone(), ..read.clone() }));
+        self.placed_reads.own_names = true;
+        Arc::make_mut(&mut self.placed_reads.files).insert(key, read);
+    }
+
+    /// What the names of the resources of the art that the placed documents of `key` show start
+    /// with in this prepared document.
+    fn placed_prefix(&self, key: &str) -> String {
+        if self.placed_reads.own_names && self.placed_reads.files.contains_key(key) { String::new() } else { prefix(key) }
     }
 
     /// The read retained by this prepared document for the placement.

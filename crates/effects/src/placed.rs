@@ -88,8 +88,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     }
     let art = file.art();
     let mut art = if let Some((doc, symbols)) = placed {
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
-        let symbols = symbols.into_iter().map(|name| format!("{prefix}{name}")).collect();
+        let symbols = symbols.into_iter().map(|name| format!("{}{name}", file.prefix)).collect();
         // The file's art can itself be an instance.
         let mut root = Node::group(NodeId(0), vec![Arc::new(art)]);
         let host = file.resources(doc);
