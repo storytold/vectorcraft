@@ -9,6 +9,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::text::NumberField;
 use egui::{IdSalt, Ui};
 use serde_json::json;
+use vectorcraft_engine::ShownDocument;
 
 use super::transform;
 use crate::VectorcraftApp;
@@ -90,15 +91,18 @@ fn apply(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, target: IdSal
 }
 
 /// Runs the length being typed on the paths it was typed for, before a press on the canvas can select others. The
-/// field's own commit after it is ignored.
-pub(crate) fn commit_draft(app: &mut VectorcraftApp) {
+/// field's own commit after it is ignored. Gives the document as the canvas showed it before, when it ran one.
+pub(crate) fn commit_draft(app: &mut VectorcraftApp) -> Option<ShownDocument> {
     if let Some(draft) = app.ui.path_length_panel.draft.take()
         && crate::panel_docking::panel_body_shown(app, ID)
         && draft.target == transform::selection_target(app)
     {
+        let shown = app.session.shown_document();
         app.settled_previews.insert(draft.id);
         set_length(app, draft.length);
+        return shown;
     }
+    None
 }
 
 /// Forgets a draft whose panel was not drawn in the pass that ends: its field is gone, and the edit with it.
@@ -278,6 +282,37 @@ mod tests {
             let target = transform::selection_target(&mut app);
             apply(&mut app, &EditEvent::commit(gesture, Mixed::Same(Some(200.0)), Some(500.0)), target);
         }
+        assert_eq!(bounds(&panel, other), small);
+        assert_eq!(undo_steps(&panel), steps + 1);
+    }
+
+    /// The press is aimed at an object that the resized path's rotate zone reaches only once the length is entered. It
+    /// selects that object instead of turning the path.
+    #[test]
+    fn a_real_canvas_press_is_made_on_the_art_shown_before_the_typed_length() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let other = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 54, "height": 69})).unwrap()["id"].as_u64().unwrap());
+        let id = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
+        app.select_tool("selection");
+        app.ui.transform_panel.reference_point = 4;
+        let mut panel = Panel::new(app, crate::canvas::show);
+        // The path's top left corner is at (55, 70) once it is 500 pt long.
+        let press = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(55.0, 70.0)) - egui::vec2(9.0, 9.0);
+        let (steps, small) = (undo_steps(&panel), bounds(&panel, other));
+        {
+            let mut app = panel.app();
+            let target = transform::selection_target(&mut app);
+            apply(&mut app, &EditEvent::update(GestureId::new(1), Some(500.0)), target);
+        }
+        panel.press_at_next_frame(press);
+        assert_eq!(panel.app().session.active().unwrap().selection.objects, vec![other], "the press selects the object under it");
+        assert!(!panel.app().session.in_interaction(), "the press turns nothing");
+        panel.release();
+        let scaled = bounds(&panel, id);
+        assert!((scaled.x0 - 55.0).abs() < 1e-6 && (scaled.y0 - 70.0).abs() < 1e-6, "{scaled:?}");
+        assert!((2.0 * (scaled.width() + scaled.height()) - 500.0).abs() < 1e-6, "{scaled:?}");
         assert_eq!(bounds(&panel, other), small);
         assert_eq!(undo_steps(&panel), steps + 1);
     }

@@ -1,9 +1,10 @@
 //! The length of the selected paths ([`Session::selection_path_length`]) and `object.setLength`,
 //! which scales the selection to a length.
 
-use craft_geom::Rect;
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::lengths_measured;
 use crate::*;
@@ -496,4 +497,249 @@ fn the_length_is_measured_once_for_each_document_and_selection() {
     assert_eq!(lengths_measured() - before, 3, "a picked segment alone is a new selection");
     assert_eq!(s.selection_path_length(), refused);
     assert_eq!(lengths_measured() - before, 3, "the refusal is kept");
+}
+
+/// A view without snapping, so a drag lands where the pointer goes.
+fn no_snapping() -> ViewInfo {
+    ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() }
+}
+
+/// A 100 by 100 pt square at (100, 100), selected, and a press of `tool` at `at` that enters the length 1000 for it:
+/// the square then reaches (350, 350), and the canvas still showed it ending at (200, 200). `others` are drawn first.
+fn press_entering_a_length(tool: &str, others: &[[f64; 4]], at: (f64, f64)) -> (Session, NodeId, Vec<NodeId>) {
+    let mut s = session();
+    let others = others.iter().map(|&[x, y, w, h]| rect(&mut s, x, y, w, h)).collect();
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.select_tool(tool, no_snapping()).unwrap();
+    let steps = undo_steps(&s);
+    let shown = s.shown_document();
+    s.execute("object.setLength", &json!({"length": 1000, "origin": [100, 100]})).unwrap();
+    s.set_press_shown(shown);
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.0, at.1), no_snapping()).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1, "the length is entered in a step of its own");
+    (s, square, others)
+}
+
+fn drag_and_release(s: &mut Session, x: f64, y: f64) {
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, x, y), no_snapping()).unwrap();
+    }
+}
+
+#[track_caller]
+fn assert_bounds(s: &Session, id: NodeId, want: [f64; 4], why: &str) {
+    let b = bounds(s, id);
+    let got = [b.x0, b.y0, b.x1, b.y1];
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{why}: {got:?}, not {want:?}");
+}
+
+/// The press selects the object it was aimed at, where the resized square's rotate zone or the square itself lies now,
+/// and drags that object.
+#[test]
+fn a_press_that_enters_a_length_selects_what_was_shown_under_it() {
+    let others = [[351.0, 351.0, 50.0, 50.0], [250.0, 250.0, 60.0, 60.0]];
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (i, at, moved) in [(0, (358.0, 358.0), [371.0, 361.0, 421.0, 411.0]), (1, (280.0, 280.0), [270.0, 260.0, 330.0, 320.0])] {
+            let (mut s, square, ids) = press_entering_a_length(tool, &others, at);
+            let steps = undo_steps(&s);
+            assert_eq!(s.doc().unwrap().selection.objects, [ids[i]], "{tool} at {at:?}");
+            drag_and_release(&mut s, at.0 + 20.0, at.1 + 10.0);
+            assert_bounds(&s, ids[i], moved, tool);
+            assert_bounds(&s, square, [100.0, 100.0, 350.0, 350.0], tool);
+            assert_eq!(undo_steps(&s), steps + 1, "{tool} at {at:?}");
+        }
+    }
+}
+
+/// A Magic Wand press on art that the resized square covers now selects that art.
+#[test]
+fn a_magic_wand_press_that_enters_a_length_picks_what_was_shown_under_it() {
+    let mut s = session();
+    let other = rect(&mut s, 250.0, 250.0, 60.0, 60.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.select_tool("magicWand", no_snapping()).unwrap();
+    let shown = s.shown_document();
+    s.execute("object.setLength", &json!({"length": 1000, "origin": [100, 100]})).unwrap();
+    s.set_press_shown(shown);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 280.0, 280.0), no_snapping()).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [other], "not the resized square, {square:?}");
+}
+
+/// The press takes the handle, the rotate zone or the art where the canvas showed it, and the drag works on the square
+/// at its new size.
+#[test]
+fn a_press_that_enters_a_length_drags_the_resized_art_by_what_was_shown_under_it() {
+    // A square turned by 45 degrees about (225, 225), the center it has now.
+    let half = 125.0 * std::f64::consts::SQRT_2;
+    let turned = [225.0 - half, 225.0 - half, 225.0 + half, 225.0 + half];
+    for (tool, at, to, want) in [
+        ("selection", (200.0, 200.0), (215.0, 210.0), [100.0, 100.0, 365.0, 360.0]),
+        ("freeTransform", (200.0, 200.0), (215.0, 210.0), [100.0, 100.0, 365.0, 360.0]),
+        // Just outside the corner, which lies 150 pt right of and below where it was shown: from (358, 358) now.
+        ("selection", (208.0, 208.0), (208.0, 75.0), turned),
+        ("freeTransform", (208.0, 208.0), (208.0, 75.0), turned),
+        ("selection", (208.0, 160.0), (208.0, 180.0), [100.0, 100.0, 350.0, 370.0]),
+        ("selection", (150.0, 150.0), (180.0, 170.0), [130.0, 120.0, 380.0, 370.0]),
+        ("directSelection", (200.0, 200.0), (210.0, 200.0), [110.0, 100.0, 360.0, 350.0]),
+    ] {
+        let (mut s, square, _) = press_entering_a_length(tool, &[], at);
+        let steps = undo_steps(&s);
+        drag_and_release(&mut s, to.0, to.1);
+        assert_bounds(&s, square, want, &format!("{tool} at {at:?}"));
+        assert_eq!(undo_steps(&s), steps + 1, "{tool} at {at:?}");
+    }
+}
+
+/// Scales the selection to 2.5 times its length about (100, 100) and presses `at` on the art as it was shown before.
+fn scale_and_press(s: &mut Session, at: Point) {
+    scale_and_press_with(s, at, Default::default());
+}
+
+/// [`scale_and_press`] with `mods` held.
+fn scale_and_press_with(s: &mut Session, at: Point, mods: vectorcraft_tools::Mods) {
+    let shown = s.shown_document();
+    let length = s.selection_path_length().unwrap() * 2.5;
+    s.execute("object.setLength", &json!({"length": length, "origin": [100, 100]})).unwrap();
+    s.set_press_shown(shown);
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods), no_snapping()).unwrap();
+}
+
+fn live(s: &Session, id: NodeId) -> LiveShape {
+    let NodeKind::Path { live: Some(live), .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a live shape") };
+    (**live).clone()
+}
+
+/// A corner widget pressed where it was shown rounds the resized corner by the pointer's travel, past the 50 pt that
+/// fit the square before.
+#[test]
+fn a_corner_widget_pressed_as_a_length_is_entered_rounds_the_resized_square() {
+    for tool in ["selection", "directSelection"] {
+        let mut s = session();
+        let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        s.select_tool(tool, no_snapping()).unwrap();
+        scale_and_press(&mut s, Point::new(190.0, 190.0));
+        drag_and_release(&mut s, 110.0, 110.0);
+        let LiveShape::Rectangle { radii, .. } = live(&s, square) else { panic!("a live rectangle") };
+        assert_eq!(radii.iter().filter(|r| (*r - 80.0).abs() < 1e-3).count(), 4, "{tool}: {radii:?}");
+    }
+}
+
+/// A click on a corner widget still selects that corner when the entered length leaves the square too small to show its
+/// widgets.
+#[test]
+fn a_corner_widget_clicked_as_a_short_length_is_entered_selects_its_corner() {
+    let mut s = session();
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    let shown = s.shown_document();
+    s.execute("object.setLength", &json!({"length": 4, "origin": [100, 100]})).unwrap();
+    s.set_press_shown(shown);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 190.0, 190.0), no_snapping()).unwrap();
+    }
+    let picked = s.doc().unwrap().selection.partial(square).cloned();
+    assert_eq!(picked.map(|anchors| anchors.len()), Some(1), "the corner under the click alone");
+    assert_bounds(&s, square, [100.0, 100.0, 101.0, 101.0], "the click");
+}
+
+/// A Shift-click on one of a path's picked anchors deselects that anchor alone, with other art selected too.
+#[test]
+fn an_anchor_shift_clicked_as_a_length_is_entered_leaves_the_picked_ones() {
+    let mut s = session();
+    let other = rect(&mut s, 400.0, 400.0, 20.0, 20.0);
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.select(|_, sel| {
+        sel.set([other, square]);
+        sel.anchors.insert(square, (0..4).map(|anchor| (0, anchor)).collect());
+    })
+    .unwrap();
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    scale_and_press_with(&mut s, Point::new(200.0, 200.0), vectorcraft_tools::Mods { shift: true, ..Default::default() });
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.partial(square).map(|picks| picks.len()), Some(3), "every anchor but the one clicked");
+    assert!(selection.contains(other));
+}
+
+/// A Shift-click on one of a path's picked segments deselects that segment alone.
+#[test]
+fn a_segment_shift_clicked_as_a_length_is_entered_leaves_the_picked_ones() {
+    let mut s = session();
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("select.segments", &json!({"id": square.0, "segments": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    scale_and_press_with(&mut s, Point::new(150.0, 200.0), vectorcraft_tools::Mods { shift: true, ..Default::default() });
+    let picked = s.doc().unwrap().selection.segments.get(&square).map(|segments| segments.len());
+    assert_eq!(picked, Some(3), "every segment but the one clicked");
+}
+
+/// Shift+Alt on a curved segment straightens it when the press also enters a length.
+#[test]
+fn a_segment_clicked_with_shift_and_alt_as_a_length_is_entered_becomes_straight() {
+    let mut s = session();
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
+    let straight = |s: &Session| {
+        let outline = &s.doc().unwrap().doc.node(circle).unwrap().path_data().unwrap().subpaths[0];
+        (0..4).filter(|segment| outline.segment_is_line(*segment)).count()
+    };
+    assert_eq!(straight(&s), 0);
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    let shown = s.shown_document();
+    s.execute("object.setLength", &json!({"length": 1000, "origin": [100, 100]})).unwrap();
+    s.set_press_shown(shown);
+    // The middle of the lower right quarter as the canvas showed it.
+    let at = 150.0 + 50.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mods = vectorcraft_tools::Mods { shift: true, alt: true, ..Default::default() };
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, at, at).with_mods(mods), no_snapping()).unwrap();
+    }
+    assert_eq!(straight(&s), 1, "the segment under the click");
+}
+
+/// A pie widget pressed where it was shown sets the angle from where the resized ellipse has it, plus the pointer's
+/// travel.
+#[test]
+fn a_pie_widget_pressed_as_a_length_is_entered_turns_from_where_it_is_now() {
+    let mut s = session();
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
+    s.select_tool("selection", no_snapping()).unwrap();
+    let st = s.doc().unwrap();
+    let widget = vectorcraft_tools::pie::PieWidget::of(&st.doc, &st.selection, 1.0)[0].at;
+    scale_and_press(&mut s, widget);
+    // The resized circle is 250 pt wide about (225, 225), so this takes its widget straight above the center.
+    drag_and_release(&mut s, 75.0, 25.0);
+    let LiveShape::Ellipse { pie, .. } = live(&s, circle) else { panic!("a live ellipse") };
+    assert!((pie.0).abs() < 1e-3 && (pie.1 - 90.0).abs() < 1e-3, "{pie:?}");
+}
+
+/// A direction handle pressed where it was shown moves from where it is now by the pointer's travel.
+#[test]
+fn a_direction_handle_pressed_as_a_length_is_entered_moves_from_where_it_is_now() {
+    let mut s = session();
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap());
+    s.select(|_, sel| {
+        sel.anchors.insert(circle, (0..4).map(|anchor| (0, anchor)).collect());
+    })
+    .unwrap();
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    let end = |s: &Session| s.doc().unwrap().doc.node(circle).unwrap().path_data().unwrap().subpaths[0].anchors[0].h_out;
+    let shown = end(&s);
+    scale_and_press(&mut s, shown);
+    let resized = end(&s);
+    assert!(resized.distance(shown) > 1.0, "{resized:?}");
+    drag_and_release(&mut s, shown.x + 12.0, shown.y + 9.0);
+    let moved = end(&s) - resized;
+    assert!((moved.x - 12.0).abs() < 1e-3 && (moved.y - 9.0).abs() < 1e-3, "{moved:?}");
+}
+
+/// A click beside the box's edge, where nothing was drawn, clears the selection although the resized square lies there
+/// now.
+#[test]
+fn a_click_that_enters_a_length_beside_the_shown_box_selects_nothing() {
+    let at = (208.0, 160.0);
+    let (mut s, square, _) = press_entering_a_length("selection", &[], at);
+    s.pointer(&PointerEvent::new(PointerKind::Up, at.0, at.1), no_snapping()).unwrap();
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "{:?}", s.doc().unwrap().selection.objects);
+    assert_bounds(&s, square, [100.0, 100.0, 350.0, 350.0], "the click");
 }

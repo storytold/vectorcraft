@@ -14,6 +14,15 @@ use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
 
+/// A document as the canvas showed it ([`Session::shown_document`]).
+#[derive(Clone, Debug)]
+pub struct ShownDocument {
+    uid: u64,
+    revision: u64,
+    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    selection: Selection,
+}
+
 pub(crate) struct FreeformPointPick {
     document: (u64, u64, u64),
     index: usize,
@@ -779,8 +788,10 @@ impl Session {
         R: Default,
     {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
-        let doc = match &st.interaction {
-            Some(it) if confirmed && it.dialog_preview => &it.doc,
+        let shown = self.press_shown.as_ref().filter(|shown| shown.uid == st.uid);
+        let doc = match (shown, &st.interaction) {
+            (Some(shown), _) => &shown.doc,
+            (None, Some(it)) if confirmed && it.dialog_preview => &it.doc,
             _ => &st.doc,
         };
         // The tools check their geometry against the document's coordinate limit.
@@ -800,13 +811,13 @@ impl Session {
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
-            revision: (st.uid, st.revision),
+            revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
                     && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
                     && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
             }),
-            selection: &st.selection,
+            selection: shown.map_or(&st.selection, |shown| &shown.selection),
             cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
             zoom: view.zoom,
             isolation: st.isolation,
@@ -955,6 +966,35 @@ impl Session {
     /// The active document (its uid) and its [`crate::History::step`].
     fn history_step(&self) -> Option<(u64, (u64, u64))> {
         self.active().map(|d| (d.uid, d.history.step()))
+    }
+
+    /// The active document and its selection as they are, to keep before an edit that a press enters. None with no
+    /// document open, and during a dialog's live preview, which a press leaves before it acts.
+    pub fn shown_document(&self) -> Option<ShownDocument> {
+        let st = self.active().filter(|st| st.interaction.as_ref().is_none_or(|it| !it.dialog_preview))?;
+        Some(ShownDocument { uid: st.uid, revision: st.revision, doc: st.doc.clone(), selection: st.selection.clone() })
+    }
+
+    /// The document the canvas showed when the next press was made ([`Session::shown_document`]), when an edit that
+    /// the press entered has changed it since: the tool then finds what was pressed there
+    /// ([`Tool::press_shown`]). The press uses it up; a caller whose press may not reach the tool sets None after it.
+    pub fn set_press_shown(&mut self, shown: Option<ShownDocument>) {
+        self.press_shown = shown.filter(|shown| self.shows_other_state(shown));
+    }
+
+    /// Whether `shown` is the active document in another state than it is in now.
+    fn shows_other_state(&self, shown: &ShownDocument) -> bool {
+        self.active().is_some_and(|st| st.uid == shown.uid && !std::sync::Arc::ptr_eq(&st.doc, &shown.doc))
+    }
+
+    /// Hands the tool the press `ev`, made on `shown`, with the document as it is now.
+    fn press_tool_on(&mut self, shown: ShownDocument, ev: &PointerEvent, view: ViewInfo) -> Vec<Action> {
+        let Some(st) = self.active() else { return vec![] };
+        let (doc, selection, revision) = (st.doc.clone(), st.selection.clone(), (st.uid, st.revision));
+        self.press_shown = Some(shown);
+        let acts = self.with_tool_cx(view, |t, cx| t.press_shown(cx, &ToolContext { doc: &doc, selection: &selection, revision, ..*cx }, ev));
+        self.press_shown = None;
+        acts
     }
 
     /// Tell the active tool when the history moved, or another document became active, since it
@@ -1389,7 +1429,11 @@ impl Session {
         if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
             self.doc()?.target_parent()?;
         }
-        let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
+        let shown = self.press_shown.take().filter(|shown| ev.kind == PointerKind::Down && self.shows_other_state(shown));
+        let mut acts = match shown {
+            Some(shown) => self.press_tool_on(shown, ev, view),
+            None => self.with_tool_cx(view, |t, cx| t.pointer(cx, ev)),
+        };
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }

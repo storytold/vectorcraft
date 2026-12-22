@@ -14476,8 +14476,10 @@ a path with only some anchors or segments selected, or a length the scale search
 edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
 
 Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
-Transform panel's reference point. A refused value is reported in the status bar. The field is disabled, with the
-reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
+Transform panel's reference point. A press on the canvas commits a typed value first. The selection tools, Free
+Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize. A refused
+value is reported in the status bar. The field is disabled, with the reason under it, while the selection has no length
+to set. The panel and the command are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}

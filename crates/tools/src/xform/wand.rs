@@ -27,6 +27,10 @@ impl Tool for MagicWandTool {
         "magicWand"
     }
 
+    fn press_shown(&mut self, shown: &ToolContext, _now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(shown, ev)
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if ev.kind != PointerKind::Down {
             return vec![];

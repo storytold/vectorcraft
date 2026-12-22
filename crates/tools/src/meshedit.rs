@@ -225,6 +225,9 @@ struct ActiveDrag {
     /// Where the grabbed point or handle was when the drag began (where the press was, on a mesh
     /// line or patch).
     origin: Point,
+    /// How far `grab` lies from where the press found it ([`MeshEdit::on_resized`]): a drag of it alone keeps that
+    /// offset.
+    offset: Vec2,
     /// The current drag position (preview target); set on the first `drag_to`.
     at: Option<Point>,
     moved: bool,
@@ -334,7 +337,21 @@ impl MeshEdit {
         let Some(offset) = handles.get(h).filter(|h| h.hypot() > 1e-6) else { return vec![] };
         let origin = q + *offset;
         let outline_handle = matches!(points, EditPoints::Outline(_));
-        self.start(ActiveDrag { grab, start: p, origin, at: None, moved: false, many: vec![], outline_handle })
+        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, many: vec![], outline_handle })
+    }
+
+    /// Carries the drag a press began to the mesh as it is `now`, when the press also resized it
+    /// ([`crate::Tool::press_shown`]). Several points move by the pointer's travel, so theirs stays as it is.
+    pub fn on_resized(&mut self, now: &ToolContext) {
+        let Some(d) = self.drag.as_mut().filter(|d| d.many.is_empty()) else { return };
+        let Some((q, handles)) = EditPoints::drawn(now.doc, d.grab.id).and_then(|points| points.get(d.grab.index)) else { return };
+        let at = match d.grab.handle {
+            Some(h) => handles.get(h).map(|h| q + *h),
+            None => Some(q),
+        };
+        if let Some(at) = at {
+            (d.offset, d.origin) = (at - d.origin, at);
+        }
     }
 
     /// A press at `p` on the points `points` of mesh `id` (one point, a mesh line's ends or a
@@ -376,7 +393,7 @@ impl MeshEdit {
             _ => p,
         };
         let many = if count == 1 && keys.len() == 1 { vec![] } else { many };
-        self.start(ActiveDrag { grab, start: p, origin, at: None, moved: false, many, outline_handle: false })
+        self.start(ActiveDrag { grab, start: p, origin, offset: Vec2::ZERO, at: None, moved: false, many, outline_handle: false })
     }
 
     fn start(&mut self, d: ActiveDrag) -> Vec<Action> {
@@ -394,7 +411,7 @@ impl MeshEdit {
         if !d.many.is_empty() {
             return Some(vec![Action::Preview("object.mesh.movePoints".into(), move_params(cx, &d.many, p - d.origin))]);
         }
-        let g = d.grab;
+        let (g, p) = (d.grab, p + d.offset);
         let mut params = json!({"id": g.id.0, "index": g.index, "x": p.x, "y": p.y});
         if let Some(h) = g.handle {
             params["handle"] = json!(h);
@@ -585,7 +602,7 @@ impl MeshEdit {
             && let Some(d) = &self.drag
             && let Some(at) = d.at
         {
-            let delta = at - d.origin;
+            let delta = at + d.offset - d.origin;
             out.push(Overlay::Measure { p: at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.offset_label(delta.x, delta.y) });
         }
         out
