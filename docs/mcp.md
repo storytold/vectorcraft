@@ -15594,7 +15594,8 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 
 ## New art
 
-Initially (and after `paint.default`) new art has a white fill and a 1 pt black stroke.
+Initially (and after `paint.default`, `file.new` and `file.newFromTemplate`) new art has a white fill and a 1 pt black
+stroke, or the look of the document's Default Graphic Style when that style was redefined.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
 arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
@@ -15808,8 +15809,13 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
-Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
-choices carry forward unless the new document starts with a customized Default Graphic Style.
+Default Graphic Style.
+`file.new` (the New Document dialog, Home, scripts and MCP) and `file.newFromTemplate` reset [new art](#new-art) to
+the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
+options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
+The look belongs to the app, so going back to a document that was already open keeps the current look.
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. The exception is a fill or stroke
+whose pattern the document in front lacks: an earlier paint stands in for it ([Swatch libraries](#swatch-libraries)).
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -15987,8 +15993,8 @@ strokes, and effects at full opacity. The new art has no link to the style. `pai
 sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
 every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
 for new type.
-With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
-color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+With the shipped style, `file.new` starts new art with a white fill and a 1 pt black stroke in the document's
+color mode, whatever was chosen before. It also updates the older shipped style stored in a profile.
 To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
 with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 
