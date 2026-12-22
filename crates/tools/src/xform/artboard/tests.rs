@@ -162,6 +162,29 @@ fn moving_snaps_to_slices_with_snap_to_slices_on() {
     }
 }
 
+/// The Snapping Scope preferences do not limit a moved, copied or resized artboard: it lines up with
+/// a slice that touches no artboard and lies outside the isolated layer.
+#[test]
+fn the_snapping_scope_leaves_a_dragged_artboard_its_slices() {
+    use crate::guides::SnapScope;
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(520.0, 300.0, 560.0, 340.0), options: Default::default() });
+    let layer = d.layers[0].id;
+    let (s, p) = (Selection::default(), paint());
+    for scope in [SnapScope { artboard: Some(1), isolated: None }, SnapScope { artboard: None, isolated: Some(layer) }] {
+        let c = ToolContext { snap_to_slices: true, snap_scope: scope, ..cx(&d, &s, &p) };
+        // The left edge, dragged to 563, is 3 pt right of the slice's right edge.
+        let mut t = ArtboardTool::default();
+        assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], -40.0, "moved: {scope:?}");
+        let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+        assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], -40.0, "copied: {scope:?}");
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 560.0, "resized: {scope:?}");
+    }
+}
+
 /// A slice clipped at the dragged artboard's own edge does not hold the artboard there: the
 /// artboard lines up with the whole slice, while a copy of it lines up with the slice as drawn.
 #[test]
