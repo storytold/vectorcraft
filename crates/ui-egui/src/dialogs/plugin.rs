@@ -1582,7 +1582,9 @@ mod parameter_presets_tests {
     /// takes the presets of the other window with it.
     #[test]
     fn deleting_the_last_preset_keeps_the_dialogs_entry_in_the_settings() {
-        let manifest = Manifest::parse(br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{"amount":{"type":"number","default":1}}}"#);
+        let manifest = Manifest::parse(
+            br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{"amount":{"type":"number","min":0,"max":10,"default":1}}}"#,
+        );
         let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest: manifest.unwrap() };
         let raw = json!({"ui": {"plugin_presets": {"plugin/test.preset": {"Fine": {"amount": 3}}}}});
         let mut settings: crate::settings::AppSettings = serde_json::from_value(raw).unwrap();
