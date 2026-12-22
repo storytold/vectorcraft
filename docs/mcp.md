@@ -14902,6 +14902,25 @@ Guides change where a snapped point lands:
   rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
   string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
   for a scale.
+- `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
+  bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
+  turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on
+  either side of an axis of symmetry, comes to lie level. The anchors are those the drag turns: every anchor of the
+  selected objects, or with the Rotate tool and anchors selected with Direct Selection, those anchors and the paths
+  selected whole (an Alt drag, which turns a copy of the whole objects, uses all their anchors). Visible paths in
+  groups, Intertwine groups and compound paths count; hidden paths, guide paths, connectors, dimensions, pixel-aligned
+  objects, a Shaper Group's originals, paths inside envelopes, blends, symbols or repeats, and objects attached to an
+  Objects on Path spine selected without their group or attached to a connector or pixel-aligned spine do not. At most
+  64 anchors are read, and two anchors less than 0.01 pt apart do not count. A turn snaps when its pointer comes within
+  `snappingTolerance` of where the level turn would put it, measured around the circle through the pointer (at least 24
+  px out). At a level turn, a line in the Smart Guides color runs through each row that lies level (at most 8), 24 px
+  past its end anchors, the first labeled "level" while `anchorPathLabels` is on. The level is checked before the angle
+  ticks of `rotationAngleTicks`. Shift still turns in 45° steps. With the Rotate tool, a pointer that Smart Guides, Snap
+  to Grid or Snap to Pixel already pulled keeps that place. With the Selection tool, Cmd/Ctrl pressed during the drag
+  turns the snapping off.
+  During a bounding-box rotation with the Selection tool or a rotation drag with the Rotate tool, holding the backquote
+  key turns only pattern tiles and prevents snapping to a level. Off, a rotation drag does not snap to levels and shows
+  no level lines. A value other than `true` or `false` (a boolean or that string) is refused.
 - `snapToLastLocation` (Snap to Last Location, off by default): with Smart Guides on, a selection moved by dragging
   (Selection, Group Selection or Direct Selection tool / `pointer_gesture` with `selection`, Shift too) goes back to
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it
