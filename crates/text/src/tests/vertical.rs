@@ -795,8 +795,57 @@ fn tracking_takes_the_vertical_scale_with_the_fonts_vertical_metrics() {
     assert!(steps.iter().all(|s| (s - 55.0).abs() < 0.01), "one em and 100/1000 of it at 50%: {steps:?}");
 }
 
-/// Upright characters keep their tracking in thousandths of the unscaled em at any Horizontal
-/// Scale, which draws them across the column (`upright_spacing_scale`).
+/// A hyphen drawn at a break between upright letters stands in a cell of its own like them, at the
+/// Vertical Scale and on the column's center line.
+#[test]
+fn a_hyphen_between_upright_letters_stands_in_its_own_cell() {
+    let st = CharStyle { size: 20.0, v_scale: 50.0, standard_vertical_roman: true, ..CharStyle::default() };
+    let mut t = vertical_styled("HH\u{AD}HH", st);
+    // Three 10 pt cells fit in the 35 pt column, and four don't.
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 35.0).to_path(0.1)) };
+    let l = layout(FontDb::global(), &t);
+    assert_eq!(l.lines.len(), 2, "{:?}", l.lines);
+    let hyphen = l.glyphs.iter().position(|g| g.len == 0).expect("a hyphen at the break");
+    assert!((l.glyphs[hyphen].advance - 10.0).abs() < 1e-6 && l.glyphs[hyphen].upright, "{:?}", l.glyphs[hyphen].advance);
+    let (h, mark) = (ink(&l, 1), ink(&l, hyphen));
+    assert!((h.center().x - mark.center().x).abs() < 0.5, "on the center line: {h:?} {mark:?}");
+    assert!(mark.width() > mark.height() && mark.y0 > h.y1, "upright, below the H: {h:?} {mark:?}");
+}
+
+/// A character set as two upright letters (ß in All Caps) takes its length down the column from the
+/// Vertical Scale alone, both letters included.
+#[test]
+fn an_upright_character_of_two_letters_is_as_long_as_its_vertical_scale_makes_it() {
+    let length = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, all_caps: true, standard_vertical_roman: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("ß", st));
+        assert_eq!(l.glyphs.len(), 2, "ß is set as SS");
+        l.glyphs.iter().map(|g| g.advance).sum::<f64>()
+    };
+    let plain = length(100.0, 100.0);
+    assert!((length(50.0, 100.0) - plain).abs() < 1e-6, "{plain}");
+    assert!((length(100.0, 50.0) - plain * 0.5).abs() < 1e-6, "{plain}");
+}
+
+/// A combining mark shares its letter's cell, tracked or not: only the letter has one of its own.
+#[test]
+fn a_tracked_combining_mark_has_no_cell_of_its_own() {
+    let path = TextKind::OnPath { path: PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (0.0, 500.0)).to_path(0.1)), start: 0.0, end: None };
+    for kind in [TextKind::Point, path] {
+        let st = CharStyle { size: 20.0, v_scale: 50.0, tracking: 200.0, standard_vertical_roman: true, ..CharStyle::default() };
+        let mut t = vertical_styled("q\u{301}x", st);
+        t.kind = kind;
+        let l = layout(FontDb::global(), &t);
+        assert_eq!(l.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [true, false, true]);
+        assert!(l.glyphs[1].width.abs() < 1e-6, "the mark's own width: {}", l.glyphs[1].width);
+        // The 10 pt cell and 200/1000 of its em.
+        let cluster = l.glyphs[0].advance + l.glyphs[1].advance;
+        assert!((cluster - 12.0).abs() < 1e-6, "{cluster}");
+    }
+}
+
+/// Upright characters keep their tracking at any Horizontal Scale, which draws them across the
+/// column: it is in the em at their Vertical Scale (`upright_spacing_scale`), 100% here.
 #[test]
 fn vertical_tracking_keeps_the_em_at_any_horizontal_scale() {
     let step = |h_scale: f64, tracking: f64| {

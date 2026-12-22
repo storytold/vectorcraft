@@ -109,6 +109,9 @@ pub(crate) struct SGlyph {
     /// Standard Vertical Roman Alignment (Character panel menu): in vertical type this glyph
     /// stands upright when it would otherwise lie on its side ([`crate::layout`]).
     pub vertical_roman: bool,
+    /// Vertical type: the layout set this glyph's cluster upright in a cell of its own down the
+    /// column.
+    pub upright: bool,
     /// The glyph is of a script whose letters join (Arabic, Syriac, N'Ko, Mongolian, Adlam…),
     /// decided for the whole segment it was shaped in ([`joins`]): on a curved path it is bent
     /// along the path so its joins meet.
@@ -1714,6 +1717,7 @@ fn inline_glyph(
         keeps_next: false,
         no_break: st.no_break,
         vertical_roman: false,
+        upright: false,
         cursive: false,
         hyphen_language: crate::hyphen::Language::None,
     }
@@ -2244,6 +2248,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             keeps_next: false,
             no_break: gst.no_break,
             vertical_roman: gst.standard_vertical_roman,
+            upright: false,
             cursive,
             hyphen_language: crate::hyphen::Language::from_tag(gst.language.as_deref()),
         });

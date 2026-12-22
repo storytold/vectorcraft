@@ -19,8 +19,8 @@ use crate::hyphen::points_for;
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
-    Punct, SGlyph, Tcy, cap_x_heights, hyphen_glyph, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
-    soft_line_start, style_metrics, upright_spacing_scale,
+    Punct, SGlyph, Tcy, cap_x_heights, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs, soft_line_start,
+    style_metrics, upright_spacing_scale,
 };
 use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
 
@@ -121,6 +121,18 @@ fn ligature_carets(text: &str, g: &SGlyph, rtl: bool, upright: Option<f64>) -> V
 /// negative; a glyph without a font advance (a mark) does not.
 fn takes_cell(g: &SGlyph) -> bool {
     g.adv > 0.0 || g.face.advance(g.gid) > 0.0
+}
+
+/// The hyphen drawn after glyph `g` at a break inside a word ([`crate::shape::hyphen_glyph`]). After
+/// an upright character in vertical type that stands it upright too, it has a cell of its own.
+fn hyphen_glyph(g: &SGlyph) -> SGlyph {
+    let mut h = crate::shape::hyphen_glyph(g);
+    if h.upright && stands_upright(&h) {
+        let (cell, across) = (upright_cell(&h), h.adv);
+        h.dx = (cell - across) * 0.5;
+        h.adv = cell;
+    }
+    h
 }
 
 /// Vertical type on a path: the turn that takes upright glyph `g` (of size `em`, its glyph space
@@ -298,24 +310,23 @@ impl Ctx<'_> {
                 let spacing_scale = v.get(i).map_or(1.0, |g| upright_spacing_scale(style(g)));
                 // Tsume measured the cluster across its glyphs' widths when it was shaped: an
                 // upright glyph's blank space runs down its cell, so that is taken back first.
-                let tsume = v.get(end - 1).map_or(0.0, |g| g.tsume);
+                // What is left of each advance (the font's, with its pair kerning) was shaped at the
+                // Horizontal Scale.
                 for g in v.get_mut(i..end).unwrap_or_default() {
-                    g.scale_spacing(spacing_scale);
+                    g.upright = true;
                     g.dx += g.tsume_shift;
                     g.tsume_shift = 0.0;
-                }
-                if let Some(g) = v.get_mut(end - 1) {
-                    g.adv += tsume;
+                    let shaped = g.adv + g.tsume - g.spacing;
                     g.tsume = 0.0;
+                    g.scale_spacing(spacing_scale);
+                    g.adv = shaped * if g.sx > 0.0 { g.sy / g.sx } else { 1.0 } + g.spacing;
                 }
                 // A glyph with a width of its own keeps its cell however far tracking closes it up.
                 let Some(g) = v.get_mut(i).filter(|g| g.adv.max(g.adv - g.spacing) > 0.0) else { continue };
                 let cell = upright_cell(g);
-                let across = g.face.advance(g.gid) * g.sx;
-                // What the font adds to its advance (its pair kerning) was shaped across it too.
-                let kerned = (g.adv - g.spacing - across) * if g.sx > 0.0 { g.sy / g.sx } else { 1.0 };
-                g.dx += (cell - across) * 0.5;
-                g.adv = cell + kerned + g.spacing;
+                let advance = g.face.advance(g.gid);
+                g.dx += (cell - advance * g.sx) * 0.5;
+                g.adv += cell - advance * g.sy;
                 // Proportional Metrics: `vpal` (and the vertical kerning with it) moves it and
                 // changes its length down the column, in fonts with vertical metrics (else the cell
                 // stays as it is, #966).
@@ -518,6 +529,8 @@ impl Ctx<'_> {
             Affine::IDENTITY
         };
         let mut m = pre * local;
+        // Vertical type: this glyph shares the cell of the upright glyph before it (a combining mark).
+        let mut in_cell_before = false;
         // Vertical type on a path: an upright glyph's cell in font units, as (its length with the
         // Proportional Metrics change to it, the height of its top above the baseline).
         let path_cell = (self.vertical && self.on_path && g.inline.is_none() && g.tcy.is_none() && takes_cell(g) && stands_upright(g) && g.sy != 0.0)
@@ -583,6 +596,7 @@ impl Ctx<'_> {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed it,
                 // and turned with it, in its glyph space.
                 m = turn * Affine::translate((after, 0.0)) * local;
+                in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
                 let (turn, after) = upright_path_turn(g, self.style_at(g.byte).size, pre, local, unturned, angle, advance);
@@ -612,6 +626,7 @@ impl Ctx<'_> {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed
                 // it, and turned with it.
                 m = shift * turn * Affine::translate((after - origin.x, 0.0)) * unshift * m;
+                in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
                 // Turned about the centre of its cell, which the column's centre line runs through:
@@ -645,7 +660,8 @@ impl Ctx<'_> {
         // scaling `pre` adds. In vertical type, an upright glyph's own length down the column is
         // its cell with the Proportional Metrics change to it, and a tate-chu-yoko glyph takes its
         // advance, as an inline graphic does.
-        let upright = self.vertical && g.inline.is_none() && g.tcy.is_none() && takes_cell(g) && stands_upright(g);
+        let upright = self.vertical && g.inline.is_none() && g.tcy.is_none() && !in_cell_before && takes_cell(g) && stands_upright(g);
+        let path_cell = path_cell.filter(|_| upright);
         let width = if g.inline.is_some() || (self.vertical && g.tcy.is_some()) {
             advance
         } else if upright {
@@ -836,6 +852,7 @@ mod emit_kashida_mark_last {
             level: Level::rtl(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
         }) else {
@@ -906,6 +923,7 @@ mod emit_kashida_mark_last {
             level: Level::rtl(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
         };

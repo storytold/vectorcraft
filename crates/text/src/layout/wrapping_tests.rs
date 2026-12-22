@@ -48,6 +48,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             level: unicode_bidi::Level::ltr(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
         })

@@ -227,8 +227,9 @@ pub struct PositionedGlyph {
     pub carets: Vec<(usize, f64)>,
     /// The glyph's own width along its advance in text space: its font advance at its size,
     /// Horizontal Scale and glyph scaling, without the tracking, kerning, justification space and
-    /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). The
-    /// advance itself in vertical type.
+    /// kashida that [`Self::advance`] includes after it (to its right in horizontal type). For a
+    /// glyph standing upright in vertical type ([`Self::upright`]), the length of its cell down the
+    /// column with the Proportional Metrics change to it, and for a tate-chu-yoko glyph its advance.
     pub width: f64,
     /// How far right of the left end of its advance the glyph's own width ([`Self::width`]) starts,
     /// in text space: the font's placement of the glyph (`GPOS` x placement), less a leading space
