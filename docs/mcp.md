@@ -2511,7 +2511,7 @@ for exports and uses the save default for saves, explicit null is rejected; `px`
 with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the
 art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
-lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
+lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. When the effective `units` setting is `document` and the SVG uses the document's physical unit (such as mm or in), the root dimensions and viewBox ignore `decimals` and are rounded to three decimal places, or to more for sizes below 1 (trailing zeros are dropped, and very small sizes use scientific notation), so both keep the aspect ratio of the exported bounds except for rounding. An SVG of an artboard has that artboard's bounds, also when the artboard is empty. An SVG written without an artboard (`useArtboards: false`, or a document that has none) has the art's bounds; if there is no art, it has the first artboard's bounds, or 1 × 1 pt in a document without artboards. An export with no units option uses that setting. An optionless save may instead reuse an explicit unit from the previous save. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
 (the file) when it isn't UTF-8, and such files open again. `profile: "tiny12"` writes a simplified SVG Tiny 1.2
 (presentation attributes only; filters, masks, blend modes and embedded fonts left out, symbols as art, each with
@@ -16712,10 +16712,10 @@ embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213),
 (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
 metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
 read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
-the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
-and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one but the EMF has
-a query command:
+`clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
+Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
+feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.
+Each one but the EMF has a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
 transparent around them). As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
@@ -16801,22 +16801,12 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
-On Linux and BSD, if recovery from an earlier unanswered read leaves a picture's text check pending, the next
-deferred Paste on the canvas waits for that read until 10 seconds after it was sent, except for the SVG and PDF
-reads described below. If the read finishes in time,
-Paste reads the current clipboard. If the read is still pending at the deadline, Paste reports a read error and
-does not read the current clipboard.
-Synchronous `edit.paste*` commands over MCP and scripts can still report a busy clipboard reader.
-On Linux with the data-control protocol or X11, when VectorCraft has not written the clipboard and SVG or PDF
-is offered, a Paste that finds such a pending read reads the offered formats as a Paste with no pending read
-does, without waiting for the earlier answer. That read can give text or a PNG when the SVG or PDF transfer
-fails. If Paste takes what that read gives while the earlier read is still pending, it keeps the earlier read for
-the next deferred Paste. When SVG or PDF is not offered or Paste cannot read the offer at first, Paste checks
-again for SVG or PDF after the earlier read finishes. If the offered-format reads find nothing or a transfer
-fails, Paste waits for the earlier answer and reads the current text or bitmap through the other reader.
-Paste excludes time spent reading SVG or PDF from the 10 seconds after the earlier read was sent, including the
-time earlier Pastes that kept the read spent on those reads.
-Paste allows at least 2 seconds for a fresh text read and at least 10 seconds for a fresh bitmap read.
+On Linux and BSD, a text read through the arboard library fails when the other app does not answer within
+2 seconds. A bitmap read through arboard gets at most 10 seconds for a synchronous `edit.paste*` command; on the
+paste worker only arboard's own time limits apply. Paste does not wait for an earlier read that timed out. While that read still
+runs, later arboard reads with a time limit fail at once; the paste worker and the UI thread count their timed-out
+reads separately. Reads that do not go through arboard, such as SVG, PDF and PNG and every read through the core
+Wayland protocol, have other time limits, and the formats that one read asks for share one limit.
 When the clipboard offers a picture's address, Paste can use the address as text if it finds no usable bitmap
 or cannot read or convert the optional bitmap.
 If decoding the chosen picture fails, Paste reports the error and inserts nothing.
