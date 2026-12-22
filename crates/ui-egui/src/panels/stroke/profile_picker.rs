@@ -602,11 +602,10 @@ fn show_popup_body(
                     return ListRow::spacer();
                 };
                 let points = entry.points.clone();
-                ListRow::new(entry.label.clone()).option().cells(icx.cells()).thumb_aspect(
-                    ThumbSize::Small,
-                    aspect,
-                    move |painter, rect| paint(painter, rect, points.as_deref()),
-                )
+                ListRow::new(entry.label.clone())
+                    .option()
+                    .cells(icx.cells())
+                    .thumb_aspect(ThumbSize::Small, aspect, move |painter, rect| paint(painter, rect, points.as_deref()))
             });
             events = out.events;
             list_resp = Some(out.response);
