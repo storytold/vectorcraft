@@ -50,6 +50,10 @@ pub struct Hooks<'a> {
     pub clip_appearance: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
+    /// The art being evaluated is in a hidden object that [`Self::visible_appearance_only`] still
+    /// evaluates for its geometry, such as a hidden clipping path: nothing in it paints.
+    #[doc(hidden)]
+    pub geometry_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
     /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
@@ -230,6 +234,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 type_appearance: None,
                 painted_hooks: None,
                 visible_appearance_only: false,
+                geometry_only: true,
                 ..w.hooks
             },
             ..*w
@@ -323,8 +328,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A linked opacity mask bends with the object it masks; an unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
         let hooks = w.hooks.mask_art();
-        // A disabled mask keeps its art, which does not show, without generating more of it.
-        let hidden = w.hidden || (m.disabled && hooks.visible_appearance_only);
+        // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
+        // not show, without generating more of it.
+        let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
         m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, ..*w })?);
     }
     match &mut out.kind {
@@ -347,7 +353,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let geometry_children = geometry_children(n);
             let clips = n.clips();
             // In a clipping path, a clip group gives only its first member's region.
-            let region_only = w.hooks.visible_appearance_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
+            let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));

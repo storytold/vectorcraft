@@ -10894,7 +10894,9 @@ a knockout group. Failures inside a group or layer at 0% opacity directly inside
 reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The Repeats that `textToOutlines` replaces with placed copies have their own limit
+and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
+print output that flattens transparency, only the masks of objects in the exported area count.
+The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
