@@ -177,6 +177,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.knockout = from.knockout;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
+    to.extras_mut().design_mask_link = from.extras().design_mask_link;
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
@@ -836,6 +837,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     }
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
+    g.extras_mut().design_mask_link = n.extras().design_mask_link;
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }

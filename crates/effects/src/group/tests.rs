@@ -1533,6 +1533,57 @@ fn masks_of_graph_designs_are_told_apart_in_art_that_shares_ids() {
     }
 }
 
+/// The copies that a Repeat in the art of a design's mask draws have no ids. The unlinked masks of
+/// its objects stay unlinked when a geometry effect or a projection evaluates it, and the linked
+/// ones stay linked.
+#[test]
+fn unlinked_masks_in_a_repeat_in_a_designs_mask_stay_unlinked() {
+    let graph = || {
+        let mut source = [5, 7].map(|id| Arc::new(masked_by(white_square(id), white_square(id + 1), id == 7)));
+        for (n, name) in source.iter_mut().zip(["unlinked", "linked"]) {
+            Arc::make_mut(n).name = Some(name.into());
+        }
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(source.to_vec(), 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut copy = masked_by(white_square(1), repeat, false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), sq(2, 20.0, Color::BLACK)]);
+        graph.extras_mut().graph = Some(Default::default());
+        graph
+    };
+    let mut results: Vec<(String, Node)> = reshaping_effects()
+        .into_iter()
+        .map(|e| {
+            let mut n = graph();
+            n.appearance.effects.push(e.clone());
+            (format!("{} {}", e.id, e.params), evaluate_container(None, &n).unwrap())
+        })
+        .collect();
+    let mut projected = graph();
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut projected, &map, None);
+    results.push(("projection".into(), projected));
+    for (what, art) in results {
+        let design = &art.children().unwrap()[0];
+        let mask = design.extras().mask.as_deref().unwrap();
+        assert!(!mask.linked, "{what}: the design's mask");
+        let mut links = [vec![], vec![]];
+        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+            assert_eq!(n.extras().design_mask_link, None, "{what}: no mark is left");
+            let Some(m) = n.extras().mask.as_deref() else { return };
+            match n.name.as_deref() {
+                Some("unlinked") => links[0].push(m.linked),
+                Some("linked") => links[1].push(m.linked),
+                other => panic!("{what}: a mask on {other:?}"),
+            }
+        });
+        assert_eq!(links, [vec![false; 2], vec![true; 2]], "{what}");
+    }
+}
+
 /// The mask of a group inside the group, the mask of a path in it, a mask inside that mask's art and
 /// an inverted mask all take the outer group's effect with the paths they mask.
 #[test]
