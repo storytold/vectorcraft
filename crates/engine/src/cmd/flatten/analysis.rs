@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
-    Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
-    isolated_doc, try_outline_strokes_with_retry,
+    Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
+    Rect, effects, isolated_doc, try_outline_strokes_with_retry,
 };
 
 /// Page checks for failed outlines. The prepared art has its own ancestors inside each root.
@@ -102,7 +104,7 @@ fn translate_outline_bounds(bounds: &mut Vec<Rect>, delta: craft_geom::Vec2, cop
 // ---------- plain art ----------
 
 /// Why a live object past the shared budget of [`Scratch`] is not flattened.
-const TOO_MANY_LIVE_OBJECTS: &str = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
+pub(super) const TOO_MANY_LIVE_OBJECTS: &str = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
 
 /// Converts art into what the compositor works on.
 pub(super) struct Scratch {
@@ -122,7 +124,7 @@ pub(super) struct Scratch {
     prepared_placements: BTreeSet<String>,
     /// Symbols on the current expansion path, and the shared budget for all instances and live objects.
     symbols: BTreeSet<String>,
-    symbol_nodes_left: u64,
+    pub(super) symbol_nodes_left: u64,
     /// Nested artwork calls, including groups inside symbol definitions.
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
@@ -259,16 +261,8 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
     /// layers around it that isolation leaves out.
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let (mut ancestor_opacity, mut parent_knockout) = (1.0, false);
-        let ancestry = source.ancestry(root).unwrap_or_default();
-        for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
-            if !parent_knockout {
-                ancestor_opacity *= a.opacity;
-            }
-            parent_knockout = a.knocks_out(parent_knockout);
-        }
         let previous = (self.ancestor_opacity, self.parent_knockout);
-        (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
+        (self.ancestor_opacity, self.parent_knockout) = opacity_around(source, root);
         let plain = self.plain_in(n, output);
         (self.ancestor_opacity, self.parent_knockout) = previous;
         plain
@@ -359,6 +353,11 @@ impl Scratch {
         art.and_then(|(art, _)| finish(art, failed_bakes.into_inner()))
     }
 
+    /// [`live_clip_region`], counted toward the budget that symbol instances and live objects share.
+    pub(super) fn live_clip_region(&mut self, n: &Node) -> Result<Option<Node>, TooManyLiveObjects> {
+        live_clip_region(n, &mut self.symbol_nodes_left)
+    }
+
     /// Keep the first error that reaches the output, including requested stroke outlines.
     /// Return whether `n` can show, independently of which error is kept.
     fn report(&mut self, n: &Node, output: Option<OutlineOutput<'_>>, error: EngineError) -> bool {
@@ -381,10 +380,15 @@ impl Scratch {
         {
             return self.plain_in(&group, output);
         }
-        if self.clipping
-            && let Some(region) = live_clip_region(n)
-        {
-            return region;
+        if self.clipping {
+            match self.live_clip_region(n) {
+                Ok(Some(region)) => return region,
+                Ok(None) => {}
+                Err(TooManyLiveObjects) => {
+                    self.clip_refused = true;
+                    return n.clone();
+                }
+            }
         }
         let mut failed_bakes = None;
         let made = match &n.kind {
@@ -492,7 +496,25 @@ impl Scratch {
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let clip_refused = self.clip_refused;
-                    let child = self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o }));
+                    // A hidden clipping path supplies only the geometry it clips by.
+                    let child = if clips && i == 0 && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
+                        match clip_outline_path(c, &mut self.symbol_nodes_left) {
+                            Ok(Some(path)) => {
+                                let mut path = Arc::unwrap_or_clone(path);
+                                path.visible = false;
+                                path.name = c.name.clone();
+                                path.set_clipping_path(c.is_clipping_path());
+                                path
+                            }
+                            Ok(None) => (**c).clone(),
+                            Err(TooManyLiveObjects) => {
+                                self.clip_refused = true;
+                                (**c).clone()
+                            }
+                        }
+                    } else {
+                        self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o }))
+                    };
                     // Only the first child of a nested clip group contributes to the outer clipping geometry.
                     if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
                         self.clip_refused = clip_refused;
@@ -835,17 +857,118 @@ pub(super) fn outlined_clipping_text(n: &Node) -> Option<Node> {
     Some(region)
 }
 
-/// Live object `n` in a clipping path as a path of the region the canvas clips by, when it holds
-/// type: the box of the type, its underline included, lays out the object's copies, so the type in
-/// it cannot become its letters alone.
-pub(super) fn live_clip_region(n: &Node) -> Option<Node> {
+/// The opacity that the groups and layers around object `root` of `source` give it, and whether its
+/// parent is a knockout group.
+fn opacity_around(source: &Document, root: NodeId) -> (f32, bool) {
+    let (mut opacity, mut knockout) = (1.0, false);
+    let ancestry = source.ancestry(root).unwrap_or_default();
+    for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
+        if !knockout {
+            opacity *= a.opacity;
+        }
+        knockout = a.knocks_out(knockout);
+    }
+    (opacity, knockout)
+}
+
+/// Whether object `root` of `source` is at 0% opacity, or in a group or layer that is, and knocks
+/// nothing out.
+pub(super) fn fully_transparent(source: &Document, root: NodeId) -> bool {
+    let (opacity, knockout) = opacity_around(source, root);
+    opacity <= 0.0 || (!knockout && source.node(root).is_some_and(|n| n.opacity <= 0.0))
+}
+
+/// A live object in a clipping path makes more objects than its evaluation may, so the region it
+/// clips to is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TooManyLiveObjects;
+
+/// The unpainted clipping path, evaluated against the shared live-object budget.
+pub(super) fn clip_outline_path(clip: &Node, left: &mut u64) -> std::result::Result<Option<Arc<Node>>, TooManyLiveObjects> {
+    use vectorcraft_doc::live::{generation_refusals, with_placement_work};
+
+    let outline = if vectorcraft_doc::live::subtree_has_live(clip) {
+        let before = generation_refusals();
+        let mut nodes = usize::try_from(*left).unwrap_or(usize::MAX);
+        let outline = with_placement_work(&mut nodes, || (effects::clip_outline(clip), 0));
+        *left = nodes as u64;
+        outline.filter(|_| generation_refusals() == before).ok_or(TooManyLiveObjects)?.0
+    } else {
+        effects::clip_outline(clip)
+    };
+    Ok(outline.map(|(outline, rule)| {
+        let mut path = Node::path(clip.id, PathData::from_bezpath(&outline), Appearance::default());
+        if let NodeKind::Path { rule: r, .. } = &mut path.kind {
+            *r = rule;
+        }
+        Arc::new(path)
+    }))
+}
+
+/// Whether `n` is a live object that holds type.
+pub(super) fn holds_live_type(n: &Node) -> bool {
     let mut text = false;
     if vectorcraft_doc::live::is_live(n) {
         n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
     }
-    let mut region = text.then(|| effects::clip_region_path(n)).flatten()?;
-    region.set_clipping_path(n.is_clipping_path());
-    Some(region)
+    text
+}
+
+/// Live object `n` in a clipping path as a path of the region the canvas clips by, when it holds
+/// type: the box of the type, its underline included, lays out the object's copies, so the type in
+/// it cannot become its letters alone. The evaluation takes the objects it makes from `left`. An
+/// error past that budget or past the limit of live evaluation, `None` when `n` gives no region.
+fn live_clip_region(n: &Node, left: &mut u64) -> Result<Option<Node>, TooManyLiveObjects> {
+    use vectorcraft_doc::live::{generation_refusals, with_placement_work};
+
+    if !holds_live_type(n) {
+        return Ok(None);
+    }
+    let before = generation_refusals();
+    let mut nodes = usize::try_from(*left).unwrap_or(usize::MAX);
+    let region = with_placement_work(&mut nodes, || {
+        let region = effects::clip_region_path(n);
+        let made = usize::from(region.is_some());
+        (region, made)
+    });
+    *left = nodes as u64;
+    let (region, _) = region.filter(|_| generation_refusals() == before).ok_or(TooManyLiveObjects)?;
+    Ok(region.map(|mut region| {
+        region.set_clipping_path(n.is_clipping_path());
+        region
+    }))
+}
+
+/// What evaluating the live clipping objects of one edit may still make. Each one that is refused
+/// is evaluated once, however much type it holds.
+pub(crate) struct LiveClipWork {
+    /// Objects left for the ones that show.
+    shown: u64,
+    /// Objects left for the hidden ones, which do not take from the others.
+    hidden: u64,
+    refused: HashSet<NodeId>,
+}
+
+impl Default for LiveClipWork {
+    fn default() -> Self {
+        Self { shown: vectorcraft_doc::MAX_SYMBOL_NODES, hidden: vectorcraft_doc::MAX_SYMBOL_NODES, refused: HashSet::new() }
+    }
+}
+
+impl LiveClipWork {
+    /// The region of live object `live` of `d` ([`live_clip_region`]), with the object.
+    fn region(&mut self, d: &Document, live: NodeId) -> Result<Option<(Node, Node)>, TooManyLiveObjects> {
+        if self.refused.contains(&live) {
+            return Err(TooManyLiveObjects);
+        }
+        let Some(n) = d.node(live) else { return Ok(None) };
+        let left = if d.is_visible(live) { &mut self.shown } else { &mut self.hidden };
+        let region = live_clip_region(n, left);
+        if region.is_err() {
+            self.refused.insert(live);
+        }
+        Ok(region?.map(|region| (region, n.clone())))
+    }
 }
 
 /// What [`outline_text_in_place`] put in a document for type.
@@ -864,17 +987,32 @@ pub(crate) struct OutlinedInPlace {
 /// it clips to ([`outlined_clipping_text`]), and so does a live object there that holds it
 /// ([`live_clip_region`]). When the type is itself the clipping path of a group or layer that is not
 /// in another clipping path, what it paints becomes art of that group or layer
-/// ([`effects::separate_type_clip`]).
-pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
-    let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+/// ([`effects::separate_type_clip`]). An error, with `d` unchanged, when that live object makes too
+/// many objects for `work` to know its region.
+pub(crate) fn outline_text_in_place(
+    d: &mut Document,
+    id: NodeId,
+    work: &mut LiveClipWork,
+    finish: &dyn Fn(&mut Node),
+) -> Result<Option<OutlinedInPlace>, TooManyLiveObjects> {
     let clips = clips_by(d, id);
+    let live = match clips {
+        Clips::Part { live: Some(live) } => work.region(d, live)?,
+        _ => None,
+    };
+    Ok(outline_text_as(d, id, clips, live, finish))
+}
+
+/// [`outline_text_in_place`], for type that clips as `clips` tells, with the region and the source
+/// of the live object that holds it in a clipping path (`live`).
+fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Node, Node)>, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
+    let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
     if let Clips::Holder(holder) = clips
         && let Some(out) =
             separate_in_place(d, holder, &text, &|d, n| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n) } else { None }, finish)
     {
         return Some(out);
     }
-    let live = if let Clips::Part { live: Some(live) } = clips { d.node(live).and_then(|n| Some((live_clip_region(n)?, n.clone()))) } else { None };
     let region = !matches!(clips, Clips::Nothing);
     let (outlines, from) = match live {
         Some(live) => live,
@@ -2406,6 +2544,148 @@ mod tests {
         });
         assert_eq!(shapes[0].len(), 2);
         assert_eq!(shapes[0], shapes[1], "strokes do not widen the clipping region");
+    }
+
+    #[test]
+    fn outlining_the_type_of_a_refused_live_clip_evaluates_it_once() {
+        use vectorcraft_doc::live::with_generation_budget;
+        use vectorcraft_doc::{CharStyle, MAX_SYMBOL_NODES, TextObject};
+
+        let mut d = Document::new(40.0, 40.0);
+        let texts = [2.0, 20.0].map(|x| {
+            let text = TextObject::point(craft_geom::Point::new(x, 15.0), "A", CharStyle::default());
+            Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))))
+        });
+        let [first, second] = [texts[0].id, texts[1].id];
+        let live = Node::new(d.alloc_id(), NodeKind::Blend { children: texts.to_vec(), spec: Default::default() });
+        let live_id = live.id;
+        let shown = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(live), Arc::new(shown)], clip: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let mut work = LiveClipWork::default();
+        assert!(with_generation_budget(1, || outline_text_in_place(&mut d, first, &mut work, &|_| {})).is_err());
+        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).is_err(), "its other type does not evaluate it again");
+        assert!(d.node(live_id).is_some() && d.node(second).is_some());
+
+        let mut spent = LiveClipWork { shown: 1, ..Default::default() };
+        assert!(outline_text_in_place(&mut d, first, &mut spent, &|_| {}).is_err(), "the edit's budget is spent");
+
+        let mut work = LiveClipWork::default();
+        assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).unwrap().is_some());
+        assert!(d.node(live_id).is_none(), "the region takes the place of the live object");
+        assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES);
+    }
+
+    #[test]
+    fn plain_clipping_live_type_counts_toward_the_object_limit() {
+        use vectorcraft_doc::live::{MAX_GENERATED, expanded_group, with_generation_budget};
+        use vectorcraft_doc::{CharStyle, MAX_SYMBOL_NODES, TextObject};
+
+        let mut d = Document::new(40.0, 40.0);
+        let text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", CharStyle::default());
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let squares = [0.0, 20.0].map(|x| Arc::new(black_square(&mut d, Rect::new(x, 20.0, x + 4.0, 24.0))));
+        let inner = Node::new(d.alloc_id(), NodeKind::Blend { children: squares.to_vec(), spec: Default::default() });
+        let key = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(inner)]);
+        let live = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+        // Enough for the outer blend, with nothing left for the blend inside its key.
+        let outer_only = expanded_group(&live, None).count();
+        let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(live), Arc::new(shown)], clip: true });
+        let mut sc = Scratch::new(d, FlattenOptions { strokes_to_outlines: false, ..Default::default() });
+
+        for visible in [true, false] {
+            Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = visible;
+            sc.symbol_nodes_left = MAX_SYMBOL_NODES;
+            sc.live_refused = false;
+            let plain = sc.plain(&group);
+            assert!(matches!(plain.children().unwrap()[0].kind, NodeKind::Path { .. }), "the live object becomes its region");
+            assert_eq!(plain.children().unwrap()[0].visible, visible);
+            assert!(!sc.live_refused && sc.outline_error.is_none());
+            assert!(sc.symbol_nodes_left < MAX_SYMBOL_NODES, "evaluating the region spends the shared budget");
+
+            for (left, generated) in [(1, MAX_GENERATED), (MAX_SYMBOL_NODES, outer_only)] {
+                sc.symbol_nodes_left = left;
+                sc.live_refused = false;
+                let limited = with_generation_budget(generated, || sc.plain(&group));
+                assert!(sc.live_refused, "budget {left}, generation limit {generated}");
+                assert!(holds_live_type(&limited.children().unwrap()[0]), "the live object keeps its type");
+                assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
+            }
+        }
+
+        // A hidden member of an ordinary group that clips gives no region.
+        let clip = group.children().unwrap()[0].clone();
+        let shown = group.children().unwrap()[1].clone();
+        let container = Node::group(sc.doc.alloc_id(), vec![clip.clone(), shown]);
+        group.children_mut().unwrap()[0] = Arc::new(container);
+        sc.symbol_nodes_left = 1;
+        sc.live_refused = false;
+        let plain = sc.plain(&group);
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+        assert_eq!(sc.symbol_nodes_left, 1);
+        assert_eq!(plain.children().unwrap()[0].children().unwrap()[0], clip);
+
+        // The hidden clipping path of a nested clip group also supplies geometry.
+        group.children_mut().unwrap()[0] = Arc::new(Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![clip.clone()], clip: true }));
+        sc.plain(&group);
+        assert!(sc.live_refused);
+
+        // Only the first child of a hidden nested clip group supplies geometry.
+        let frame = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let expected = effects::clip_outline(&frame);
+        let live = Arc::new(Node { visible: true, ..(*clip).clone() });
+        let mut nested = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(frame), live], clip: true });
+        nested.visible = false;
+        nested.set_clipping_path(true);
+        let id = nested.id;
+        group.children_mut().unwrap()[0] = Arc::new(nested);
+        sc.symbol_nodes_left = 1;
+        sc.live_refused = false;
+        sc.outline_error = None;
+        let plain = sc.plain(&group);
+        let region = &plain.children().unwrap()[0];
+        assert!(matches!(region.kind, NodeKind::Path { .. }));
+        assert_eq!(effects::clip_outline(region), expected);
+        assert_eq!(region.id, id);
+        assert!(!region.visible && region.is_clipping_path() && region.appearance.items.is_empty());
+        assert_eq!(sc.symbol_nodes_left, 1);
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+    }
+
+    #[test]
+    fn hidden_placed_document_clips_by_its_frame() {
+        use crate::tests_links::{Folder, place, session, write};
+
+        let dir = Folder::new("flatten-hidden-placed-clip");
+        let mut source = Document::new(100.0, 50.0);
+        let art = black_square(&mut source, Rect::new(10.0, 10.0, 20.0, 20.0));
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("source.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let mut clip = d.node(id).unwrap().clone();
+        clip.visible = false;
+        clip.set_clipping_path(true);
+        let expected = effects::clip_outline(&clip);
+        assert!(expected.is_some());
+        let shown = black_square(&mut d, Rect::new(-100.0, -100.0, 200.0, 200.0));
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+        let mut sc = Scratch::new(d, Default::default());
+        sc.symbol_nodes_left = 0;
+        let plain = sc.plain(&group);
+        let region = &plain.children().unwrap()[0];
+        assert!(matches!(region.kind, NodeKind::Path { .. }));
+        assert_eq!(effects::clip_outline(region), expected);
+        assert_eq!(region.id, id);
+        assert!(!region.visible && region.is_clipping_path() && region.appearance.items.is_empty());
+        assert_eq!(sc.symbol_nodes_left, 0);
+        assert!(!sc.live_refused && sc.outline_error.is_none());
     }
 
     #[test]

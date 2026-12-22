@@ -10884,6 +10884,8 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+The command also fails without changes when a blend, envelope or repeat that shows makes too many objects to flatten,
+one in a clipping path included. A hidden one it keeps stays live, with its type.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -19535,7 +19537,8 @@ type in a clipping path, or on the clipping group or layer itself, reshape the t
 of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
-editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
+editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
+or when the live object makes more objects than live evaluation allows.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
 Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
 hidden.

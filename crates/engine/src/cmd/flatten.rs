@@ -52,7 +52,9 @@ mod options;
 mod presets;
 mod report;
 
-pub(crate) use analysis::{Clips, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type};
+pub(crate) use analysis::{
+    Clips, LiveClipWork, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type,
+};
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text};
 pub(crate) use apply::{

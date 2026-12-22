@@ -489,6 +489,44 @@ fn creating_outlines_of_a_clipping_repeat_checks_ruby_on_every_text() {
     assert_eq!(state(&s), before);
 }
 
+/// Create Outlines and Flatten Transparency leave a clipping repeat as it was when it makes more
+/// objects than live evaluation allows, since the region it clips to would miss some of them. A
+/// hidden one does not stop the flattening.
+#[test]
+fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(bars, false, Some("repeat.grid"), false);
+    let text = the_type(&s.doc().unwrap().doc);
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let state = |s: &Session| {
+        let d = s.doc().unwrap();
+        (d.doc.clone(), d.selection.clone(), d.history.undo.len(), d.history.redo.len())
+    };
+    let before = state(&s);
+    let flatten = json!({"ids": [text.0], "textToOutlines": true});
+    for (command, params, message) in [
+        ("type.createOutlines", json!({}), "Create Outlines: the clipping path makes too many objects; text was left editable"),
+        ("object.flattenTransparency", flatten.clone(), "Flatten Transparency: the blends, envelopes and repeats make too many objects"),
+    ] {
+        let error = with_generation_budget(1, || s.execute(command, &params)).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert_eq!(state(&s), before, "{command}");
+    }
+
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0, other]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Hide", |d, _| {
+        d.node_mut(mask).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    with_generation_budget(1, || s.execute("object.flattenTransparency", &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+    assert!(s.doc().unwrap().doc.node(text).is_some(), "the hidden repeat keeps its type");
+}
+
 /// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
 /// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
 /// its letters alone.
