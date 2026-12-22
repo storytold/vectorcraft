@@ -239,6 +239,15 @@ fn search(a: End, b: End, margin: f64, others: &[Rect]) -> Option<Vec<Point>> {
 
 /// Drops repeated points and points on a straight run.
 pub(super) fn simplify(points: Vec<Point>) -> Vec<Point> {
+    tidy(points, false)
+}
+
+/// [`simplify`], and drops the tip of each leg that runs out and straight back: an elbow turned inside out.
+pub(super) fn without_spikes(points: Vec<Point>) -> Vec<Point> {
+    tidy(points, true)
+}
+
+fn tidy(points: Vec<Point>, spikes: bool) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(points.len());
     for p in points {
         if out.last().is_some_and(|last| last.distance(p) <= 1e-9) {
@@ -246,7 +255,7 @@ pub(super) fn simplify(points: Vec<Point>) -> Vec<Point> {
         }
         while let [.., before, last] = out.as_slice() {
             let (u, v) = (*last - *before, p - *last);
-            if u.cross(v).abs() <= 1e-9 * (1.0 + u.hypot() * v.hypot()) && u.dot(v) > 0.0 {
+            if u.cross(v).abs() <= 1e-9 * (1.0 + u.hypot() * v.hypot()) && (spikes || u.dot(v) > 0.0) {
                 out.pop();
             } else {
                 break;

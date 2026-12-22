@@ -24072,7 +24072,7 @@ paths, the top, right, bottom and left ports attach when the pointer comes close
 the whole shape as an `auto` port: the connector uses the side that faces its other end and changes side when
 either object moves.
 
-The Control bar, and the Properties panel's Smart Connector Tool section while the tool is active, set Straight, Curved, Elbow or
+The Control bar, and the Properties panel's Smart Connector Tool section while the tool is active (where the routes are a row of icons), set Straight, Curved, Elbow or
 Rounded Elbow (`rounded`) routing, an optional arrowhead, Attach to Whole Shapes and Route Around Shapes. With
 Route Around Shapes on (the tool's default; `connector.create {around: true}`), an elbow or rounded elbow that would
 cross a shape is drawn with waypoints that take it around the two shapes it joins and the visible shapes in its way,
@@ -24084,12 +24084,16 @@ move may cross them and any others. With a connector selected, the Properties pa
 port each end holds, detaches an end, and switches its start arrowhead, end arrowhead and dashes; weight, color
 and every other dash and arrowhead choice stay in the Stroke panel. A rounded elbow also has a Corner Radius
 field there. A new connector's arrowheads are drawn at 200% with their tips on its ends, and a connector shows no
-corner widgets.
+corner widgets of the kind a shape's own corners have: a rounded elbow has its own, below.
 
 A connector's route is generated, so a selected connector shows its own handles in place of a bounding box and
 anchor points, with the Selection, Direct Selection and Smart Connector tools. Each end has a square: dragging it
 attaches the end somewhere else, as when drawing; with Alt it stays a free point, and with Shift a free end keeps
-to 45° steps from its neighbour. A plain press elsewhere on the line is the tool's own, so a connector with free
+to 45° steps from its neighbour. An elbow whose end is attached somewhere else keeps its corners except the one to
+three nearest that end, more for a route with more corners: from the last corner kept, the route to the new place is
+found as for a connector that is being drawn, around the shapes in its way, and a leg that would overshoot the end
+and run back is cut to where it turns (`connector.set {start | end, reroute: true}`; without `reroute` every
+waypoint stays). A plain press elsewhere on the line is the tool's own, so a connector with free
 ends can still be moved by it. Each drag is one undo step and Esc cancels it.
 
 An elbow, sharp or rounded, has a dot at the middle of each leg long enough to hold one. Dragging a dot moves that
@@ -24098,7 +24102,9 @@ grow or shrink to follow. A leg that ends on an end of the connector cannot leav
 end, half its length, and a new leg joins the lead to the moved part. A dragged leg is drawn into line with the
 corners and ends beside it when it comes close, and legs that then lie on one line become one, so a leg dragged
 back leaves the simpler route; Alt turns that off. The legs are kept as the connector's waypoints, one at each
-corner.
+corner. A rounded elbow also has one corner widget, inside its first corner between legs long enough to hold it, a ring
+around a dot as on a shape with live corners: dragging it away from the corner or toward it sets the radius of all
+the connector's corners (`connector.set {radius}`), down to 0 at the corner itself.
 
 A straight or curved route has a ring at each waypoint and a dot at the middle of each piece. Dragging a dot adds a
 waypoint that the route then passes through, and dragging a waypoint moves it, with Shift in 45° steps. A dragged

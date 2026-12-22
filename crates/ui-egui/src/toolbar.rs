@@ -1046,6 +1046,12 @@ pub fn connector_tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The routes a connector can take: the `connector.create` and `connector.set` value, and its name.
 const CONNECTOR_ROUTES: [(&str, &str); 4] = [("straight", "Straight"), ("curved", "Curved"), ("elbow", "Elbow"), ("rounded", "Rounded Elbow")];
 
+/// The routes as a row of icons, each named by its route for a tip and a screen reader.
+fn connector_route_icons() -> Vec<Entry<&'static str>> {
+    let icons = ["dc-connector-straight", "dc-connector-curved", "dc-connector-elbow", "dc-connector-rounded"];
+    CONNECTOR_ROUTES.iter().zip(icons).map(|(&(key, name), icon)| Entry::new(key, tl!(name)).icon(IconId::new(icon))).collect()
+}
+
 /// Whether the selection holds a smart connector, which the Properties panel then shows a section for.
 pub fn connector_selected(app: &VectorcraftApp) -> bool {
     app.session
@@ -1096,9 +1102,9 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         (connectors.len() == 1).then_some([("start", tl!("Start:"), connector.start, points[0]), ("end", tl!("End:"), connector.end, points[1])]);
     let mut set = None;
     crate::panels::section(tl!("Smart Connector")).show(ui, |ui, _| {
-        let entries: Vec<_> = CONNECTOR_ROUTES.iter().map(|&(key, name)| Entry::new(key, tl!(name))).collect();
+        let entries = connector_route_icons();
         let picked = Field::new(tl!("Route:"))
-            .show(ui, |ui, _| Select::new(tl!("Route:"), Bind::given(route), &entries).show(ui).events.committed().copied())
+            .show(ui, |ui, _| craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &entries).show(ui).events.committed().copied())
             .inner
             .flatten();
         if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
@@ -1176,7 +1182,7 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, stacked: bool) {
     let picked = if stacked {
         Field::new(tl!("Route:"))
             .show(ui, |ui, _| {
-                Select::new(tl!("Route:"), Bind::given(Mixed::Same(route)), &entries)
+                craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &connector_route_icons())
                     .id_salt("connectorToolRoute")
                     .show(ui)
                     .events

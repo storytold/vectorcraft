@@ -401,7 +401,7 @@ impl Tool for ConnectorTool {
                     Some(rewire) if rewire.pressed.distance(ev.pos) < cx.tol(2.0) => vec![],
                     Some(rewire) => {
                         let key = if rewire.end { "end" } else { "start" };
-                        vec![Action::Exec("connector.set".into(), json!({"id": rewire.connector, key: end.params()}))]
+                        vec![Action::Exec("connector.set".into(), json!({"id": rewire.connector, key: end.params(), "reroute": true}))]
                     }
                     None => vec![Action::Exec(
                         "connector.create".into(),
@@ -715,13 +715,13 @@ mod tests {
         assert_eq!(path.elements()[0], craft_geom::PathEl::MoveTo(Point::new(200.0, 150.0)), "the other end stays on its port");
         assert_eq!(
             tool.pointer(&ctx, &release),
-            vec![Action::Exec("connector.set".into(), json!({"id": wire, "end": Binding { object: right, port: Port::Auto }}))]
+            vec![Action::Exec("connector.set".into(), json!({"id": wire, "end": Binding { object: right, port: Port::Auto }, "reroute": true}))]
         );
         // The first point is dragged the same way.
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
         assert_eq!(
             tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 60.0, 400.0)),
-            vec![Action::Exec("connector.set".into(), json!({"id": wire, "start": [60.0, 400.0]}))]
+            vec![Action::Exec("connector.set".into(), json!({"id": wire, "start": [60.0, 400.0], "reroute": true}))]
         );
     }
 

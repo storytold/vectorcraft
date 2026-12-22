@@ -1227,11 +1227,10 @@ fn the_connector_section_sets_the_route_the_ports_and_the_stroke_of_the_selected
     assert_eq!(info(&panel)["route"], "straight");
     assert!(panel.read_out().iter().any(|line| line.contains("Not attached")), "the free end says so: {:?}", panel.read_out());
 
-    panel.click_role("Route:", Kind::COMBO_BOX);
-    panel.key(Key::ArrowDown, Modifiers::NONE);
-    panel.key(Key::Enter, Modifiers::NONE);
+    // The routes are a row of icons, each named by its route.
+    panel.click("Curved");
     panel.frame();
-    assert_eq!(info(&panel)["route"], "curved", "the next route in the list is chosen");
+    assert_eq!(info(&panel)["route"], "curved", "the route whose icon is clicked is chosen");
 
     panel.click_role("Start:", Kind::COMBO_BOX);
     panel.key(Key::ArrowUp, Modifiers::NONE);

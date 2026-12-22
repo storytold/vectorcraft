@@ -119,6 +119,9 @@ struct ConnectorMarks {
     waypoints: Vec<Pos2>,
     /// The waypoint the keyboard acts on.
     active: Option<Pos2>,
+    /// The corner widget of a rounded elbow, which sets its corner radius, in its object's layer colour as a shape's
+    /// corner widgets are.
+    corners: Vec<(Pos2, DataColor)>,
     /// The middles of an elbow's legs, and where another route offers a new waypoint.
     middles: Vec<Pos2>,
     /// Lines of the route a dragged end would give and of the signs where it would attach.
@@ -327,6 +330,7 @@ impl Layout {
             ends: vec![],
             waypoints: vec![],
             active: None,
+            corners: vec![],
             middles: vec![],
             lines: vec![],
             dots: vec![],
@@ -377,6 +381,7 @@ impl Layout {
                         }
                         marks.waypoints.push(c);
                     }
+                    connector_edit::Part::Corner(_) => marks.corners.push((c, doc_rgb(cx.doc.layer_color(handles.id)))),
                     _ => marks.middles.push(c),
                 }
                 if drag.is_none() {
@@ -387,6 +392,7 @@ impl Layout {
                         connector_edit::Part::End(false) => tl!("Smart Connector Start").to_string(),
                         connector_edit::Part::End(true) => tl!("Smart Connector End").to_string(),
                         connector_edit::Part::Waypoint(i) => format!("{} {}", tl!("Smart Connector Waypoint"), i + 1),
+                        connector_edit::Part::Corner(_) => format!("{} {}", tl!("Smart Connector Corner Radius"), marks.corners.len()),
                         _ if handles.legs.is_some() => format!("{} {}", tl!("Smart Connector Segment"), marks.middles.len()),
                         _ => format!("{} {}", tl!("Add Smart Connector Waypoint"), marks.middles.len()),
                     };
@@ -431,6 +437,8 @@ pub(super) struct WidgetStyle {
     #[style(metrics)]
     metrics: Metrics,
     halo: StyleColor,
+    /// The outline of a smart connector's handles and the inside of its rings: `overlay.handle_fill`.
+    fill: StyleColor,
     accent: StyleColor,
     handle: f32,
 }
@@ -477,6 +485,7 @@ impl Component for SelectionWidgets {
         WidgetStyle {
             metrics: Metrics::new(),
             halo: cx.color(tokens.color.overlay.halo),
+            fill: cx.color(tokens.color.overlay.handle_fill),
             accent: cx.color(tokens.color.accent.indicator),
             handle: tokens.size.handle.md,
         }
@@ -593,20 +602,27 @@ impl Component for SelectionWidgets {
                 for at in &m.ends {
                     let square = PaintShape::Rect(Rect::from_center_size(*at, Vec2::splat(style.handle)), CornerRadius::same(1));
                     draw.data_fill(&square, m.color);
-                    draw.stroke(&square, StrokeWidth::Thin, style.halo);
+                    draw.stroke(&square, StrokeWidth::Thin, style.fill);
                 }
                 for at in &m.waypoints {
                     let ring = PaintShape::Circle(*at, r);
-                    draw.fill(&ring, style.halo);
+                    draw.fill(&ring, style.fill);
                     draw.stroke(&ring, StrokeWidth::Medium, m.color);
                 }
                 if let Some(at) = m.active {
                     draw.stroke(&PaintShape::Circle(at, r * 1.6), StrokeWidth::Medium, m.color);
                 }
+                // A corner widget is a ring around a dot, as a shape's corner widgets are.
+                for (at, color) in &m.corners {
+                    let ring = PaintShape::Circle(*at, r);
+                    draw.fill(&ring, style.fill);
+                    draw.stroke(&ring, StrokeWidth::Medium, *color);
+                    draw.data_fill(&PaintShape::Circle(*at, r * 0.4), *color);
+                }
                 for at in &m.middles {
                     let dot = PaintShape::Circle(*at, r * 0.8);
                     draw.data_fill(&dot, m.color);
-                    draw.stroke(&dot, StrokeWidth::Thin, style.halo);
+                    draw.stroke(&dot, StrokeWidth::Thin, style.fill);
                 }
             }
         });

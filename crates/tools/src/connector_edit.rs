@@ -3,14 +3,15 @@
 //! Dragging an end attaches it somewhere else. An elbow, sharp or rounded, shows a handle in the middle of each of
 //! its legs: dragging it moves the leg across its length, and the legs beside it grow or shrink to follow. A leg
 //! that ends on the connector's end cannot leave it, so it keeps a lead out of the end and a new leg joins the lead
-//! to the moved part. A straight or curved route shows its waypoints and the middle of each piece, where a new
+//! to the moved part. A rounded elbow also shows one corner widget, inside its first corner, which sets the radius of all its
+//! corners as it is dragged toward the corner or away from it. A straight or curved route shows its waypoints and the middle of each piece, where a new
 //! waypoint is offered: dragging a waypoint moves it, dragging a middle adds one, and a press with Cmd held adds a
 //! waypoint on the line or removes the waypoint pressed when it does not move.
 
 use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::connector::{MAX_WAYPOINTS, Port, Route};
+use vectorcraft_doc::connector::{CORNER_RADIUS, MAX_WAYPOINTS, Port, Route, waypoints_reattached};
 use vectorcraft_doc::{Document, NodeId, Selection};
 
 use crate::connector::{End, Snap, connector_ends, end_marks, route_ends};
@@ -20,6 +21,11 @@ use crate::{Action, Mods, Overlay, ToolContext};
 pub const REACH: f64 = 7.0;
 /// How close to a leg a press takes it, in screen pixels.
 pub const LEG_REACH: f64 = 5.0;
+/// A corner widget sits at least this far inside its corner along each leg, in screen pixels, as the corner widgets
+/// of a shape do.
+const CORNER_INSET: f64 = crate::corners::MIN_INSET_PX;
+/// The largest corner radius a drag sets, in document units.
+const MAX_RADIUS: f64 = 1000.0;
 /// How far a press moves before it drags, in screen pixels.
 const SLOP: f64 = 3.0;
 /// How close a dragged waypoint comes to a line through its neighbours or the route's corners before it is drawn
@@ -44,6 +50,8 @@ pub enum Part {
     /// The middle of a leg of an elbow, by the leg's index, or of the piece of another route that a new waypoint at
     /// this index would split.
     Middle(usize),
+    /// The corner widget of a rounded elbow's corner, by the corner's index: it sets the radius of every corner.
+    Corner(usize),
     /// Anywhere else on the route.
     Leg,
 }
@@ -55,6 +63,7 @@ pub fn part_key(ordinal: usize, part: Part) -> u64 {
         Part::End(last) => (1, usize::from(last)),
         Part::Waypoint(i) => (2, i),
         Part::Middle(i) => (3, i),
+        Part::Corner(i) => (4, i),
     };
     ((ordinal as u64) << 16) | (kind << 12) | (index as u64 & 0xfff)
 }
@@ -71,6 +80,8 @@ pub struct Handles {
     pub middles: Vec<(usize, Point)>,
     /// The corners of an elbow from end to end, both included. None for another route.
     pub legs: Option<Vec<Point>>,
+    /// The corner widget of a rounded elbow, with the index of its corner among `legs`: one at most.
+    pub corners: Vec<(usize, Point)>,
     /// The waypoints the connector keeps.
     stored: Vec<Point>,
     /// The route as drawn.
@@ -104,7 +115,17 @@ impl Handles {
                 .filter(|(_, leg)| leg[0].distance(leg[1]) >= room)
                 .map(|(i, leg)| (i, leg[0].midpoint(leg[1])))
                 .collect();
-            return Some(Self { id, ends, waypoints: vec![], middles, legs: Some(corners), stored, path, spans: vec![] });
+            let mut widgets = vec![];
+            if connector.route == Route::Rounded {
+                let radius = connector.radius.unwrap_or(CORNER_RADIUS);
+                // One widget stands for every corner, on the first corner from the start whose legs are long enough to
+                // tell it from their own handles.
+                let inset = cx.tol(CORNER_INSET);
+                let first =
+                    (1..corners.len().saturating_sub(1)).find_map(|i| Some((i, Turn::at(&corners, i).filter(|turn| turn.room >= 2.0 * inset)?)));
+                widgets.extend(first.map(|(i, turn)| (i, turn.widget(radius, inset))));
+            }
+            return Some(Self { id, ends, waypoints: vec![], middles, legs: Some(corners), corners: widgets, stored, path, spans: vec![] });
         }
         let waypoints = stored.clone();
         let spans = connector.route.spans(from, to, &waypoints);
@@ -117,7 +138,7 @@ impl Handles {
             .enumerate()
             .filter(|&(i, middle)| waypoints.len() < MAX_WAYPOINTS && stops[i].distance(middle) >= room && stops[i + 1].distance(middle) >= room)
             .collect();
-        Some(Self { id, ends, waypoints, middles, legs: None, stored, path, spans })
+        Some(Self { id, ends, waypoints, middles, legs: None, corners: vec![], stored, path, spans })
     }
 
     /// The handles with their places, the ones a press prefers first.
@@ -125,6 +146,7 @@ impl Handles {
         let mut parts = vec![(Part::End(false), self.ends[0]), (Part::End(true), self.ends[1])];
         parts.extend(self.waypoints.iter().enumerate().map(|(i, &p)| (Part::Waypoint(i), p)));
         parts.extend(self.middles.iter().map(|&(i, p)| (Part::Middle(i), p)));
+        parts.extend(self.corners.iter().map(|&(i, p)| (Part::Corner(i), p)));
         parts
     }
 
@@ -134,7 +156,7 @@ impl Handles {
         let handle = self.parts().into_iter().filter(|&(_, at)| at.distance(p) <= reach).min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)));
         if let Some((part, _)) = handle {
             let index = match part {
-                Part::Waypoint(i) | Part::Middle(i) => i,
+                Part::Waypoint(i) | Part::Middle(i) | Part::Corner(i) => i,
                 _ => 0,
             };
             return Some((part, index));
@@ -145,6 +167,35 @@ impl Handles {
         }
         let nearest = self.spans.iter().map(gap).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))?;
         Some((Part::Leg, nearest.0))
+    }
+}
+
+/// A corner of an elbow: where it is, the directions of its two legs out of it, and the length of the shorter leg.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    at: Point,
+    /// The sum of the two legs' unit directions: a point `r` along each leg from the corner is `at + inward * r`.
+    inward: Vec2,
+    room: f64,
+}
+
+impl Turn {
+    fn at(corners: &[Point], i: usize) -> Option<Self> {
+        let (before, at, after) = (*corners.get(i.checked_sub(1)?)?, *corners.get(i)?, *corners.get(i + 1)?);
+        let (u, v) = (before - at, after - at);
+        let room = u.hypot().min(v.hypot());
+        (room > 1e-9).then(|| Self { at, inward: u / u.hypot() + v / v.hypot(), room })
+    }
+
+    /// Where the widget sits for corners of `radius`: at the center of the corner's arc, and no nearer the corner
+    /// than `inset` along each leg.
+    fn widget(&self, radius: f64, inset: f64) -> Point {
+        self.at + self.inward * radius.min(self.room / 2.0).max(inset.min(self.room / 2.0))
+    }
+
+    /// The radius that puts the center of the corner's arc nearest to `p`.
+    fn radius(&self, p: Point) -> f64 {
+        ((p - self.at).dot(self.inward) / self.inward.hypot2().max(1e-9)).clamp(0.0, MAX_RADIUS)
     }
 }
 
@@ -227,6 +278,8 @@ pub struct ConnectorDrag {
     began: bool,
     /// The corners of the elbow at the press, when the press is on one.
     legs: Option<Vec<Point>>,
+    /// The corner whose widget the press is on.
+    turn: Option<Turn>,
     /// The waypoints while the drag runs, with the one being dragged at `index`.
     waypoints: Vec<Point>,
     index: usize,
@@ -262,6 +315,10 @@ impl ConnectorDrag {
             moved: false,
             began: false,
             legs: handles.legs.clone(),
+            turn: match (part, &handles.legs) {
+                (Part::Corner(i), Some(corners)) => Turn::at(corners, i),
+                _ => None,
+            },
             waypoints,
             index,
             snap: Snap::default(),
@@ -276,7 +333,7 @@ impl ConnectorDrag {
 
     /// The connector pressed and the waypoint the press holds, which the keyboard then acts on. An end holds none.
     pub fn waypoint(&self) -> Option<(NodeId, usize)> {
-        (!matches!(self.part, Part::End(_)) && self.legs.is_none()).then_some((self.id, self.index))
+        (!matches!(self.part, Part::End(_) | Part::Corner(_)) && self.legs.is_none()).then_some((self.id, self.index))
     }
 
     /// The connector whose line, not an end or a waypoint, the press is on.
@@ -315,6 +372,18 @@ impl ConnectorDrag {
                 other.binding.zip(end.binding).is_some_and(|(a, b)| a.object == b.object && (a.port == Port::Auto || b.port == Port::Auto));
             self.target = (!same_object && from.at.distance(to.at) >= cx.tol(2.0)).then_some(end);
             return vec![];
+        }
+        if let Part::Corner(_) = self.part {
+            let Some(turn) = self.turn else { return vec![] };
+            let mut out = vec![];
+            if !self.began {
+                self.began = true;
+                out.push(Action::Begin("Corner Radius".into()));
+            }
+            // The radius follows the pointer along the line from the corner through its widget.
+            let radius = (turn.radius(p) * 100.0).round() / 100.0;
+            out.push(Action::Preview("connector.set".into(), json!({"id": self.id, "radius": radius})));
+            return out;
         }
         if let (Some(corners), Part::Middle(i)) = (&self.legs, self.part) {
             let Some((a, b)) = corners.get(i).copied().zip(corners.get(i + 1).copied()) else { return vec![] };
@@ -400,7 +469,11 @@ impl ConnectorDrag {
             return vec![Action::Commit];
         }
         if let (Part::End(last), true, Some(end)) = (self.part, self.moved, self.target) {
-            return vec![Action::Exec("connector.set".into(), json!({"id": self.id, if last { "end" } else { "start" }: end.params()}))];
+            // The corners beside the moved end are found again, as for a connector that is being drawn.
+            return vec![Action::Exec(
+                "connector.set".into(),
+                json!({"id": self.id, if last { "end" } else { "start" }: end.params(), "reroute": true}),
+            )];
         }
         if self.moved || !self.cmd || self.legs.is_some() {
             return vec![];
@@ -430,7 +503,14 @@ impl ConnectorDrag {
         let other = if last { End { at: ends[0], binding: connector.start } } else { End { at: ends[1], binding: connector.end } };
         let (first, second) = if last { (other, end) } else { (end, other) };
         let [from, to] = route_ends(cx, first, second);
-        let path = connector.route.path_through(from, to, &self.waypoints, connector.radius).to_bezpath();
+        let waypoints = match &self.legs {
+            Some(corners) if corners.len() > 2 => {
+                let ends = [(from, first.binding.map(|b| b.object)), (to, second.binding.map(|b| b.object))];
+                waypoints_reattached(cx.doc, &cx.doc.symbol_boxes(), connector.route, ends, &corners[1..corners.len() - 1], last)
+            }
+            _ => self.waypoints.clone(),
+        };
+        let path = connector.route.path_through(from, to, &waypoints, connector.radius).to_bezpath();
         let mut overlays = vec![Overlay::Path { path, color: cx.smart_guide_color, width: 1.0, dashed: false }];
         let dragged = if last { to.at } else { from.at };
         end_marks(cx, &mut overlays, &[(end, dragged)], self.snap.hint);
@@ -585,6 +665,38 @@ mod tests {
         let mut down = ConnectorDrag::hit(&ctx, Point::new(200.0, 60.0), Mods::default()).unwrap();
         let flat = down.drag(&ctx, Point::new(250.0, 95.0), Mods::default());
         assert_eq!(waypoints(flat.last().unwrap()), [[340.0, 60.0]]);
+    }
+
+    #[test]
+    fn a_rounded_elbow_has_one_corner_widget_and_dragging_it_sets_the_radius_of_all_its_corners() {
+        let (mut doc, selection, id, _) = joined_by(Route::Rounded);
+        let paint = paint();
+        // A leg pushed down below the line of the ends gives the elbow four corners.
+        doc.node_mut(id).unwrap().extras_mut().connector_waypoints =
+            [(220.0, 130.0), (220.0, 250.0), (340.0, 250.0), (340.0, 130.0)].map(Point::from).to_vec();
+        let ctx = cx(&doc, &selection, &paint);
+        let handles = &Handles::of(&ctx)[0];
+        assert_eq!(handles.corners.len(), 1, "one widget stands for all four corners");
+        // It is inside the corner it is on: on the side both of the corner's legs run to.
+        let (legs, (i, widget)) = (handles.legs.as_ref().unwrap(), handles.corners[0]);
+        let corner = legs[i];
+        let inward = (legs[i - 1] - corner).normalize() + (legs[i + 1] - corner).normalize();
+        assert!((widget - corner).dot(inward) > 0.0, "{widget:?}");
+        let radius = |action: &Action| match action {
+            Action::Preview(command, params) if command == "connector.set" => params["radius"].as_f64().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let mut drag = ConnectorDrag::hit(&ctx, widget, Mods::default()).unwrap();
+        let wider = drag.drag(&ctx, corner + inward * 30.0, Mods::default());
+        assert!(matches!(&wider[0], Action::Begin(_)));
+        let (far, near) = (radius(&wider[1]), radius(drag.drag(&ctx, corner + inward * 12.0, Mods::default()).last().unwrap()));
+        assert!(far > near && near > 0.0, "further from the corner is a larger radius: {far} and {near}");
+        assert_eq!(radius(drag.drag(&ctx, corner - inward * 20.0, Mods::default()).last().unwrap()), 0.0, "past the corner it is sharp");
+        assert!(drag.waypoint().is_none() && drag.line().is_none());
+        assert!(matches!(drag.finish()[..], [Action::Commit]));
+        // A sharp elbow has no corner widgets.
+        let (doc, selection, ..) = joined();
+        assert!(Handles::of(&cx(&doc, &selection, &paint))[0].corners.is_empty());
     }
 
     #[test]
