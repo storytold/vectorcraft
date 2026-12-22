@@ -1064,6 +1064,7 @@ impl<'a> Writer<'a> {
         for run in &t.runs {
             let text = shown_text(run);
             let run_japanese = in_japanese(&text);
+            let font = font_of(&run.style);
             let mut pieces = text.split('\n').peekable();
             while let Some(piece) = pieces.next() {
                 let ends_paragraph = pieces.peek().is_some();
@@ -1074,7 +1075,7 @@ impl<'a> Writer<'a> {
                     self.paragraph(t.para_at(para));
                     para_start = false;
                 }
-                self.char_style(&run.style, t.para_at(para), run_japanese);
+                self.char_style(&run.style, t.para_at(para), &font, run_japanese);
                 // Whether the font the last `Tf` set is the Japanese form.
                 let mut japanese = run_japanese;
                 // The space before a line's first character, kerning before it (§15.4.6.1).
@@ -1102,7 +1103,7 @@ impl<'a> Writer<'a> {
                     if japanese != in_encoding.is_some() {
                         self.text_string(&mut bytes);
                         japanese = !japanese;
-                        self.font(&run.style, japanese);
+                        self.font(&run.style, &font, japanese);
                     }
                     let [high, low] = code.to_be_bytes();
                     if high != 0 {
@@ -1161,10 +1162,10 @@ impl<'a> Writer<'a> {
         self.line("Ti");
     }
 
-    /// The font of style `st` with its size, ascent and descent, `Tf`: in its Japanese form
-    /// (`name-83pv-RKSJ-H`, §15.4.12) when `japanese`, else in Windows-1252.
-    fn font(&mut self, st: &CharStyle, japanese: bool) {
-        let (mut name, truetype, ascent, descent) = font_of(st);
+    /// The font `font` of style `st` ([`font_of`]) with its size, ascent and descent, `Tf`: in its
+    /// Japanese form (`name-83pv-RKSJ-H`, §15.4.12) when `japanese`, else in Windows-1252.
+    fn font(&mut self, st: &CharStyle, font: &(String, bool, f64, f64), japanese: bool) {
+        let (mut name, truetype, ascent, descent) = font.clone();
         if japanese {
             let _ = write!(name, "-{JAPANESE}");
         }
@@ -1179,9 +1180,9 @@ impl<'a> Writer<'a> {
 
     /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
     /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv` and `TY`
-    /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes. `japanese`: the font is
-    /// set in its Japanese form.
-    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, japanese: bool) {
+    /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes. `japanese`: the font
+    /// `font` ([`font_of`]) is set in its Japanese form.
+    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
         let fill = !st.fill.is_none();
         let stroke = st.has_stroke();
         let render = match (fill, stroke) {
@@ -1200,7 +1201,7 @@ impl<'a> Writer<'a> {
             self.line(if st.overprint_stroke { "1 R" } else { "0 R" });
             self.line_style(&st.stroke_layer());
         }
-        self.font(st, japanese);
+        self.font(st, font, japanese);
         let size = finite(st.size, 12.0);
         ps::push_num(&mut self.body, finite(st.baseline_shift, 0.0));
         self.line(" Ts");

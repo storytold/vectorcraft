@@ -1,7 +1,8 @@
 use super::writer::Writer;
 use super::{
     Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, JAPANESE,
-    LeadingModel, Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
+    LeadingModel, Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps,
+    with_selectors,
 };
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
