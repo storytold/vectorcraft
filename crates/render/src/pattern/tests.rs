@@ -901,7 +901,8 @@ fn a_tile_that_holds_the_gray_of_a_pattern_nested_too_deep_is_drawn_again_where_
 /// An object filled with a pattern shows it alike whether its tile was drawn at the top level or
 /// inside other patterns first, when the tile's art has an effect made from its pixels: neither an
 /// effect image nor halftone art made around the gray of a pattern nested too deep is used where
-/// that pattern is nested less deeply.
+/// that pattern is nested less deeply. Drawn at 200% after 100%, the tiles inside P1 are new, and one
+/// drawn with the halftone art kept from 100% holds the gray too.
 #[test]
 fn effects_around_the_gray_of_a_pattern_nested_too_deep_are_made_again_where_it_is_nested_less() {
     let effects = [
@@ -912,11 +913,20 @@ fn effects_around_the_gray_of_a_pattern_nested_too_deep_are_made_again_where_it_
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     for (id, params) in effects {
         let doc = || doc_with_nested_patterns(vec![vectorcraft_doc::Effect { id: id.into(), params: params.clone(), visible: true }]);
-        let pixels = |d: &Document, name: &str| Renderer::new().render(&page_filled_with(d, name), 200, 200, Affine::IDENTITY, &opts).pixels;
-        let (fresh, d) = (doc(), doc());
-        let expected = pixels(&fresh, "P3");
-        assert!(pixels(&d, "P1") != expected, "{id}: P1 shows the gray of P4");
-        assert!(pixels(&d, "P3") == expected, "{id}: P3 shows P4 after P1 was drawn");
+        let pixels = |d: &Document, name: &str, scale: u32| {
+            let side = 200 * scale;
+            Renderer::new().render(&page_filled_with(d, name), side, side, Affine::scale(f64::from(scale)), &opts).pixels
+        };
+        for (earlier, scale) in [(None, 1), (Some(1), 2)] {
+            let (fresh, d) = (doc(), doc());
+            // First: the two documents' tiles have the same keys, so drawing one drops the other's.
+            let expected = pixels(&fresh, "P3", scale);
+            if let Some(earlier) = earlier {
+                pixels(&d, "P1", earlier);
+            }
+            assert!(pixels(&d, "P1", scale) != expected, "{id} at scale {scale}: P1 shows the gray of P4");
+            assert!(pixels(&d, "P3", scale) == expected, "{id} at scale {scale}: P3 shows P4 after P1 was drawn");
+        }
     }
 }
 
