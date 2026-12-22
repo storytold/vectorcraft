@@ -60,6 +60,10 @@ pub struct NodeExtras {
     /// so that the mask of a graph's design copy follows the art. Copies keep it, also those
     /// without ids. Documents do not save it.
     pub design_mask_link: Option<std::num::NonZeroUsize>,
+    /// While an effect runs on art whose masked objects share ids: whether a Transform effect's
+    /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
+    /// Copies keep it. Documents do not save it.
+    pub mask_copied_whole: Option<bool>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -246,6 +250,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mesh_ink_sources: None,
     baked_stroke_lobes: false,
     design_mask_link: None,
+    mask_copied_whole: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

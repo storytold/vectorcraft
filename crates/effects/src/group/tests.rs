@@ -1678,6 +1678,69 @@ fn a_mask_that_stays_keeps_the_art_it_shares_with_one_that_moves() {
     assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
 }
 
+/// Linking the masks of a graph's design copies and unlinking them again copies the objects that
+/// hold those masks and the outlined art of the masks that move, and no other object.
+#[test]
+fn linking_design_masks_copies_only_the_objects_that_hold_them() {
+    let parts = |id: u64| Node::group(NodeId(id), vec![Arc::new(white_square(id + 1)), Arc::new(white_square(id + 2))]);
+    let mut copy = masked_by(parts(20), white_square(30), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy), Arc::new(parts(40))]);
+    graph.extras_mut().graph = Some(Default::default());
+    let linked = masked_by(parts(50), parts(60), true);
+    let still = masked_by(parts(70), masked_by(parts(80), parts(90), true), false);
+    let source = Node::group(NodeId(1), vec![Arc::new(graph), Arc::new(linked), Arc::new(still)]);
+    let mut shared = std::collections::HashSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(&source, &mut |n| {
+        shared.insert(std::ptr::from_ref(n));
+    });
+    let mut art = source.clone();
+    crate::reshape::linking_design_masks(&mut art, None, &Node::clone, |_| ());
+    let mut copied = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| {
+        if !shared.contains(&std::ptr::from_ref(n)) {
+            copied.push(n.id.0);
+        }
+    });
+    copied.sort_unstable();
+    assert_eq!(copied, [1, 10, 20, 30, 50, 60], "the objects that hold a mask that moves, and its art");
+    assert_eq!(art, source, "every mask has its Link setting again");
+}
+
+/// Masked objects that share an id take a Transform effect's copies each by the art of its own mask,
+/// in either order and through a second effect: as objects with ids of their own do. The masks are
+/// linked ones, or the unlinked ones of a graph's design copies.
+#[test]
+fn masks_of_objects_that_share_an_id_are_copied_each_by_their_own_art() {
+    let transform = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by, "copies": 1, "strokes": true}));
+    for in_graph in [false, true] {
+        for flip in [false, true] {
+            let masks = |ids: [u64; 2]| -> Vec<Node> {
+                let mut art = [white_square(4), Node::group(NodeId(5), vec![Arc::new(white_square(6)), sq(7, 5.0, Color::WHITE)])];
+                if flip {
+                    art.reverse();
+                }
+                let members = ids.into_iter().zip(art).map(|(id, art)| {
+                    let mut n = masked_by(Node::group(NodeId(id), vec![Arc::new(white_square(1))]), art, !in_graph);
+                    n.extras_mut().graph_design_art = in_graph;
+                    Arc::new(n)
+                });
+                let mut g = Node::group(NodeId(10), members.collect());
+                g.extras_mut().graph = in_graph.then(Default::default);
+                g.appearance.effects.extend([transform(30.0), transform(100.0)]);
+                let out = evaluate_container(None, &g).unwrap();
+                vectorcraft_doc::swatches::walk_with_masks(&out, &mut |n| assert_eq!(n.extras().mask_copied_whole, None, "no mark is left"));
+                out.children().unwrap().iter().map(|n| (*n.extras().mask.as_deref().unwrap().art).clone()).collect()
+            };
+            let apart = masks([2, 3]);
+            assert_ne!(apart[0], apart[1]);
+            for id in [0, 2] {
+                assert!(masks([id, id]) == apart, "objects with id {id}, in a graph: {in_graph}, flipped: {flip}");
+            }
+        }
+    }
+}
+
 /// Reshaping a graph does not copy the art of the other unlinked masks around it, which stay where
 /// they are: the result shares it with the source.
 #[test]

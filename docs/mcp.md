@@ -8260,6 +8260,8 @@ already walks Image Trace. Short agent entry points:
   brush art keeps that order around one editable compound shape. Interleaved paint is refused before
   any artwork, selection or history changes because preserving it would require splitting the editable
   shape. Hidden and unpainted rows do not affect this order check.
+  A linked opacity mask in the art of a brush follows the art along the path. An image, type or symbol
+  instance in the mask's art can't bend: it is moved, turned and scaled as the art at its center is.
   A target that names a brush missing from the document library is refused before any artwork,
   selection or undo history changes; the error names the missing brush. Hidden objects stay hidden
   after expansion. Object transparency and the opacity mask apply once to the whole replacement group.

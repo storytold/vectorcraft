@@ -2666,7 +2666,7 @@ fn reshape_leaves_checked(
 /// linked ([`outline_moving_masks`]): the live objects in it are evaluated with the masks as they
 /// are, and `f` moves the masks of designs in what they make. `h` is the map when `f` projects the
 /// art.
-fn linking_design_masks<T>(
+pub(crate) fn linking_design_masks<T>(
     art: &mut Node,
     h: Option<&craft_geom::Homography>,
     outlined: &dyn Fn(&Node) -> Node,
@@ -2932,12 +2932,18 @@ fn reshape_linked_leaves(
     each_linked_mask(art, false, 0, &mut |_, m| used = used.plus(art_cost(m)));
     let max = budget.at_least(used);
     // Read before the effects run: a path's own copies don't make it art of several objects. The
-    // same holds for the art of each mask, listed by the object it masks.
+    // same holds for the art of each mask, listed by the object it masks. When objects share an id
+    // and their masks differ in it, each object is marked with its own.
     let copy_whole = copies_whole(art);
     let mut wholes = HashMap::new();
+    let mut differ = false;
     each_linked_mask(art, false, 0, &mut |id, m| {
-        wholes.entry(id).or_insert_with(|| copies_whole(m));
+        let whole = copies_whole(m);
+        differ |= *wholes.entry(id).or_insert(whole) != whole;
     });
+    if differ {
+        mark_masks_copied_whole(art, false, 0);
+    }
     let mut warped = WarpedImages::new();
     // The raster effects of what the art holds follow each Transform effect that moves it once,
     // whatever its options, unless one of the effects makes copies or moves at random
@@ -2961,6 +2967,9 @@ fn reshape_linked_leaves(
             && let Some(complete) = complete.as_deref_mut()
         {
             *complete = false;
+            if differ {
+                unmark_masks_copied_whole(art);
+            }
             return whole;
         }
         if (ran.masks || ran.short)
@@ -2989,14 +2998,60 @@ fn reshape_linked_leaves(
     {
         *complete = false;
     }
+    if differ {
+        unmark_masks_copied_whole(art);
+    }
     whole
+}
+
+/// Mark each object with a linked mask that [`each_linked_mask`] reaches in `n` with
+/// [`copies_whole`] of the mask's art ([`vectorcraft_doc::NodeExtras::mask_copied_whole`]).
+fn mark_masks_copied_whole(n: &mut Node, own: bool, depth: usize) {
+    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
+        return;
+    }
+    if own
+        && reshapes_mask_of(n)
+        && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
+    {
+        let whole = copies_whole(&m.art);
+        if has_linked_mask(&m.art, true) {
+            mark_masks_copied_whole(Arc::make_mut(&mut m.art), true, depth + 1);
+        }
+        n.extras_mut().mask_copied_whole = Some(whole);
+    }
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+        for c in children.iter_mut() {
+            if has_linked_mask(c, true) {
+                mark_masks_copied_whole(Arc::make_mut(c), true, depth);
+            }
+        }
+    }
+}
+
+/// Take the marks of [`mark_masks_copied_whole`] off `n`, everything under it and its mask art.
+fn unmark_masks_copied_whole(n: &mut Node) {
+    fn marked(n: &Node) -> bool {
+        let x = n.extras();
+        x.mask_copied_whole.is_some() || x.mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
+    }
+    if n.extras().mask_copied_whole.is_some() {
+        n.extras_mut().mask_copied_whole = None;
+    }
+    if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| marked(&m.art)) {
+        unmark_masks_copied_whole(Arc::make_mut(&mut m.art));
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
+        unmark_masks_copied_whole(Arc::make_mut(c));
+    }
 }
 
 /// One geometry effect of an object run over its art ([`reshape_leaves_apart`]): the effect, its
 /// merged params, the reference box and seed of the object's art, where a deferred live-effect
 /// plug-in is listed, whether each Transform copy becomes an object, the document that the
 /// swatches and patterns of painted pieces are looked up in, [`copies_whole`] of the art of
-/// each linked mask before the first effect, by the id of the object it masks, and whether one of
+/// each linked mask before the first effect, by the id of the object it masks (objects that share
+/// an id can carry their own, [`mark_masks_copied_whole`]), and whether one of
 /// the object's effects holds the raster effects in its art back from its Transform effects
 /// ([`follow_art`]), and whether incomplete plug-in results and Transform copies anywhere in the
 /// art are reported (`strict`).
@@ -3355,11 +3410,11 @@ impl Step<'_> {
             return false;
         }
         let stays = holds_any(n, skip.kept);
-        let id = n.id;
+        let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
         let before = *used;
         let mut art = (*m.art).clone();
-        let whole = self.wholes.get(&id).copied().unwrap_or_else(|| copies_whole(&art));
+        let whole = whole.unwrap_or_else(|| copies_whole(&art));
         let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, true, depth + 1));
         match ran {
             Some(ran) if ran.complete() => {

@@ -47,6 +47,8 @@ struct Warp<'a> {
     source_origin: Vec2,
     /// Which opacity masks bend with the art they mask.
     scope: MaskScope,
+    /// The art is that of an opacity mask, whose objects that can't bend are kept ([`keeps_kind`]).
+    in_mask: bool,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -57,8 +59,16 @@ struct Warp<'a> {
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
 /// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
 /// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
-/// ([`MaskScope`]), bends with the object it masks.
+/// ([`MaskScope`]), bends with the object it masks. An image, type or other object in it that can't
+/// bend moves, turns and scales as the bend does at its center ([`affine_at`]), as without it the
+/// mask would hide the art.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
+    if warp.in_mask && keeps_kind(n) {
+        let a = affine_at(f, n.geometric_bounds()?)?;
+        let mut out = prepared(n, warp.width_scale, warp.scope, true)?;
+        warp.scope.transform(&mut out, a, false);
+        return Some(out);
+    }
     let warp = Warp { scope: warp.scope.at(n), ..warp };
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
@@ -84,8 +94,29 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         }
         _ => return None,
     }
-    map_mask(&mut out, warp.scope, |art, scope| warp_node(art, f, Warp { scope, ..warp }));
+    map_mask(&mut out, warp.scope, |art, scope| warp_node(art, f, Warp { scope, in_mask: true, ..warp }));
     Some(out)
+}
+
+/// Is `n`, in the art of an opacity mask, an object that can't bend and is moved as one: anything
+/// but a path, compound path, group, layer or guide?
+fn keeps_kind(n: &Node) -> bool {
+    !matches!(
+        n.kind,
+        NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. }
+    )
+}
+
+/// The affine map that moves, turns and scales box `b` as `f` does at its center, from points a
+/// sixteenth of the box to each side of it. `None` when `f` can't place them or flattens the box.
+fn affine_at(f: &dyn Fn(Point) -> Point, b: Rect) -> Option<Affine> {
+    let c = b.center();
+    let (dx, dy) = (Vec2::new(b.width() / 16.0, 0.0), Vec2::new(0.0, b.height() / 16.0));
+    let u = (f(c + dx) - f(c - dx)) / (2.0 * dx.x);
+    let v = (f(c + dy) - f(c - dy)) / (2.0 * dy.y);
+    let to = f(c).to_vec2();
+    let a = Affine::translate(to) * Affine::new([u.x, u.y, v.x, v.y, 0.0, 0.0]) * Affine::translate(-c.to_vec2());
+    (a.is_finite() && a.determinant().abs() > 1e-12).then_some(a)
 }
 
 /// Replace the art of `n`'s opacity mask, if it has one that follows `n` in `scope`, with what
@@ -488,19 +519,20 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// curves survive.
 ///
 /// Everything else matches [`warp_node`] deliberately, so curves are the only difference between
-/// the two routes: the same node kinds are kept and the rest dropped, `live` is cleared on every
+/// the two routes: the same node kinds are kept (images, type and the like only in the art of
+/// opacity masks, where they take the transform) and the rest dropped, `live` is cleared on every
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
 /// `width_scale` at every level rather than by the transform's own factor, the art of the opacity
 /// masks that move with the art included.
 fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale, MaskScope::default())?;
+    let mut out = prepared(n, width_scale, MaskScope::default(), false)?;
     out.transform(a, false);
     Some(out)
 }
 
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-/// `outer` is the scope around `n`.
-fn prepared(n: &Node, width_scale: f64, outer: MaskScope) -> Option<Node> {
+/// `outer` is the scope around `n`, and `in_mask` tells that `n` is in the art of a mask.
+fn prepared(n: &Node, width_scale: f64, outer: MaskScope, in_mask: bool) -> Option<Node> {
     let scope = outer.at(n);
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
@@ -512,15 +544,16 @@ fn prepared(n: &Node, width_scale: f64, outer: MaskScope) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale, scope)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale, scope, in_mask)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
             *children = kids;
         }
+        _ if in_mask && keeps_kind(n) => {}
         _ => return None,
     }
-    map_mask(&mut out, scope, |art, scope| prepared(art, width_scale, scope));
+    map_mask(&mut out, scope, |art, scope| prepared(art, width_scale, scope, true));
     Some(out)
 }
 
@@ -556,6 +589,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             breaks: &[],
             source_origin: t.source_origin,
             scope: MaskScope::default(),
+            in_mask: false,
         },
     )
 }
@@ -592,6 +626,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             breaks: &breaks,
             source_origin: t.source_origin,
             scope: MaskScope::default(),
+            in_mask: false,
         },
     )
 }
@@ -1207,7 +1242,7 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
         let (source_origin, scope) = (t.source_origin, MaskScope::default());
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin, scope })
+        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin, scope, in_mask: false })
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1695,6 +1730,7 @@ mod tests {
                     breaks: &[],
                     source_origin: Vec2::ZERO,
                     scope: MaskScope::default(),
+                    in_mask: false,
                 },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
@@ -1772,5 +1808,67 @@ mod tests {
             }
         }
         assert_eq!(anchors_of(&masked(true)), 8, "the anchor budget counts the mask's art");
+    }
+
+    /// An image in a mask's art can't bend. On a straight run it takes the art's transform, and on a
+    /// bent or widened one it is placed as the run runs at its center, a linked mask's and a design
+    /// copy's in a graph alike. An image in the art itself is still left out.
+    #[test]
+    fn an_image_in_the_art_of_a_mask_is_placed_with_the_art() {
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let image = |id: u64| {
+            let im = vectorcraft_doc::ImageObject {
+                key: "k".into(),
+                width: 40,
+                height: 40,
+                xf: Affine::translate((0.0, -20.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(id), NodeKind::Image(Box::new(im)))
+        };
+        let art = |linked: bool, grouped: bool| {
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(b), Appearance::default());
+            let mask = if grouped { Node::group(NodeId(3), vec![Arc::new(image(2))]) } else { image(2) };
+            let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+            mask.linked = linked;
+            n.extras_mut().mask = Some(Box::new(mask));
+            n.extras_mut().graph_design_art = !linked;
+            let mut graph = Node::group(NodeId(4), vec![Arc::new(n), Arc::new(image(5))]);
+            graph.extras_mut().graph = (!linked).then(Default::default);
+            graph
+        };
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((320.0, 0.0));
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        for (name, t) in [("bent", tracks(&round, 0.05).remove(0)), ("straight", tracks(&line, 0.01).remove(0))] {
+            for (linked, grouped) in [(true, false), (true, true), (false, false), (false, true)] {
+                let art = art(linked, grouped);
+                let runs = [("placed", 2.0, bend(&t, &art, b, along, 2.0)), ("widened", 1.0, bend_widened(&t, &art, b, along, 2.0, &|_| 0.5, &[]))];
+                for (how, across, out) in runs {
+                    let what = format!("{name} run, {how}, linked: {linked}, grouped: {grouped}");
+                    let out = out.expect("the art is drawn");
+                    let [n] = out.children().expect("a group").as_slice() else { panic!("{what}: an image in the art is left out") };
+                    let mask = n.extras().mask.as_deref().expect("the mask is kept");
+                    let mut placed = vec![];
+                    vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+                        if let NodeKind::Image(im) = &n.kind {
+                            placed.push(im.xf);
+                        }
+                    });
+                    let [xf] = placed.as_slice() else { panic!("{what}: the mask keeps its image, got {}", placed.len()) };
+                    let center = *xf * Point::new(20.0, 20.0);
+                    let want = t.map(120.0, 0.0);
+                    assert!(center.distance(want) < 1e-6, "{what}: the image is centered on the run at {want:?}, got {center:?}");
+                    let (ahead, side) = (*xf * Point::new(40.0, 20.0) - center, *xf * Point::new(20.0, 40.0) - center);
+                    assert!((ahead.hypot() - 20.0).abs() < 0.1, "{what}: as long as the run it covers, got {}", ahead.hypot());
+                    assert!((side.hypot() - 20.0 * across).abs() < 0.1, "{what}: scaled across, got {}", side.hypot());
+                    assert!(ahead.normalize().dot(t.map(121.0, 0.0) - t.map(119.0, 0.0)) > 1.99, "{what}: turned as the run is");
+                }
+            }
+        }
     }
 }
