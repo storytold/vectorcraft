@@ -1031,9 +1031,9 @@ impl<'a> Printed<'a> {
             _ => None,
         });
         // A type path draws its own fills and strokes.
-        let type_path = drawn_type_path_appearance(n).map_or(&[][..], |a| a.items.as_slice());
-        let type_path = type_path.iter().filter(|i| paints(i)).map(AppearanceItem::paint);
-        let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(type_path).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
+        let type_path = drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter());
+        let type_path = type_path.filter(|i| paints(i)).map(AppearanceItem::paint);
+        let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(run_patterns.flatten()).chain(type_path).filter_map(pattern_name).collect();
         let brushed = vectorcraft_brush::has_brush(n);
         let graphics = shown_graphic_symbols(self.d, n);
         if (mask.is_some() || !patterns.is_empty() || brushed || !graphics.is_empty()) && areas.is_none_or(|a| !open || self.meets(n, a)) {
@@ -2869,6 +2869,34 @@ mod tests {
             .unwrap();
         assert_eq!(r, json!({"runs": 0}));
         assert_eq!(pattern_families(&s, "Dots"), ["Source Serif 4"]);
+    }
+
+    #[test]
+    fn print_follows_patterns_painted_by_the_type_frame() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let tile = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Source Serif 4"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Letter Tile", "edit": false})).unwrap();
+        s.execute("select.set", &json!({"ids": [tile]})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        let frame = s.execute("text.create", &json!({"x": 20, "y": 50, "text": "Text", "area": {"width": 80, "height": 60}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let tile_paints = |fill, stroke| {
+            let pattern = || vectorcraft_doc::pattern::pattern_paint("Letter Tile");
+            vectorcraft_doc::Appearance::basic(if fill { pattern() } else { Paint::None }, if stroke { pattern() } else { Paint::None }, 2.0)
+        };
+        for (fill, stroke) in [(true, false), (false, true), (false, false)] {
+            s.edit("Paint the type frame", |d, _| {
+                let NodeKind::Text(t) = &mut d.node_mut(NodeId(frame)).unwrap().kind else { panic!("not type") };
+                t.type_path_paint = Some(Box::new(tile_paints(fill, stroke)));
+                Ok(())
+            })
+            .unwrap();
+            let d = &s.doc().unwrap().doc;
+            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
+            assert_eq!(report.fonts.iter().any(|(family, ..)| family == "Source Serif 4"), fill || stroke);
+        }
     }
 
     /// Characters of area type that don't fit its frame paint nothing: their pattern's type isn't
