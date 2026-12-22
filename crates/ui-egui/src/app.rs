@@ -746,8 +746,11 @@ impl VectorcraftApp {
         }
         crate::script_runs::poll(self);
         // Apply the work that waited for the script in the frame it ended in.
-        if script_was_running && !self.session.script_running() && self.poll_finished_work() {
-            ctx.request_repaint();
+        if script_was_running && !self.session.script_running() {
+            self.follow_fonts();
+            if self.poll_finished_work() {
+                ctx.request_repaint();
+            }
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);

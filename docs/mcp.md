@@ -20922,13 +20922,14 @@ These are similar fonts, not identified ones: the lettering may be in another fo
 After Find Matching Fonts, when no font here matches every shape, the Retype panel runs this search in the background
 and lists up to ten of these fonts under Similar fonts you can download, with their source, license and size. Download
 gets a font and installs it for every Craft app, with the same consent as in the Missing Fonts dialog, and Apply then
-sets it on the live text selected. Nothing is requested before Download is pressed. `retype.list` returns the list as
+sets it on the live text selected. A font is requested only when Download is pressed or, once downloads are on, by
+`retype.downloadFont`. `retype.list` returns the list as
 `similar`: `{searching, truncated, fonts: [{family, style, likeness, source, license, size, state, error}], downloadAccess,
 downloading, downloadProgress, error}`. `searching` stays true until the search finishes and its results have been
 looked up in the font list. The panel announces the search and how many fonts it found, and reports when shapes went
 uncompared (`similar.truncated`). `state` is `offered`, `installed` or `failed`, and `error` in a row is why its last
-download failed. `downloadAccess` is `on`, `notChosen` or `off`, and empty where fonts can't be downloaded: then no
-search runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search failed, why
+download failed. `downloadAccess` is `on`, `notChosen` or `off`. It is empty when no search for similar fonts has started:
+after `retype.reset`, when a font matches every shape, and where fonts can't be downloaded. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search failed, why
 the last download did not start or why the font list can't be read.
 
 `retype.downloadFont {family, style}` downloads a font listed under `similar`, and `retype.stopDownload {}` stops that
