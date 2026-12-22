@@ -380,6 +380,8 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
+/// The default actions read the selection and never lay type out, so the fonts are left out: they change while the
+/// installed ones are scanned and when one is loaded.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -392,7 +394,6 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
         crate::dock::inputs::selection(app, ctx).hash(&mut h);
     }
     crate::i18n::current().code().hash(&mut h);
-    vectorcraft_text::layout_inputs().hash(&mut h);
     app.any_dialog_open().hash(&mut h);
     if app.ui.quick_actions.is_empty() {
         // These checks can change whether a default is listed. Their published values
