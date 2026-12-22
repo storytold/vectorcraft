@@ -197,7 +197,15 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     // A PostScript name that is the whole family name (`Fjord-One` of Fjord One) has no style suffix.
     let family = plain(&family.family);
     let styled = file.postscript.iter().filter(|name| plain(name) != family);
-    for (_, suffix) in styled.filter_map(|name| name.split_once('-')) {
+    for name in styled {
+        // Prefer a separator after the entire family, including any internal hyphens.
+        // If the name uses a different PostScript family, keep accepting its style suffix.
+        let split = name
+            .match_indices('-')
+            .find(|(i, _)| plain(&name[..*i]) == family)
+            .map(|(i, _)| &name[i + 1..])
+            .or_else(|| name.split_once('-').map(|(_, suffix)| suffix));
+        let Some(suffix) = split else { continue };
         let suffix = plain(suffix);
         if suffix == wanted {
             return true;

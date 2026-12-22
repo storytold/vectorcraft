@@ -38,6 +38,8 @@ fn test_index() -> Index {
         "families": [
             one_file_family("Arrival Sans3", "arrival", 5),
             one_file_family("Closing Sans3", "closing", 6),
+            { "family": "Dosis-v2007", "license": "OFL", "license_path": null,
+              "files": [file("ofl/dosis/Dosis-v2007-Medium.ttf", 21, "normal", 500, &["Dosis-v2007-Medium"])] },
             one_file_family("Fetchme Sans3", "fetchme", 1),
             one_file_family("Halfway Sans3", "halfway", 2),
             one_file_family("Partial Sans3", "partial", 3),
@@ -201,6 +203,7 @@ fn only_the_exact_family_and_style_is_offered() {
     for family in ["Zz One", "Zz-One"] {
         assert_eq!(path(family, "Regular").as_deref(), Some("ofl/one/One.ttf"), "{family}: One is in the family's name");
     }
+    assert_eq!(path("Dosis-v2007", "Medium").as_deref(), Some("ofl/dosis/Dosis-v2007-Medium.ttf"));
     assert_eq!(path("Zz Variable", "SemiBold").as_deref(), Some("ofl/variable/Variable[wght].ttf"));
     assert_eq!(path("ZzStatic-Bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "a family that is a PostScript name");
     assert_eq!(path("zzstatic-bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "in any case");
@@ -220,6 +223,7 @@ fn only_the_exact_family_and_style_is_offered() {
         ("Zz One", "One", "a part of the family's name"),
         ("Zz Static", "Book", "another name for the weight"),
         ("Zz Book", "Regular", "the weight is 400 but the PostScript style is Book"),
+        ("Dosis-v2007", "v2007-Medium", "the family's version is not part of the style"),
         ("Zz Variable", "Medium", "a weight on the axis with no name in the font"),
         ("Zz Static", "—", "no letters"),
     ] {
