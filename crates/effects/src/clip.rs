@@ -280,15 +280,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         return Some(p);
     }
     // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
-    if let NodeKind::Text(t) = &cur.kind
-        && let Some(mut o) = if crate::reshape::is_similarity(t.xf) {
-            crate::reshape::outline_text_with_frame(cur, false)
-        } else {
-            let mut glyphs = cur.clone();
-            crate::reshape::clear_clipping_text_paint(&mut glyphs);
-            crate::reshape::outline_text_with_frame(&glyphs, false)
-        }
-    {
+    if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects.clone();
         if let Some(mut e) = crate::group::evaluate_container(None, &o) {

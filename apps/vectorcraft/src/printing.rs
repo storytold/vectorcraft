@@ -1,5 +1,6 @@
 //! Desktop printer transport. VectorCraft composes the sheets; craft-print owns discovery and spooling.
-//! CUPS jobs leave repeated copies to the queue. Windows and direct-PDF jobs embed every copy.
+//! Desktop queues handle the requested copies, including the Windows driver's validated
+//! PrintTicket and craft-print's fallback. Direct-PDF jobs embed every copy.
 use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer, PrinterLookup, PrinterOption, SharedPrinterOptionsFn};
 
@@ -197,7 +198,7 @@ impl PrintService for SystemPrint {
         !cfg!(target_os = "macos")
     }
     fn makes_copies(&self) -> bool {
-        queue_makes_copies(cfg!(windows))
+        true
     }
     fn has_setup(&self) -> bool {
         true
@@ -218,11 +219,6 @@ impl PrintService for SystemPrint {
     fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
         self.papers.poll(printer, fresh, std::time::Instant::now(), |printer| installed_papers(&printer))
     }
-}
-
-/// Windows jobs embed every copy; CUPS queues make the copies.
-fn queue_makes_copies(windows: bool) -> bool {
-    !windows
 }
 
 /// Setup…'s driver dialog for `printer` (`None`: the default printer): `dialog` shows it for a job on that printer,
@@ -1181,12 +1177,12 @@ mod job_settings_tests {
         let mut session = vectorcraft_engine::Session::new();
         session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
         session.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
-        assert_eq!(super::SystemPrint::default().makes_copies(), super::queue_makes_copies(cfg!(windows)));
-        for windows in [false, true] {
-            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows)});
+        let spooler_copies = super::SystemPrint::default().makes_copies();
+        assert!(spooler_copies, "the desktop queue handles copies on every platform");
+        for collate in [false, true] {
+            let params = serde_json::json!({"settings": {"copies": 18, "collate": collate}, "spoolerCopies": spooler_copies});
             let reply = session.execute("file.print", &params).unwrap();
-            let copies = if windows { 3 } else { 1 };
-            let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": copies}})).unwrap();
+            let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": 1, "collate": collate}})).unwrap();
             let pdf = |reply: &serde_json::Value| vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
             let mut actual = pdf(&reply);
             let mut expected = pdf(&expected);
@@ -1197,12 +1193,13 @@ mod job_settings_tests {
             set_pdf_export_time(&mut expected, b'0');
             assert_eq!(actual, expected, "platform policy preserves all requested copies and their content");
             let actual = vectorcraft_pdf::info(&actual, None).unwrap();
-            assert_eq!(actual.pages.len(), copies);
-            assert_eq!(reply["pages"], 3);
-            assert_eq!(reply.get("copies").is_none(), windows);
-            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows), "maxPages": 2});
+            assert_eq!(actual.pages.len(), 1);
+            assert_eq!(reply["pages"], 18);
+            assert_eq!(reply["copies"], 18);
+            assert_eq!(reply["collate"], collate);
+            let params = serde_json::json!({"settings": {"copies": 18}, "spoolerCopies": spooler_copies, "maxPages": 17});
             let refused = session.execute("file.print", &params).unwrap();
-            assert_eq!(refused, serde_json::json!({"pages": 3, "format": "pdf"}));
+            assert_eq!(refused, serde_json::json!({"pages": 18, "format": "pdf"}));
         }
     }
 

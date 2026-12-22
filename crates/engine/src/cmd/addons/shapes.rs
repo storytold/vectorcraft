@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -252,8 +252,8 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let r = rect_of(p, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
     let xf = rect_xf(r, f64_or(p, "rotation", 0.0));
-    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie, xf };
-    let cs = CustomShape::Ellipse { w: r.width(), h: r.height(), pie, arc_mode, xf };
+    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie, xf, anchors: 4 };
+    let cs = CustomShape::Ellipse { w: r.width(), h: r.height(), pie, arc_mode, xf, anchors: 4 };
     insert_custom(s, "Ellipse", Some(live), cs)
 }
 
