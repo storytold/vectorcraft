@@ -127,6 +127,34 @@ impl Document {
         std::borrow::Cow::Owned(d)
     }
 
+    /// The document for output that leaves template layers out: each template layer inside a layer or
+    /// group with a visible fill, stroke or effect of its own, at any depth, is hidden and emptied,
+    /// and has no appearance and opacity mask. A container's own fills, strokes and effects read the
+    /// art of its sublayers, so this comes before they are evaluated. The emptied layers stay in
+    /// their places. Borrowed when there are none; other template layers stay as they are.
+    pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
+        let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, false)).collect();
+        if changed.iter().all(Option::is_none) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut d = self.clone();
+        for (root, new) in d.art_roots_mut().zip(changed) {
+            if let Some(new) = new {
+                *root = new;
+            }
+        }
+        std::borrow::Cow::Owned(d)
+    }
+
+    /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
+    pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
+        for layer in layers {
+            if let Some(new) = with_template_sublayers_emptied(layer, false) {
+                *layer = new;
+            }
+        }
+    }
+
     /// The roots of every tree of the document's art: the layers, symbol definitions, graph designs,
     /// pattern swatches, the original of the pattern being edited and [`Self::mounted_art`].
     /// Opacity masks hang off nodes in these trees.
@@ -285,6 +313,38 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
         Value::Array(a) => a.iter_mut().for_each(json_stars_to_paths),
         _ => {}
     }
+}
+
+/// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
+/// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
+/// or effect. The clipping path of a clipping layer or group stays as it is.
+fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
+    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
+    if n.is_template() {
+        if !read || (!n.visible && children.is_empty()) {
+            return None;
+        }
+        let mut empty = Node { visible: false, ..Node::new(n.id, n.kind.clone()) };
+        if let Some(held) = empty.children_mut() {
+            held.clear();
+        }
+        return Some(Arc::new(empty));
+    }
+    let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    let mut changed: Option<Vec<Arc<Node>>> = None;
+    for (i, c) in children.iter().enumerate().skip(usize::from(*clip)) {
+        if let Some(new) = with_template_sublayers_emptied(c, read)
+            && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+        {
+            *slot = new;
+        }
+    }
+    let changed = changed?;
+    let mut new = Node::clone(n);
+    if let Some(held) = new.children_mut() {
+        *held = changed;
+    }
+    Some(Arc::new(new))
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,

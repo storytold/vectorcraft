@@ -1850,6 +1850,10 @@ pub(super) fn art_image(
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    // Appearances throughout the document print without their template sublayers.
+    if let std::borrow::Cow::Owned(filtered) = doc.without_template_sublayers() {
+        doc = filtered;
+    }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);

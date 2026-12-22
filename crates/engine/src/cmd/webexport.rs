@@ -678,6 +678,7 @@ pub struct WebRender {
 /// background is white).
 pub fn render(doc: &Document, s: &WebSettings) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
+    let doc = doc.without_template_sublayers();
     let (region, scale) = region(&doc, s)?;
     let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 4]);
     let opts = vectorcraft_render::RenderOptions {

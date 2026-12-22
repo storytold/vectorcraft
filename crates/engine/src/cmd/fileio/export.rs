@@ -11,7 +11,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use crate::DocState;
 
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
-use super::encode::single_artboard;
+use super::encode::with_single_artboard;
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -624,26 +624,32 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
+/// them ([`Document::without_template_sublayers`]), `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
-    isolated_art(doc, ids).1
+    isolated_art(doc, ids, &doc.without_template_sublayers()).1
 }
 
-/// The layers of [`isolated`] and their crop.
-fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
+/// The layers of [`isolated`] and their crop. A template layer that holds one of `ids` shows it, so
+/// template sublayers are emptied once the objects are in their layers. Symbol instances are
+/// measured with the definitions in `filtered`.
+fn isolated_art(doc: &Document, ids: &[NodeId], filtered: &Document) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
-    let layers = enclosed(doc, &keep, true);
-    let symbols = doc.symbol_boxes();
+    let mut layers = enclosed(doc, &keep, true);
+    Document::empty_template_sublayers(&mut layers);
+    let symbols = filtered.symbol_boxes();
     let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
+/// The template sublayers that the crop leaves out are empty here too, including in symbol definitions.
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    let (layers, bounds) = isolated_art(doc, ids);
+    let filtered = doc.without_template_sublayers();
+    let (layers, bounds) = isolated_art(doc, ids, &filtered);
     let bounds = bounds?;
-    let mut d = single_artboard(doc, bounds, name);
+    let mut d = with_single_artboard(filtered.into_owned(), bounds, name);
     d.layers = layers;
     Some((d, bounds))
 }

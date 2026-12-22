@@ -218,7 +218,8 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
 
 /// What `draw` returns when it draws `doc`'s artboard rectangle `region` as a PNG export does, with
 /// that export's notes in its order. `draw` is given `doc` with its linked images and placed
-/// documents read from their files (`place::document::full_documents`). The notes are type
+/// documents read from their files (`place::document::full_documents`) and without its template
+/// sublayers ([`Document::without_template_sublayers`]). The notes are type
 /// on `region` that doesn't fit its frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
@@ -228,6 +229,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOn
 
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
+    let full = full.without_template_sublayers();
     let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(&full)));
     if vectorcraft_doc::cancel::is_cancelled() {
         return (drawn, Vec::new());

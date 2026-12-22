@@ -1247,6 +1247,10 @@ mod seconds_tests {
 /// [`encode_all`] without the font substitution warning.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
+    // Formats that only draw the art leave out template sublayers before any layer's own fills,
+    // strokes and effects read them. EPS and SVG do so after taking their editing data.
+    let drawn = f.raster || matches!(f.id, "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx");
+    let doc = &*if drawn { doc.without_template_sublayers() } else { Cow::Borrowed(doc) };
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
     let use_artboards =

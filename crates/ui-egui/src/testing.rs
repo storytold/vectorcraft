@@ -338,6 +338,31 @@ pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
     d
 }
 
+/// A 100 × 100 pt document whose one layer has a red fill of its own and holds a sublayer, a template
+/// layer when `template` is true, with a blue square.
+pub(crate) fn filled_layer_with_sublayer(template: bool) -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+        *is_template = template;
+        children.push(Arc::new(square));
+    }
+    let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+    art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    art.children_mut().unwrap().push(Arc::new(notes));
+    d.layers = vec![Arc::new(art)];
+    d
+}
+
 /// The desktop exclusive writer for filesystem-backed export fixtures.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn new_file_writer() -> crate::services::WriteNewFn {

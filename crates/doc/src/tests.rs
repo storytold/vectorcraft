@@ -1052,6 +1052,41 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
 }
 
+/// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
+/// visible fill, stroke or effect; it keeps its place. Without one, the document is borrowed.
+#[test]
+fn template_sublayers_are_emptied_under_an_appearance() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = d.layers[0].id;
+    let [plain, notes, top] = ["Plain", "Notes", "Top"].map(|name| d.add_layer(Some(name)));
+    d.move_node(plain, Some(art), 0).unwrap();
+    d.move_node(notes, Some(plain), 0).unwrap();
+    for layer in [notes, top, plain] {
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+    }
+    for layer in [notes, top] {
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *template = true;
+        }
+    }
+    let held = |d: &Document, layer| d.node(layer).unwrap().children().unwrap().len();
+    assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "no appearance reads the template");
+    // An effect whose eye is off reads nothing.
+    let mut effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: false };
+    d.node_mut(art).unwrap().appearance.effects.push(effect.clone());
+    assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "the effect is hidden");
+    effect.visible = true;
+    d.node_mut(art).unwrap().appearance.effects = vec![effect];
+    let out = d.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 1, 2));
+    let emptied = out.node(notes).unwrap();
+    assert!(emptied.is_template() && !emptied.visible);
+    assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
+    assert_eq!(held(&d, notes), 1, "the document is not changed");
+    assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]

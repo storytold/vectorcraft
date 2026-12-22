@@ -782,6 +782,178 @@ fn template_sublayers_are_left_out_too() {
     assert!(s.execute("document.exportSelection", &json!({"format": "png"})).is_err(), "nothing but template art is selected");
 }
 
+/// What the sublayer of [`dressed_layer`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum Sublayer {
+    /// An ordinary layer that holds a blue square.
+    Art,
+    /// A template layer that holds the blue square.
+    Template,
+    /// A template layer that holds nothing.
+    EmptyTemplate,
+}
+
+/// A 100×80 pt page with one layer dressed by `look`, a fill or an effect of its own. It holds a
+/// green square and a sublayer. → the document, the layer and the blue square.
+fn dressed_layer(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind};
+
+    let mut doc = Document::new(100.0, 80.0);
+    let square = |doc: &mut Document, r: Rect, c: Color| {
+        Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    let green = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+    let blue = square(&mut doc, Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    let ids = (art.id, blue.id);
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = sublayer != Sublayer::Art;
+        if sublayer != Sublayer::EmptyTemplate {
+            children.push(std::sync::Arc::new(blue));
+        }
+    }
+    *art.children_mut().unwrap() = vec![std::sync::Arc::new(green), std::sync::Arc::new(notes)];
+    if look == "fill" {
+        art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    } else {
+        // Scales about the center of all the art it reads.
+        art.appearance.effects.push(Effect { id: look.into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+    }
+    doc.layers = vec![std::sync::Arc::new(art)];
+    (doc, ids.0, ids.1)
+}
+
+/// The looks of [`dressed_layer`]: a fill, which paints the shapes of its sublayers, and a geometry
+/// effect, which measures them.
+const LOOKS: [&str; 2] = ["fill", "distort.transform"];
+
+/// A layer's own fill and geometry effect draw the same file whether or not a template sublayer
+/// holds art, in every format that only draws the art and on the page of an EPS and SVG.
+#[test]
+fn a_layers_appearance_leaves_out_its_template_sublayers() {
+    // The bytes that draw the page. In an EPS those are the preview and the PostScript without its
+    // comments, which hold the dates and the document.
+    let file = |doc: &vectorcraft_doc::Document, format: &str| -> Vec<u8> {
+        let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
+        if format != "eps" {
+            return bytes;
+        }
+        let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
+        let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
+        drawn.extend_from_slice(preview.expect("a preview"));
+        drawn
+    };
+    let mut wrong = vec![];
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
+        for format in ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"] {
+            let without = file(&empty, format);
+            if file(&template, format) != without {
+                wrong.push((look, format, "draws the template"));
+            }
+            if file(&art, format) == without {
+                wrong.push((look, format, "leaves out an ordinary sublayer"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Save for Web, the pictures drawn as a PNG export draws them, the embedded preview, the bounds of
+/// the art and the crop of a selection leave template sublayers out of a layer's own appearance too.
+#[test]
+fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
+    use crate::cmd::{rasterfx::with_png_export_warnings, webexport};
+
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s));
+        let web = |doc: &vectorcraft_doc::Document| webexport::render(doc, &webexport::WebSettings::default()).unwrap().rgba;
+        assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
+        let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
+        assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
+        let page = template.0.artboards[0].rect;
+        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, page, |d| d.node(template.2).is_some()).0;
+        assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
+        let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
+        assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
+        let crop = |doc: &vectorcraft_doc::Document| super::export::export_crop(doc, &[template.1]);
+        assert_eq!(crop(&template.0), crop(&empty.0), "{look}: crop of a selection");
+        assert_ne!(crop(&art.0), crop(&empty.0), "{look}: an ordinary sublayer counts");
+        // The exported objects are what the crop measures, in every format.
+        let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
+        assert!(exported(&template.0, template.1).node(template.2).is_none(), "{look}: the layer without its template");
+        assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
+        // Fit to Artwork Bounds.
+        let fitted = |doc: &vectorcraft_doc::Document| {
+            let mut s = session(100.0, 80.0, 1);
+            s.edit("Art", |d, _| {
+                *d = doc.clone();
+                Ok(())
+            })
+            .unwrap();
+            s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+            s.doc().unwrap().doc.artboards[0].rect
+        };
+        assert_eq!(fitted(&template.0), fitted(&empty.0), "{look}: Fit to Artwork Bounds");
+    }
+}
+
+/// An exported symbol instance and its crop leave template sublayers out of its symbol art's appearance.
+#[test]
+fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
+    use vectorcraft_doc::{LayerColor, Node, Symbol};
+
+    for look in LOOKS {
+        let crop = |sublayer| {
+            let (mut doc, _, blue) = dressed_layer(look, sublayer);
+            let art = doc.layers.pop().unwrap();
+            doc.symbols.push(Symbol { name: "S".into(), art, dynamic: false });
+            let layer = Node::layer(doc.alloc_id(), "Instances", LayerColor::Preset(0));
+            let layer_id = layer.id;
+            doc.layers.push(std::sync::Arc::new(layer));
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+            let id = instance.id;
+            doc.insert(Some(layer_id), 0, instance).unwrap();
+            let (exported, _) = super::isolated(&doc, &[id], "Part").unwrap();
+            let mut holds_blue = false;
+            exported.symbols[0].art.walk(&mut |n| holds_blue |= n.id == blue);
+            assert_eq!(holds_blue, sublayer == Sublayer::Art, "{look}: the exported symbol art");
+            super::export::export_crop(&doc, &[id]).unwrap()
+        };
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(crop);
+        assert_eq!(template, empty, "{look}: template art leaves the crop unchanged");
+        assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
+/// bounds measure it.
+#[test]
+fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
+    for look in LOOKS {
+        let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
+        let page =
+            |doc: &vectorcraft_doc::Document| super::pdf::art_page("document.export", doc, &json!({"useArtboards": false})).unwrap().unwrap().0;
+        let (drawn, without) = (page(&template), page(&empty));
+        assert_eq!(drawn.artboards[0].rect, without.artboards[0].rect, "{look}");
+        assert_eq!(super::encode::encode(&drawn, "png", &json!({})).unwrap(), super::encode::encode(&without, "png", &json!({})).unwrap(), "{look}");
+        let notes = drawn.layers[0].children().unwrap()[1].clone();
+        assert!(notes.is_template() && notes.children().unwrap().is_empty(), "{look}: the page holds no template art");
+    }
+}
+
+/// The document an EPS carries for editing keeps the art of its template sublayers.
+#[test]
+fn an_eps_carries_its_template_sublayers_for_editing() {
+    let (doc, _, blue) = dressed_layer("fill", Sublayer::Template);
+    let bytes = super::encode::encode(&doc, "eps", &json!({})).unwrap();
+    let carried = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
+    assert!(carried.node(blue).is_some());
+}
+
 #[test]
 fn export_for_screens_vector_rows_drop_scale_suffixes_and_names_ignore_case() {
     let mut s = session(100.0, 80.0, 3);
