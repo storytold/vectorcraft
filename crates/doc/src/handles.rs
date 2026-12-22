@@ -1,37 +1,48 @@
 //! Editing an anchor's two direction handles together.
 
-use craft_geom::{Anchor, Point};
+use craft_geom::{Anchor, Point, Vec2};
 
-/// The rounding of [`handle_factor`]'s own arithmetic, as a fraction of the longer of the handle and
-/// the line from the anchor to the point given. A smaller change of length counts as none.
-const ROUNDING: f64 = 4.0 * f64::EPSILON;
-
-/// `a` with both handles scaled by one factor, each along its own line: the factor that takes the
-/// outgoing (`out`) or incoming handle's end to the point of its line nearest `pos`
-/// ([`handle_factor`]). None when the handle has no length, the projection is not finite, or a
-/// scaled end would not be a finite point.
+/// `a` with both handles scaled along their own lines by the outgoing (`out`) or incoming
+/// handle's projection factor from [`handle_factor`]. None when the handle is retracted, the
+/// projection is not finite, or a scaled end would not be a finite point.
 pub fn scale_handles(a: Anchor, out: bool, pos: Point) -> Option<Anchor> {
     scaled_by(a, handle_factor(a, out, pos)?)
 }
 
 /// The factor that takes the end of `a`'s outgoing (`out`) or incoming handle to the point of its
-/// line nearest `pos`: 1 when it is already there, and 0 for a `pos` past the anchor, on the other
-/// side from the handle. None when the handle has no length or the projection is not finite.
+/// line nearest `pos`. The factor is 0 when the projection is at or past the anchor.
+/// A positive factor becomes 1 if the projected move is within the input rounding allowance,
+/// capped at 1e-9 times the handle length.
+/// Returns `None` if the handle is retracted or the projection factor is not finite.
 pub fn handle_factor(a: Anchor, out: bool, pos: Point) -> Option<f64> {
     if !(if out { a.has_out() } else { a.has_in() }) {
         return None;
     }
-    let v = if out { a.h_out - a.p } else { a.h_in - a.p };
-    // `f64::hypot` keeps a long handle from overflowing the square of its length.
-    let len = v.x.hypot(v.y);
-    let to = pos - a.p;
-    let factor = to.dot(v / len) / len;
+    let end = if out { a.h_out } else { a.h_in };
+    let d = pos - end;
+    let v = end - a.p;
+    let dot = compensated_dot(d, v);
+    let factor = 1.0 + dot / compensated_dot(v, v);
     if !factor.is_finite() {
         return None;
     }
-    let factor = factor.max(0.0);
-    let rounding = ROUNDING * (to.x.hypot(to.y) / len).max(1.0);
-    Some(if (factor - 1.0).abs() <= rounding { 1.0 } else { factor })
+    if factor <= 0.0 {
+        return Some(0.0);
+    }
+    let len = v.x.hypot(v.y);
+    let line = v / len;
+    let input_size = line.x.abs() * (pos.x.abs() + end.x.abs()) + line.y.abs() * (pos.y.abs() + end.y.abs());
+    let tolerance = (f64::EPSILON * input_size).min(1e-9 * len);
+    Some(if (dot / len).abs() <= tolerance { 1.0 } else { factor })
+}
+
+/// The dot product of `a` and `b` with the rounding of its first product added back, so two large
+/// products that cancel keep their small difference.
+fn compensated_dot(a: Vec2, b: Vec2) -> f64 {
+    let w = a.y * b.y;
+    let e = a.y.mul_add(b.y, -w);
+    let f = a.x.mul_add(b.x, w);
+    f + e
 }
 
 /// `a` with both handles `factor` times as long. The anchor stays where it is and keeps its kind, a
@@ -79,6 +90,11 @@ mod tests {
     fn a_point_past_the_anchor_retracts_both() {
         let got = scale_handles(smooth(), true, Point::new(30.0, 100.0)).unwrap();
         assert_eq!((got.h_in, got.h_out), (smooth().p, smooth().p));
+
+        let p = Point::new(0.0, 0.0);
+        let a = Anchor { p, h_in: Point::new(-1.0, -1.0), h_out: Point::new(1e-7, 1e-7), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, Point::new(1e8, -100000000.0000001)).unwrap();
+        assert_eq!((got.h_in, got.h_out), (p, p));
     }
 
     #[test]
@@ -99,11 +115,56 @@ mod tests {
         assert_eq!(scale_handles(a, true, a.h_out + craft_geom::Vec2::new(45.6, 12.3)), Some(a));
     }
 
+    /// Small moves still change long handles and short handles far from the origin.
+    /// A target far across a short handle's line can still shorten it.
+    #[test]
+    fn a_small_move_far_from_the_origin_is_not_dropped() {
+        let p = Point::new(0.0, 0.0);
+        let a = Anchor { p, h_in: p, h_out: Point::new(9e8, 0.0), kind: AnchorKind::Corner };
+        let to = Point::new(9e8 + 0.0004, 0.0);
+        let got = scale_handles(a, true, to).unwrap();
+        assert!(got.h_out.x > a.h_out.x && got.h_out.distance(to) < 1e-6, "{got:?}");
+
+        let h = 2.0_f64.powi(-22);
+        let far = 2.0_f64.powi(27);
+        let a = Anchor { p, h_in: p, h_out: Point::new(h, h), kind: AnchorKind::Corner };
+        let factor = handle_factor(a, true, Point::new(far, -far + h)).unwrap();
+        assert_eq!(factor, 0.5);
+
+        let p = Point::new(0.0, 9e8);
+        let a = Anchor { p, h_in: Point::new(-1000.0, 9e8), h_out: Point::new(0.001, 9e8), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, Point::new(0.001001, 9e8)).unwrap();
+        assert!((got.h_in.x + 1001.0).abs() < 1e-6, "{got:?}");
+
+        // A handle of a few representable steps: taken to its anchor, it retracts with the other.
+        let p = Point::new(9e8, 0.0);
+        let a = Anchor { p, h_in: Point::new(9e8 - 1000.0, 0.0), h_out: Point::new(9e8 + 1e-6, 0.0), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, p).unwrap();
+        assert_eq!((got.h_in, got.h_out), (p, p));
+    }
+
     /// A point far to the side of a short handle's end leaves both handles as they are.
     #[test]
     fn a_point_far_beside_the_end_changes_nothing() {
         let a = Anchor { p: Point::ZERO, h_in: Point::new(-5000.0, -5000.0), h_out: Point::new(1.0, 1.0), kind: AnchorKind::Smooth };
         assert_eq!(scale_handles(a, true, Point::new(-2999.0, 3001.0)), Some(a));
+
+        let h = 2.0_f64.powi(-19);
+        let end = Point::new(3.0 * h, 4.0 * h);
+        let a = Anchor { h_in: Point::new(-3000.0, -4000.0), h_out: end, ..a };
+        assert_eq!(scale_handles(a, true, end + Vec2::new(-400.0, 300.0)), Some(a));
+    }
+
+    /// Distance across the handle's line hides neither a small change along it nor a retraction.
+    #[test]
+    fn a_point_far_across_the_line_still_scales_and_retracts() {
+        let a = Anchor { p: Point::ZERO, h_in: Point::new(-1e8, 0.0), h_out: Point::new(1.0, 0.0), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, Point::new(1.0000001, 1e9)).unwrap();
+        assert!((got.h_in.x + 1e8 + 10.0).abs() < 1e-6, "{got:?}");
+
+        let a = Anchor { p: Point::ZERO, h_in: Point::new(-100.0, 0.0), h_out: Point::new(1e-7, 0.0), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, Point::new(-1e-7, 1e9)).unwrap();
+        assert_eq!((got.h_in, got.h_out), (Point::ZERO, Point::ZERO));
     }
 
     /// On an infinite canvas a handle can be 900,000,000 pt long, and 0.0004 pt is then about 40 px at
