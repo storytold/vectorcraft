@@ -357,6 +357,8 @@ impl Builder {
             };
             path = match po::try_boolean(&path, FillRule::NonZero, &mask.path, mask.rule, po::BoolOp::Intersect, THIN) {
                 Ok(inside) => clockwise(inside),
+                // The whole mask lies inside the overlap.
+                Err(_) if mask.path.bounds() == Some(meets) => clockwise_outline(&mask.path, mask.rule),
                 Err(_) => {
                     let rect = shapes::rectangle(meets);
                     clockwise(po::try_boolean(&mask.path, mask.rule, &rect, FillRule::NonZero, po::BoolOp::Intersect, THIN).unwrap_or(rect))
