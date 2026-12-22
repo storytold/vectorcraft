@@ -2877,6 +2877,23 @@ fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::acce
     app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
 }
 
+#[test]
+fn preferences_footer_steps_through_the_categories() {
+    use egui::accesskit::{Action, Role};
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let (next, _) = the_control(&mut a, "Next", Role::Button);
+    act(&mut a, next, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("Selection & Anchor Display"));
+
+    let (previous, _) = the_control(&mut a, "Previous", Role::Button);
+    act(&mut a, previous, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("General"));
+}
+
 /// The texts one frame of the whole app paints.
 fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
     fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
