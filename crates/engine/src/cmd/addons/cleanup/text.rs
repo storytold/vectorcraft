@@ -9,7 +9,7 @@ mod tests;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
 use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, font_unavailable};
@@ -1042,7 +1042,11 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     // Any name of the family is stored as its own name, and a composite font as its own name.
     let composite = db.composite_font(wanted).is_some();
     let family = db.stored_family(wanted, "Regular").ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
-    let missing = |st: &CharStyle| {
+    let missing = |run: &TextRun| {
+        if run.text.is_empty() || (run.inline.is_some() && edit::is_inline_text(&run.text)) {
+            return false;
+        }
+        let st = &run.style;
         let Some((face, matched)) = db.resolve(&st.font_family, &st.font_style) else { return true };
         matched == FontMatch::Missing
             || st.font_postscript.as_ref().is_some_and(|name| {
@@ -1050,7 +1054,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
                 !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))
             })
     };
-    let lacks = |t: &TextObject| t.runs.iter().any(|r| missing(&r.style));
+    let lacks = |t: &TextObject| t.runs.iter().any(missing);
     let d = &s.doc()?.doc;
     let mut ids = vec![];
     for l in &d.layers {
@@ -1070,7 +1074,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     let runs = s.edit("Replace Missing Fonts", |d, _| {
         let mut runs = 0;
         let mut replace = |t: &mut TextObject| {
-            for r in t.runs.iter_mut().filter(|r| missing(&r.style)) {
+            for r in t.runs.iter_mut().filter(|r| missing(r)) {
                 // The style the font has closest to the one the character had (a composite font's
                 // parts name their own styles: the character keeps its style).
                 if !composite {

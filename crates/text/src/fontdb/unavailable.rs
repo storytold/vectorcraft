@@ -81,7 +81,7 @@ impl FontDb {
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
         // Each family and style's match, and the displayed version's PostScript names.
-        let mut matches: HashMap<(&str, &str, Option<&str>), (FontMatch, Vec<String>)> = HashMap::new();
+        let mut matches = HashMap::new();
         for_each_text(d, |t| {
             let bound: Vec<(&str, &str)> = t
                 .file_fonts_in_use()
@@ -96,20 +96,27 @@ impl FontDb {
                 }
                 let carried = bound.contains(&(family, style));
                 let version = run.style.font_version.as_deref().filter(|_| run.style.font_postscript.is_some());
-                let (found, face_names) = matches.entry((family, style, version)).or_insert_with(|| {
-                    self.resolve(family, style).map_or((FontMatch::Missing, vec![]), |(face, found)| {
+                let resolved = matches.entry((family, style, version)).or_insert_with(|| {
+                    self.resolve(family, style).map(|(face, found)| {
                         let face = if version.is_some() && found == FontMatch::Exact {
                             self.face_version(family, style, version).unwrap_or(face)
                         } else {
                             face
                         };
-                        (found, face.postscript_names())
+                        let names = face.postscript_names();
+                        (found, face, names)
                     })
                 });
-                let other_face = run.style.font_postscript.as_ref().filter(|name| !face_names.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
-                let (list, name) = match (*found, carried, other_face) {
+                let found = resolved.as_ref().map_or(FontMatch::Missing, |(found, _, _)| *found);
+                let other_face = run
+                    .style
+                    .font_postscript
+                    .as_ref()
+                    .zip(resolved.as_ref())
+                    .filter(|(name, (_, _, aliases))| !aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
+                let (list, name) = match (found, carried, other_face) {
                     // An exact installed face wins over a bound file font in `file_faces`.
-                    (FontMatch::Exact, _, Some(name)) => (&mut out.other_faces, format!("{name} ({family} {style})")),
+                    (FontMatch::Exact, _, Some((name, (_, face, _)))) => (&mut out.other_faces, format!("{name} ({} {})", face.family, face.style)),
                     (FontMatch::Exact, _, _) => continue,
                     (FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Missing, false, _) => (&mut out.missing, family.to_string()),
@@ -264,8 +271,9 @@ mod tests {
         let alternate = crate::test_fonts::named_copy(true, ("Unavtest Sans", "Regular", "2.0", "UnavtestSansAlternate")).unwrap();
         assert_eq!(db.add_font(alternate), 1);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[1]).kind else { panic!("text") };
+        t.runs[0].style.font_style = "regular".into();
         t.runs[0].style.font_version = Some("2.0".into());
-        let font = FileFont { family: "Unavtest Sans".into(), style: "Regular".into(), key: "carried-version".into() };
+        let font = FileFont { family: "Unavtest Sans".into(), style: "regular".into(), key: "carried-version".into() };
         t.file_fonts = Some(Box::new(FileFonts::new(vec![font], "Body")));
         let glyph = FileGlyph { ch: 'B', outline: Rect::new(0.0, 0.0, 400.0, 700.0).to_path(0.1), advance: 500.0 };
         let info = FileFontInfo { family: "Unavtest Sans".into(), style: "Regular".into(), ..Default::default() };
