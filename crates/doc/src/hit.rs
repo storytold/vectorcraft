@@ -1428,7 +1428,10 @@ fn leaves_in(
             // as the blend.
             NodeKind::Blend { .. } => {
                 let placed = placed_keys(c);
-                let whole = leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits);
+                let whole = {
+                    let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                    leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits)
+                };
                 if whole && hits.len() < MAX_LEAVES_AT {
                     leaf(hits, chain);
                 }
@@ -1564,7 +1567,13 @@ fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editab
     let inside = |n: &Node| hit_children(n, p, opt, symbols, &|_| false, &mut Vec::new(), editable_only).is_some();
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => inside(n),
-        NodeKind::Blend { .. } => inside(placed_keys(n).as_deref().unwrap_or(n)) || hit_leaf(n, p, opt, symbols).is_some(),
+        NodeKind::Blend { .. } => {
+            let key_hit = {
+                let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                inside(placed_keys(n).as_deref().unwrap_or(n))
+            };
+            key_hit || hit_leaf(n, p, opt, symbols).is_some()
+        }
         _ => hit_leaf(n, p, opt, symbols).is_some(),
     }
 }
@@ -2810,8 +2819,15 @@ fn hit_children(
             NodeKind::Envelope { editing: true, .. } => hit_children(c, p, opt, symbols, skip, chain, editable_only),
             // A blend's key objects first, where it draws them ([`placed_keys`]): Direct and
             // Group Selection pick them. Its steps hit as the blend.
-            NodeKind::Blend { .. } => hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
-                .or_else(|| hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })),
+            NodeKind::Blend { .. } => {
+                let key_hit = {
+                    let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                    hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
+                };
+                key_hit.or_else(|| {
+                    hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })
+                })
+            }
             _ => hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 }),
         });
         if hit.is_some() {
