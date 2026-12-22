@@ -1311,22 +1311,8 @@ impl Session {
         };
         // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
         let gesture_ends = self.plugin_tool_gesture_outdated();
-        // A selection command loaded the paints of the selection it made into the fill and stroke
-        // proxies. The drag goes on with its own selection, so they show its paints again.
-        if !it.dialog
-            && !gesture_ends
-            && self.paint != paint
-            && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
-        {
-            let own = drag_selection(&it.selection, &st.doc);
-            if st.selection != own {
-                let made = std::mem::replace(&mut st.selection, own);
-                self.inherit_new_art();
-                self.load_selection_paints();
-                if let Some(st) = self.active_mut() {
-                    st.selection = made;
-                }
-            }
+        if !it.dialog && !gesture_ends && self.paint != paint {
+            self.show_drag_paints(uid, &it.selection);
         }
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
@@ -1504,6 +1490,23 @@ impl Session {
             if field {
                 self.preview_count = count;
             }
+        }
+    }
+
+    /// A selection command loaded the paints of the selection it made into the fill and stroke
+    /// proxies. A drag in document `uid` that goes on with its own selection, the one it `began`
+    /// with, shows its paints there again.
+    fn show_drag_paints(&mut self, uid: u64, began: &Selection) {
+        let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none()) else { return };
+        let own = drag_selection(began, &st.doc);
+        if st.selection == own {
+            return;
+        }
+        let made = std::mem::replace(&mut st.selection, own);
+        self.inherit_new_art();
+        self.load_selection_paints();
+        if let Some(st) = self.active_mut() {
+            st.selection = made;
         }
     }
 
