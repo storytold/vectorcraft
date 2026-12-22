@@ -6043,7 +6043,6 @@ fn review13_clipping_frame_outer_stroke_hit() {
 /// without a Repeat, and art only scaled evenly, is passed over away from its box.
 #[test]
 fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
-    use crate::text::{InlineArt, TextRun};
     use craft_geom::Affine;
     let mut d = Document::new(300.0, 300.0);
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
@@ -6053,9 +6052,6 @@ fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
     let tiles = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
     group_symbol(&mut d, "Tiles", vec![Arc::new(tiles.clone())]);
     let instance = instance_of(&mut d, "Tiles");
-    let mut text = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
-    text.runs = vec![TextRun::inline(InlineArt::new("Tiles"), crate::CharStyle::default())];
-    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     let symbols = d.symbol_boxes();
     let opt = HitOptions::default();
     let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
@@ -6083,8 +6079,89 @@ fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
     assert!(symbols.lays_out_repeats_again(&turned, quarter.inverse()), "the instance turned back");
     assert!(placed_may_reach(&turned, quarter.inverse(), unturned, opt, &symbols), "the click is on the copy turned back");
     assert!(!placed_may_reach(&square, turn, second, opt, &symbols), "art without a Repeat");
-    assert!(symbols.lays_out_repeats_again(&text, turn), "type can show a Repeat in its inline graphics");
-    assert!(!symbols.lays_out_repeats_again(&text, Affine::scale(2.0)), "type only scaled evenly");
+}
+
+/// With Select Blends and Envelopes by Artwork on, a copy of a Grid Repeat in an inline graphic of
+/// turned type is hit outside the box of the type: in the type itself, in type nested in another
+/// inline graphic, in a symbol instance that shows the type, and in type turned inside a symbol.
+#[test]
+fn a_repeat_copy_in_nested_inline_graphics_is_hit_outside_the_type_box() {
+    use crate::text::{InlineArt, TextRun};
+    use craft_geom::Affine;
+    // Each inline graphic where the type is, without the shaping that the engine registers.
+    set_text_outline(|symbols, n, _, place| {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let graphics = t.runs.iter().filter_map(|r| place(symbols.symbol_art(&r.inline.as_ref()?.symbol)?, t.xf));
+        Some(Node::group(n.id, graphics.collect()))
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let mut spec = crate::pattern::RepeatSpec::grid(vec![Arc::new(square.clone())], 60.0, 60.0);
+    let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 2);
+    let tiles = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    group_symbol(&mut d, "Tiles", vec![Arc::new(tiles)]);
+    group_symbol(&mut d, "Square", vec![Arc::new(square)]);
+    // Type as wide as the two copies in a row.
+    let mut inline_type = |symbol: &str| {
+        let mut text = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new(symbol), crate::CharStyle::default())];
+        text.cached_bounds = Some(Rect::new(0.0, 0.0, 100.0, 20.0));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    };
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let [text, nested, cycle, plain] = ["Tiles", "Type", "Cycle", "Square"].map(&mut inline_type);
+    let mut turned_inside = text.clone();
+    turned_inside.transform(turn, true);
+    let mut shows_turned = inline_type("Turned");
+    shows_turned.transform(turn.inverse(), true);
+    group_symbol(&mut d, "Type", vec![Arc::new(text.clone())]);
+    group_symbol(&mut d, "Turned", vec![Arc::new(turned_inside)]);
+    group_symbol(&mut d, "Cycle", vec![Arc::new(cycle.clone())]);
+    let instance = instance_of(&mut d, "Type");
+    let turned_instance = instance_of(&mut d, "Turned");
+    group_symbol(&mut d, "Holder", vec![instance.clone()]);
+    let holder = instance_of(&mut d, "Holder");
+    let symbols = d.symbol_boxes();
+    let opt = HitOptions { painted_live_art_only: true, ..Default::default() };
+    // The center of the second copy, 20√2 and the spacing to the right of the first copy's.
+    let second = turn * Point::new(10.0, 10.0) + craft_geom::Vec2::new(20.0 * 2.0_f64.sqrt() + 60.0, 0.0);
+    let placed = |art: &Node, xf: Affine| {
+        let mut placed = art.clone();
+        placed.transform(xf, true);
+        placed
+    };
+    let cases = [
+        ("the type", &text, turn),
+        ("type in an inline graphic", &nested, turn),
+        ("a symbol instance", &*instance, turn),
+        ("an instance in symbol art", &*holder, turn),
+        ("type turned in symbol art", &*turned_instance, Affine::IDENTITY),
+    ];
+    for (name, art, xf) in cases {
+        let n = placed(art, xf);
+        let reach = click_reach(&n, &symbols, opt).unwrap();
+        assert!(!reach.inflate(opt.tol, opt.tol).contains(second), "{name}: the copy is outside the box");
+        assert!(placed_may_reach(art, xf, second, opt, &symbols), "{name}: placed as an inline graphic");
+        let parent = Node::group(NodeId(9000), vec![Arc::new(n.clone())]);
+        assert!(!may_hit(&parent, 0, &n, second, opt, &symbols, true), "{name}: hit by its box elsewhere");
+        let _art_only = LiveArtOnly::set(opt);
+        assert!(may_hit(&parent, 0, &n, second, opt, &symbols, true), "{name}: as a key");
+        assert!(hit_any(&n, second, opt, &symbols).is_some(), "{name}: on the second copy");
+        assert!(hit_any(&n, Point::new(250.0, 250.0), opt, &symbols).is_none(), "{name}: away from the copies");
+    }
+    assert!(symbols.shows_turned_repeats_inline(&shows_turned, Affine::IDENTITY), "type that shows turned type");
+    let _art_only = LiveArtOnly::set(opt);
+    for (name, art, xf) in [
+        ("a symbol that shows itself", &cycle, turn),
+        ("a graphic without a Repeat", &plain, turn),
+        ("type only moved", &nested, Affine::translate((5.0, 5.0))),
+        ("type only scaled evenly", &nested, Affine::scale(2.0)),
+    ] {
+        assert!(!symbols.shows_turned_repeats_inline(art, xf), "{name}");
+        assert!(!placed_may_reach(art, xf, Point::new(250.0, 250.0), opt, &symbols), "{name}: outside its box");
+        assert!(!inlines_pass_reach(&placed(art, xf), opt, &symbols), "{name}: passed over by its box");
+    }
 }
 
 /// A grid repeat keeps the placement of each copy when Outline shows past its source's mask.

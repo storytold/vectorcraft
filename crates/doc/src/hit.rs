@@ -2432,6 +2432,7 @@ fn may_hit(parent: &Node, i: usize, c: &Node, p: Point, opt: HitOptions, symbols
     edits_contents(c)
         || c.extras().shaper.is_some() && source_of(c, opt.scope)
         || click_reach(c, symbols, opt).is_none_or(|b| b.inflate(opt.tol, opt.tol).contains(p))
+        || inlines_pass_reach(c, opt, symbols)
 }
 
 /// Most symbol admission classifications retained per thread.
@@ -2975,7 +2976,11 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
     // its clipping path ([`click_reach`]).
     let outline = opt.outline || !opt.ignore_layer_preview && previews_off(n);
     let reach = if outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)) };
-    if !edits_contents(n) && n.extras().shaper.is_none() && reach.is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
+    if !edits_contents(n)
+        && n.extras().shaper.is_none()
+        && reach.is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p))
+        && !inlines_pass_reach(n, HitOptions { outline, ..opt }, symbols)
+    {
         return false;
     }
     match &n.kind {
@@ -3342,7 +3347,8 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
 /// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
 /// transform that stretches one axis more than the other scales strokes by neither axis alone, and
 /// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
-/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]), which is taken to
+/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or of one in an inline
+/// graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]), which is taken to
 /// reach any point.
 fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
@@ -3351,7 +3357,15 @@ fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: 
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
     let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
-    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p) || symbols.lays_out_repeats_again(art, xf)
+    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
+        || symbols.lays_out_repeats_again(art, xf)
+        || symbols.shows_turned_repeats_inline(art, xf)
+}
+
+/// Can the inline graphics of type in `n` paint outside the box of `n`'s reach, where they take
+/// clicks while [`LiveArtOnly`] is on ([`SymbolBoxes::shows_turned_repeats_inline`])?
+fn inlines_pass_reach(n: &Node, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    LiveArtOnly::on() && !opt.outline && symbols.shows_turned_repeats_inline(n, Affine::IDENTITY)
 }
 
 thread_local! {
@@ -3549,7 +3563,11 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     let reach = || {
         if opt.outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, drawn_reach(symbols, n, n.reach_bounds_with(symbols))) }
     };
-    if !edits_contents(n) && n.extras().shaper.is_none() && reach().is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
+    if !edits_contents(n)
+        && n.extras().shaper.is_none()
+        && reach().is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p))
+        && !inlines_pass_reach(n, opt, symbols)
+    {
         return None;
     }
     // A group whose own geometry effects reshape its members hits where that art is drawn.
@@ -3846,10 +3864,14 @@ impl FindPart<'_> {
 /// symbol that holds an instance of itself or nests too deep ([`SymbolBoxes::art`]), and of art past
 /// the 9-slice object limit ([`InstanceArt::of`]), when `p` is outside the instance's reach
 /// ([`Node::reach_bounds_with`], with the layers of its art whose Preview is off: [`with_outlined`])
-/// in Preview, and once the click has visited as many objects of symbol art as [`ArtWalk`] allows.
+/// in Preview and its art cannot paint past it ([`inlines_pass_reach`]), and once the click has
+/// visited as many objects of symbol art as [`ArtWalk`] allows.
 fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let in_reach = || with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p));
+    let in_reach = || {
+        with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p))
+            || inlines_pass_reach(n, opt, symbols)
+    };
     let shows = || symbols.art(symbol).is_some() || symbols.outlines_a_layer(symbol);
     if !symbols.places_art(symbol) || !opt.outline && !(shows() && in_reach()) {
         return None;
