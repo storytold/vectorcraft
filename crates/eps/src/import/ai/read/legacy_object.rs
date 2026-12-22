@@ -4,7 +4,7 @@
 
 use super::document::slot_of;
 use super::types::{Frame, Kind, MAX_NODES};
-use super::{Arc, BlendMode, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
+use super::{Arc, BlendMode, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
 
 /// The dictionary's type.
 pub(super) const LEGACY_TEXT: &str = "ArtLegacyText";
@@ -203,6 +203,19 @@ impl Reader<'_> {
     pub(super) fn top_object(&self) -> Option<usize> {
         let layer = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Layer(_)))?;
         self.frames.iter().enumerate().skip(layer + 1).find(|(_, f)| !is_legacy_text(f)).map(|(i, _)| i)
+    }
+}
+
+/// Make the XML ids in `xml_ids` that name a group [`Reader::legacy_clipping_slot`] replaced name its
+/// text object: `slots` gives each group's.
+pub(super) fn name_legacy_slots(xml_ids: &mut HashMap<String, Option<NodeId>>, slots: &HashMap<NodeId, NodeId>) {
+    if slots.is_empty() {
+        return;
+    }
+    for id in xml_ids.values_mut().flatten() {
+        if let Some(slot) = slots.get(id) {
+            *id = *slot;
+        }
     }
 }
 

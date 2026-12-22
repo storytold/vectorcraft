@@ -1,6 +1,7 @@
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
+use super::legacy_object::name_legacy_slots;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
@@ -1665,13 +1666,7 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
-        if !self.legacy_slot_ids.is_empty() {
-            for id in self.xml_ids.values_mut().flatten() {
-                if let Some(slot) = self.legacy_slot_ids.get(id) {
-                    *id = *slot;
-                }
-            }
-        }
+        name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
             to_doc,
