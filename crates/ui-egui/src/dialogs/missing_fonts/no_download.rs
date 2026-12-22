@@ -32,6 +32,10 @@ impl Part {
     }
 }
 
+pub(super) fn consent(_: &mut Ui, _: &Part) -> Option<Ask> {
+    None
+}
+
 pub(super) fn row(_: &mut Ui, _: &mut Part, _: &Value) -> Option<Ask> {
     None
 }

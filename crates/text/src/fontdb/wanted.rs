@@ -95,7 +95,8 @@ impl WantedFonts {
         }
     }
 
-    /// [`Self::look_at`] for an open file.
+    /// [`Self::look_at`] for an open file. It moves the file's read position, so only one thread at a
+    /// time may read `font`.
     pub fn look_at_opened(&self, font: &OpenedFont) -> LookedAt {
         #[cfg(not(target_arch = "wasm32"))]
         {

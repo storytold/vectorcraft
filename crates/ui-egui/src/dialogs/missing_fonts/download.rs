@@ -178,7 +178,7 @@ impl Part {
             }
             ("download", Value::Array(fonts)) if !fonts.is_empty() => {
                 let named = |font: &Value| {
-                    let keys = font.as_object().is_some_and(|o| o.len() == 2 && o.values().all(Value::is_string));
+                    let keys = font.as_object().is_some_and(|o| o.len() == 2) && font["family"].is_string() && font["style"].is_string();
                     let font = font_of(font);
                     (keys && self.offer(&font).is_some()).then_some(font)
                 };
@@ -228,37 +228,43 @@ pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
     })
 }
 
-/// Under the fonts: what Download does, Download All, and the running download.
+/// Explain what downloading does before the first per-font button.
+pub(super) fn consent(ui: &mut Ui, part: &Part) -> Option<Ask> {
+    if part.offers.is_empty() {
+        return None;
+    }
+    match part.access {
+        Some(Access::On) => {
+            Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
+        }
+        Some(Access::NotChosen) => {
+            Text::new(tl!(
+                "Download gets the font files from the internet and installs them for every Craft app. It also turns on font and language pack downloads in every Craft app."
+            ))
+                .shade(Shade::Muted)
+                .show(ui);
+        }
+        Some(Access::Off) => {
+            Notice::new(Tone::Warn, tl!("Font and language pack downloads are turned off in every Craft app.")).show(ui);
+            if clicked(&Button::new(tl!("Turn On Font and Language Pack Downloads")).id_salt("downloads-on").show(ui)) {
+                return Some(Ask::TurnOn(caller(ui)));
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+/// Under the fonts: Download All, lookup errors and any running download.
 pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
     if let Some(error) = &part.list_error {
         let text = crate::i18n::fmt(tl!("The list of fonts to download couldn't be read: {error}"), &[("error", &translated(error))]);
         Notice::new(Tone::Warn, text).show(ui);
     }
     let mut ask = None;
-    if !part.offers.is_empty() {
-        match part.access {
-            Some(Access::On) => {
-                Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
-            }
-            Some(Access::NotChosen) => {
-                Text::new(tl!(
-                    "Download gets the font files from the internet and installs them for every Craft app. It also turns on font downloads in every Craft app."
-                ))
-                .shade(Shade::Muted)
-                .show(ui);
-            }
-            Some(Access::Off) => {
-                Notice::new(Tone::Warn, tl!("Font downloads are turned off in every Craft app, so nothing is downloaded.")).show(ui);
-                if clicked(&Button::new(tl!("Turn On Font Downloads")).id_salt("downloads-on").show(ui)) {
-                    ask = Some(Ask::TurnOn(caller(ui)));
-                }
-            }
-            None => {}
-        }
-        if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
-            part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
-            ask = Some(Ask::Download(caller(ui)));
-        }
+    if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
+        part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
+        ask = Some(Ask::Download(caller(ui)));
     }
     if let Some(progress) = part.progress {
         let fraction = if progress.total == 0 { 0.0 } else { (progress.done as f64 / progress.total as f64) as f32 };
@@ -336,8 +342,12 @@ fn set_fonts(state: &mut State, fonts: Vec<Value>) {
 }
 
 /// After a download ended: the open documents are laid out in the fonts it installed, as after Add Fonts, and the
-/// dialog lists the fonts still missing, or closes when none is.
+/// dialog lists the fonts still missing, or closes when none is. While a script or a plug-in holds the documents, the
+/// ended download waits.
 pub(super) fn finish(app: &mut VectorcraftApp) {
+    if app.session.script_running() || app.session.plugin_calls_open() {
+        return;
+    }
     let Some(End { id, fonts, stopped }) = app.font_downloads.take_end() else { return };
     let mut warning = None;
     if fonts.iter().any(|(_, result)| result.is_ok()) {
@@ -459,6 +469,7 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
         part.access = app.font_downloads.access();
     }
     part.last_focused = Some(focused);
+    let awaiting_list = !part.looked_up && part.list_error.is_none();
     if part.access.is_some() && !part.looked_up && part.list_error.is_none() {
         match app.font_downloads.index() {
             Ok(Some(list)) => {
@@ -475,13 +486,19 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
     part.busy = progress.is_some();
     part.progress = progress.filter(|p| part.job == Some(p.id));
     let reading = part.reading;
+    let list_completed = awaiting_list && (part.looked_up || part.list_error.is_some());
     dialogs.with(|h| {
         if let Some(dialog) = h.get_mut::<MissingFontsDialog>() {
             dialog.state.download = part;
         }
     });
-    if let Some(ctx) = app.ui_ctx.as_ref().filter(|_| reading) {
-        ctx.request_repaint_after(POLL);
+    if let Some(ctx) = app.ui_ctx.as_ref() {
+        if reading {
+            ctx.request_repaint_after(POLL);
+        } else if list_completed {
+            // The dialog was drawn before this lookup completed.
+            ctx.request_repaint();
+        }
     }
 }
 

@@ -518,8 +518,8 @@ struct World {
 
 /// The choices outside the documents that a script's commands can change: the preferences, the
 /// global edit options, the Select Similar Objects attribute, the recent URLs, the chosen gradient stop, freeform point and appearance
-/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state, whether `view.capsLock` set it, and
-/// whether Overprint Preview turns on when the run ends.
+/// item, the Eyedropper's sample, the envelope defaults, the Repeater new Repeaters take their settings from, the Caps
+/// Lock state, whether `view.capsLock` set it, and whether Overprint Preview turns on when the run ends.
 #[derive(Clone)]
 struct Choices {
     prefs: crate::Prefs,
@@ -535,6 +535,7 @@ struct Choices {
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<cmd::repeater::last::LastRepeater>,
 }
 
 impl Choices {
@@ -553,6 +554,7 @@ impl Choices {
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
@@ -573,6 +575,7 @@ impl Choices {
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
     }
 
     fn swap(&mut self, s: &mut Session) {
@@ -590,6 +593,7 @@ impl Choices {
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
+        swap(&mut self.repeater_last, &mut s.repeater_last);
     }
 }
 

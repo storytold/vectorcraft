@@ -148,6 +148,18 @@ fn a_refused_batch_restores_the_unset_download_fields() {
 }
 
 #[test]
+fn a_download_request_names_the_style_even_when_it_is_empty() {
+    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), size: 1000 };
+    let font = Font { family: "Zz Static".into(), style: String::new() };
+    let mut part = Part { offers: vec![(font.clone(), offer)], ..Part::default() };
+    let refused = part.set("download", &json!([{"family": "Zz Static", "weight": "Bold"}])).unwrap();
+    assert!(refused.is_err(), "`style` is missing");
+    assert!(part.wanted.is_empty());
+    part.set("download", &json!([{"family": "Zz Static", "style": ""}])).unwrap().unwrap();
+    assert_eq!(part.wanted, [font]);
+}
+
+#[test]
 fn the_last_download_action_set_is_the_one_confirmed() {
     let store = Fake::new(Access::On);
     let mut app = app_with(&folder("last-download-action"), &store);
@@ -164,6 +176,22 @@ fn the_last_download_action_set_is_the_one_confirmed() {
     assert!(answer_ok(&mut app));
     downloaded(&mut app);
     assert_eq!(installed(&store), ["Zz Static"]);
+}
+
+#[test]
+fn a_folder_that_waits_for_its_search_is_kept_through_a_download() {
+    let root = folder("download-before-search");
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&root, &store);
+    dialog_on(&mut app, &["Zz Static"]);
+
+    let search = root.to_string_lossy().into_owned();
+    set_field(&app, "searchFolder", json!(search)).unwrap();
+    set_field(&app, "download", json!(true)).unwrap();
+    assert!(answer_ok(&mut app));
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Zz Static"]);
+    assert_eq!(field(&app, "searchFolder"), search);
 }
 
 #[test]
@@ -254,6 +282,28 @@ fn a_font_that_fails_stays_listed_with_the_reason() {
     downloaded(&mut app);
     assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
     assert_eq!(installed(&store), ["Partial Sans3", "Refused Sans3"]);
+}
+
+/// A running script holds the documents, so they take up the downloaded font once it ended.
+#[test]
+fn a_download_that_ends_during_a_script_waits_for_it() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("during-script"), &store);
+    dialog_on(&mut app, &["Scripts Sans3"]);
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "during-download.js"})).unwrap();
+    assert!(app.session.script_running());
+
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Scripts Sans3"]);
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"), "the dialog still lists the font");
+
+    assert!(app.session.script_abandon());
+    assert!(!app.session.script_running());
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
 }
 
 /// A file that installs but doesn't have the style the document names is not reported as a success.

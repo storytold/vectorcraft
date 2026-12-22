@@ -1,5 +1,5 @@
 //! Font files read from a handle the caller opened and checked, so a file put at their path since
-//! is not read (the fonts next to a document, [`FontDb::use_document_fonts`]).
+//! is not read.
 
 use std::fs::File;
 

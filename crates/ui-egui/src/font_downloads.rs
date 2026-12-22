@@ -186,6 +186,27 @@ fn weight_name(weight: u16) -> Option<&'static str> {
     })
 }
 
+/// The plain style that a PostScript name gives a file of the plain `family`, from the name's parts before and after the
+/// hyphen. A slant or weight after the family belongs to the style: `AlbertSansItalic-Regular` is Italic,
+/// `AlbertSansItalic-Bold` is Bold Italic and `FiraSansLight-Italic` is Light Italic.
+fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
+    let (prefix, suffix) = (plain(prefix), plain(suffix));
+    let qualifier = prefix.strip_prefix(family).unwrap_or_default();
+    // `RobotoSerifNormalItalic-Bold` is Bold Italic.
+    let qualifier = ["normal", "regular", "roman"].iter().find_map(|upright| qualifier.strip_prefix(upright)).unwrap_or(qualifier);
+    let Some((weight, italic)) = parse_style(qualifier) else { return suffix };
+    let names_weight = weight_name(weight).is_some_and(|name| name != "regular");
+    if !(italic || names_weight) || suffix.is_empty() || suffix.contains(qualifier) {
+        suffix
+    } else if suffix == "regular" {
+        qualifier.to_string()
+    } else if italic {
+        format!("{suffix}{qualifier}")
+    } else {
+        format!("{qualifier}{suffix}")
+    }
+}
+
 /// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
 /// style suffix, matches the conventional style name for the file's weight and italic flag.
 fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
@@ -197,8 +218,16 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     // A PostScript name that is the whole family name (`Fjord-One` of Fjord One) has no style suffix.
     let family = plain(&family.family);
     let styled = file.postscript.iter().filter(|name| plain(name) != family);
-    for (_, suffix) in styled.filter_map(|name| name.split_once('-')) {
-        let suffix = plain(suffix);
+    for name in styled {
+        // Prefer a separator after the entire family, including any internal hyphens.
+        // If the name uses a different PostScript family, keep accepting its style suffix.
+        let split = name
+            .match_indices('-')
+            .find(|(i, _)| plain(&name[..*i]) == family)
+            .map(|(i, _)| (&name[..i], &name[i + 1..]))
+            .or_else(|| name.split_once('-'));
+        let Some((prefix, suffix)) = split else { continue };
+        let suffix = suffix_style(&family, prefix, suffix);
         if suffix == wanted {
             return true;
         }
@@ -221,8 +250,9 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
 }
 
 /// Finds the exact family and style, preferring a static file over a variable file in that family.
-/// For an unknown family, tries the family and style joined as in `FontDb::canonical_alias`, followed
-/// by the family alone as a PostScript name.
+/// Then tries the family and style joined as in `FontDb::canonical_alias`. If the family was
+/// found, the joined name must belong to that same family. Only unknown families can use the
+/// family alone as a PostScript name.
 fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     let mut family_found = false;
     for family in list.index.families_named(&font.family) {
@@ -233,15 +263,16 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
             return Some(Face { family, file });
         }
     }
-    if family_found {
-        return None;
-    }
     let family = plain(&font.family);
     let style = plain(&font.style);
     if !style.is_empty()
         && let Some(face) = list.by_postscript(&format!("{family}{style}"))
+        && (!family_found || face.family.family.eq_ignore_ascii_case(&font.family))
     {
         return Some(face);
+    }
+    if family_found {
+        return None;
     }
     // A PostScript name that is also its family's name, written another way, gives only the style asked for.
     list.by_postscript(&family).filter(|face| plain(&face.family.family) != family || names_style(face.family, face.file, &font.style))

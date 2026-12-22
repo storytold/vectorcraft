@@ -21,7 +21,6 @@ use super::fontfiles::{self, FontFiles, MAX_FONT_FILE, TOO_LARGE};
 use super::openfont::{self, UNREADABLE};
 use super::{CommandSpec, EngineError, Result, Session, cmd, has_doc};
 use crate::DocState;
-use crate::file_access::ScopeHandle;
 
 /// The most bytes of font files read for a document at once.
 const MAX_READ_BYTES: u64 = 1 << 30;
@@ -127,18 +126,15 @@ struct AnySize {
     spent: AtomicBool,
     /// The files that couldn't be searched and why.
     failures: Mutex<Vec<(PathBuf, &'static str)>>,
-    /// What the caller may read: the files are looked at on other threads.
-    scope: ScopeHandle,
 }
 
 impl AnySize {
     fn new(wanted: &[WantedFont], bytes: u64) -> Self {
         Self {
-            fonts: FontFiles(WantedFonts::new(wanted)),
+            fonts: FontFiles::new(wanted),
             bytes: AtomicU64::new(bytes),
             spent: AtomicBool::new(false),
             failures: Mutex::default(),
-            scope: ScopeHandle::capture_now(),
         }
     }
 
@@ -163,8 +159,8 @@ impl Visitor for AnySize {
             self.spent.store(true, Ordering::Relaxed);
             return vec![];
         }
-        let look = match self.scope.clone().run(|| openfont::open(path)) {
-            Ok(font) => self.fonts.0.look_at_opened(&font),
+        let look = match self.fonts.open(path) {
+            Ok(font) => self.fonts.wanted.look_at_opened(&font),
             Err(why) => {
                 self.bytes.fetch_sub(LOOK_BYTES, Ordering::Relaxed);
                 self.failures().push((path.to_path_buf(), why));
@@ -425,7 +421,7 @@ impl Search {
             return Err(why.into());
         }
         *bytes = visitor.bytes.load(Ordering::Relaxed);
-        failed.extend(std::mem::take(&mut *visitor.failures()).into_iter().map(|(path, why)| (path, why.to_string())));
+        failed.extend(std::mem::take(&mut *visitor.failures()).into_iter().map(|(path, why)| (findfiles::plain(path), why.to_string())));
         let whole = progress.stopped().is_none() && !visitor.spent.load(Ordering::Relaxed);
         let mut files = progress.hits;
         files.sort();
@@ -713,7 +709,7 @@ mod tests {
         let files = AnySize::new(&wanted, last);
         assert_eq!(files.items(&path), [0]);
         let read = files.bytes.load(Ordering::Relaxed) - last;
-        assert_eq!(read, files.fonts.0.look_at(&path).bytes, "what the look read, not all it may read");
+        assert_eq!(read, files.fonts.wanted.look_at(&path).bytes, "what the look read, not all it may read");
         assert!(read > 0 && !files.spent.load(Ordering::Relaxed));
         // Less is left than one look may read.
         assert_eq!(files.items(&path), [0; 0]);
