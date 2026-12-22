@@ -1411,6 +1411,7 @@ fn intensity_reset_restores_the_selected_lights_effect_default() {
         h.set("lightIntensity", json!(35.0));
         h.press("Add Light");
         h.settle();
+        assert_eq!(h.json("lights")[1]["intensity"], json!(80.0), "a new light starts at the default of a light in a list");
         h.set("lightIntensity", json!(45.0));
         let before = h.json("lights");
         assert_eq!(before.as_array().map(Vec::len), Some(2));

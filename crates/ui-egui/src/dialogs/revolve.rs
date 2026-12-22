@@ -842,6 +842,8 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
                 set_value(&mut added, key, value);
             }
         }
+        // A light in a list starts at the intensity its reset gives, in the classic effects too.
+        set_value(&mut added, "lightIntensity", &json!(vectorcraft_three_d::Light::default().intensity * 100.0));
         set_value(&mut added, "lightRotation", &json!(0.0));
         set_value(&mut added, "lightHeight", &json!(90.0));
         list.push(light_record(&added));
