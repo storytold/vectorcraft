@@ -759,8 +759,10 @@ once those metrics are saved. Unpaired glyphs stay
 fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
 CFF2 cubic outlines and requires matching cubic commands in its weight masters.
 Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
-font units and reports detected changes in fill or winding. Rounding can
-change small gaps and overlaps. Ligature carets follow changes in advance
+font units and reports detected changes in fill or winding, including a thin
+contour whose direction reverses. All four formats refuse a weight master
+whose rounded contour winds the other way from the regular glyph's. Rounding
+can change small gaps and overlaps. Ligature carets follow changes in advance
 across the weight and width axes.
 All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
