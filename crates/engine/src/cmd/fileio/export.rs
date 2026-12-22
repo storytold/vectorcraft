@@ -1,7 +1,8 @@
 //! `document.export`, `document.serialize`, `document.exportSelection`, `document.exportForOffice`.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -183,10 +184,16 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
     if kept.is_empty() {
         return;
     }
+    out.push(Arc::new(holder_part(n, kept, shown)));
+}
+
+/// A copy of layer, group or compound path `n` with only the members in `kept`, and the first
+/// member when `n` draws the others through it; made visible, printable and not a template with `shown`.
+fn holder_part(n: &Node, mut kept: Vec<Arc<Node>>, shown: bool) -> Node {
     // A clipping group or layer keeps its clipping path; a Shaper group its source art, which
     // draws nothing.
     let first_stays = n.clips() || n.extras().shaper.is_some();
-    if let Some(first) = children.first().filter(|f| first_stays && kept.first().is_none_or(|k| k.id != f.id)) {
+    if let Some(first) = n.children().and_then(|ch| ch.first()).filter(|f| first_stays && kept.first().is_none_or(|k| k.id != f.id)) {
         kept.insert(0, first.clone());
     }
     let mut part = Node::clone(n);
@@ -200,7 +207,7 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
             *printable = true;
         }
     }
-    out.push(Arc::new(part));
+    part
 }
 
 /// `doc` with only the art over `rect` (an artboard): objects whose visual bounds miss it are left
@@ -681,6 +688,36 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids, vectorcraft_render::output_bounds).1
+}
+
+/// The [`export_crop`]s of many single objects of one document. The members of each layer or group
+/// that holds them are read once, not once per object.
+pub(crate) struct ObjectCrops<'a> {
+    symbols: SymbolBoxes<'a>,
+    /// The layers, groups and compound paths met, without the members a crop leaves out ([`holder_part`]).
+    holders: RefCell<HashMap<NodeId, Node>>,
+}
+
+impl<'a> ObjectCrops<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { symbols: doc.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
+    }
+
+    /// The [`export_crop`] of object `id` alone.
+    pub(crate) fn get(&self, id: NodeId) -> Option<craft_geom::Rect> {
+        let doc = self.symbols.document();
+        let mut part = Arc::new(doc.node(id)?.clone());
+        let mut holders = self.holders.borrow_mut();
+        for holder in doc.ancestry(id)?.into_iter().rev().skip(1) {
+            let n = doc.node(holder)?;
+            if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }) {
+                let cached = holders.entry(holder).or_insert_with(|| holder_part(n, vec![], true));
+                part = Arc::new(holder_part(cached, vec![part], true));
+            }
+        }
+        // Each crop has its own measurement limits, as in `isolated`.
+        vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+    }
 }
 
 /// The layers of [`isolated`] and their crop according to `measure`.

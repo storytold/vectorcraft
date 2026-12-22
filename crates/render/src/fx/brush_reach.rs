@@ -380,7 +380,7 @@ impl Measure<'_, '_> {
     }
 
     /// Can `n` or an object in it draw brush art, as far as its strokes, its plug-in effects and the
-    /// art of its symbols tell?
+    /// art of its symbols, with the paint its instances change, tell?
     fn may_draw_brush(&self, n: &Node) -> bool {
         let mut found = false;
         n.walk(&mut |c| {
@@ -388,7 +388,7 @@ impl Measure<'_, '_> {
                 || match &c.kind {
                     NodeKind::PlacedDocument(_) => true,
                     NodeKind::SymbolInstance { symbol, .. } => {
-                        self.symbols.brush_width(symbol).is_some()
+                        self.symbols.instance_brush_width(c, symbol).is_some()
                             || super::painted_brush_width(self.symbols, symbol).is_some()
                             || self.symbols.symbol(symbol).is_some_and(|s| {
                                 // Symbols and inline graphics in the art can show brush art or placed documents.

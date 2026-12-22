@@ -94,7 +94,7 @@ pub use encode::{
     note_texts,
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
-pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
+pub(crate) use export::{EXPORT_PARAMS, ObjectCrops, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over};
 pub(crate) use load::decode_native_file;

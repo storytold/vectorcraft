@@ -2,10 +2,12 @@
 //! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web and
 //! Export Selection. HP-GL, DXF and DWG measure their pages by plain paths and strokes.
 
+use std::sync::Arc;
+
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeId, NodeKind};
 
 use super::*;
 
@@ -111,6 +113,82 @@ fn export_selection_crops_to_the_brush_art() {
     let doc = &s.doc().unwrap().doc;
     let b = export::export_crop(doc, &[id]).unwrap();
     assert!(near(b, nib, 0.5), "{b:?}");
+}
+
+/// [`ObjectCrops`] gives objects in plain, clipping and transformed groups, a clipping path, objects
+/// in a hidden layer, layers and groups the crop [`export_crop`] gives them.
+#[test]
+fn object_crops_match_the_crop_of_an_isolated_object() {
+    let (s, top, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let look = Appearance::clone(&doc.node(top).unwrap().appearance);
+    let line = |doc: &mut Document, x: f64| {
+        Arc::new(Node::path(doc.alloc_id(), shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0)), look.clone()))
+    };
+
+    let nested = line(&mut doc, 20.0);
+    let nested_id = nested.id;
+    let group = Node::group(doc.alloc_id(), vec![nested]);
+    let group = doc.insert(Some(layer), 1, group).unwrap();
+
+    let mut clip = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(at.x + 60.0, at.y + 35.0, at.x + 80.0, at.y + 65.0)),
+        Appearance::basic(Paint::None, Paint::None, 0.0),
+    );
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let clip_id = clip.id;
+    let member = line(&mut doc, 70.0);
+    let member_id = member.id;
+    let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
+    doc.insert(Some(layer), 2, clipped).unwrap();
+
+    let hidden = line(&mut doc, 10.0);
+    let hidden_id = hidden.id;
+    let mut hidden_layer = Node::layer(doc.alloc_id(), "Hidden", LayerColor::Preset(1));
+    hidden_layer.visible = false;
+    hidden_layer.children_mut().unwrap().push(hidden);
+    doc.insert(None, 1, hidden_layer).unwrap();
+
+    let moved = line(&mut doc, 30.0);
+    let moved_id = moved.id;
+    let mut transformed = Node::group(doc.alloc_id(), vec![moved]);
+    transformed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true });
+    doc.insert(Some(layer), 3, transformed).unwrap();
+
+    let crops = ObjectCrops::new(&doc);
+    for id in [top, nested_id, member_id, clip_id, hidden_id, layer, group, moved_id] {
+        let expected = export_crop(&doc, &[id]);
+        assert!(expected.is_some(), "{id:?}");
+        assert_eq!(crops.get(id), expected, "{id:?}");
+    }
+}
+
+/// The picture of a brushed line in exported CSS has the size its rule gives, so the page shows the
+/// art where the rule puts it.
+#[test]
+fn a_css_picture_has_the_size_of_its_rule() {
+    let (mut s, _, _) = nib_session();
+    let opts = json!({"rasterize": true, "position": true});
+    let r = s.execute("css.export", &opts).unwrap();
+    let css = r["data"].as_str().unwrap();
+    let px = |key: &str| -> f64 {
+        let prefix = format!("{key}: ");
+        let value = css.lines().find_map(|l| l.trim().strip_prefix(&prefix)).unwrap_or_else(|| panic!("{key} in {css}"));
+        value.trim_end_matches("px;").parse().unwrap()
+    };
+    let (w, h) = png_size(&b64(&r["images"][0]));
+    let (width, height) = (px("width"), px("height"));
+    for (key, expected) in [("left", NIB.x0), ("top", NIB.y0), ("width", NIB.width()), ("height", NIB.height())] {
+        assert!((px(key) - expected).abs() <= 0.5, "{key}: {css}");
+    }
+    // The picture has whole pixels.
+    assert!((w - width).abs() <= 1.0 && (h - height).abs() <= 1.0, "{w} × {h} for {width} × {height}");
+    let selection = s.execute("css.selection", &opts).unwrap();
+    assert_eq!(selection["css"].as_str().unwrap(), css.trim_end());
 }
 
 /// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.

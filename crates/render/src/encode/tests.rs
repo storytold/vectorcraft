@@ -625,6 +625,32 @@ fn output_bounds_hold_brush_art() {
     }
 }
 
+/// A clipping path with a brush and no paint in symbol art draws its brush art only in the dynamic
+/// instance whose override paints its stroke.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_clipping_path_an_instance_paints() {
+    let mut d = nib_doc();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let shown = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 40.0, 10.0, 60.0)), look);
+    let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 40.0, 110.0, 60.0)), look);
+    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+    let art = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(clip)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Masked".into(), art: Arc::new(art) });
+    let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut painted = plain.clone();
+    painted.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+
+    let unpainted = holding(d.clone(), plain);
+    assert_eq!(output_bounds(&unpainted), art_bounds(&unpainted), "without the override");
+    // The 20 pt nib paints 10 pt past the clipping path on each side.
+    let b = output_bounds(&holding(d, painted)).unwrap();
+    let off = [b.x0, b.y0 - 30.0, b.x1 - 120.0, b.y1 - 70.0];
+    assert!(off.iter().all(|o| o.abs() < 0.5), "with the override: {b:?}");
+}
+
 /// Inline graphics draw their symbol's brush art at the size of the type.
 #[test]
 fn output_bounds_hold_brush_art_of_inline_type() {
