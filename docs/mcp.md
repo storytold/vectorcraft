@@ -4062,7 +4062,7 @@ naming the key, and leave the document and its undo history as they were: `opaci
 The blend and envelope commands refuse a string, a number or another value that is not true or false with
 `` `smooth` must be true or false ``, naming the key, and leave the document, its undo history and the options new
 blends and envelopes start with as they were: `smooth` in `object.blend.make` and `object.blend.options`;
-`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
+`independent`, `symmetric`, `link` and `proportional` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
 `distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
@@ -12205,7 +12205,8 @@ arc, or on a path the fallbacks above apply to, makes the shape a plain path, an
 length, and the anchor keeps its kind. At an open end, where no segment leaves the anchor on the other side,
 `symmetric` has no effect and the handle moves as it would without it. Both `symmetric` and `independent` default to false, and a call with both true is
 refused with `` `independent` and `symmetric` cannot both be true ``; the document does not change and no undo step
-is recorded. Direct Selection sends `symmetric` while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
+is recorded. Direct Selection sends `symmetric` (or `proportional`, below, with the `cmdDragScalesHandles` preference
+on) while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
 press lent Direct Selection for the gesture while another tool, such as the Pen, was chosen and has not been let go
 since (#7842). A call that puts both handles where they already are records no undo step. `symmetric: true` with `link: true` is refused
 ("`link` and `symmetric` cannot both be true"), and so is `symmetric: true` with `link: true` in `object.blend.spine.moveAnchor`.
@@ -12217,6 +12218,16 @@ request that leaves the anchor as it is records no undo step, and `link: true` w
 ("`link` and `independent` cannot both be true"), as is an x or y of 1e9 pt or more in size with `link: true`
 ("x and y must be finite"). `object.blend.spine.moveAnchor` takes `link` with `handle` in the
 same way for a blend's spine point; without `handle` it is refused. These rules are VectorCraft's own.
+`path.setHandle` with `proportional: true` scales both of the anchor's handles by one factor, each along its own line
+(#13281): the factor that takes the chosen handle to the point of its line nearest (x, y). Handles 40 and 60 pt long,
+the first one moved to 50, become 50 and 75. The anchor stays where it is (or where `at` puts it) and keeps its kind; on
+a corner anchor each handle keeps its own direction. An (x, y) past the anchor retracts both handles, a retracted other
+handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
+("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or
+`link` true ("`independent` and `proportional` cannot both be true", naming the param). A request that leaves both
+handles as they are records no undo step. `text.setPathHandle` takes `proportional` in the same way for type on a path,
+measured on the page, and `object.blend.spine.moveAnchor` with `handle` for a blend's spine point; without `handle` it
+is refused. These rules are VectorCraft's own.
 `path.moveHandles {handles: [{id, subpath?, anchor, which}], dx, dy, independent?}` moves several direction handles,
 on one path or several, by the same offset as one undo step. An anchor with one handle listed places it as
 `path.setHandle` does, so a smooth anchor turns its other handle in line at its own length; an anchor with both handles
@@ -12411,7 +12422,7 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
-`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
+`independent` in `path.close` and `path.setHandle`; `symmetric`, `link` and `proportional` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
 `fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
@@ -14456,6 +14467,13 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handles growing without bound. A straight segment
   bends as with the preference off, and Shift (`perpendicular`) wins over the preference. The value used joins the
   command's journal entry; a saved step without `keepAngles` bends as with the preference off.
+- `cmdDragScalesHandles` (Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion, off by default):
+  what a Direct Selection drag of a direction handle does while Cmd/Ctrl is held. Off, it mirrors the opposite handle
+  (`symmetric`). On, it scales both handles of the anchor by one factor (`proportional`) on a path, type on a path or a
+  selected blend's spine; the handles keep their directions, so the drag does not snap and Shift has no effect. Letting
+  Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
+  Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
+  moves the picked handles, it changes nothing.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -19015,7 +19033,7 @@ undo step. Object › Transform › Scale, the Scale tool and the Transform pane
 `text.reshapePath {id, anchors: [[subpath, anchor]…], dx, dy}` does the same for the path of type on a path
 (Direct Selection dragging one of its anchors): the start and end brackets keep their fractions of the path and the
 text reflows along it.
-`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?}` moves a direction handle
+`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?, proportional?}` moves a direction handle
 of one of its anchors, as `path.setHandle` moves a path's (Direct Selection dragging a handle of the path, #3565), in
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
 the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. A call of `text.reshapeArea`,

@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use craft_geom::SubPath;
+use vectorcraft_doc::handles::scale_handles;
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 
 use super::common::{
@@ -226,9 +228,9 @@ fn spine_points_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(wrong)).collect()
 }
 
-/// Whether linking handle `out` of spine point `index` at `q` would leave the blend's spine as it
-/// is (false when the blend or the point is not there, for the edit to report it).
-fn spine_link_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, out: bool, q: Point) -> Result<bool> {
+/// Whether `edit`, given the blend's spine and its point `index`, would leave that point as it is
+/// (false when the blend or the point is not there or `edit` gives None, for the edit to report it).
+fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: impl Fn(&SubPath, Anchor) -> Option<Anchor>) -> Result<bool> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => Some(id),
         None => selected_of(s, is_blend).first().copied(),
@@ -236,13 +238,7 @@ fn spine_link_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, out: bo
     let d = &s.doc()?.doc;
     let Some(NodeKind::Blend { children, spec }) = id.and_then(|id| d.node(id)).map(|n| &n.kind) else { return Ok(false) };
     let Some((path, _)) = live::pin_spine(children, spec) else { return Ok(false) };
-    Ok(path.subpaths.first().is_some_and(|sp| {
-        sp.anchors.get(index).is_some_and(|a| {
-            let mut linked = *a;
-            linked.link_handle(out, q, sp.has_segment(index, !out));
-            linked == *a
-        })
-    }))
+    Ok(path.subpaths.first().is_some_and(|sp| sp.anchors.get(index).is_some_and(|a| edit(sp, *a) == Some(*a))))
 }
 
 pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
@@ -278,9 +274,22 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if link && handle.is_none() {
         return Err(bad(C, "`link` places a handle: give `handle`"));
     }
-    if link && let Some(out) = handle {
-        // A spine point the linked handles would leave as it is records no undo step.
-        if spine_link_unchanged(s, p, C, index, out, q)? {
+    let proportional = crate::cmd::path::is_proportional(p, C)?;
+    if proportional && handle.is_none() {
+        return Err(bad(C, "`proportional` places a handle: give `handle`"));
+    }
+    if (link || proportional)
+        && let Some(out) = handle
+    {
+        // A spine point whose linked or scaled handles would be as they are records no undo step.
+        let unchanged = spine_point_unchanged(s, p, C, index, |sp, mut a| {
+            if proportional {
+                return scale_handles(a, out, q);
+            }
+            a.link_handle(out, q, sp.has_segment(index, !out));
+            Some(a)
+        })?;
+        if unchanged {
             return ok();
         }
     }
@@ -290,6 +299,15 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         let symmetric = symmetric && pull_out;
         let a = sp.anchors.get_mut(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if let Some(out) = handle {
+            if proportional {
+                *a = scale_handles(*a, out, q).ok_or_else(|| crate::cmd::path::no_handle_to_scale(C))?;
+                // The other handle can go much farther than the point given, and a blend that is
+                // not selected is not checked after the edit.
+                if !PathData::single(sp.clone()).bounds().is_none_or(crate::sanity::rect_in_range) {
+                    return Err(crate::cmd::path::out_of_range(C));
+                }
+                return Ok(());
+            }
             if link {
                 a.link_handle(out, q, pull_out);
             } else {

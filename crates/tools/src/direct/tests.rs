@@ -3607,6 +3607,27 @@ fn a_handle_dragged_with_cmd_mirrors_and_snaps() {
     assert_eq!((command.as_str(), &v["x"], &v["symmetric"]), ("path.setHandle", &json!(121.0), &json!(true)), "{v}");
 }
 
+/// With Cmd/Ctrl-Drag Scales Both Handles in Proportion on, the same drag passes the pointer on as
+/// it is, off the guide, since both handles stay on their lines. Cmd/Ctrl let go, the handle snaps.
+#[test]
+fn a_handle_dragged_with_cmd_to_scale_both_does_not_snap() {
+    let (mut d, arch) = arch_doc();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 121.0));
+    let p = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = ToolContext { cmd_drag_scales_handles: true, ..cx(&d, &whole, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 101.0, 251.0));
+    let mut to = |cmd: bool| {
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 240.0).with_mods(Mods { cmd, ..Mods::default() }));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        (v["x"].clone(), v["proportional"].clone(), v["symmetric"].clone())
+    };
+    assert_eq!(to(true), (json!(120.0), json!(true), Value::Null));
+    assert_eq!(to(false), (json!(121.0), Value::Null, Value::Null));
+}
+
 /// A path inside a selected group moves whole with the group, even with some of its anchors
 /// direct-selected, so a drag from a fill does not snap to its other anchors: here to the
 /// bottom-right corner (400, 400) of the path at (300, 300)–(400, 400).
