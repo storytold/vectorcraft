@@ -776,8 +776,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   chooses between the nearest gridline and gridlines within two screen pixels.
 - **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
-  Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+  Tangent and Snap to Perpendicular are done, and so is snapping to the endpoints, midpoints and centers of rotated
+  objects. Not yet checked: the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
 - **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
   Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
   Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling

@@ -754,6 +754,15 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_path() {
     assert!(off_line(corner) < 1e-9, "the corner lands at {corner:?}, {} off the line", off_line(corner));
     assert!((corner.x - 430.0).abs() < 0.5, "{corner:?}");
     assert_eq!(label.as_deref(), Some("path"));
+    // Near the middle of a segment, the corner lands on that point. The line's other segment keeps it
+    // off the center of the line's bounds.
+    let mut bent = d.clone();
+    let (l, n) = (bent.layers[0].id, bent.alloc_id());
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 480.0), Point::new(400.0, 440.0), b], false));
+    bent.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (corner, label) = grabbed_and_dragged(&bent, id, true, (201.0, 201.0), (351.5, 461.5));
+    assert!(corner.distance(Point::new(350.0, 460.0)) < 1e-9, "the corner lands at {corner:?}");
+    assert_eq!(label.as_deref(), Some("midpoint"));
     // Grabbed by its fill instead, the pointer stays half a point beside the line.
     let (grip, _) = grabbed_and_dragged(&d, id, true, (150.0, 170.0), (430.0, 335.5));
     assert!(off_line(grip) > 0.4, "the grip lands at {grip:?}");

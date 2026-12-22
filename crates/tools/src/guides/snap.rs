@@ -886,7 +886,7 @@ impl DrawSnap {
         out
     }
 
-    /// How far from `p` the nearest Smart Guides point (an anchor or a center) or crossing of the
+    /// How far from `p` the nearest Smart Guides point (an anchor, a box corner or a center) or crossing of the
     /// targets lies, when one is within the snapping tolerance: none otherwise, and none while
     /// pixels or the grid snap instead.
     pub(crate) fn point_within_reach(&self, cx: &ToolContext, p: Point) -> Option<f64> {
@@ -1012,8 +1012,8 @@ impl HandleSnap {
     }
 }
 
-/// Snap a picked point (where a transform drag takes hold of the art) to the nearest anchor or
-/// centre of the selection or of the object under the pointer, when Snap to Point or Smart Guides
+/// Snap a picked point (where a transform drag takes hold of the art) to the nearest anchor, centre
+/// or corner of an image, placed file, text object or symbol instance, of the selection or of the object under the pointer, when Snap to Point or Smart Guides
 /// is on.
 pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, false, false, |t| t)
@@ -1022,12 +1022,14 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 /// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, also to the
 /// visible object under the pointer when it is locked, else to the ruler guides (shown, with Lock
 /// Guides off; one locked on its own counts) and, with Smart Guides on, to the path segments of the
-/// same objects. An anchor or a centre in reach wins, then a crossing, then a path.
+/// same objects and the middles of the sides of their boxes. An anchor, a corner or a centre in
+/// reach wins, then a crossing, then the middle of a segment or side, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, true, cx.smart_guides, |t| t.with_rulers(cx))
 }
 
-/// Snap `p` to the anchors and centres (with `segments`, the path segments too) of the selection
+/// Snap `p` to the anchors, box corners and centres (with `segments`, the path segments and the
+/// middles of the boxes' sides too) of the selection
 /// and of the object under the pointer (with `locked`, the topmost visible one too, which need not
 /// be editable), and to what `add` adds to those targets, when Snap to Point or Smart Guides is
 /// on. Guide objects count unless the guides are hidden, and art on template layers unless the

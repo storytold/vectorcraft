@@ -2195,7 +2195,13 @@ fn forgotten_guide_objects_leave_the_art_as_it_was() {
     anchor.anchors.insert(rect, [(0, 0)].into_iter().collect());
     let gather = |d: &Document| {
         let c = cx(d, &s, &p);
-        [Targets::for_drawing(d, &[], None, None), Targets::for_anchor_drag(d, &anchor), Targets::for_move(&c, &[]), Targets::for_drawing_spacing(&c)]
+        [
+            Targets::for_drawing(d, &[], None, None),
+            Targets::for_anchor_drag(d, &anchor),
+            Targets::for_move(&c, &[]),
+            Targets::for_drawing_spacing(&c),
+            Targets::for_measure(d, None, None),
+        ]
     };
     let (shown, expected) = (cx(&d, &s, &p), gather(&without));
     for (mut t, expected) in gather(&d).into_iter().zip(expected) {
@@ -2207,6 +2213,7 @@ fn forgotten_guide_objects_leave_the_art_as_it_was() {
         assert_eq!(t.points, expected.points);
         assert_eq!((t.xs, t.ys), (expected.xs, expected.ys));
         assert_eq!(t.segments, expected.segments);
+        assert_eq!(t.sides, expected.sides);
         assert_eq!(t.boxes, expected.boxes);
     }
     let hidden = guides_hidden(&shown);
@@ -2522,8 +2529,8 @@ fn path_snapping_keeps_segments_without_collecting_angle_guides() {
     let dragged = Targets::for_anchor_drag(&doc, &selection);
     for targets in [moved, dragged] {
         assert!(targets.angle_segments.is_empty());
-        let (snapped, _) = targets.snap_onto_path(Point::new(400.0, 351.0), 4.0, None).unwrap();
-        assert!(snapped.distance(Point::new(400.4, 350.2)) < 1e-6, "{snapped:?}");
+        let (snapped, _) = targets.snap_onto_path(Point::new(440.0, 371.0), 4.0, None).unwrap();
+        assert!(snapped.distance(Point::new(440.4, 370.2)) < 1e-6, "{snapped:?}");
     }
 }
 
@@ -2547,5 +2554,273 @@ fn drawing_angle_guides_refresh_effect_masks_when_isolation_changes() {
         assert!(!snap.is_current(&context, &[]), "isolation changes invalidate cached drawing targets");
         snap.hover(&context, a, &[], None);
         assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), isolation.is_none());
+    }
+}
+
+/// `d` with `path` on top of its first layer, and the path's id.
+fn with_path(mut d: Document, path: craft_geom::PathData) -> (Document, NodeId) {
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    (d, id)
+}
+
+/// A line from `a` to `b` and on to (480, 470), so the middle of its first segment is not the center
+/// of its bounds.
+fn bent_line(a: Point, b: Point) -> craft_geom::PathData {
+    craft_geom::PathData::single(SubPath::polyline(&[a, b, Point::new(480.0, 470.0)], false))
+}
+
+/// A drawn point lands on the middle of a path segment ("midpoint"): halfway between the ends of a
+/// straight one, and halfway along the length of a curve, which is not halfway through its
+/// parameter. Elsewhere along the segment it lands on the path.
+#[test]
+fn drawn_points_land_halfway_along_a_segment() {
+    let (a, b) = (Point::new(300.0, 400.0), Point::new(460.0, 330.0));
+    let curve = craft_geom::kurbo::CubicBez::new((250.0, 60.0), (260.0, 20.0), (280.0, 20.0), (450.0, 60.0));
+    let mut path = BezPath::new();
+    path.move_to(curve.p0);
+    path.curve_to(curve.p1, curve.p2, curve.p3);
+    let (d, _) = with_path(Document::new(500.0, 500.0), bent_line(a, b));
+    let (d, _) = with_path(d, craft_geom::PathData::from_bezpath(&path));
+    let (s, p) = (Selection::default(), paint());
+    let t = Targets::for_drawing(&d, &[], None, None).styled(&cx(&d, &s, &p));
+    let (q, ov) = t.snap_point(Point::new(381.5, 366.0), 4.0);
+    assert_eq!((q, labels(&ov)), (Point::new(380.0, 365.0), vec!["midpoint"]));
+    let (_, ov) = t.snap_point(a.lerp(b, 0.7) + Vec2::new(0.0, 1.0), 4.0);
+    assert_eq!(labels(&ov), ["path"]);
+
+    // Halfway along the curve, by adding up short chords.
+    let points: Vec<Point> = (0..=20_000).map(|i| curve.eval(f64::from(i) / 20_000.0)).collect();
+    let length: f64 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut walked = 0.0;
+    let half = points
+        .windows(2)
+        .find_map(|w| {
+            walked += w[0].distance(w[1]);
+            (walked >= length / 2.0).then_some(w[1])
+        })
+        .unwrap();
+    let (q, ov) = t.snap_point(half + Vec2::new(0.5, 1.5), 4.0);
+    assert!(q.distance(half) < 0.05, "{q:?} vs {half:?}");
+    assert_eq!(labels(&ov), ["midpoint"]);
+    let (_, ov) = t.snap_point(curve.eval(0.5) + Vec2::new(0.0, 1.0), 4.0);
+    assert_eq!(labels(&ov), ["path"], "halfway through the parameter");
+}
+
+/// An anchor, a crossing and the foot of a perpendicular in reach win over a midpoint nearer the
+/// pointer, and the midpoint of a path farther away does not pull the point off the path it is on.
+#[test]
+fn a_midpoint_gives_way_to_the_other_points_on_paths() {
+    let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(a.into(), b.into());
+    let (s, p) = (Selection::default(), paint());
+    let snap = |d: &Document, at: (f64, f64), from: Option<Point>| {
+        let c = cx(d, &s, &p);
+        let leave = from.map(|f| Leave::segment(&c, f, false));
+        let (q, ov) = PointSnap::new(&c, || Targets::for_drawing(d, &[], None, None)).snap_from(&c, at.into(), leave.as_ref());
+        (q, labels(&ov).join(" "))
+    };
+    // The rectangle's right side has its middle at (200, 150).
+    let (rect, _) = doc_with_rect();
+    assert_eq!(snap(&rect, (201.0, 150.5), None), (Point::new(200.0, 150.0), "midpoint".into()));
+    let (anchor, _) = with_path(rect.clone(), line((203.0, 149.0), (260.0, 120.0)));
+    assert_eq!(snap(&anchor, (201.0, 150.0), None), (Point::new(203.0, 149.0), "anchor".into()));
+    let (crossing, _) = with_path(rect.clone(), line((180.0, 152.0), (260.0, 152.0)));
+    assert_eq!(snap(&crossing, (201.0, 150.5), None), (Point::new(200.0, 152.0), "intersect".into()));
+    let (q, label) = snap(&rect, (201.0, 150.5), Some(Point::new(300.0, 153.0)));
+    assert!(q.distance(Point::new(200.0, 153.0)) < 1e-6, "{q:?}");
+    assert_eq!(label, "perpendicular");
+    let (beside, _) = with_path(rect, line((202.0, 90.0), (202.0, 170.0)));
+    assert_eq!(snap(&beside, (201.6, 150.5), None), (Point::new(202.0, 150.5), "path".into()));
+}
+
+/// An image, a placed file, area type and a symbol instance, each 100 by 60 from its own origin
+/// and placed by `xf`, in a document of its own.
+fn boxed_objects(xf: Affine) -> Vec<(&'static str, Document)> {
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0));
+    let image = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 60, xf, link: None, placement: Default::default(), pixels: None };
+    let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: frame.clone() };
+    text.xf = xf;
+    let instance = NodeKind::SymbolInstance { symbol: "Card".into(), xf };
+    let mut objects: Vec<_> = [("image", NodeKind::Image(Box::new(image))), ("type", NodeKind::Text(Box::new(text))), ("symbol", instance)]
+        .into_iter()
+        .map(|(name, kind)| {
+            let mut d = Document::new(500.0, 500.0);
+            let art = Node::path(NodeId(0), frame.clone(), vectorcraft_doc::Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            d.insert(Some(l), 0, Node::new(id, kind)).unwrap();
+            (name, d)
+        })
+        .collect();
+    let mut placed = Document::new(500.0, 500.0);
+    let id = add_linked_page(&mut placed, Rect::new(0.0, 0.0, 100.0, 60.0), "card.pdf");
+    placed.node_mut(id).unwrap().transform(xf, false);
+    objects.push(("placed file", placed));
+    objects
+}
+
+/// [`boxed_objects`] turned 30° about their top left corners at (300, 300), and the corners of
+/// their boxes, in order.
+fn turned_objects() -> (Vec<(&'static str, Document)>, [Point; 4]) {
+    let xf = Affine::translate((300.0, 300.0)) * Affine::rotate(30f64.to_radians());
+    let (along, down) = (Vec2::new(3f64.sqrt() / 2.0, 0.5), Vec2::new(-0.5, 3f64.sqrt() / 2.0));
+    let at = Point::new(300.0, 300.0);
+    (boxed_objects(xf), [at, at + along * 100.0, at + along * 100.0 + down * 60.0, at + down * 60.0])
+}
+
+/// The corners of a turned image, placed file, text object and symbol instance are points a drawn
+/// point lands on ("corner") and lines up with, and so are the middles of their sides ("midpoint").
+/// The rest of a side does not pull. A box turned a quarter has its corners on the lines of its
+/// bounds, so it gives none of its own.
+#[test]
+fn drawn_points_land_on_the_corners_and_side_middles_of_turned_objects() {
+    let (s, p) = (Selection::default(), paint());
+    let (objects, [_, b, c, _]) = turned_objects();
+    for (name, d) in &objects {
+        let t = Targets::for_drawing(d, &[], None, None).styled(&cx(d, &s, &p));
+        let (q, ov) = t.snap_point(c + Vec2::new(1.5, 2.0), 4.0);
+        assert!(q.distance(c) < 1e-9, "{name}: {q:?} vs {c:?}");
+        assert_eq!(labels(&ov), ["corner"], "{name}");
+        let middle = b.midpoint(c);
+        let (q, ov) = t.snap_point(middle + Vec2::new(1.5, -1.0), 4.0);
+        assert!(q.distance(middle) < 1e-9, "{name}: {q:?} vs {middle:?}");
+        assert_eq!(labels(&ov), ["midpoint"], "{name}");
+        let quarter = b.lerp(c, 0.25) + Vec2::new(1.0, 0.0);
+        assert_eq!(t.snap_point(quarter, 4.0).0, quarter, "{name}: elsewhere on the side");
+        // Far to the right, in line with the corner.
+        let (q, _) = t.snap_point(Point::new(450.0, b.y - 2.0), 4.0);
+        assert!((q.y - b.y).abs() < 1e-9, "{name}: {q:?} is not in line with {b:?}");
+    }
+    let quarter_turn = Affine::translate((300.0, 300.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for (name, d) in &boxed_objects(quarter_turn) {
+        let t = Targets::for_drawing(d, &[], None, None).styled(&cx(d, &s, &p));
+        assert_eq!(labels(&t.snap_point(Point::new(301.0, 401.0), 4.0).1), ["align"], "{name}");
+    }
+}
+
+/// A curve that runs along a straight line and doubles back on it has its middle halfway along the
+/// way it runs, not halfway between its ends.
+#[test]
+fn drawn_points_land_halfway_along_a_curve_that_doubles_back() {
+    let mut path = BezPath::new();
+    path.move_to((300.0, 400.0));
+    path.curve_to((450.0, 400.0), (300.0, 400.0), (400.0, 400.0));
+    path.line_to((450.0, 470.0));
+    let (d, _) = with_path(Document::new(500.0, 500.0), craft_geom::PathData::from_bezpath(&path));
+    let t = Targets::for_drawing(&d, &[], None, None);
+    // x(t) = 300 + 450t(1-t)² + 100t³ runs to 371.24, back to 362.65 and on to 400: 117.18 long.
+    let (q, ov) = t.snap_point(Point::new(360.0, 401.0), 4.0);
+    assert!((q.x - 358.59).abs() < 0.05 && (q.y - 400.0).abs() < 1e-6, "{q:?}");
+    assert_eq!(labels(&ov), ["midpoint"]);
+    assert_eq!(labels(&t.snap_point(Point::new(345.0, 401.0), 4.0).1), ["path"]);
+}
+
+/// The box corners of a turned symbol instance of round art, which lie outside the bounds of the
+/// art, pull a drawn point and the reference point.
+#[test]
+fn box_corners_outside_the_bounds_of_round_art_are_targets() {
+    let mut d = Document::new(500.0, 500.0);
+    let round = craft_geom::shapes::ellipse(Rect::new(-50.0, -50.0, 50.0, 50.0));
+    let art = Node::path(NodeId(0), round, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Disc".into(), art: Arc::new(art) });
+    let xf = Affine::translate((300.0, 300.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Disc".into(), xf })).unwrap();
+    let corner = Point::new(300.0 + 50.0 * 2f64.sqrt(), 300.0);
+    let (at, view) = (corner + Vec2::new(1.0, 1.0), Rect::new(360.0, 280.0, 400.0, 320.0));
+    let (q, _) = Targets::for_drawing(&d, &[], Some(view), None).snap_point(at, 4.0);
+    assert!(q.distance(corner) < 1e-9, "a drawn point with the art out of view: {q:?}");
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let (q, ov) = snap_reference_point(&cx(&d, &s, &p), at);
+    assert!(q.distance(corner) < 1e-9, "{q:?}");
+    assert_eq!(labels(&ov), ["corner"]);
+}
+
+/// The corners of turned point type are those of its own box.
+#[test]
+fn drawn_points_land_on_the_corners_of_turned_point_type() {
+    let (d, t) = glyph_doc("Hello", 30f64.to_radians());
+    let r = t.local_bounds();
+    let corner = t.xf * Point::new(r.x1, r.y1);
+    let (q, ov) = Targets::for_drawing(&d, &[], None, None).snap_point(corner + Vec2::new(1.0, -1.5), 4.0);
+    assert!(q.distance(corner) < 1e-9, "{q:?} vs {corner:?}");
+    assert_eq!(labels(&ov), ["corner"]);
+}
+
+/// A symbol instance lines up by the bounds of its art, for a drawn point and between the objects a
+/// moved selection spaces itself evenly with.
+#[test]
+fn a_symbol_instance_is_a_target_where_its_art_is_drawn() {
+    let objects = boxed_objects(Affine::translate((300.0, 300.0)));
+    let (_, d) = objects.iter().find(|(name, _)| *name == "symbol").unwrap();
+    let t = Targets::for_drawing(d, &[], None, None);
+    assert_eq!(t.snap_point(Point::new(402.0, 450.0), 4.0).0, Point::new(400.0, 450.0), "the right edge");
+    assert_eq!(t.snap_point(Point::new(351.0, 331.0), 4.0).0, Point::new(350.0, 330.0), "the center");
+    assert_eq!(object_boxes(d, &[], false), [Rect::new(300.0, 300.0, 400.0, 360.0)]);
+}
+
+/// The end of a measurement and a dragged direction handle land on the middle of a segment, but not
+/// elsewhere on a path. The segments of the path whose handle is dragged give no middles.
+#[test]
+fn measurements_and_handles_land_on_midpoints_but_not_along_paths() {
+    let (a, b) = (Point::new(300.0, 400.0), Point::new(460.0, 330.0));
+    let (d, rect) = doc_with_rect();
+    let (d, line) = with_path(d, bent_line(a, b));
+    let (middle, beside) = (Point::new(381.5, 366.0), a.lerp(b, 0.7) + Vec2::new(0.0, 1.0));
+    for (name, t) in [("measurement", Targets::for_measure(&d, None, None)), ("handle", Targets::for_handle(&d, rect))] {
+        let (q, ov) = t.snap_point(middle, 4.0);
+        assert_eq!((q, labels(&ov)), (Point::new(380.0, 365.0), vec!["midpoint"]), "{name}");
+        assert_eq!(t.snap_point(beside, 4.0).0, beside, "{name}");
+    }
+    assert_eq!(Targets::for_handle(&d, line).snap_point(middle, 4.0).0, middle, "its own segment");
+}
+
+/// With Smart Guides off, Snap to Point lands on anchors and on no box corner or midpoint, and the
+/// Knife's straight cut lands on midpoints of paths and on nothing of a turned image.
+#[test]
+fn snap_to_point_and_the_knife_leave_turned_boxes_alone() {
+    let (objects, [_, b, c, _]) = turned_objects();
+    let (_, d) = objects.into_iter().find(|(name, _)| *name == "image").unwrap();
+    let (d, _) = with_path(d, craft_geom::shapes::line(Point::new(100.0, 400.0), Point::new(200.0, 340.0)));
+    let (s, p) = (Selection::default(), paint());
+    let smart = cx(&d, &s, &p);
+    let points = ToolContext { smart_guides: false, ..smart };
+    let mut snap = DrawSnap::default();
+    let (corner, side) = (c + Vec2::new(1.0, 1.0), b.midpoint(c) + Vec2::new(1.0, 0.0));
+    for at in [corner, side] {
+        assert_ne!(snap.press(&smart, at, &[], None), at, "CONTROL: Smart Guides snap {at:?}");
+        assert_eq!(snap.press(&points, at, &[], None), at);
+        assert_eq!(snap.press_on_paths(&smart, at), at);
+    }
+    let middle = Point::new(151.0, 370.5);
+    assert_eq!(snap.press(&points, middle, &[], None), middle);
+    assert_eq!(snap.press_on_paths(&smart, middle), Point::new(150.0, 370.0));
+}
+
+/// A transform tool's reference point lands on the corners of an image, turned or not, and with
+/// Smart Guides on the middles of its sides.
+#[test]
+fn the_reference_point_lands_on_the_corners_and_side_middles_of_an_image() {
+    let (turned, [_, b, c, _]) = turned_objects();
+    let upright = boxed_objects(Affine::translate((300.0, 300.0)));
+    let (s, p) = (Selection::default(), paint());
+    let boxes = [(turned, b, c), (upright, Point::new(400.0, 300.0), Point::new(400.0, 360.0))];
+    for (objects, b, c) in boxes {
+        let (_, d) = objects.into_iter().find(|(name, _)| *name == "image").unwrap();
+        let smart = cx(&d, &s, &p);
+        let points = ToolContext { smart_guides: false, ..smart };
+        let middle = b.midpoint(c);
+        // Towards the image's center, so the pointer is over the image.
+        let center = Point::new(300.0, 300.0).midpoint(c);
+        let inward = |from: Point| from + (center - from).normalize() * 1.5;
+        for (what, context, on) in [("smart", &smart, true), ("points", &points, false)] {
+            let (q, _) = snap_reference_point(context, inward(c));
+            assert!(q.distance(c) < 1e-9, "{what}: {q:?} vs {c:?}");
+            let (q, ov) = snap_reference_point(context, inward(middle));
+            assert_eq!(q.distance(middle) < 1e-9, on, "{what}: {q:?} vs {middle:?}");
+            assert_eq!(labels(&ov), if on { vec!["midpoint"] } else { vec![] }, "{what}");
+        }
     }
 }
