@@ -313,14 +313,16 @@ impl ProfileOwnerState {
 
 /// Runtime ownership of the carried profiles a document version or clipboard needs.
 /// Each clone has its own handles, and adopts newly available data before making a snapshot.
+/// Boxed, as every document holds one and few carry a profile: documents opened within each other
+/// each have theirs on the stack.
 #[derive(Default)]
-pub struct ProfileOwners(Mutex<ProfileOwnerState>);
+pub struct ProfileOwners(Box<Mutex<ProfileOwnerState>>);
 
 impl Clone for ProfileOwners {
     fn clone(&self) -> Self {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh();
-        Self(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() }))
+        Self(Box::new(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() })))
     }
 }
 
