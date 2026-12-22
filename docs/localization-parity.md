@@ -1,6 +1,6 @@
 # Localization parity
 
-| Norwegian (Bokmal) | `nb` | 6457 rows, 1444 @msg and 9 @msgplural | partial (interface complete; messages partial) |
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-06 · **Change:** minor (Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Brazilian Portuguese: 154 rows for the strings the sibling catalogs translate — smart-filter and print presets, dimension lines, swatches, canvas messages; previously minor: Bosnian (`bs`): complete catalog; previously minor: Vietnamese text: stacked diacritics tested and attach in every form, #4491; previously: Catalan (`ca`) catalog added, complete under the tests)
 
 Per-language status of VectorCraft's interface. How the catalogs work and how to add a language:
 [`development.md` › Localisation](development.md#localisation). Part of
@@ -74,7 +74,7 @@ plus review. Native-speaker review is human work and isn't in the hours.
 | Catalan | `ca` | 8,036 rows, 1,956 of them `@msg` and 51 `@msgplural` (counted 2026-11-17 on `main` at `ee60c51fd9`): the untranslated report lists 1,990 missing messages for it; one/other plurals; every `ca-*` locale resolves here | full; AI-drafted, native review welcome |
 | Persian | `fa` | 12,356 rows, 5,365 of them `@msg` and 56 `@msgplural` (counted 2026-12-06 with this catalog added on top of `main` at `b4eaab3759`): in `COMPLETE_MESSAGES`, and the untranslated report lists 2 missing messages for it besides the strings it lists under "every language"; one/other plurals; every `fa-*` locale resolves here. Noto Sans Arabic from craft-fonts draws it on the desktop and the web; the interface layout stays left to right | full; written from the English meaning, clean-room, native review pending |
 | Hebrew | `he` | 13,577 rows, 5,828 of them `@msg`, 56 `@msgplural` and 49 `@plural` (counted 2026-12-12 with this catalog added on top of `main` at `693cbf6958`): the rows of `storytold/craft-i18n`'s `locales/he/common.tsv` and `locales/he/vectorcraft.tsv`, plus the `@msgplural` rows and the RTF message that format cannot hold, and rows for interface text that catalog does not list yet; in `COMPLETE_MESSAGES`; one/two/other plurals; every `he-*` locale resolves here. On the desktop the `Hebr` craft-fonts face (Noto Sans Hebrew) or an installed Hebrew font draws it; the web fetches Noto Sans Hebrew when the interface needs it, and a web build without it does not offer Hebrew; User Interface › Direction on its default (Language) gives the interface Hebrew's right-to-left direction | full; written from the English meaning, clean-room, native review pending |
-|  | `nb` | ... |
+| Norwegian (Bokmal) | `nb` | 6,457 rows, 1,444 of them `@msg` and 9 `@msgplural` (counted 2026-12-22; interface complete, messages partial) |
 
 Thirty-three non-English catalogs in all (registry count, 2026-12-21). Illustrator, as its public documentation lists, ships around two dozen
 interface languages (including Polish, Dutch, Turkish, the Nordic languages, Hungarian, and Middle East
