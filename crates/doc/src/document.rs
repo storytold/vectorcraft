@@ -67,6 +67,7 @@ impl Document {
             para_styles,
             composite_fonts,
             kinsoku_sets,
+            mojikumi_sets,
             text_threads,
             symbols,
             graph_designs,
@@ -148,6 +149,7 @@ impl Document {
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
             && *kinsoku_sets == other.kinsoku_sets
+            && *mojikumi_sets == other.mojikumi_sets
             && *text_threads == other.text_threads
             && symbols.len() == other.symbols.len()
             && symbols.iter().zip(&other.symbols).all(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.art, &b.art))
@@ -316,6 +318,7 @@ impl Document {
             para_styles: Default::default(),
             composite_fonts: Default::default(),
             kinsoku_sets: Default::default(),
+            mojikumi_sets: Default::default(),
             text_threads: vec![],
             symbols: vec![],
             graph_designs: vec![],

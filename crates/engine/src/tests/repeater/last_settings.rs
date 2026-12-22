@@ -19,7 +19,8 @@ fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
         let (boundary, square) = shapes(&mut s);
         s.execute("object.repeater.make", &json!({})).unwrap();
         assert_eq!(info(&mut s)["spaceX"], json!(2.5), "no Repeater to start from yet, preference {on}");
-        s.execute("object.repeater.options", &json!({"spaceX": 7, "angle": 30, "shiftX": 50, "flipRowsVertical": true})).unwrap();
+        let changed = json!({"spaceX": 7, "angle": 30, "copyRotation": 15, "shiftX": 50, "flipRowsVertical": true});
+        s.execute("object.repeater.options", &changed).unwrap();
         s.execute("object.repeat.release", &json!({})).unwrap();
         select(&mut s, &[boundary, square]);
         s.execute("object.repeater.make", &json!({"content": 80})).unwrap();
@@ -27,6 +28,7 @@ fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
         let carried = (i["spaceX"].clone(), i["angle"].clone(), i["shiftX"].clone(), i["flipRowsVertical"].clone());
         let expected = if on { (json!(7.0), json!(30.0), json!(50.0), json!(true)) } else { (json!(2.5), json!(0.0), json!(0.0), json!(false)) };
         assert_eq!(carried, expected, "preference {on}");
+        assert_eq!(i["copyRotation"], json!(if on { 15.0 } else { 0.0 }), "Copy Rotation carries over too, preference {on}");
         assert_eq!(i["content"], json!(80.0), "the make's own option applies over them, preference {on}");
     }
 }

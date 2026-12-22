@@ -1711,17 +1711,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open.
+                // it was open. Missing Fonts refuses a download that can't start.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                 {
-                    return Some(wrap(Err(reason)));
-                }
-                // Save for Web lists a remembered setting it has no control for.
-                if method == "ui.dialog.set"
-                    && let Err(reason) = crate::dialogs::save_for_web::check_set(host, &params)
-                {
-                    return Some(wrap(Err(reason)));
+                    return Some(err(reason));
                 }
                 // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
                 if method == "ui.dialog.confirm"
@@ -1765,6 +1760,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
+                        if answer == "ui.dialog.confirm"
+                            && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                        {
+                            return Some(err(reason));
+                        }
                         let dialog = set_dialog(host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))

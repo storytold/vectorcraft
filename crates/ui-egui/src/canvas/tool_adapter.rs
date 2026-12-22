@@ -695,6 +695,10 @@ impl CanvasTool for SessionTool<'_> {
                     crate::dialogs::rearrange_artboards::cancel_placement(&mut app);
                     return true;
                 }
+                // And ends Compare Fonts.
+                if super::font_comparison::cancel(&mut app) {
+                    return true;
+                }
                 drop(app);
                 let ends = self.app().session.tool_ends_on_escape(self.view);
                 if self.send_key(EngineKey::Escape, held) {
