@@ -842,6 +842,72 @@ fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
     }
 }
 
+/// A blend object draws the guides among its keys in its own blend mode, as a group does.
+#[test]
+fn separations_preview_keeps_a_multiply_blend_objects_black_guides_visible() {
+    use vectorcraft_color::BlendMode as Blend;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    for blend in [Blend::Multiply, Blend::Overlay, Blend::SoftLight, Blend::HardLight] {
+        let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = doc.layers[0].id;
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+        doc.insert(Some(layer), 0, ink).unwrap();
+        let keys = [Rect::new(5.5, 4.5, 23.5, 15.5), Rect::new(28.5, 4.5, 36.5, 15.5)].map(|rect| {
+            let mut key = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::default());
+            if let NodeKind::Path { guide, .. } = &mut key.kind {
+                *guide = true;
+            }
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut object = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+        object.blend = blend;
+        doc.insert(Some(layer), 1, object).unwrap();
+        let cover = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(13.0, 0.0, 23.0, 10.0)), Appearance::basic(cyan, Paint::None, 0.0));
+        doc.insert(Some(layer), 2, cover).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        let [r, g, b, _] = preview.pixel(12, 4);
+        assert!(r.max(g).max(b) < 30, "{blend:?}: the key's guide remains black: {r}, {g}, {b}");
+        let [r, g, b, _] = preview.pixel(12, 8);
+        assert!(g > r + 20 && b > r + 20, "{blend:?}: adjacent artwork still shows Cyan: {r}, {g}, {b}");
+        assert_eq!(preview.pixel(19, 4), preview.pixel(19, 8), "{blend:?}: artwork covers the guide without leaving an untinted line");
+    }
+}
+
+/// A brushed stroke draws the guides in its brush art in the stroke's blend mode.
+#[test]
+fn separations_preview_keeps_a_multiply_brush_strokes_black_guides_visible() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    let mut doc = Document::new_with_mode(80.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 40.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(layer), 0, ink).unwrap();
+    let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.5, -5.5, 5.5, 5.5)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut art.kind {
+        *guide = true;
+    }
+    vectorcraft_brush::store(
+        &mut doc,
+        &[Brush { name: "Guides".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Guides".into());
+    stroke.blend = vectorcraft_color::BlendMode::Multiply;
+    let line = Node::path(doc.alloc_id(), shapes::line((15.0, 20.0).into(), (65.0, 20.0).into()), appearance);
+    doc.insert(Some(layer), 1, line).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 80, 40, Affine::IDENTITY, &opts);
+    // The first copy is centered half its width along the line, at (20.5, 20).
+    let [r, g, b, _] = preview.pixel(20, 14);
+    assert!(r.max(g).max(b) < 30, "the brush art's guide remains black: {r}, {g}, {b}");
+    let [r, g, b, _] = preview.pixel(20, 17);
+    assert!(g > r + 20 && b > r + 20, "the artwork inside the guide still shows Cyan: {r}, {g}, {b}");
+}
+
 #[test]
 fn separations_preview_preserves_the_outline_in_a_multiply_group() {
     let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);

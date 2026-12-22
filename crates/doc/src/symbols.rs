@@ -129,6 +129,9 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
+    /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
+    /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
+    inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
     /// Set while symbol art or a click's box is measured, and always in boxes made by
     /// [`Self::quick`]: instances are then measured by their art boxes alone
     /// ([`Self::placed_visual`] returns `None`).
@@ -343,6 +346,7 @@ impl Document {
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
+            inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
@@ -861,6 +865,89 @@ impl<'a> SymbolBoxes<'a> {
                     && (art.needs_transformed_geometry([a, b, c, d]) || art.needs_transformed_geometry([a * scale, b * scale, c * scale, d * scale]))
             },
         )
+    }
+
+    /// Whether placing this subtree by `xf` can lay out the copies of a Repeat, in symbols included,
+    /// past the box that holds them now transformed by `xf`: a Grid Repeat keeps its rows and columns
+    /// along the document axes. The Repeats in inline graphics are left to
+    /// [`Self::shows_turned_repeats_inline`].
+    pub(crate) fn lays_out_repeats_again(&self, node: &Node, xf: Affine) -> bool {
+        if linear(xf) == IDENTITY_LINEAR {
+            return false;
+        }
+        let past = |xf: Affine, minimum: f64| positive_uniform_scale(linear(xf)).is_none_or(|k| k < minimum);
+        self.subtree_has(
+            node,
+            |part| matches!(part.kind, NodeKind::Repeat(_)) && past(xf, minimum_uniform_scale(part)),
+            // The box of an instance holds the copies as its own transform lays them out, which
+            // `xf` can also undo.
+            |art, inner| art.rebuilds_when_scaled && [inner, xf * inner].into_iter().any(|m| past(m, art.minimum_uniform_scale)),
+        )
+    }
+
+    /// Whether type in this subtree placed by `xf`, or in the symbol art it shows, draws a Repeat in
+    /// its inline graphics that is turned or stretched unevenly on the way, at any depth of the
+    /// symbols and inline graphics in them. The box of such type holds its graphics as they lie in a
+    /// line of type, and not the copies laid out along the document axes.
+    pub(crate) fn shows_turned_repeats_inline(&self, node: &Node, xf: Affine) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        let turned = turns_or_stretches(xf);
+        node.try_walk(&mut |part| {
+            let shows = match &part.kind {
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    self.draws_inline_repeat(symbol, InlineUse { inline: false, turned: turned || turns_or_stretches(*xf) })
+                }
+                NodeKind::Text(t) => inlines_shown(t, turned).any(|(symbol, shown)| self.draws_inline_repeat(symbol, shown)),
+                _ => false,
+            };
+            if shows { Break(()) } else { Continue(()) }
+        })
+        .is_break()
+    }
+
+    /// Whether the art of the symbol named `name`, shown as `shown` says, draws a turned or stretched
+    /// Repeat in an inline graphic. Each symbol it reaches is looked into once for each
+    /// [`InlineUse`], so symbols that show themselves end the search too, and what is found to draw
+    /// none is kept for later searches.
+    fn draws_inline_repeat(&self, name: &str, shown: InlineUse) -> bool {
+        let known = |name: &str, shown: InlineUse| self.inline_repeats.borrow().get(&shown).and_then(|k| k.get(name).copied());
+        if let Some(known) = known(name, shown) {
+            return known;
+        }
+        let first = (name.to_string(), shown);
+        let mut seen = HashSet::from([first.clone()]);
+        let mut todo = vec![first];
+        let mut found = false;
+        while let Some((symbol, by)) = todo.pop()
+            && !found
+        {
+            if let Some(known) = known(&symbol, by) {
+                found = known;
+                continue;
+            }
+            let Some(art) = self.symbol_art(&symbol) else { continue };
+            let mut show = |symbol: &str, by: InlineUse| {
+                let next = (symbol.to_string(), by);
+                if seen.insert(next.clone()) {
+                    todo.push(next);
+                }
+            };
+            art.walk(&mut |part| match &part.kind {
+                NodeKind::Repeat(_) => found |= by.inline && by.turned,
+                NodeKind::SymbolInstance { symbol, xf } => show(symbol, InlineUse { turned: by.turned || turns_or_stretches(*xf), ..by }),
+                NodeKind::Text(t) => inlines_shown(t, by.turned).for_each(|(symbol, by)| show(symbol, by)),
+                _ => {}
+            });
+        }
+        let mut kept = self.inline_repeats.borrow_mut();
+        if found {
+            kept.entry(shown).or_default().insert(name.to_string(), true);
+        } else {
+            for (symbol, by) in seen {
+                kept.entry(by).or_default().insert(symbol, false);
+            }
+        }
+        found
     }
 
     /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
@@ -1421,6 +1508,37 @@ fn minimum_uniform_scale(node: &Node) -> f64 {
 fn positive_uniform_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
     // Repeat spacing uses the square root of the determinant.
     (a == d && b == 0.0 && c == 0.0 && a > 0.0 && (a * a).is_normal()).then_some(a)
+}
+
+/// The linear part of `xf`.
+fn linear(xf: Affine) -> [f64; 4] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d]
+}
+
+/// Whether `xf` does more than move and scale evenly.
+fn turns_or_stretches(xf: Affine) -> bool {
+    positive_uniform_scale(linear(xf)).is_none()
+}
+
+/// How symbol art is shown, for [`SymbolBoxes::draws_inline_repeat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct InlineUse {
+    /// The art is in an inline graphic of type.
+    inline: bool,
+    /// Something around the art turns it or stretches it unevenly.
+    turned: bool,
+}
+
+/// The symbols that the inline graphics of `t` show, and how, with `turned` for what is around the
+/// type. Type on a path and vertical type can turn their characters, and so can a character's own
+/// rotation and scales.
+fn inlines_shown(t: &crate::TextObject, turned: bool) -> impl Iterator<Item = (&str, InlineUse)> {
+    let turned = turned || turns_or_stretches(t.xf) || t.vertical || matches!(t.kind, crate::TextKind::OnPath { .. });
+    t.runs.iter().filter_map(move |r| {
+        let turned = turned || r.style.rotation != 0.0 || r.style.h_scale != r.style.v_scale;
+        Some((r.inline.as_ref()?.symbol.as_str(), InlineUse { inline: true, turned }))
+    })
 }
 
 /// Whether the linear part of a placement maps each coordinate axis to a coordinate axis.

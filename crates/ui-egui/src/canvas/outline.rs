@@ -239,9 +239,10 @@ pub(super) fn hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vector
 /// ([`vectorcraft_engine::Session::selection_hit`]).
 pub(super) fn selection_hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vectorcraft_doc::hit::Hit> {
     let unfilled_interiors = app.session.prefs.select_inside_unfilled_shapes;
+    let painted_live_art_only = app.session.prefs.select_blends_and_envelopes_by_art;
     hit_with(app, p, zoom, |_, p, opt| {
         let skip_guides = opt.skip_guides || app.session.guides_locked();
-        let opt = vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, skip_guides, ..opt };
+        let opt = vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, painted_live_art_only, skip_guides, ..opt };
         app.session.selection_hit(p, opt, app.ui.view.smart_guides)
     })
 }
