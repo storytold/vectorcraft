@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 pub(crate) use craft::font_store::Caller;
-use craft::font_store::{Cancel, Error, Face, FontFile, FontStore, Index, IndexError, Network, parse_style};
+use craft::font_store::{Cancel, Error, Face, Family, FontFile, FontStore, Index, IndexError, Network, parse_style};
 
 /// Why an agent can't turn downloads on.
 pub(crate) const ONLY_THE_PERSON: &str =
@@ -188,13 +188,16 @@ fn weight_name(weight: u16) -> Option<&'static str> {
 
 /// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
 /// style suffix, matches the conventional style name for the file's weight and italic flag.
-fn names_style(file: &FontFile, style: &str) -> bool {
+fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     let wanted = if style.trim().is_empty() { "regular".to_string() } else { plain(style) };
     if wanted.is_empty() {
         return false;
     }
     let mut has_style_suffix = false;
-    for (_, suffix) in file.postscript.iter().filter_map(|name| name.split_once('-')) {
+    // A PostScript name that is the whole family name (`Fjord-One` of Fjord One) has no style suffix.
+    let family = plain(&family.family);
+    let styled = file.postscript.iter().filter(|name| plain(name) != family);
+    for (_, suffix) in styled.filter_map(|name| name.split_once('-')) {
         let suffix = plain(suffix);
         if suffix == wanted {
             return true;
@@ -224,7 +227,7 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     let mut family_found = false;
     for family in list.index.families_named(&font.family) {
         family_found = true;
-        let mut named = family.files.iter().filter(|file| names_style(file, &font.style));
+        let mut named = family.files.iter().filter(|file| names_style(family, file, &font.style));
         let first = named.next();
         if let Some(file) = first.filter(|file| !file.is_variable()).or_else(|| named.find(|file| !file.is_variable())).or(first) {
             return Some(Face { family, file });
@@ -235,16 +238,13 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     }
     let family = plain(&font.family);
     let style = plain(&font.style);
-    if !style.is_empty() {
-        let joined = format!("{family}{style}");
-        // The joined form is an alias for a different family name.
-        if let Some(face) = list.by_postscript(&joined)
-            && plain(&face.family.family) != family
-        {
-            return Some(face);
-        }
+    if !style.is_empty()
+        && let Some(face) = list.by_postscript(&format!("{family}{style}"))
+    {
+        return Some(face);
     }
-    list.by_postscript(&family)
+    // A PostScript name that is also its family's name, written another way, gives only the style asked for.
+    list.by_postscript(&family).filter(|face| plain(&face.family.family) != family || names_style(face.family, face.file, &font.style))
 }
 
 /// What the font list offers for `font`.
