@@ -6,5 +6,8 @@ strokes keep their point scale. Object names stay in the native copy.
 
 The additional format is omitted for the whole selection when any object needs
 unsupported paint, transparency, clipping, effects, text or images, or the selection
-exceeds the geometry budget. The other clipboard formats and the paste order are
+exceeds the geometry budget. Live compound shapes, Registration, process Lab and
+spot names outside Windows-1252 also rule it out. A stroke that would lose an inner
+lobe when trimming is enabled cannot be transferred as a plain stroke. The encoder
+uses the trim setting at Copy time. The other clipboard formats and the paste order are
 unchanged. The hidden legacy clipboard preferences still do not control conversion.

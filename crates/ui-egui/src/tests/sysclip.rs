@@ -896,6 +896,36 @@ fn ai3_copy_and_cut_publish_the_same_rectangle_alongside_other_formats() {
     assert!((b.width() - 40.0).abs() < 0.01 && (b.height() - 20.0).abs() < 0.01);
 }
 
+/// A stroke wider than the diameter of its circle loses its inner lobe when
+/// trimming is on. The deferred encoder must see the choice at Copy time.
+#[test]
+fn ai3_clipboard_checks_the_actual_stroke_and_keeps_the_copy_time_trim_setting() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_render::effects::stroke::{loses_inner_lobe, with_trim_inner_lobes};
+
+    let circle = shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
+    let appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 150.0);
+    assert!(loses_inner_lobe(&circle.to_bezpath(), appearance.stroke().unwrap()));
+    let mut clip = InternalClipboard::default();
+    clip.nodes.push(Node::path(NodeId(1), circle, appearance));
+    let mut clip = Arc::new(clip);
+    let rendered = |clip: &Arc<InternalClipboard>, copy_trim, worker_trim| {
+        let parts = with_trim_inner_lobes(copy_trim, || crate::sysclip::copy_parts(clip, false, false, true, &Arc::default()));
+        with_trim_inner_lobes(worker_trim, || {
+            parts.into_iter().find_map(|part| match part {
+                CopyPart::Later { mime, render } if mime == AICB => render(),
+                _ => None,
+            })
+        })
+    };
+    assert!(rendered(&clip, true, false).is_none(), "a trimmed curve is not offered");
+    assert!(rendered(&clip, false, true).is_some(), "an earlier copy still carries the untrimmed curve");
+    Arc::make_mut(&mut clip).nodes[0].appearance.stroke_mut().unwrap().width = 1.0;
+    assert!(rendered(&clip, true, true).is_some(), "a thin stroke has no lobe to trim");
+}
+
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
 pub(super) fn cut_short_png() -> Vec<u8> {
     let mut png = Vec::new();

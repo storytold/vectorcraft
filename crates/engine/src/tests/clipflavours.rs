@@ -678,6 +678,75 @@ fn ai3_clipboard_omits_the_whole_format_for_mixed_or_transparent_art() {
     assert!(s.clipboard_flavour_types().contains(&SVG));
 }
 
+/// A format listed by clipboard.flavours must also render, and vice versa.
+fn legacy_paths_offered(clip: &crate::cmd::clipboard::Clipboard) -> bool {
+    let advertised = clip.flavour_types(false, false, true).contains(&AICB);
+    assert_eq!(advertised, clip.flavour_data(AICB, || None).0.is_some());
+    advertised
+}
+
+#[test]
+fn ai3_clipboard_does_not_turn_a_compound_shape_into_painted_members() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node, NodeId, ShapeMode};
+
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    let mut hole = Node::path(NodeId(2), shapes::ellipse(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    clip.nodes.push(Node::group(NodeId(3), vec![square.into(), hole.into()]));
+    assert!(legacy_paths_offered(&clip));
+    clip.nodes[0].extras_mut().compound_shape = true;
+    assert!(!legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_checks_only_the_spot_names_the_writer_uses() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let color = Color::lab(50.0, 65.0, 35.0);
+    let spot = |name: &str| Swatch { name: name.into(), paint: Paint::solid(color), spot: true, global: true };
+    clip.swatches.extend([spot("赤"), spot("Rosé")]);
+    let linked = |name: &str| Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::basic(linked("Rosé"), Paint::None, 1.0)));
+    assert!(legacy_paths_offered(&clip), "an unrelated swatch cannot veto a representable spot");
+    let data = clip.flavour_data(AICB, || None).0.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    assert!(doc.swatch("Rosé").is_some_and(|s| s.spot));
+    for (fill, stroke) in [(linked("赤"), Paint::None), (Paint::None, linked("赤"))] {
+        clip.nodes[0].appearance = Appearance::basic(fill, stroke, 1.0).into();
+        assert!(!legacy_paths_offered(&clip));
+    }
+    // A named process ink writes just the colour, without the swatch's name.
+    clip.swatches[0].spot = false;
+    clip.swatches[0].paint = Paint::solid(Color::BLACK);
+    let process = Paint::Solid { color: Color::BLACK, swatch: Some("赤".into()), tint: 1.0 };
+    clip.nodes[0].appearance = Appearance::basic(process, Paint::None, 1.0).into();
+    assert!(legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_refuses_process_lab_and_registration_on_either_paint() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::default_art()));
+    assert!(legacy_paths_offered(&clip));
+    for paint in [Paint::solid(Color::lab(42.0, 12.0, 7.0)), Paint::registration()] {
+        for (fill, stroke) in [(paint.clone(), Paint::None), (Paint::None, paint)] {
+            clip.nodes[0].appearance = Appearance::basic(fill, stroke, 2.0).into();
+            assert!(!legacy_paths_offered(&clip));
+        }
+    }
+}
+
 /// A PNG of `side` × `side` noise pixels: noise keeps it about `side² × 3` bytes, as a photo.
 fn noise_png(side: u32) -> Vec<u8> {
     let mut x: u32 = 0x9e37_79b9;

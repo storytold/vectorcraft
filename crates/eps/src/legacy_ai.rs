@@ -73,7 +73,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint, Swatch};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharPosition, CharStyle, CompositeFont, Document, FillLayer, ImageBlob, Justify, Node, NodeKind, ParaDirection,
     ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject,
@@ -195,11 +195,28 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// [the v7 specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)
 /// calls for a complete ASCII file. Unlike Save, Copy must not
 /// rasterize, expand, or drop part of the selection to make this optional format.
-pub fn can_copy_legacy_paths(nodes: &[Node]) -> bool {
+pub fn can_copy_legacy_paths(nodes: &[Node], swatches: &[Swatch]) -> bool {
+    // Match Writer::ink: only a solid spot's name is written. A process Lab
+    // colour would become RGB, and Registration would lose its all-plates meaning.
+    fn keeps_ink(paint: &Paint, swatches: &[Swatch]) -> bool {
+        let Paint::Solid { color, swatch, .. } = paint else { return false };
+        if paint.is_registration() {
+            return false;
+        }
+        if let Some(name) = swatch
+            && let Some(sw) = swatches.iter().find(|sw| sw.name == *name)
+            && sw.spot
+            && sw.paint.color().is_some()
+        {
+            return name.chars().all(|c| latin::encode(c).is_some());
+        }
+        !matches!(color, Color::Lab { .. })
+    }
+
     // Bound the extra work before allocating the file. A simple appearance writes
     // each anchor once. Charge for the object's header and style too.
     const MAX_ANCHORS: usize = 1 << 19;
-    fn supported(n: &Node, depth: usize, budget: &mut usize) -> bool {
+    fn supported(n: &Node, depth: usize, budget: &mut usize, swatches: &[Swatch]) -> bool {
         let Some(left) = budget.checked_sub(4 + n.appearance.items.len()) else { return false };
         *budget = left;
         if depth > vectorcraft_doc::MAX_DEPTH
@@ -214,19 +231,19 @@ pub fn can_copy_legacy_paths(nodes: &[Node]) -> bool {
         {
             return false;
         }
-        let mut stroke = false;
+        let mut pen = None;
         let mut fill = false;
         for item in n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
-            if item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
+            if item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() || !keeps_ink(item.paint(), swatches) {
                 return false;
             }
             match item {
-                AppearanceItem::Fill(f) if !stroke && !fill && matches!(f.paint, Paint::Solid { .. }) => fill = true,
-                AppearanceItem::Stroke(s) if !stroke && s.width.is_finite() && s.width > 0.0 && encoding::direct_stroke(s) => stroke = true,
+                AppearanceItem::Fill(_) if pen.is_none() && !fill => fill = true,
+                AppearanceItem::Stroke(s) if pen.is_none() && s.width.is_finite() && s.width > 0.0 && encoding::direct_stroke(s) => pen = Some(s),
                 _ => return false,
             }
         }
-        match &n.kind {
+        let supported_geometry = match &n.kind {
             NodeKind::Path { path, guide: false, .. } => {
                 let Some(left) = budget.checked_sub(path.anchor_count()) else { return false };
                 *budget = left;
@@ -237,18 +254,26 @@ pub fn can_copy_legacy_paths(nodes: &[Node]) -> bool {
                         .all(|sp| sp.anchors.len() >= 2 && sp.anchors.iter().all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()))
             }
             NodeKind::Compound { children, .. } => {
-                !children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && supported(c, depth + 1, budget))
+                !children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && supported(c, depth + 1, budget, swatches))
             }
             NodeKind::Group { children, clip: false } => {
-                !fill && !stroke && !children.is_empty() && children.iter().all(|c| supported(c, depth + 1, budget))
+                !n.is_compound_shape()
+                    && !fill
+                    && pen.is_none()
+                    && !children.is_empty()
+                    && children.iter().all(|c| supported(c, depth + 1, budget, swatches))
             }
             _ => false,
-        }
+        };
+        // Check the whole stroke (including a compound path's members) only once
+        // its geometry has passed the budget. A plain line cannot encode a trim.
+        supported_geometry
+            && pen.is_none_or(|s| !stroke::trims_inner_lobes() || n.stroke_path().is_some_and(|path| !stroke::loses_inner_lobe(&path, s)))
     }
 
     let mut budget = MAX_ANCHORS;
     // One layer encloses all the copied objects.
-    !nodes.is_empty() && nodes.iter().all(|n| supported(n, 2, &mut budget))
+    !nodes.is_empty() && nodes.iter().all(|n| supported(n, 2, &mut budget, swatches))
 }
 
 impl LegacyAiOutput {

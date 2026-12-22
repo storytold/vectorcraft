@@ -22,6 +22,7 @@ use vectorcraft_engine::cmd::clipboard::{
     AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report,
     SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
 };
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
@@ -71,6 +72,9 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
+    // The worker must render with the same stroke geometry used to decide
+    // which formats this Copy can offer, even after a preference change.
+    let trim = trims_inner_lobes();
     let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
@@ -83,7 +87,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         }
         let (clip, markup, notes) = (Arc::clone(clip), Arc::clone(&markup), Arc::clone(notes));
         parts.push(CopyPart::later(mime, move || {
-            let (data, made) = clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone());
+            let (data, made) = with_trim_inner_lobes(trim, || clip.flavour_data(mime, || markup.get_or_init(|| clip.svg()).clone()));
             let mut notes = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for note in made {
                 if !notes.contains(&note) {

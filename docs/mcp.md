@@ -16847,8 +16847,14 @@ Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their
 Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
 Windows Copy and Cut also offer the entire selection as editable legacy paths under the registered format
 `ADOBE AI3` when it consists of simple opaque paths, compound paths and groups. This works independently
-of the SVG and PDF preferences. Text, images, transparency, clipping, live effects, complex paint or too
-much geometry leave this additional format out. The stored `copyAicb` and `aicbMode` choices remain unused.
+of the SVG and PDF preferences. A compound path can retain its holes. A live compound shape is excluded,
+even when its members have paint and the shape itself has none.
+If any part of the selection needs text, images, transparency, clipping, live effects, complex paint or
+too much geometry, the extra format is omitted for the entire selection. The same applies to Registration
+paint, process Lab colours and spot names outside Windows-1252 (for example `赤`). A Lab spot with an
+encodable name can keep its identity as a spot. With inner stroke lobe trimming enabled at copy time,
+a stroke that would lose a lobe also rules out this format. A later preference change does not affect
+the pending copy. The stored `copyAicb` and `aicbMode` choices remain unused.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`

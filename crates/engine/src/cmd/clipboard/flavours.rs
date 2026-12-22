@@ -347,7 +347,7 @@ impl Clipboard {
     }
 
     fn has_legacy_paths(&self) -> bool {
-        self.artboards.is_empty() && vectorcraft_eps::can_copy_legacy_paths(&self.nodes)
+        self.artboards.is_empty() && vectorcraft_eps::can_copy_legacy_paths(&self.nodes, &self.swatches)
     }
 
     /// Path coordinates are already points. Give even a horizontal or vertical
@@ -359,7 +359,9 @@ impl Clipboard {
         let mut b = self.bounds()?;
         b.x1 = b.x1.max(b.x0 + 1.0);
         b.y1 = b.y1.max(b.y0 + 1.0);
-        let doc = fileio::with_single_artboard(self.to_document(), b, "Clipboard");
+        // Use the exact swatches checked above. A new document's default swatch
+        // with the same name must not hide a copied spot ink.
+        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
         vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
     }
 
