@@ -2314,17 +2314,22 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
 /// it. The type and live objects in the art of those masks are outlined and evaluated
 /// first, using the symbols of `doc`.
 pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
-    linking_design_masks(art, |art| project_art(art, h, doc, false, None));
+    let outlined = |m: &Node| outlined_mask_art(doc, m, None);
+    linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, None));
+}
+
+/// The projection of `n` followed by `h`, or `None` when they do not make a map together.
+fn projection_through(n: &Node, h: &craft_geom::Homography) -> Option<craft_geom::Homography> {
+    match n.projection() {
+        Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
+        None => Some(*h),
+    }
 }
 
 /// Draw the symbol instances in `n` through `h` and call `projected` on each instance that moves.
 fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn Fn(&mut Node)) {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        let projection = match n.projection() {
-            Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
-            None => Some(*h),
-        };
-        if let Some(projection) = projection {
+        if let Some(projection) = projection_through(n, h) {
             n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection.to_array()), ..Default::default() }));
             projected(n);
         }
@@ -2345,17 +2350,19 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
         refused.set(!accepted);
         accepted
     };
-    linking_design_masks(art, |art| project_art(art, h, doc, false, Some(&charge)));
+    let outlined = |m: &Node| if charge(0) { outlined_mask_art(doc, m, Some(&charge)) } else { m.clone() };
+    linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, Some(&charge)));
     !refused.get()
 }
 
-/// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
+/// [`project_leaves`] of `art` whose linked masks have outlined art ([`linking_design_masks`]), the
+/// linked opacity mask of `art` itself included when `own`.
 /// In that case `art` is mask artwork, so its symbol instances follow the projection too.
-fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool, reserve: Option<ReserveArtwork<'_>>) {
+fn project_art(art: &mut Node, h: &craft_geom::Homography, own: bool, reserve: Option<ReserveArtwork<'_>>) {
     project_paths(art, h);
     let project_symbol_mask = |symbol: &mut Node| {
         if reserve.is_none_or(|charge| charge(0)) {
-            project_placed_mask(symbol, h, doc, reserve);
+            project_placed_mask(symbol, h, reserve);
         }
     };
     if own {
@@ -2365,39 +2372,35 @@ fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document
         if reserve.is_some_and(|charge| !charge(0)) {
             return;
         }
-        *m = outlined_mask_art(doc, m, reserve);
         project_paths(m, h);
         project_instances(m, h, &project_symbol_mask);
-        project_image_masks(m, h, doc, reserve);
+        project_image_masks(m, h, reserve);
     });
-    project_image_masks(art, h, doc, reserve);
+    project_image_masks(art, h, reserve);
 }
 
 /// The art of the linked opacity masks of the images under `art` (`art` itself, and in groups and
 /// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
 /// projects art, the linked mask of that art's own root included, so that each mask stays on the
-/// object it masks. Unlinked masks stay where they are. A mask in an inline graphic that live
-/// evaluation leaves out counts as a dropped graphic ([`noting_refusals`]).
-fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
+/// object it masks. Unlinked masks stay where they are.
+fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, reserve: Option<ReserveArtwork<'_>>) {
     if reserve.is_some_and(|charge| !charge(0)) {
         return;
     }
-    noting_refusals(art.extras().inline_art, || match &mut art.kind {
-        NodeKind::Image(_) => project_placed_mask(art, h, doc, reserve),
+    match &mut art.kind {
+        NodeKind::Image(_) => project_placed_mask(art, h, reserve),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
-                project_image_masks(Arc::make_mut(c), h, doc, reserve);
+                project_image_masks(Arc::make_mut(c), h, reserve);
             }
         }
         _ => {}
-    });
+    }
 }
 
-fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
+fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Option<ReserveArtwork<'_>>) {
     if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-        let a = Arc::make_mut(&mut m.art);
-        *a = outlined_mask_art(doc, a, reserve);
-        project_art(a, h, doc, true, reserve);
+        project_art(Arc::make_mut(&mut m.art), h, true, reserve);
     }
 }
 
@@ -2637,7 +2640,7 @@ fn reshape_leaves_checked(
     if fx.is_empty() {
         return crate::Carry::default();
     }
-    linking_design_masks(art, |art| {
+    linking_design_masks(art, None, &|m| outlined_mask_art(doc, m, None), |art| {
         if complete.is_none() && crate::requires_whole_effects() {
             let mut full = true;
             let carry = reshape_linked_leaves(art, fx, owner, budget, flags, doc, Some(&mut full));
@@ -2652,18 +2655,34 @@ fn reshape_leaves_checked(
 
 /// Run `f` on `art` with the unlinked opacity masks of the graphs' copies of designs in it linked,
 /// so that they follow what `f` does to the art as linked masks do, then unlink them again. `art`
-/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by a mark on
+/// is where [`MaskScope`] starts, and its own mask keeps its Link setting. The masks are told by a mark on
 /// their objects ([`vectorcraft_doc::NodeExtras::design_mask_link`]), which copies keep, also those
 /// of a Repeat, whose ids are 0, and by their [`MaskIds`], which the copies that effects make share.
 /// In generated art, whose objects can share an id, a design's object whose mask has the ids of
 /// another mask gets an id of its own while `f` runs. Masks that `f` makes, such as those of the
 /// pieces of a warped image, stay linked.
-fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T {
+///
+/// The art of the masks that follow is replaced by what `outlined` gives for it before any mask is
+/// linked ([`outline_moving_masks`]): the live objects in it are evaluated with the masks as they
+/// are, and `f` moves the masks of designs in what they make. `h` is the map when `f` projects the
+/// art.
+pub(crate) fn linking_design_masks<T>(
+    art: &mut Node,
+    h: Option<&craft_geom::Homography>,
+    outlined: &dyn Fn(&Node) -> Node,
+    f: impl FnOnce(&mut Node) -> T,
+) -> T {
     static RUNS: AtomicUsize = AtomicUsize::new(1);
+    outline_moving_masks(art, MaskScope::default(), false, 0, h, outlined);
     let scope = MaskScope::default().at(art);
     let mut masks = DesignMasks { run: std::num::NonZeroUsize::new(RUNS.fetch_add(1, Ordering::Relaxed)), ..Default::default() };
     for c in art.children().into_iter().flatten() {
         masks.find(c, scope);
+    }
+    // A projection takes the linked mask of an image it is given ([`project_image_masks`]).
+    let own = h.is_some() && matches!(art.kind, NodeKind::Image(_)) && art.extras().mask.as_ref().is_some_and(|m| m.linked);
+    if own && let Some(m) = &art.extras().mask {
+        masks.find(&m.art, scope.mask_art());
     }
     if masks.design.is_empty() {
         return f(art);
@@ -2675,13 +2694,82 @@ fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T 
         });
     }
     for c in art.children_mut().into_iter().flatten() {
-        masks.link(Arc::make_mut(c), scope);
+        masks.link(c, scope);
+    }
+    if own && let Some(m) = art.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        masks.link(&mut m.art, scope.mask_art());
     }
     let out = f(art);
+    let mut holders = HashSet::new();
+    for c in art.children().into_iter().flatten() {
+        masks.find_linked(c, &mut holders);
+    }
+    if own && let Some(m) = &art.extras().mask {
+        masks.find_linked(&m.art, &mut holders);
+    }
     for c in art.children_mut().into_iter().flatten() {
-        masks.unlink(Arc::make_mut(c));
+        masks.unlink(c, &holders);
+    }
+    if own && let Some(m) = art.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        masks.unlink(&mut m.art, &holders);
     }
     out
+}
+
+/// Replace the art of each opacity mask that follows `n` (its own mask with `own`), of the masks in
+/// `n` and of the masks inside that art, by what `outlined` gives for it. `outer` is the scope
+/// around `n`, which is `depth` masks deep, up to [`vectorcraft_doc::depth::MAX_DEPTH`]. These are
+/// the masks of paths, compound paths, groups and layers, as [`each_linked_mask_mut`] reaches them,
+/// and with `h` those of images, and of the symbol instances in the art of masks that move through
+/// `h`. A mask in an inline graphic that live evaluation leaves out counts as a dropped graphic
+/// ([`noting_refusals`]).
+fn outline_moving_masks(
+    n: &mut Node,
+    outer: MaskScope,
+    own: bool,
+    depth: usize,
+    h: Option<&craft_geom::Homography>,
+    outlined: &dyn Fn(&Node) -> Node,
+) {
+    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_moving_mask(n, outer, own, depth, h) {
+        return;
+    }
+    let scope = outer.at(n);
+    noting_refusals(n.extras().inline_art, || {
+        if outlines_mask_of(n, own, depth, h)
+            && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| scope.moves(m))
+        {
+            let mut art = outlined(&m.art);
+            outline_moving_masks(&mut art, scope.mask_art(), true, depth + 1, h, outlined);
+            m.art = Arc::new(art);
+        }
+        if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+            for c in children.iter_mut() {
+                if has_moving_mask(c, scope, true, depth, h) {
+                    outline_moving_masks(Arc::make_mut(c), scope, true, depth, h, outlined);
+                }
+            }
+        }
+    });
+}
+
+/// Does [`outline_moving_masks`] replace the art of a mask of `n` or of an object in it?
+fn has_moving_mask(n: &Node, outer: MaskScope, own: bool, depth: usize, h: Option<&craft_geom::Homography>) -> bool {
+    let scope = outer.at(n);
+    let mine = n.extras().mask.as_ref().is_some_and(|m| scope.moves(m)) && outlines_mask_of(n, own, depth, h);
+    mine || match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| has_moving_mask(c, scope, true, depth, h)),
+        _ => false,
+    }
+}
+
+/// Is `n` an object whose own mask [`outline_moving_masks`] looks at?
+fn outlines_mask_of(n: &Node, own: bool, depth: usize, h: Option<&craft_geom::Homography>) -> bool {
+    match n.kind {
+        NodeKind::Image(_) => h.is_some(),
+        NodeKind::SymbolInstance { .. } => depth > 0 && h.is_some_and(|h| projection_through(n, h).is_some()),
+        _ => own && reshapes_mask_of(n),
+    }
 }
 
 /// The id of an object with an opacity mask, and the id of the mask's art.
@@ -2701,25 +2789,41 @@ struct DesignMasks {
     used: HashSet<NodeId>,
     /// The ids given to objects for the time, with their own.
     given: HashMap<NodeId, NodeId>,
+    /// Where the objects are that hold a mask in `design`, or have it themselves: the only ones
+    /// [`Self::link`] copies when another document shares them.
+    holders: HashSet<*const Node>,
 }
 
 impl DesignMasks {
-    /// List the masks of `n`, of everything under it and inside the art of those masks, where
-    /// `outer` is the scope around `n`.
-    fn find(&mut self, n: &Node, outer: MaskScope) {
+    /// List the masks of `n`, of everything under it and inside the art of the masks that move,
+    /// where `outer` is the scope around `n`. The art of a mask that stays is not looked at, as
+    /// nothing in it moves. Returns whether one of the masks is a design's.
+    fn find(&mut self, n: &Node, outer: MaskScope) -> bool {
         let scope = outer.at(n);
+        let mut holds = false;
         if let Some(m) = n.extras().mask.as_deref() {
-            let ids = if !m.linked && scope.moves(m) { &mut self.design } else { &mut self.others };
+            holds = !m.linked && scope.moves(m);
+            let ids = if holds { &mut self.design } else { &mut self.others };
             ids.insert((n.id, m.art.id));
-            self.find(&m.art, scope.mask_art());
+            if scope.moves(m) {
+                holds |= self.find(&m.art, scope.mask_art());
+            }
         }
         for c in n.children().into_iter().flatten() {
-            self.find(c, scope);
+            holds |= self.find(c, scope);
         }
+        if holds {
+            self.holders.insert(std::ptr::from_ref(n));
+        }
+        holds
     }
 
     /// Link the masks of designs that [`Self::find`] lists.
-    fn link(&mut self, n: &mut Node, outer: MaskScope) {
+    fn link(&mut self, n: &mut Arc<Node>, outer: MaskScope) {
+        if !self.holders.contains(&Arc::as_ptr(n)) {
+            return;
+        }
+        let n = Arc::make_mut(n);
         let scope = outer.at(n);
         let (mut linked, mut shared) = (false, false);
         let owner = n.id;
@@ -2727,7 +2831,10 @@ impl DesignMasks {
             linked = !m.linked && scope.moves(m);
             m.linked |= linked;
             shared = linked && self.others.contains(&(owner, m.art.id));
-            self.link(Arc::make_mut(&mut m.art), scope.mask_art());
+            // `holders` can list the art of a mask that stays when a mask that moves shares it.
+            if m.linked {
+                self.link(&mut m.art, scope.mask_art());
+            }
         }
         if linked {
             n.extras_mut().design_mask_link = self.run;
@@ -2741,15 +2848,48 @@ impl DesignMasks {
             n.id = NodeId(id);
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.link(Arc::make_mut(c), scope);
+            self.link(c, scope);
         }
     }
 
-    /// Undo [`Self::link`] in `n`, and in every copy of what it linked there. A mask made for a
-    /// piece of an object has the object's id on its art too: it stays linked. Objects with id 0,
-    /// which copies of different objects share, are told by their mark alone.
-    fn unlink(&self, n: &mut Node) {
-        let marked = n.extras().design_mask_link.is_some() && n.extras().design_mask_link == self.run;
+    /// Does `n` have the mark of this run?
+    fn marked(&self, n: &Node) -> bool {
+        let mark = n.extras().design_mask_link;
+        mark.is_some() && mark == self.run
+    }
+
+    /// The id that `id` stands for.
+    fn own_id(&self, id: NodeId) -> NodeId {
+        self.given.get(&id).copied().unwrap_or(id)
+    }
+
+    /// Add to `holders` where the objects are that [`Self::unlink`] changes, and those that hold
+    /// them, outside the art of masks that are not linked. Returns whether `n` is one.
+    fn find_linked(&self, n: &Node, holders: &mut HashSet<*const Node>) -> bool {
+        let mut holds = self.marked(n) || self.given.contains_key(&n.id);
+        if let Some(m) = n.extras().mask.as_deref().filter(|m| m.linked) {
+            holds |= self.design.contains(&(n.id, self.own_id(m.art.id)));
+            holds |= self.find_linked(&m.art, holders);
+        }
+        for c in n.children().into_iter().flatten() {
+            holds |= self.find_linked(c, holders);
+        }
+        if holds {
+            holders.insert(std::ptr::from_ref(n));
+        }
+        holds
+    }
+
+    /// Undo [`Self::link`] in `n`, and in every copy of what it linked there, in the objects that
+    /// `holders` lists ([`Self::find_linked`]). A mask made for a piece of an object has the
+    /// object's id on its art too: it stays linked. Objects with id 0, which copies of different
+    /// objects share, are told by their mark alone.
+    fn unlink(&self, n: &mut Arc<Node>, holders: &HashSet<*const Node>) {
+        if !holders.contains(&Arc::as_ptr(n)) {
+            return;
+        }
+        let n = Arc::make_mut(n);
+        let marked = self.marked(n);
         if marked {
             n.extras_mut().design_mask_link = None;
         }
@@ -2758,20 +2898,21 @@ impl DesignMasks {
         n.id = given.unwrap_or(owner);
         let (id, piece) = (n.id, given.is_some() || n.extras().warp_piece);
         if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-            let ids = (id, self.given.get(&m.art.id).copied().unwrap_or(m.art.id));
+            let ids = (id, self.own_id(m.art.id));
             let made = piece && m.art.id == owner;
             let told = id != NodeId(0) && self.design.contains(&ids) && (given.is_some() || !self.others.contains(&ids));
             m.linked &= !marked && (made || !told);
-            self.unlink(Arc::make_mut(&mut m.art));
+            self.unlink(&mut m.art, holders);
         }
         for c in n.children_mut().into_iter().flatten() {
-            self.unlink(Arc::make_mut(c));
+            self.unlink(c, holders);
         }
     }
 }
 
-/// [`reshape_leaves_checked`] of art whose masks are linked where they follow the art, with
-/// `complete` where the evaluation requires whole effects.
+/// [`reshape_leaves_checked`] of art whose masks are linked where they follow the art, the art of
+/// those masks outlined ([`linking_design_masks`]), with `complete` where the evaluation requires
+/// whole effects.
 fn reshape_linked_leaves(
     art: &mut Node,
     fx: &[&Effect],
@@ -2793,9 +2934,6 @@ fn reshape_linked_leaves(
         return whole;
     }
     let masked = has_linked_mask(art, false);
-    if masked {
-        each_linked_mask_mut(art, false, 0, &mut |m| *m = outlined_mask_art(doc, m, None));
-    }
     let mut masks_safe = true;
     each_linked_mask(art, false, 0, &mut |_, m| masks_safe &= leaves_safe(m));
     let art_stroke = art.appearance.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
@@ -2808,12 +2946,18 @@ fn reshape_linked_leaves(
     each_linked_mask(art, false, 0, &mut |_, m| used = used.plus(art_cost(m)));
     let max = budget.at_least(used);
     // Read before the effects run: a path's own copies don't make it art of several objects. The
-    // same holds for the art of each mask, listed by the object it masks.
+    // same holds for the art of each mask, listed by the object it masks. When objects share an id
+    // and their masks differ in it, each object is marked with its own.
     let copy_whole = copies_whole(art);
     let mut wholes = HashMap::new();
+    let mut differ = false;
     each_linked_mask(art, false, 0, &mut |id, m| {
-        wholes.entry(id).or_insert_with(|| copies_whole(m));
+        let whole = copies_whole(m);
+        differ |= *wholes.entry(id).or_insert(whole) != whole;
     });
+    if differ {
+        mark_masks_copied_whole(art, false, 0);
+    }
     let mut warped = WarpedImages::new();
     // The raster effects of what the art holds follow each Transform effect that moves it once,
     // whatever its options, unless one of the effects makes copies or moves at random
@@ -2837,6 +2981,9 @@ fn reshape_linked_leaves(
             && let Some(complete) = complete.as_deref_mut()
         {
             *complete = false;
+            if differ {
+                unmark_masks_copied_whole(art);
+            }
             return whole;
         }
         if (ran.masks || ran.short)
@@ -2865,14 +3012,60 @@ fn reshape_linked_leaves(
     {
         *complete = false;
     }
+    if differ {
+        unmark_masks_copied_whole(art);
+    }
     whole
+}
+
+/// Mark each object with a linked mask that [`each_linked_mask`] reaches in `n` with
+/// [`copies_whole`] of the mask's art ([`vectorcraft_doc::NodeExtras::mask_copied_whole`]).
+fn mark_masks_copied_whole(n: &mut Node, own: bool, depth: usize) {
+    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
+        return;
+    }
+    if own
+        && reshapes_mask_of(n)
+        && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
+    {
+        let whole = copies_whole(&m.art);
+        if has_linked_mask(&m.art, true) {
+            mark_masks_copied_whole(Arc::make_mut(&mut m.art), true, depth + 1);
+        }
+        n.extras_mut().mask_copied_whole = Some(whole);
+    }
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+        for c in children.iter_mut() {
+            if has_linked_mask(c, true) {
+                mark_masks_copied_whole(Arc::make_mut(c), true, depth);
+            }
+        }
+    }
+}
+
+/// Take the marks of [`mark_masks_copied_whole`] off `n`, everything under it and its mask art.
+fn unmark_masks_copied_whole(n: &mut Node) {
+    fn marked(n: &Node) -> bool {
+        let x = n.extras();
+        x.mask_copied_whole.is_some() || x.mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
+    }
+    if n.extras().mask_copied_whole.is_some() {
+        n.extras_mut().mask_copied_whole = None;
+    }
+    if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| marked(&m.art)) {
+        unmark_masks_copied_whole(Arc::make_mut(&mut m.art));
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
+        unmark_masks_copied_whole(Arc::make_mut(c));
+    }
 }
 
 /// One geometry effect of an object run over its art ([`reshape_leaves_apart`]): the effect, its
 /// merged params, the reference box and seed of the object's art, where a deferred live-effect
 /// plug-in is listed, whether each Transform copy becomes an object, the document that the
 /// swatches and patterns of painted pieces are looked up in, [`copies_whole`] of the art of
-/// each linked mask before the first effect, by the id of the object it masks, and whether one of
+/// each linked mask before the first effect, by the id of the object it masks (objects that share
+/// an id can carry their own, [`mark_masks_copied_whole`]), and whether one of
 /// the object's effects holds the raster effects in its art back from its Transform effects
 /// ([`follow_art`]), and whether incomplete plug-in results and Transform copies anywhere in the
 /// art are reported (`strict`).
@@ -3231,11 +3424,11 @@ impl Step<'_> {
             return false;
         }
         let stays = holds_any(n, skip.kept);
-        let id = n.id;
+        let whole = n.extras().mask_copied_whole.or_else(|| self.wholes.get(&n.id).copied());
         let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked) else { return false };
         let before = *used;
         let mut art = (*m.art).clone();
-        let whole = self.wholes.get(&id).copied().unwrap_or_else(|| copies_whole(&art));
+        let whole = whole.unwrap_or_else(|| copies_whole(&art));
         let ran = (!stays).then(|| self.run(&mut art, max, used, whole, None, true, depth + 1));
         match ran {
             Some(ran) if ran.complete() => {
@@ -3310,29 +3503,26 @@ fn each_linked_mask(n: &Node, own: bool, depth: usize, f: &mut dyn FnMut(NodeId,
 }
 
 /// [`each_linked_mask`] that changes the art of each mask: `f` runs on a mask's art before the
-/// masks inside it are reached. A mask in an inline graphic that live evaluation leaves out counts
-/// as a dropped graphic ([`noting_refusals`]).
+/// masks inside it are reached.
 fn each_linked_mask_mut(n: &mut Node, own: bool, depth: usize, f: &mut dyn FnMut(&mut Node)) {
     if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
         return;
     }
-    noting_refusals(n.extras().inline_art, || {
-        if own
-            && reshapes_mask_of(n)
-            && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
-        {
-            let art = Arc::make_mut(&mut m.art);
-            f(art);
-            each_linked_mask_mut(art, true, depth + 1, f);
-        }
-        if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
-            for c in children.iter_mut() {
-                if has_linked_mask(c, true) {
-                    each_linked_mask_mut(Arc::make_mut(c), true, depth, f);
-                }
+    if own
+        && reshapes_mask_of(n)
+        && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
+    {
+        let art = Arc::make_mut(&mut m.art);
+        f(art);
+        each_linked_mask_mut(art, true, depth + 1, f);
+    }
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+        for c in children.iter_mut() {
+            if has_linked_mask(c, true) {
+                each_linked_mask_mut(Arc::make_mut(c), true, depth, f);
             }
         }
-    });
+    }
 }
 
 /// Does [`Step::reshape_masks`] reshape the linked opacity mask of `n` itself?
