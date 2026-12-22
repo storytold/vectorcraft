@@ -333,6 +333,10 @@ impl Tool for IntertwineTool {
         "intertwine"
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
@@ -355,6 +359,7 @@ impl Tool for IntertwineTool {
             }
             PointerKind::Up if self.dragging => {
                 self.dragging = false;
+                self.hover = None;
                 let start = self.points.first().copied().unwrap_or(p);
                 self.points.push(p);
                 let Some((g, faces)) = self.faces(cx) else { return vec![] };
@@ -371,7 +376,6 @@ impl Tool for IntertwineTool {
                     None if face_containing(&faces, p).is_some() => json!({ "id": g.0, "at": [p.x, p.y] }),
                     _ => return vec![],
                 };
-                self.hover = None;
                 vec![Action::Exec("object.intertwine.arrange".into(), params)]
             }
             _ => vec![],
@@ -636,6 +640,14 @@ mod tests {
         let _held = crate::testutil::hold_outside_inputs();
         tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
         assert!(!tool.overlays(&before).is_empty());
+        tool.hover_ended(&before);
+        assert!(tool.overlays(&before).is_empty(), "the highlight disappears when the pointer leaves the canvas");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
+        assert!(!tool.overlays(&before).is_empty(), "the highlight returns on reentry");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        assert!(tool.pointer(&before, &PointerEvent::new(PointerKind::Up, 50.0, 50.0)).is_empty());
+        assert!(tool.overlays(&before).is_empty(), "a release with no overlap removes the old highlight");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
         let mut after = cx(&doc, &selection, &paint);
         after.revision = (1, 0);
         assert!(tool.overlays(&after).is_empty(), "the old highlight disappears before another pointer move");
