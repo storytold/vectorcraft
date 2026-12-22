@@ -525,8 +525,8 @@ pub fn has_raster_effects(n: &Node) -> bool {
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
 /// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
 /// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
-/// effects.
-pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, brush_art: BrushArt<'_>) -> bool {
+/// effects. What is looked at comes off `left`, as in [`crate::art_draws`].
+pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     let draw = |effects: &[Effect], drawn: bool| {
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
@@ -539,7 +539,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, brush_art: Bru
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return i.opacity() > 0.0 && draw(i.effects(), drawn);
         }
-        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *brush_art))
+        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
     };
     draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }

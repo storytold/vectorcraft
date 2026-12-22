@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PatternDef, StrokeLayer, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef, StrokeLayer, Symbol};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
@@ -57,7 +57,7 @@ fn raster_effects_draw_without_art_only_for_a_white_background() {
     let blur = || fx("blur.gaussian", json!({}));
     let white = || fx("rasterize", json!({"background": "white"}));
     let d = Document::new(100.0, 100.0);
-    let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut |_, _| None);
+    let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
     for (effect, alone) in [(blur(), false), (white(), true)] {
         let on_object = square(1, vec![effect.clone()]);
         assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
@@ -90,7 +90,7 @@ fn a_brushed_strokes_blur_draws_with_the_art_of_its_brush() {
             stroke.brush = Some("Brush".into());
             stroke.effects = vec![fx("blur.gaussian", json!({}))];
             stroke.opacity = opacity;
-            let draws = |art: Option<Vec<Node>>| raster_effects_draw(&d, &n, true, &mut |_, _| art.clone());
+            let draws = |art: Option<Vec<Node>>| raster_effects_draw(&d, &n, true, &mut { MAX_LOOKED_AT }, &mut |_, _, _| art.clone());
             assert_eq!(draws(None), solid && opacity > 0.0, "{what}, the document lacks the brush");
             assert_eq!(draws(Some(vec![square(2, vec![])])), opacity > 0.0, "{what}, brush art");
             assert!(!draws(Some(vec![])), "{what}, no copy fits the path");
@@ -137,12 +137,12 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
     };
     for (name, opacity) in [("shown", 1.0), ("clear", 0.0)] {
         for (what, n) in cases(name, faded(opacity)) {
-            let draws = |clear_counts| art_draws(&d, &n, clear_counts, &mut { MAX_LOOKED_AT }, &mut |_, _| None);
+            let draws = |clear_counts| art_draws(&d, &n, clear_counts, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
             assert_eq!(draws(false), opacity > 0.0, "{what}, opacity {opacity}");
             assert!(draws(true), "{what}, opacity {opacity}, in a file that holds it");
         }
     }
-    let draws = |n: &Node, left: &mut usize| art_draws(&d, n, true, left, &mut |_, _| None);
+    let draws = |n: &Node, left: &mut usize| art_draws(&d, n, true, left, &mut |_, _, _| None);
     let mut hidden = square(9, vec![]);
     hidden.visible = false;
     assert!(!draws(&Node::group(NodeId(10), vec![Arc::new(hidden)]), &mut { MAX_LOOKED_AT }), "hidden art");
@@ -176,7 +176,7 @@ fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
         let mut patterned = square(3, vec![]);
         patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "brushed".into(), xf };
         for (what, n, draws) in [("symbol", instance, fits), ("pattern", patterned, true)] {
-            let mut art = |path: Option<&BezPath>, _: &StrokeLayer| {
+            let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
                 let none = path.is_some_and(|p| p.bounding_box().width() < 75.0);
                 Some(if none { vec![] } else { vec![square(4, vec![])] })
             };
@@ -186,11 +186,91 @@ fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
     let mut clear_art = square(5, vec![]);
     clear_art.opacity = 0.0;
     let mut along_paths = 0;
-    let draws = art_draws(&d, &brushed, false, &mut { MAX_LOOKED_AT }, &mut |path, _| {
+    let draws = art_draws(&d, &brushed, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| {
         along_paths += usize::from(path.is_some());
         Some(vec![clear_art.clone()])
     });
     assert_eq!((draws, along_paths), (false, 0), "clear brush art");
+}
+
+/// The steps of a blend draw where its keys don't: between hidden keys, and between a painted key at
+/// 0% opacity and an unpainted one at 100%. They draw nothing between clear keys. Steps past what may
+/// be looked at count as drawing.
+#[test]
+fn a_blend_draws_when_its_steps_do() {
+    let d = Document::new(100.0, 100.0);
+    let key = |visible: bool, opacity: f32, painted: bool| {
+        let mut n = square(1, vec![]);
+        (n.visible, n.opacity) = (visible, opacity);
+        if !painted {
+            *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        }
+        Arc::new(n)
+    };
+    let blend = |spacing, keys: [Arc<Node>; 2]| {
+        let spec = Box::new(BlendSpec { spacing, ..Default::default() });
+        Node::new(NodeId(2), NodeKind::Blend { children: keys.to_vec(), spec })
+    };
+    let draws = |n: &Node, left: &mut usize| art_draws(&d, n, false, left, &mut |_, _, _| None);
+    for (what, keys, expected) in [
+        ("hidden keys", [key(false, 1.0, true), key(false, 1.0, true)], true),
+        ("hidden keys at 0% opacity", [key(false, 0.0, true), key(false, 0.0, true)], false),
+        ("hidden keys without paint", [key(false, 1.0, false), key(false, 1.0, false)], false),
+        ("a clear key and an unpainted one", [key(true, 0.0, true), key(true, 1.0, false)], true),
+    ] {
+        for spacing in [BlendSpacing::Steps(1), BlendSpacing::Steps(1000), BlendSpacing::Distance(1.0), BlendSpacing::SmoothColor] {
+            let n = blend(spacing, keys.clone());
+            assert_eq!(draws(&n, &mut { MAX_LOOKED_AT }), expected, "{what}, {spacing:?}");
+        }
+    }
+    let clear = blend(BlendSpacing::Steps(1000), [key(false, 0.0, true), key(false, 0.0, true)]);
+    let mut left = MAX_LOOKED_AT;
+    assert!(!draws(&clear, &mut left), "clear steps");
+    let looked_at = MAX_LOOKED_AT - left;
+    assert!((16..100).contains(&looked_at), "two steps of the eight anchors are looked at, not 1,000: {looked_at}");
+    assert!(draws(&clear, &mut 2), "steps past what may be looked at");
+    // A single step takes a pattern from the nearer key by the color shift.
+    let mut d = Document::new(100.0, 100.0);
+    d.patterns.push(PatternDef::new("Dots", vec![Arc::new(square(3, vec![]))]));
+    let mut patterned = Node::clone(&key(false, 1.0, true));
+    patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    let keys = vec![Arc::new(patterned), key(false, 1.0, false)];
+    let [behind, middle, ahead] = [-50.0, 0.0, 50.0].map(|color_shift| {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), color_shift, ..Default::default() });
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys.clone(), spec });
+        art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None)
+    });
+    assert!(!middle, "the middle step takes the unpainted key's paint");
+    assert_ne!(behind, ahead, "the color shift moves the step to the patterned key one way only");
+}
+
+/// The brushed strokes of an export share what is left to look at: once the pieces of one have used
+/// it, no more are made, and the strokes after it count as drawing.
+#[test]
+fn brushed_strokes_share_what_is_left_to_look_at() {
+    let d = Document::new(100.0, 100.0);
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = brushed.appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Brush".into());
+    stroke.effects = vec![fx("blur.gaussian", json!({}))];
+    let mut clear_piece = square(2, vec![]);
+    clear_piece.opacity = 0.0;
+    let (mut left, mut made) = (100, 0);
+    for i in 0..10 {
+        // Brush art that draws, whose 80 pieces along the path don't.
+        let draws = raster_effects_draw(&d, &brushed, true, &mut left, &mut |path, _, left| {
+            if path.is_none() {
+                return Some(vec![square(3, vec![])]);
+            }
+            let pieces = (*left).min(80);
+            *left -= pieces;
+            made += pieces;
+            Some(vec![clear_piece.clone(); pieces])
+        });
+        assert_eq!(draws, i > 0, "stroke {i}");
+    }
+    assert!(made <= 100, "the strokes made {made} pieces for 100 objects to look at");
 }
 
 #[test]

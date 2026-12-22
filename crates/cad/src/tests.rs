@@ -1425,6 +1425,31 @@ fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
+/// is reported.
+#[test]
+fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for opacity in [0.0, 1.0] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let keys = [(); 2].map(|()| {
+                    let mut key = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    (key.visible, key.opacity) = (false, opacity);
+                    Arc::new(key)
+                });
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+                Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec }))
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}: {:?}", out.warnings);
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

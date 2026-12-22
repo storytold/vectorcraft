@@ -281,6 +281,8 @@ pub(crate) struct Scene<'a> {
     device_n: Vec<String>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
     /// Image keys → the index in `codes` of what draws them (`None`: left out).
     images: HashMap<String, Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
@@ -345,6 +347,7 @@ impl<'a> Scene<'a> {
             device_n: vec![],
             warnings: vec![],
             brushes: Default::default(),
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
             too_large_images: HashMap::new(),
@@ -807,7 +810,9 @@ impl<'a> Scene<'a> {
         }
         // Asked until the first warning: it can take the art of brushes.
         if !self.warnings.iter().any(|w| w == RASTER_FX)
-            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut |path, st| self.brushes.art_along(self.doc, path, st))
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
         {
             self.warn(RASTER_FX);
         }

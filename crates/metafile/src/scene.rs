@@ -169,7 +169,7 @@ pub(crate) struct Scene<'a> {
     cropped: usize,
     /// Whether the current object is inside one with a raster effect, or has one.
     raster: bool,
-    /// Objects left to look at for `cropped`.
+    /// Objects left to look at for `cropped` and the raster effects warning.
     look_left: usize,
 }
 
@@ -275,8 +275,8 @@ impl<'a> Scene<'a> {
                 Some(b) if !overlaps(b, self.region) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
-                        let draws =
-                            vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut |path, st| self.brush(st)?.art_along(doc, path, st));
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let draws = vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut art);
                         self.look_left = left;
                         self.cropped += usize::from(draws);
                     }
@@ -430,11 +430,14 @@ impl<'a> Scene<'a> {
             self.warn(MASKS);
         }
         // Asked until the first warning: it can take the art of brushes.
-        let doc = self.doc;
-        if !self.warned(RASTER_FX)
-            && vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut |path, st| self.brush(st)?.art_along(doc, path, st))
-        {
-            self.warn(RASTER_FX);
+        if !self.warned(RASTER_FX) {
+            let (doc, mut left) = (self.doc, self.look_left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let draw = vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut left, &mut art);
+            self.look_left = left;
+            if draw {
+                self.warn(RASTER_FX);
+            }
         }
     }
 

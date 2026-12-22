@@ -3237,6 +3237,36 @@ fn an_ordinary_stroke_is_unaffected_by_the_budget() {
     assert!(anchors(&out) < 2_000_000);
 }
 
+/// The pieces made for a caller with a limit come off it, and none is made once it is used up.
+#[test]
+fn pieces_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let art = || rect_art(10.0, 4.0);
+    for kind in [
+        BrushKind::Pattern(PatternBrush { side: art(), ..Default::default() }),
+        BrushKind::Scatter(Scatter { art: art(), ..Default::default() }),
+        BrushKind::Art(ArtBrush { art: art(), ..Default::default() }),
+    ] {
+        let brush = Brush { name: "b".into(), kind };
+        let within = |mut left: usize| {
+            let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+            (pieces, left)
+        };
+        let (all, left) = within(1_000_000);
+        assert_eq!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+        let each = (1_000_000 - left) / all.len();
+        assert!(all.len() >= 8 && each > 1, "{} pieces of {each} objects and anchors", all.len());
+        for (limit, count) in [(0, 0), (1, 1), (3 * each - 1, 3), (3 * each, 3)] {
+            let (pieces, left) = within(limit);
+            assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {each} a piece", brush.kind);
+        }
+    }
+}
+
 /// A straight-sided art brush on a smooth curve draws smooth edges: they do not turn at the smooth
 /// anchors the fit puts along them.
 #[test]

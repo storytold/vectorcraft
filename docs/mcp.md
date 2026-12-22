@@ -17767,6 +17767,16 @@ formats, with a warning; objects, fills and strokes at 0% opacity, and gradients
 nothing and are left out without one, whatever their blending mode, clipping, shadows or blurs. The art of a brush
 draws under such a gradient too, so it is written. An SVG filter or a Rasterize with a white background, which paint
 without art, still give a warning.
+
+The warning that raster effects are left out is given when the art they apply to draws something. It is left out when
+that art is hidden, has no paint, is at 0% opacity in a format that leaves such art out, has only gradients whose every
+stop is at 0% opacity, or is a stroke on a path too short for the first copy of its brush. The steps of a blend
+count, also between hidden objects. Art off the page counts too, as its shadow can reach the page.
+One export looks at up to 100,000 objects for this, with the objects and anchor points of the brush copies it makes to see whether a stroke draws (VectorCraft's own limit), and art
+past them counts as drawing. PICT, CMX and DXF export follow the same rule. EPS and HP-GL export follow it for the
+effects of a fill or stroke, and give the warning for the effects of any visible object, group or layer above 0%
+opacity on the page.
+
 When the picture would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image
 couldn't be decoded and is missing from the picture" once for all such images.
 

@@ -29,6 +29,35 @@ fn filled(d: &mut Document, p: PathData, c: Color) -> Node {
     Node::path(d.alloc_id(), p, Appearance::basic(Paint::solid(c), Paint::None, 1.0))
 }
 
+/// The pieces made to see whether a brushed stroke draws come off what the plot may look at. A stroke
+/// with more of them counts as drawing, so its blur is reported.
+#[test]
+fn brush_pieces_come_off_what_the_plot_may_look_at() {
+    let tile = |opacity: f32| {
+        let mut n =
+            Node::path(vectorcraft_doc::NodeId(0), rect(0.0, 0.0, 10.0, 4.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.opacity = opacity;
+        n
+    };
+    // A closed path takes no start tile, so only the clear side tiles are placed on it.
+    let pattern = vectorcraft_brush::PatternBrush { side: tile(0.0), start: Some(tile(1.0)), ..Default::default() };
+    let d = doc_with(|d| {
+        vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Clear".into(), kind: vectorcraft_brush::BrushKind::Pattern(pattern) }]);
+        let mut n = stroked(d, rect(20.0, 20.0, 80.0, 80.0), Color::BLACK);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Clear".into());
+        stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        vec![n]
+    });
+    for (limit, warned) in [(vectorcraft_effects::MAX_LOOKED_AT, false), (30, true)] {
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.look_left = limit;
+        walk.node(&d.layers[0], false);
+        assert_eq!(walk.warnings.iter().any(|w| w == RASTER_FX), warned, "{limit} to look at: {:?}", walk.warnings);
+        assert!(limit - walk.look_left > 20, "{limit} to look at, {} left", walk.look_left);
+    }
+}
+
 fn line(a: (f64, f64), b: (f64, f64)) -> PathData {
     let mut bp = BezPath::new();
     bp.move_to(a);

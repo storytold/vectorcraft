@@ -1,21 +1,25 @@
 //! Whether art draws anything, for the warnings of exporters about the look they leave out.
 
+use std::sync::Arc;
+
 use craft_geom::BezPath;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::stroke::without_lobe_fallback;
 
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
 const MAX_NEST: u32 = 8;
-/// The objects [`art_draws`] may look at in one export. Art past them counts as drawing.
+/// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
+/// the objects and anchors of the brush pieces made for them. Art past them counts as drawing.
 pub const MAX_LOOKED_AT: usize = 100_000;
 
 /// The art of a stroke's brush: the pieces it draws along a path, or without a path the art they are
 /// made of. `None` for a stroke that draws with its own paint: one without a brush, with a brush
-/// that has no art of its own, or with one that the document lacks.
-pub type BrushArt<'a> = &'a mut dyn FnMut(Option<&BezPath>, &StrokeLayer) -> Option<Vec<Node>>;
+/// that has no art of its own, or with one that the document lacks. The objects and anchors of the
+/// pieces come off the count given with the stroke, and no more pieces are made once it is 0.
+pub type BrushArt<'a> = &'a mut dyn FnMut(Option<&BezPath>, &StrokeLayer, &mut usize) -> Option<Vec<Node>>;
 
 /// Does `n` draw anything in `doc`? Hidden art, guides, fills and strokes without a paint, gradients
 /// with only clear stops and brushes that place no art don't, and nor do containers, symbols and
@@ -28,8 +32,8 @@ pub fn art_draws(doc: &Document, n: &Node, clear_counts: bool, left: &mut usize,
 
 /// Does `item`, a fill or stroke of `n`, draw anything in `doc`? As [`art_draws`], art at 0% opacity
 /// not counted.
-pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, brush_art: BrushArt<'_>) -> bool {
-    without_lobe_fallback(|| Drawn::new(doc, false, &mut { MAX_LOOKED_AT }, brush_art).item(n, item))
+pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
+    without_lobe_fallback(|| Drawn::new(doc, false, left, brush_art).item(n, item))
 }
 
 /// The path a brush of path or compound path `n` draws along.
@@ -77,7 +81,7 @@ impl<'a> Drawn<'a> {
             return false;
         }
         // Some raster effects paint without art.
-        if !self.take(1) || crate::raster_effects_draw(self.doc, n, false, &mut |_, _| None) {
+        if !self.take(1) || crate::raster_effects_draw(self.doc, n, false, self.left, &mut |_, _, _| None) {
             return true;
         }
         // A group's or layer's own fills and strokes paint the shapes of its members, unpainted ones too.
@@ -125,11 +129,37 @@ impl<'a> Drawn<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
                 let outer = std::mem::replace(&mut self.in_copies, true);
-                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)));
+                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)))
+                    || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(children, spec));
                 self.in_copies = outer;
                 draws
             }
         }
+    }
+
+    /// Do steps between the blend keys `keys` draw? They can where no key does: steps between hidden
+    /// keys are visible, and a key can give them its paint and the other its opacity. A step takes
+    /// what it draws from the nearer key or from between the two, so where `spec` can give more than
+    /// one step, one nearer each key is looked at, not all of them. The anchors of the keys count as
+    /// looked at for each step.
+    fn steps_draw(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
+        if keys.len() < 2 || matches!(spec.spacing, BlendSpacing::Steps(0)) {
+            return false;
+        }
+        let mut anchors = 0;
+        for key in keys {
+            key.walk(&mut |n| anchors += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        }
+        if !self.take(anchors.saturating_mul(2)) {
+            return true;
+        }
+        let spec = match spec.spacing {
+            BlendSpacing::Steps(1) => spec.clone(),
+            _ => BlendSpec { spacing: BlendSpacing::Steps(2), ease: Default::default(), color_shift: 0.0, ..spec.clone() },
+        };
+        let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        let Some((art, _)) = crate::expanded_live_group_charged(Some(self.doc), &blend, self.left) else { return true };
+        art.children().into_iter().flatten().any(|c| self.node(c, false))
     }
 
     /// Does `item`, a fill or stroke of `n`, draw?
@@ -140,10 +170,10 @@ impl<'a> Drawn<'a> {
         if let AppearanceItem::Stroke(st) = item
             && st.brush.is_some()
         {
-            if self.in_brush {
+            if self.in_brush || !self.take(1) {
                 return true;
             }
-            if let Some(art) = (self.brush_art)(None, st) {
+            if let Some(art) = (self.brush_art)(None, st, self.left) {
                 return self.brush_draws(n, st, &art);
             }
         }
@@ -163,7 +193,8 @@ impl<'a> Drawn<'a> {
     }
 
     /// Does the brush of `st`, a stroke of `n`, draw any of its art `art`? The pieces are made only
-    /// when the art they are made of draws. On type the brush counts as placing it.
+    /// when the art they are made of draws, and count as drawing when there are more than may be
+    /// looked at. On type the brush counts as placing it.
     fn brush_draws(&mut self, n: &Node, st: &StrokeLayer, art: &[Node]) -> bool {
         self.in_brush = true;
         let draws = art.iter().any(|a| self.node(a, true));
@@ -171,7 +202,13 @@ impl<'a> Drawn<'a> {
         if !draws {
             return false;
         }
-        let Some(pieces) = item_path(n).and_then(|path| (self.brush_art)(Some(&path), st)) else { return true };
+        if *self.left == 0 {
+            return true;
+        }
+        let Some(pieces) = item_path(n).and_then(|path| (self.brush_art)(Some(&path), st, self.left)) else { return true };
+        if *self.left == 0 {
+            return true;
+        }
         if pieces.is_empty() {
             return self.in_copies;
         }
