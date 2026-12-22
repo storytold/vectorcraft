@@ -914,6 +914,27 @@ fn separation_plates_render_ink_coverage() {
 }
 
 #[test]
+fn sample_plate_reads_ink_coverage_at_the_document_point() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 60.0, 60.0, json!({"c": 50, "m": 0, "y": 0, "k": 0}));
+    s.execute("swatch.new", &json!({"name": "Spot Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true})).unwrap();
+    let upper = rect(&mut s, 30.0, 0.0, 30.0, 60.0, json!("#000000"));
+    s.execute("paint.setFill", &json!({"ids": [upper.0], "swatch": "Spot Ink", "tint": 40})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [upper.0], "fill": true})).unwrap();
+    let mut sample = |x, plate| {
+        s.execute("color.samplePlate", &json!({"x": x, "y": 20, "plate": plate})).unwrap()["percent"]
+            .as_f64()
+            .expect("the response has an ink percentage")
+    };
+    assert!((sample(20, "Cyan") - 50.0).abs() < 1.0);
+    assert_eq!(sample(20, "Magenta"), 0.0);
+    assert_eq!(sample(90, "Cyan"), 0.0);
+    assert!((sample(40, "Cyan") - sample(20, "Cyan")).abs() < 1.0, "the overprinting spot keeps the cyan beneath it");
+    assert!((sample(40, "Spot Ink") - 40.0).abs() < 1.0, "the spot plate records its own tint");
+}
+
+#[test]
 fn rgb_art_separates_with_gcr() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = session();

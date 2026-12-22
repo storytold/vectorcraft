@@ -181,6 +181,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 vectorcraft_color::cms::working_settings(),
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),
+                app.hover_doc,
             ),
         ),
         "stroke" => {
@@ -275,7 +276,7 @@ pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
             .is_some_and(|doc| doc.saving.is_some() && (doc.reveal_save.0 || doc.reveal_save.1)),
         "character" => app.character_focus.is_some() || (ui.snap_to_glyph_options && ui.snap_to_glyph_reveal),
         "gradient" => panels::gradient::memo_pending(app),
-        "separations" => ui.color_settings_scroll,
+        "separations" => ui.color_settings_scroll || panels::separations::ink_readout_pending(app, ctx),
         "transform" => panels::transform::memo_pending(app, ctx),
         "properties" => {
             ui.properties_panel.memo_pending()
