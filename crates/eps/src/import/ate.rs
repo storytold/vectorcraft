@@ -2113,10 +2113,9 @@ impl Story {
         frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
     }
 
-    /// A lone insertion point with no characters or only ordinary spaces. A layout frame,
-    /// thread, tab, non-breaking space or second paragraph may carry information of its own.
-    pub(super) fn plain_blank_point(&self, frame: usize) -> bool {
-        self.frames.len() == 1 && self.blank_point(frame) && self.text.strip_suffix('\r').unwrap_or(&self.text).bytes().all(|b| b == b' ')
+    /// The story's characters, in all its frames, with `\r` ending paragraphs and `\x03` ending lines.
+    pub(super) fn characters(&self) -> &str {
+        &self.text
     }
 
     /// The first frame's matrix, which carries its layout onto the canvas, else the identity.

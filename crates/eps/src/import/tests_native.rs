@@ -7238,7 +7238,7 @@ fn blank_stories_without_a_page() {
 
 /// The page's spare type goes to a shown text object the text document can't make, not to a blank
 /// story beside it, whichever the page paints first: the blank area story comes in as its empty
-/// frame. A blank slot takes the page's type only where no other slot is open.
+/// frame. A blank slot takes the page's type only where every other shown text object is made.
 #[test]
 fn spare_page_type_goes_to_the_unread_object_not_the_blank_one() {
     // Story 0's frame is of a kind this doesn't read, so neither shown object is made: the page's
@@ -12096,6 +12096,161 @@ fn an_empty_point_does_not_hide_signs_or_punctuation_on_the_page() {
         let text = all_texts(&r.document);
         assert!(text.iter().any(|s| s == drawn), "{drawn}: {text:?}, {:?}", r.warnings);
     }
+}
+
+/// "55" under an orange bar, the page drawing its digits seven spaces apart and `extra` after them,
+/// with a blank text object in `blank`, its frame, over the bar.
+fn spaced_digits_under_a_bar(blank: Option<&str>, extra: &str) -> crate::import::Imported {
+    let mut stories = vec![("55\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0)];
+    let mut body = text_object(0) + "0 .5 1 0 k\n10 58 m\n70 58 L\n70 64 L\n10 64 L\nf\n";
+    if blank.is_some() {
+        stories.push(("\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0));
+        body += &text_object(1);
+    }
+    let mut doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    if let Some(frame) = blank {
+        // The blank story's own frame, the last one, in place of the first that every story names.
+        let at = doc.rfind("/1 << /0 [ << /0 0 >> ]").unwrap();
+        doc.replace_range(at..at + 23, "/1 << /0 [ << /0 1 >> ]");
+        let at = doc.rfind("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>").unwrap();
+        doc.replace_range(at..at + "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>".len(), frame);
+    }
+    let page = format!(
+        "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (5       5) show \
+         0 .5 1 0 setcmykcolor 10 58 moveto 70 58 lineto 70 64 lineto 10 64 lineto closepath fill {extra}"
+    );
+    import(&eps(&page, &native_with_text(&layer("Art", true, &body), &doc))).unwrap()
+}
+
+/// #13834: type that the page spells another way, here with its digits far apart, is still the type
+/// its text object makes. A blank text object over the art above that type doesn't take a copy
+/// of it: the file opens as it does without the blank one.
+#[test]
+fn a_blank_text_object_takes_no_copy_of_made_type_the_page_spaces_apart() {
+    let point = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>";
+    let area = area_frame(10.0, 5.0, 40.0, 30.0);
+    for (blank, texts) in [(None, &["55"][..]), (Some(point), &["55"]), (Some(area.as_str()), &["55", ""])] {
+        let r = spaced_digits_under_a_bar(blank, "");
+        assert_eq!(names(&r.document), ["Art"], "{blank:?}: {:?}", r.warnings);
+        assert_eq!(all_texts(&r.document), texts, "{blank:?}: {:?}", r.warnings);
+        // The bar stays over the digits.
+        let art = r.document.layers[0].children().unwrap();
+        assert!(matches!(art[0].kind, NodeKind::Text(_)) && matches!(art[1].kind, NodeKind::Path { .. }), "{blank:?}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| crate::is_loss(w) || w.contains("in the order the page paints it")), "{blank:?}: {:?}", r.warnings);
+    }
+}
+
+/// Beside such type, type of the page that no text object has still shows: the blank text object
+/// holds it, and only it.
+#[test]
+fn a_blank_text_object_takes_only_page_type_no_text_object_has() {
+    let point = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>";
+    let r = spaced_digits_under_a_bar(Some(point), "0 1 0 0 setcmykcolor 20 21.5 moveto (Other) show");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["55", "Other"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The page can draw a row of text objects as one piece, of which each covers less than half: the
+/// piece is still their type, and a blank text object takes no copy of it.
+#[test]
+fn a_blank_text_object_takes_no_copy_of_a_row_the_page_draws_as_one() {
+    let numbers = ["20\r", "31\r", "42\r", "53\r"];
+    // Each number is two digits of 6.958 points, and a space is 2.8.
+    let mut stories: Vec<Story<'_>> =
+        numbers.iter().enumerate().map(|(k, n)| (*n, 0, (8161.5 + 16.716 * k as f64, 8180.0), (0.0, 0.0), 0.0)).collect();
+    stories.push(("\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0));
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let body: String = (0..5).map(text_object).collect();
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (20 31 42 53) show";
+    let r = import(&eps(page, &native_with_text(&layer("Art", true, &body), &doc))).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["20", "31", "42", "53"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// Two nearby pieces on the same line form one page text object. The second piece spells part of
+/// the first, but lies beyond the made type. The blank text object takes that piece alone.
+#[test]
+fn a_blank_text_object_takes_only_the_piece_beyond_made_type() {
+    let stories = [("1234567890\r", 0, (8151.5, 8180.0), (0.0, 0.0), 0.0), ("\r", 0, (8151.5, 8220.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    // The first piece is just under 70 points wide, leaving a gap of about 3 points.
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 61.5 moveto (1234567890) show \
+                83 61.5 moveto (12) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["1234567890", "12"], "{:?}", r.warnings);
+}
+
+/// So does a second piece of nothing but signs, which spells no word.
+#[test]
+fn a_blank_text_object_takes_only_the_marks_beyond_made_type() {
+    let stories = [("1234567890\r", 0, (8151.5, 8180.0), (0.0, 0.0), 0.0), ("\r", 0, (8151.5, 8220.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    // The first piece is just under 70 points wide, leaving a gap of about 3 points.
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 10 61.5 moveto (1234567890) show \
+                83 61.5 moveto (##) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["1234567890", "##"], "{:?}", r.warnings);
+}
+
+/// A blank text object takes the page's signs even when the box of hidden made type holds them.
+#[test]
+fn a_blank_text_object_takes_the_marks_over_hidden_made_type() {
+    let stories = [
+        ("ABC\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0),
+        ("\r", 0, (8200.0, 8220.0), (0.0, 0.0), 0.0),
+        ("##\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let layers = layer("Art", true, &(text_object(0) + &text_object(1))) + &layer("Hidden", false, &text_object(2));
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (ABC) show \
+                20 21.5 moveto (##) show";
+    let r = import(&eps(page, &native_with_text(&layers, &doc))).unwrap();
+    assert_eq!(names(&r.document), ["Art", "Hidden"], "{:?}", r.warnings);
+    assert!(text_of(&r.document.layers[0]).iter().any(|t| t.plain_text() == "##"), "{:?}", r.warnings);
+}
+
+/// Page type taken by a blank text object keeps the stroke drawn around it.
+#[test]
+fn a_blank_text_object_keeps_the_stroke_of_its_page_type() {
+    let stories = [("ABC\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (ABC) show \
+                20 21.5 moveto (Other) show 0 0 0 1 setcmykcolor 20 21.5 moveto (Other) false charpath 2 setlinewidth stroke";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["ABC", "Other"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["text", "text", "path"], "{:?}", r.warnings);
+}
+
+/// Type of the page that no text object says it owns goes with the type of the one text object that
+/// the page has to draw, as it does without a blank text object, and not into the blank one.
+#[test]
+fn page_type_beside_an_unmade_text_object_does_not_go_to_the_blank_one() {
+    let mut doc = text_document(&[("Note\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0)]).replacen(
+        "/0 (Helvetica)",
+        "/0 (SourceSans3-Regular)",
+        1,
+    );
+    // The layers hold the second point frame of "Note", which isn't made: the page's "Note" is its type.
+    let at = doc.find("/1 << /0 [ << /0 0 >> ]").unwrap();
+    doc.replace_range(at..at + 23, "/1 << /0 [ << /0 0 >> << /0 1 >> ]");
+    let layers = layer("Blank", true, &(square(80, 80) + &text_object(1))) + &layer("Art", true, &frame_object(0, 1));
+    let page = format!(
+        "{} 0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (Note) show 20 21.5 moveto (Extra) show",
+        page_square(80, 80)
+    );
+    let r = import(&eps(&page, &native_with_text(&layers, &doc))).unwrap();
+    assert_eq!(names(&r.document), ["Blank", "Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["Note", "Extra"], "{:?}", r.warnings);
+    assert_eq!(r.document.layers[0].children().unwrap().len(), 1, "only the square: {:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("with another's")), "{:?}", r.warnings);
 }
 
 /// A file with a blank insertion can still need its PDF part. Read that part

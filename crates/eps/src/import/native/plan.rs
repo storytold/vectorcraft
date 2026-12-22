@@ -254,42 +254,133 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
-/// Can the original type account for the visible text except for plain empty point
-/// insertions? Never let an empty insertion on its own qualify a file, nor guess about
-/// a missing story, a path or the type of an appearance.
-pub(super) fn only_empty_points_missing(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<Made>]) -> bool {
-    if infos.len() != stories.len() || infos.len() != made.len() {
-        return false;
-    }
-    let (mut words, mut empty) = (false, false);
-    for ((info, story), item) in infos.iter().zip(stories).zip(made) {
-        if info.look.is_some() {
-            return false;
-        }
-        if item.is_some() {
-            words |= info.shown;
-        } else if info.shown && info.art_path.is_none() && story.as_ref().is_some_and(|s| s.plain_blank_point(info.frame)) {
-            empty = true;
-        } else {
-            return false;
-        }
-    }
-    words && empty
+/// Is slot `k` one of a blank story (nothing but spaces and line ends)? Such a story has no type of
+/// its own.
+fn blank_slot(stories: &[Option<Arc<Story>>], k: usize) -> bool {
+    stories.get(k).and_then(Option::as_ref).is_some_and(|s| s.is_blank())
 }
 
-/// Reading several objects as one is fine, but a missing sign, a decimal point or
-/// a second copy is not. The usual word check ignores those distinctions.
-pub(super) fn same_page_characters(infos: &[SlotInfo], made: &[Option<Made>], shown: &[Vec<Arc<Node>>]) -> bool {
-    fn characters(n: &Node) -> impl Iterator<Item = char> + '_ {
-        let runs = match &n.kind {
-            NodeKind::Text(t) => t.runs.as_slice(),
-            _ => &[],
-        };
-        runs.iter().flat_map(|r| r.text.chars())
-    }
-    let native = infos.iter().zip(made).filter(|(i, _)| i.shown).filter_map(|(_, m)| m.as_ref()).flat_map(|(n, _)| characters(n));
-    native.eq(shown.iter().flatten().flat_map(|n| characters(n)))
+/// Does every slot that shows (at least one does) have made type or a blank story ([`blank_slot`])?
+/// Type that a look draws doesn't count, as in [`readable_all`].
+pub(super) fn made_or_blank(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<Made>]) -> bool {
+    let counted = |i: &SlotInfo| i.shown && i.look.is_none();
+    infos.iter().any(counted) && infos.iter().zip(made).enumerate().all(|(k, (i, m))| !counted(i) || m.is_some() || blank_slot(stories, k))
 }
+
+/// Does made type that shows have any characters?
+pub(super) fn shows_made_words(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
+    infos.iter().zip(made).any(|(i, m)| i.shown && m.as_ref().is_some_and(|(node, _)| !plain_text(node).trim().is_empty()))
+}
+
+/// The places in `shown` of the page's pieces with a word that no made type where they draw
+/// has by itself (two made text objects joined may spell it), and with more of a sign or mark
+/// than the made type there has: the "-" of "-2014" where "20" and "14" are made. [`spelling`] leaves
+/// those characters out of the word comparisons. Pieces with only signs or marks are missing if
+/// made type covers less than half of them. Pieces already kept aren't looked at.
+/// The second result says whether the check was left unfinished.
+fn words_with_unmade_marks(
+    shown: &[Vec<Arc<Node>>],
+    content: &[Content],
+    stories: &[Option<Arc<Story>>],
+    kept: &BTreeMap<usize, Vec<bool>>,
+) -> (Vec<(usize, usize)>, bool) {
+    let is_mark = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
+    let mut pieces = vec![];
+    for (j, object) in shown.iter().enumerate() {
+        for (k, node) in object.iter().enumerate() {
+            if kept.get(&j).is_some_and(|pieces| pieces[k]) {
+                continue;
+            }
+            let text = plain_text(node);
+            if text.chars().any(is_mark) {
+                pieces.push((j, k, node, text));
+                if content.len().saturating_mul(pieces.len()) > MAX_PAIRS {
+                    return (vec![], true);
+                }
+            }
+        }
+    }
+    // How many of each sign or mark a text has.
+    let marks = |text: &str| {
+        let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+        for c in text.chars().filter(|&c| is_mark(c)) {
+            *counts.entry(c).or_default() += 1;
+        }
+        counts
+    };
+    // Only made type that shows counts: where it draws, and the spelling and marks of its story's
+    // text (a later frame of a thread holds none itself).
+    let made: Vec<(Rect, String, BTreeMap<char, usize>)> = content
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| {
+            let Content::Made(node, Some(region), _) = c else { return None };
+            let drawn = region.inflate(OUTLINE_REACH, OUTLINE_REACH);
+            let own;
+            let text = if let Some(story) = stories.get(k).and_then(Option::as_ref) {
+                story.characters()
+            } else {
+                own = plain_text(node);
+                &own
+            };
+            Some((drawn, spelling(text), marks(text)))
+        })
+        .collect();
+    let mut budget = MAX_PAIRS;
+    let mut found = vec![];
+    for (j, k, node, text) in pieces {
+        let Some(r) = node.visual_bounds() else { continue };
+        let near: Vec<_> = made.iter().filter(|(drawn, ..)| !drawn.intersect(r).is_zero_area()).collect();
+        if !text.chars().any(char::is_alphanumeric) {
+            let inside: f64 = near.iter().map(|(drawn, ..)| drawn.intersect(r).area()).sum();
+            if inside < 0.5 * r.area().max(1e-9) {
+                found.push((j, k));
+            }
+            continue;
+        }
+        for word in word_pieces(&text).filter(|w| w.chars().any(|c| !c.is_alphanumeric())) {
+            let spelled = spelling(word);
+            if spelled.is_empty() {
+                continue;
+            }
+            let mut whole = false;
+            for (_, text, _) in &near {
+                let Some(left) = budget.checked_sub(text.len().saturating_add(spelled.len()).max(1)) else { return (found, true) };
+                budget = left;
+                if text.contains(spelled.as_str()) {
+                    whole = true;
+                    break;
+                }
+            }
+            if whole {
+                continue;
+            }
+            let mut unmade = false;
+            for (c, mut left) in marks(word) {
+                for (_, _, has) in &near {
+                    let Some(remaining) = budget.checked_sub(1) else { return (found, true) };
+                    budget = remaining;
+                    left = left.saturating_sub(has.get(&c).copied().unwrap_or(0));
+                    if left == 0 {
+                        break;
+                    }
+                }
+                if left > 0 {
+                    unmade = true;
+                    break;
+                }
+            }
+            if unmade {
+                found.push((j, k));
+                break;
+            }
+        }
+    }
+    (found, false)
+}
+
+/// The note that the page's type went into the text objects in the order the page paints it.
+const IN_PAINTING_ORDER: &str = "the text is on the layers in the order the page paints it, so a text object may be in another group than it was";
 
 /// Actual flowed glyph regions of visible threaded paths, by their story and frame.
 pub(super) type FlowedPathMatches = Vec<((u32, usize), FlowedRegion)>;
@@ -302,11 +393,14 @@ pub(super) struct FlowedRegion {
 }
 
 /// Each slot's made type, where its slot is (the page's type that shows isn't put anywhere, but for
-/// the type of the copies that looks draw, see [`fill_look_slots`]). Shown made type with none of
-/// the page's type where it draws is weighed against the page (see `prune_unseen`); the page's type
-/// that no made type takes, shown or not, is left out with a note in `warn`. Slots that don't show
-/// and whose type isn't made take the page's type that doesn't show (`pages`: the page's text
-/// objects that show and that don't), by painting order.
+/// the type of the copies that looks draw, see [`fill_look_slots`], and type no made type takes).
+/// Shown made type with none of the page's type where it draws is weighed against the page (see
+/// `prune_unseen`). The page's shown type that no made type takes goes by painting order
+/// into the shown slots of blank stories, so that it still shows; with no such slot it is left out
+/// with a note in `warn`. The page's type that made type takes never goes into a blank story's slot:
+/// it would be there twice, over the art above the made type (#13834). [`fill_hidden`] puts hidden
+/// page type into hidden slots whose type isn't made, by painting order (`pages`: the page's text
+/// objects that show and that don't).
 pub(super) fn made_only(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
@@ -315,7 +409,8 @@ pub(super) fn made_only(
     warn: &mut Vec<String>,
 ) -> (Vec<Content>, FlowedPathMatches) {
     let [shown, hidden] = pages;
-    // Every text object that shows has made type: each is matched with the page's type where it draws.
+    // Every text object that shows has made type or a blank story: each made one is matched with the
+    // page's type where it draws.
     let (mut content, boxes, kept) = made_content(infos, made, true);
     // The page's type where no made type draws, in the copies that looks draw, is theirs (past
     // `MAX_PAIRS` comparisons it isn't looked for).
@@ -331,7 +426,7 @@ pub(super) fn made_only(
         let (mut checks, mut unchecked) = (WordChecks::new(), false);
         let mut made_type = |o: &[Arc<Node>]| {
             covered(o, &content, &kept, |_| true)
-                && has_made_words(o, &content, &kept, &spelled, &mut checks, None).unwrap_or_else(|| {
+                && has_made_words(o, &content, &kept, &spelled, &mut checks, None, None).unwrap_or_else(|| {
                     unchecked = true;
                     true
                 })
@@ -355,10 +450,76 @@ pub(super) fn made_only(
         &rest
     };
     let comparison = see_page_type(&mut content, &boxes, untaken, Some(infos));
-    if comparison.left_out > 0 {
-        warn.push(PAGE_TYPE_LEFT_OUT.into());
+    let blank: Vec<usize> = infos
+        .iter()
+        .zip(&content)
+        .enumerate()
+        .filter(|(k, (i, c))| i.shown && i.look.is_none() && matches!(c, Content::Empty) && blank_slot(stories, *k))
+        .map(|(k, _)| k)
+        .collect();
+    let mut unchecked = comparison.unchecked;
+    if blank.is_empty() {
+        if comparison.left_out > 0 {
+            warn.push(PAGE_TYPE_LEFT_OUT.into());
+        }
+    } else {
+        // The page's text objects that no made type takes, by their places, each with the pieces that
+        // the made type doesn't have.
+        let mut left = BTreeMap::new();
+        if !comparison.left.is_empty() {
+            // A piece that several made text objects cover between them, each less than half of it, and
+            // that has only their words is their type too. Threaded type and type on a path are left
+            // out: how often they spell a word was counted above.
+            let threaded: std::collections::BTreeSet<u32> = infos.iter().filter(|i| i.frame > 0).filter_map(|i| i.story).collect();
+            let (spelled, ordinary): (Vec<String>, Vec<bool>) = infos
+                .iter()
+                .zip(&content)
+                .map(|(i, c)| match c {
+                    Content::Made(node, ..)
+                        if i.frame == 0
+                            && i.story.is_none_or(|s| !threaded.contains(&s))
+                            && matches!(&node.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::OnPath { .. })) =>
+                    {
+                        (spelling(&plain_text(node)), true)
+                    }
+                    _ => (String::new(), false),
+                })
+                .unzip();
+            let mut checks = WordChecks::new();
+            let mut budget = MAX_PAIRS;
+            let ordinary = |k: usize| ordinary.get(k).copied().unwrap_or(false);
+            for (j, missing) in &comparison.left {
+                let Some(object) = untaken.get(*j) else { continue };
+                let mut kept = vec![false; object.len()];
+                for &k in missing {
+                    let piece = std::slice::from_ref(&object[k]);
+                    kept[k] = !(covered(piece, &content, &[], ordinary)
+                        && has_made_words(piece, &content, &[], &spelled, &mut checks, None, Some(&mut budget)).unwrap_or_else(|| {
+                            unchecked = true;
+                            true
+                        }));
+                }
+                if kept.iter().any(|&keep| keep) {
+                    left.insert(*j, kept);
+                }
+            }
+        }
+        let (marked, unfinished) = words_with_unmade_marks(untaken, &content, stories, &left);
+        for (j, k) in marked {
+            left.entry(j).or_insert_with(|| vec![false; untaken[j].len()])[k] = true;
+        }
+        unchecked |= unfinished;
+        let left: Vec<Vec<Arc<Node>>> = left.into_iter().map(|(j, kept)| with_type_outlines(&untaken[j], &kept)).collect();
+        for (slot, parts) in blank.iter().zip(assign(&left, blank.len())) {
+            if let Some(c) = content.get_mut(*slot).filter(|_| !parts.is_empty()) {
+                *c = Content::Page(parts.into_iter().flat_map(|p| p.iter().cloned()).collect());
+            }
+        }
+        if !left.is_empty() && left.len() != blank.len() {
+            warn.push(IN_PAINTING_ORDER.into());
+        }
     }
-    if comparison.unchecked {
+    if unchecked {
         note_unchecked(warn);
     }
     drop_look_slots(infos, &mut content);
@@ -372,6 +533,40 @@ pub(super) fn made_only(
         })
         .collect();
     (content, flowed)
+}
+
+/// Keep the outlines of the retained pieces of a page text object, in painting order. The page
+/// can draw a stroke before or after its text. Between two pieces, use the neighboring piece
+/// whose bounds hold the stroke, as in `text_objects`. If neither or both hold it, keep the stroke
+/// if any piece of the object is kept.
+fn with_type_outlines(object: &[Arc<Node>], kept: &[bool]) -> Vec<Arc<Node>> {
+    let mut text = object
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.kind, NodeKind::Text(_)))
+        .map(|(k, n)| (k, n.visual_bounds().map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH))))
+        .peekable();
+    let mut before = None;
+    let mut parts = vec![];
+    for (k, n) in object.iter().enumerate() {
+        let keep = if matches!(n.kind, NodeKind::Text(_)) {
+            before = text.next();
+            kept[k]
+        } else {
+            let bounds = n.visual_bounds();
+            let holds = |(_, around): &(usize, Option<Rect>)| {
+                around.zip(bounds).is_some_and(|(a, b)| b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1)
+            };
+            match (before.as_ref().filter(|p| holds(p)), text.peek().filter(|p| holds(p))) {
+                (Some((piece, _)), None) | (None, Some((piece, _))) => kept[*piece],
+                _ => true,
+            }
+        };
+        if keep {
+            parts.push(n.clone());
+        }
+    }
+    parts
 }
 
 /// Give the page's type in `spare` that lies in a copy that a layer's or group's look draws (at least
@@ -508,6 +703,7 @@ struct ThreadMatch<'a> {
 
 /// Has made type that shows and draws where the page's text object `object` lies every word of it
 /// ([`spelling`], each slot's in `spelled`), in any order? `None` once the answer cannot be checked.
+/// When given, `byte_budget` also limits the bytes compared in ordinary word searches.
 fn has_made_words(
     object: &[Arc<Node>],
     content: &[Content],
@@ -515,6 +711,7 @@ fn has_made_words(
     spelled: &[String],
     checks: &mut WordChecks,
     thread: Option<ThreadMatch<'_>>,
+    mut byte_budget: Option<&mut usize>,
 ) -> Option<bool> {
     let Some(r) = extent(object) else { return Some(true) };
     if checks.spent() {
@@ -544,6 +741,9 @@ fn has_made_words(
         let mut found = false;
         for (_, s) in &near {
             checks.spend()?;
+            if let Some(budget) = byte_budget.as_deref_mut() {
+                *budget = budget.checked_sub(s.len().saturating_add(word.len()).max(1))?;
+            }
             if s.contains(word.as_str()) {
                 found = true;
                 break;
@@ -782,14 +982,18 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Made
 /// another that holds it and draws after it, along the first one's lines, is theirs
 /// ([`joined_by_two`]).
 struct PageComparison {
+    /// How many of the page's text objects no made type takes.
     left_out: usize,
+    /// Which those are: their places among the page's text objects, in order, each with the places of
+    /// its pieces that no made type takes.
+    left: Vec<(usize, Vec<usize>)>,
     unchecked: bool,
     flowed_paths: Vec<(usize, FlowedRegion)>,
 }
 
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> PageComparison {
     if shown.is_empty() {
-        return PageComparison { left_out: 0, unchecked: false, flowed_paths: vec![] };
+        return PageComparison { left_out: 0, left: vec![], unchecked: false, flowed_paths: vec![] };
     }
     let mut boxes = boxes.to_vec();
     let mut measured = std::collections::HashMap::new();
@@ -801,7 +1005,7 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
     let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, &mut measured));
     match retry {
         Some(result) => PageComparison { unchecked: true, ..result },
-        None => PageComparison { left_out: 0, unchecked: true, flowed_paths: vec![] },
+        None => PageComparison { left_out: 0, left: vec![], unchecked: true, flowed_paths: vec![] },
     }
 }
 
@@ -1078,13 +1282,26 @@ fn compare_page_type_measured(
             *seen = true;
         }
     }
-    let left_out = objects
+    let left: Vec<_> = objects
         .iter()
         .zip(allocation_unresolved)
         .zip(missing_pieces)
-        .filter(|(((_, words, held), unknown), missing)| !held || (!words.is_empty() && !unknown) || missing.iter().any(|&piece| piece))
-        .count();
-    Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
+        .enumerate()
+        .filter(|(_, (((_, words, held), unknown), missing))| !held || (!words.is_empty() && !unknown) || missing.iter().any(|&piece| piece))
+        .map(|(j, (((_, words, held), unknown), mut missing))| {
+            if !held {
+                for (piece, n) in shown[j].iter().enumerate() {
+                    missing[piece] = !plain_text(n).trim().is_empty();
+                }
+            } else if !unknown {
+                for (_, at) in words {
+                    missing[at.piece] = true;
+                }
+            }
+            (j, missing.into_iter().enumerate().filter_map(|(piece, left)| left.then_some(piece)).collect())
+        })
+        .collect();
+    Some(PageComparison { left_out: left.len(), left, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
 }
 
 /// Where one of the page's words is: its piece of type (its place in its text object), the bytes of
@@ -2430,7 +2647,10 @@ fn reserve_fallback_matches(
 /// the text document puts where the page has it, else the page's type in a copy that a layer's or
 /// group's look draws (see [`fill_look_slots`]), else the page's type in painting order. The page's
 /// type that lies where made type draws and has its words is that type as the page draws it; the
-/// rest goes only into slots without made type.
+/// spare type goes by painting order into shown slots without made type, excluding blank stories,
+/// or with the nearest text object that has page type, else it is left out with a note. A look's
+/// copy is assigned separately by [`fill_look_slots`]. (When blank stories are all that isn't made,
+/// [`made_only`] fills the slots instead.)
 pub(super) fn plan(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
@@ -2584,6 +2804,7 @@ pub(super) fn plan(
                                 known: &shares.known,
                                 words: prepared.as_ref().and_then(|p| p.words.get(j)),
                             }),
+                            None,
                         )
                         .unwrap_or_else(|| {
                             unchecked = true;
@@ -2614,11 +2835,14 @@ pub(super) fn plan(
         }
     }
     fill_look_slots(infos, &mut content, &mut spare);
-    // What is left of the page goes by painting order into the shown slots the file can't say.
-    let loose = readable_first(
-        stories,
-        infos.iter().enumerate().filter(|(k, i)| i.shown && matches!(content.get(*k), Some(Content::Empty))).map(|(k, _)| k).collect(),
-    );
+    // What is left of the page goes by painting order into the shown slots the file can't say. A blank
+    // story's slot isn't one: the story says it has no type (#13834).
+    let loose: Vec<usize> = infos
+        .iter()
+        .enumerate()
+        .filter(|(k, i)| i.shown && matches!(content.get(*k), Some(Content::Empty)) && !blank_slot(stories, *k))
+        .map(|(k, _)| k)
+        .collect();
     if loose.is_empty() {
         // Type of the page that no text object says it owns goes with the nearest text object that has
         // type of the page (never into made type); with none, it is left out.
@@ -2659,19 +2883,19 @@ pub(super) fn plan(
             }
         }
         if !spare.is_empty() && spare.len() != loose.len() {
-            warn.push("the text is on the layers in the order the page paints it, so a text object may be in another group than it was".into());
+            warn.push(IN_PAINTING_ORDER.into());
         }
     }
     fill_hidden(infos, stories, &mut content, hidden);
     content
 }
 
-/// The slots `open` that are to take the page's type left over, by painting order: those of blank
-/// stories (nothing but spaces and line ends) only when no other slot is open, as such a story has
-/// no type of its own; the blank ones left out come in empty or not at all (see
+/// The slots `open` that don't show and are to take the page's hidden type left over, by painting
+/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as such a story
+/// has no type of its own; the blank ones left out come in empty or not at all (see
 /// `settle_blank_stories`).
 fn readable_first(stories: &[Option<Arc<Story>>], open: Vec<usize>) -> Vec<usize> {
-    let blank = |k: &usize| stories.get(*k).and_then(Option::as_ref).is_some_and(|s| s.is_blank());
+    let blank = |k: &usize| blank_slot(stories, *k);
     if open.iter().all(blank) { open } else { open.into_iter().filter(|k| !blank(k)).collect() }
 }
 
@@ -2788,14 +3012,14 @@ mod tests {
         let missing = vec![Arc::new(text(1000, "Alpha beta"))];
         let one_word_everywhere = slots as usize;
         let mut short = WordChecks(one_word_everywhere - 1);
-        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut short, None), None, "past the budget the answer isn't known");
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut short, None, None), None, "past the budget the answer isn't known");
         assert!(short.spent());
         let mut enough = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut enough, None), Some(false));
+        assert_eq!(has_made_words(&missing, &content, &[], &spelled, &mut enough, None, None), Some(false));
         // Words that the first made type has are found there, without searching the others.
         let present = vec![Arc::new(text(1001, "other TYPE"))];
         let mut few = WordChecks(one_word_everywhere);
-        assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None), Some(true));
+        assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None, None), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
     }
 
