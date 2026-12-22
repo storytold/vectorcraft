@@ -7555,7 +7555,7 @@ installed again or removed. Buttons for unavailable commands and items that are 
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
 with the workspace, and toolbars saved before command buttons existed load without any. A button saved for `cut.export`,
 `document.exportForScreens`, `swatch.library.save`, `graphicStyle.saveLibrary`, `brush.saveLibrary` or
-`symbol.saveLibrary`, which write no file without a path, loads as the button that opens that command's dialog
+`symbol.saveLibrary`, where a click would write no file, loads as the button that opens that command's dialog
 (`ui.cutDialog`, `file.exportForScreens`, `ui.saveSwatchLibrary`, `ui.saveGraphicStyleLibrary`, `ui.saveBrushLibrary` or
 `ui.saveSymbolLibrary`), and `window.toolbar.list` reports it by that id. Command buttons are VectorCraft's own.
 

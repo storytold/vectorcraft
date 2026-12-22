@@ -310,7 +310,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         }
         b.slots.retain(|s| !s.is_empty());
         // Before the ids change, so that a label no button can use does not keep out a moved one.
-        let held = &b.commands;
+        let held: BTreeSet<&String> = b.commands.iter().collect();
         b.labels.retain(|id, label| {
             *label = label.trim().to_string();
             held.contains(id) && !label.is_empty() && check_label(label).is_ok()
