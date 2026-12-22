@@ -452,6 +452,46 @@ fn non_uniform_scale_turns_a_circle_into_an_ellipse() {
 }
 
 #[test]
+fn a_very_narrow_radial_keeps_its_aspect() {
+    let narrow = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1e-10, focal: None };
+    for a in [Affine::translate((10.0, -5.0)), Affine::scale(2.5), Affine::rotate(0.7), Affine::FLIP_X] {
+        let mut g = narrow;
+        g.transform(a, GradientKind::Radial);
+        assert!((g.aspect / 1e-10 - 1.0).abs() < 1e-9, "{a:?}: {g:?}");
+        assert!(close(g.start, a * narrow.start) && close(g.end, a * narrow.end), "{a:?}: {g:?}");
+    }
+    // A nearly flat map with the determinant -2^-54, whose product 1 - 2^-54 rounds to 1. The mapped
+    // radii multiply to 5000 * 2^-54, and their squares add up to 25000.
+    let e = 2f64.powi(-27);
+    let mut g = GradientGeom { aspect: 0.5, ..narrow };
+    g.transform(Affine::new([1.0 + e, 1.0, 1.0, 1.0 - e, 0.0, 0.0]), GradientKind::Radial);
+    assert!((g.aspect / (2f64.powi(-54) / 5.0) - 1.0).abs() < 1e-6, "{g:?}");
+    // An ellipse with no height stays flat.
+    let mut flat = GradientGeom { aspect: 0.0, ..narrow };
+    flat.transform(Affine::scale(2.0), GradientKind::Radial);
+    assert_eq!((flat.end, flat.aspect), (Point::new(200.0, 0.0), 0.0));
+}
+
+#[test]
+fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
+    let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
+    let level = |g: &GradientGeom, p: Point| g.param_at(GradientKind::Radial, p);
+    // Across the vector the aspect gets small. Along it the vector gets short and the aspect large.
+    for (sx, sy) in [(1.0, 1e-9), (1e-9, 1.0)] {
+        let (squash, back) = (Affine::scale_non_uniform(sx, sy), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
+        let mut sliver = circle;
+        sliver.transform(squash, GradientKind::Radial);
+        let mut restored = sliver;
+        restored.transform(back, GradientKind::Radial);
+        for p in [Point::new(50.0, 30.0), Point::new(0.0, -80.0), Point::new(-20.0, 10.0)] {
+            let (want, thin, round) = (level(&circle, p), level(&sliver, squash * p), level(&restored, p));
+            assert!((thin - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {thin} in {sliver:?}");
+            assert!((round - want).abs() < 1e-5, "{sx} x {sy} at {p:?}: {want} vs {round} in {restored:?}");
+        }
+    }
+}
+
+#[test]
 fn samples_follow_shear_and_rotation() {
     let shear = Affine::new([1.0, 0.3, 0.7, 1.2, 15.0, -4.0]) * Affine::rotate(0.4);
     for kind in [GradientKind::Linear, GradientKind::Radial] {

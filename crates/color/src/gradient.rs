@@ -1153,11 +1153,16 @@ impl GradientGeom {
         let r = lu.x * lu.y + lw.x * lw.y;
         let disc = ((p - q).powi(2) + 4.0 * r * r).sqrt();
         let s1 = ((p + q + disc) / 2.0).max(0.0).sqrt();
-        let s2 = ((p + q - disc) / 2.0).max(0.0).sqrt();
         let (axis, len, other) = if disc <= 1e-12 * (p + q) {
             // A circle: every direction is an axis, so keep the mapped vector's.
-            (lu / lu.hypot().max(1e-300), s1, s2)
+            (lu / lu.hypot().max(1e-300), s1, ((p + q - disc) / 2.0).max(0.0).sqrt())
         } else {
+            // The radii multiply to |det M|. Dividing by the larger one keeps the digits of a
+            // narrow ellipse's smaller one, which `p + q - disc` rounds to 0. `mul_add` adds back
+            // what rounding `m1 * m2` drops from the determinant of a nearly flat `a`.
+            let m12 = m1 * m2;
+            let det = m0.mul_add(m3, -m12) - m1.mul_add(m2, -m12);
+            let s2 = (det.abs() * self.aspect.abs() * u.hypot() / s1 * u.hypot()).max(0.0);
             let th = 0.5 * (2.0 * r).atan2(p - q);
             let e1 = Vec2::new(th.cos(), th.sin());
             let e2 = perp(e1);
