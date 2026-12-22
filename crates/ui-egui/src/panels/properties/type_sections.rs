@@ -540,11 +540,27 @@ mod tests {
         let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "HHHHHHHH", "size": 36, "font": "Menu Face 10"}), false);
         let width = panel.value("Width");
         open(&mut panel);
+        let report = |panel: &Panel| {
+            let names = ["Menu Face 05", "Menu Face 11", "Menu Face 13"];
+            let access = names.map(|name| panel.shows(name).then(|| panel.rect(name)));
+            let painted = names.map(|name| panel.painted_runs(name));
+            let pointer = panel.ctx().input(|input| input.pointer.latest_pos());
+            let popups = craft::ui::runtime::overlay::open_popups(panel.ctx());
+            format!("pointer {pointer:?}, family {:?}, {names:?} access {access:?}, painted {painted:?}, popups {popups:?}", family(panel))
+        };
+        let before = report(&panel);
+        let mut after_move = None;
         let hovered = runs_during(|| {
             panel.hover("Menu Face 11");
+            after_move = Some(report(&panel));
             runs_in(&mut panel, 10);
         });
-        assert_eq!(family(&panel).as_deref(), Some("Menu Face 11"), "the row under the pointer previews its font");
+        assert_eq!(
+            family(&panel).as_deref(),
+            Some("Menu Face 11"),
+            "the row under the pointer previews its font; before: {before}; after move: {after_move:?}; settled: {}",
+            report(&panel)
+        );
         assert!(hovered[Section::Transform as usize] > 0, "the hovered font runs the Transform section: {hovered:?}");
         let wider = panel.value("Width");
         assert_ne!(wider, width, "the Transform section shows the width in the hovered font");
