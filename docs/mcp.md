@@ -10803,7 +10803,10 @@ without the graphics, or from the graphics when the type has neither letters nor
 ## Flatten Transparency
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
-one undo step. A layer in `ids` stands for the art in it and in its sublayers; hidden and locked art stays as it is.
+one undo step. A layer in `ids` stands for the art in it and in its sublayers. Hidden and locked objects in `ids` or
+directly in these layers and sublayers stay as they are. A group or other object is flattened as a whole:
+`textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
+clears the overprints of that art too, and when regions or an image replace the object, its hidden art is removed.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
