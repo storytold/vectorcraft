@@ -1012,6 +1012,8 @@ mod tests {
             assert_eq!(previews_of(&mut panel, paint), 1, "the swatch previews the paint Dimension saves");
             panel.click("Vivid");
             assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+            // The picker pump forwards the answer after the parent has drawn its first frame.
+            panel.frame();
             panel.frame();
             let app = panel.app();
             if options {
