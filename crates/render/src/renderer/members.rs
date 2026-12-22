@@ -50,7 +50,8 @@ impl Members {
 
     /// Whether the members are measured and their entries all share [`Self::drawn`]. An edited
     /// version of the group or layer takes over the entries of the members that both versions hold.
-    /// When undo brings this version back, they are measured again, or they would go out of use.
+    /// When undo brings this version back, a whole frame measures them again, or they would go out
+    /// of use. A plain patch does not ([`Renderer::boxed_members`]).
     fn measured(&self) -> bool {
         self.boxes.get().is_some() && Rc::strong_count(&self.drawn) == self.shared.get()
     }
@@ -93,8 +94,15 @@ impl Renderer {
     }
 
     /// [`Self::members_of`] with the boxes of the members. Those that were not measured with `n`
-    /// (the members of a clip group) are measured in the second frame that draws it: an edit in
-    /// every frame makes a new `n` each time, which is not worth another pass over its members.
+    /// (the members of a clip group) are measured by a later frame than the first that draws it:
+    /// an edit in every frame makes a new `n` each time, which is not worth another pass over its
+    /// members. A plain patch measures none: the measure reads members that the frame leaves out
+    /// ([`crate::node_checks::left_out`]), and one of those that needs 3D art would reject a patch
+    /// that draws without it. The next whole frame measures them; until then a frame looks at each.
+    /// When undo brings back a version of `n` that has its boxes, a plain patch culls by them
+    /// without the measure that takes the entries of its members back ([`Members::measured`]):
+    /// those of the members out of view go out of use, and a later patch that measures one of them
+    /// again is rejected when it needs 3D art.
     /// `None` as well when `n` was measured at another raster effects resolution than frame `f`
     /// draws at ([`crate::GeomEntry::raster_ppi`]): art that is drawn without being measured, such as
     /// the art of an opacity mask, can have been measured before, in another document.
@@ -104,8 +112,8 @@ impl Renderer {
         let raster_ppi = raster_ppi_bits(f.symbols);
         self.geom.get(&geom_key(n)).filter(|e| e.raster_ppi == raster_ppi)?;
         let members = self.members_of(n)?;
-        if members.made < self.stamp && !members.measured() {
-            self.measure_members(f.symbols, children, None, &members, f.patch.map(|_| f));
+        if members.made < self.stamp && !members.measured() && f.patch.is_none() {
+            self.measure_members(f.symbols, children, None, &members, None);
         }
         Some(members)
     }

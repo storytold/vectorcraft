@@ -274,7 +274,7 @@ impl Renderer {
     }
 
     /// Whether blending inside `n` reaches its backdrop ([`Node::blends_through`], cached per
-    /// container in it, and for `n` itself when it is a large group or layer).
+    /// container in it, and for `n` itself where [`Self::members_of`] keeps something about it).
     pub(crate) fn blends_through(&mut self, n: &Node) -> bool {
         let members = self.members_of(n);
         if let Some(blends) = members.as_ref().and_then(|m| m.blends.get()) {

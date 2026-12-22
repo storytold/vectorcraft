@@ -92,10 +92,10 @@ pub(crate) fn with_wide_layer_budget<T>(boxes: usize, run: impl FnOnce() -> T) -
     out
 }
 
-/// Whether `a` is a wide layer: a layer with [`WIDE_LAYER_CHILDREN`] members, with no Image Trace
-/// source, effects of its own or Pathfinder effect. It keeps its members' cull bounds outside
-/// Outline view ([`keeps_member_boxes`]), and in no view what a large group or layer keeps about
-/// its members ([`Members`]), so that it keeps one list of boxes.
+/// Whether `a` is a wide layer: a layer that does not clip, with [`WIDE_LAYER_CHILDREN`] members
+/// and no Image Trace source, effects of its own or Pathfinder effect. Outside Outline view the
+/// renderer keeps its members' cull bounds while they fit its budgets ([`keeps_member_boxes`],
+/// [`Renderer::keep_wide_layer_boxes`]). A wide layer keeps no [`Members`], in any view.
 pub(super) fn wide_layer(a: &Node) -> bool {
     matches!(&a.kind, NodeKind::Layer { children, clip: false, .. } if WIDE_LAYER_CHILDREN.contains(&children.len()))
         && a.extras().trace.is_none()

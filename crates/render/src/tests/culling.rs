@@ -260,10 +260,10 @@ fn new_symbol_art_brings_an_instance_in_a_large_group_into_view() {
 }
 
 /// The only layer of a document, of plain paths, whose boxes the renderer keeps for a flat layer
-/// (`flat_layer_bounds`) keeps no member boxes as well: not in the frames drawn through those boxes,
-/// nor in those that cannot use them (a hidden id, Outline view), which look at every member.
+/// (`flat_layer_bounds`) keeps no `Members` beside them: not in the frames drawn through those
+/// boxes, nor in those that cannot use them (a hidden id, Outline view), which look at every member.
 #[test]
-fn a_flat_layer_keeps_one_box_list_in_every_view() {
+fn a_flat_layer_keeps_no_members_in_any_view() {
     let d = layer(2_100);
     let mut hidden = RenderOptions::default();
     // An id no object has: the same art, drawn without the flat layer's boxes.
@@ -275,16 +275,16 @@ fn a_flat_layer_keeps_one_box_list_in_every_view() {
             r.render(&d, 40, 40, Affine::IDENTITY, &opts);
             let flat = r.flat_layer_bounds.as_ref().is_some_and(|b| b.children.is_some());
             let members = r.geom.values().any(|e| Arc::ptr_eq(&e.node, &d.layers[0]) && e.members.is_some());
-            assert!(flat && !members, "{what}: boxes of the flat layer {flat}, member boxes {members}");
+            assert!(flat && !members, "{what}: boxes of the flat layer {flat}, Members {members}");
         }
     }
 }
 
-/// A wide layer, whose member boxes the renderer keeps in `wide_layers`, keeps no member boxes as
-/// well: not in the frames culled by those boxes, where the entries of its members out of view go,
+/// A wide layer, whose member boxes the renderer keeps in `wide_layers`, keeps no `Members` beside
+/// them: not in the frames culled by those boxes, where the entries of its members out of view go,
 /// nor in those that cannot use them (a hidden id, Outline view), which look at every member.
 #[test]
-fn a_wide_layer_keeps_one_box_list_in_every_view() {
+fn a_wide_layer_keeps_no_members_in_any_view() {
     // Too few members for the boxes of a flat layer (`flat_layer_bounds`).
     let d = layer(1_100);
     let away = Arc::as_ptr(&d.layers[0].children().unwrap()[0]) as usize;
@@ -297,7 +297,7 @@ fn a_wide_layer_keeps_one_box_list_in_every_view() {
         for _ in 0..5 {
             r.render(&d, 40, 40, Affine::IDENTITY, opts);
             let members = r.geom.values().any(|e| Arc::ptr_eq(&e.node, &d.layers[0]) && e.members.is_some());
-            assert!(!members, "{what}: the wide layer keeps member boxes");
+            assert!(!members, "{what}: the wide layer keeps Members");
         }
     };
     draw(&mut r, "Preview", &RenderOptions::default());
@@ -342,8 +342,8 @@ fn member_boxes_are_used_at_the_resolution_they_were_measured_at() {
 }
 
 /// A plain patch is rejected while a large group is measured: a member needs 3D art that the
-/// renderer has not built. Nothing of that measure is kept, so the next frame of the same renderer
-/// looks at every member again and draws what a fresh renderer draws.
+/// renderer has not built. The group keeps no bounds and no boxes from that measure, so the next
+/// frame of the same renderer measures it again and draws what a fresh renderer draws.
 #[test]
 fn a_patch_rejected_while_a_large_group_is_measured_keeps_no_boxes() {
     let mut d = Document::new(100.0, 100.0);
@@ -362,4 +362,32 @@ fn a_patch_rejected_while_a_large_group_is_measured_keeps_no_boxes() {
     let drawn = r.render(&d, 40, 40, Affine::IDENTITY, &opts);
     let fresh = Renderer::new().render(&d, 40, 40, Affine::IDENTITY, &opts);
     assert!(drawn.pixels == fresh.pixels, "the frame after the rejected patch draws what a fresh renderer draws");
+}
+
+/// A plain patch measures no members of a large clip group. The measure reads every visible
+/// member, also one that the frame leaves out, here by its id, and such a member that needs 3D art
+/// the renderer has not built would reject a patch that draws without it (#11211). So the patches
+/// after a whole frame are accepted, and the whole frames after them find the boxes.
+#[test]
+fn a_plain_patch_measures_no_members_of_a_large_clip_group() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut members = squares(&mut d, 400);
+    let mut solid = square(&mut d, 30.0, 30.0, 6.0);
+    let params = serde_json::json!({"depth": 10});
+    solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+    let mut opts = RenderOptions::default();
+    opts.hidden.insert(solid.id);
+    members.insert(members.len() / 2, Arc::new(solid));
+    let count = members.len();
+    let d = in_group(d, members, true);
+    let mut r = Renderer::new();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    for patch in 1..=3 {
+        assert!(r.render_plain_patch(&d, 40, 40, Affine::IDENTITY, &opts).is_some(), "patch {patch} draws no member that needs 3D art");
+    }
+    // Of the whole frames after the patches, the first measures the members.
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    LOOKED_AT.set(0);
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(LOOKED_AT.get() < count, "a whole frame after the patches looks at {} objects, of {count} members", LOOKED_AT.get());
 }

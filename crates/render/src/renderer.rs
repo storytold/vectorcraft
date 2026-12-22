@@ -641,9 +641,12 @@ impl Renderer {
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path). The entries of the members of a
-        // large group or layer stay while it is drawn, in view or not ([`GeomEntry::used`]), as do
-        // the copies Outline view draws of those with effects ([`Self::plain_in`]), and what it
-        // keeps about its members goes when they may have gone.
+        // large group or layer that keeps [`Members`] stay while the version of it that measured
+        // them last is drawn, in view or not ([`GeomEntry::used`]), as do the copies Outline view
+        // draws of those with effects ([`Self::plain_in`]), and what it keeps about its members
+        // goes when they may have gone. A version that undo brings back measures them again in a
+        // whole frame and not in a plain patch ([`Self::boxed_members`]), which lets the entries of
+        // those out of view go.
         self.geom.retain(|_, e| {
             e.members.take_if(|m| g - m.drawn.get() > 3);
             g - e.used() <= 3

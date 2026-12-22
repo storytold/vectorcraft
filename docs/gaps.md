@@ -1002,8 +1002,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   keeps a box for each. With 200 paths in view and 200,000 out of view in one group, a frame went from 44 ms to
   13 ms, in a clip group from 80 ms to 13 ms (8-core Linux, mean of two medians of 31). Every member is still
   looked at in some cases, for example in the first frames after an edit, in groups with effects of their own and
-  in knockout groups. A layer that #12690 keeps member boxes for (1,024 to 65,536 members) keeps only those: a
-  frame they do not cull, in Outline view for one, looks at every member of it.
+  in knockout groups. A layer that #12690 keeps member boxes for (not clipping, 1,024 to 65,536 members, no Image
+  Trace source, effects of its own or Pathfinder effect) is left to those boxes: a frame that they do not cull,
+  in Outline view for one, looks at every member of it.
 - **Missing:** an idle-machine run of `vectorcraft-cli perf` at 50k paths (2026-10-11 at 25k paths, every budget
   met, 400% zoom 12.3 ms against 16 ms, measured; runs of 0.10.0 on Linux with 4 logical CPUs, reported in #1172
   on 2026-10-13, missed all three render budgets at 20k paths), zoomed-in frames that take no longer with more
