@@ -634,6 +634,7 @@ pub struct HoverObjectKey {
     stop: Option<usize>,
     tolerance: f64,
     path_only: (bool, bool),
+    painted_live_art_only: bool,
     eyedropper: vectorcraft_engine::EyedropperOptions,
     guides: (bool, bool),
     zoom: f64,
@@ -663,6 +664,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             stop,
             tolerance,
             path_only,
+            painted_live_art_only,
             eyedropper,
             guides,
             zoom,
@@ -678,6 +680,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
             && *stop == s.shown_stop()
             && *tolerance == s.prefs.selection_tolerance
             && *path_only == (s.prefs.object_selection_by_path_only, s.prefs.type_selection_by_path_only)
+            && *painted_live_art_only == s.prefs.select_blends_and_envelopes_by_art
             && *eyedropper == s.prefs.eyedropper
             && *guides == (view.guides, s.guides_locked())
             && *zoom == view.zoom
@@ -703,6 +706,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
         stop: app.session.shown_stop(),
         tolerance: app.session.prefs.selection_tolerance,
         path_only: (app.session.prefs.object_selection_by_path_only, app.session.prefs.type_selection_by_path_only),
+        painted_live_art_only: app.session.prefs.select_blends_and_envelopes_by_art,
         eyedropper: app.session.prefs.eyedropper,
         guides: (view.guides, app.session.guides_locked()),
         zoom: view.zoom,
