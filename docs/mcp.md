@@ -8710,9 +8710,9 @@ already walks Image Trace. Short agent entry points:
   Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
   name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
   the format it writes, including `svgz` for an SVG export to a
-  `.svgz` name. Export As, Export Selection, and Save for Office Documents keep the effective `richBlack` value
-  when they record a raster export. An explicit `richBlack` value overrides the `blackOutput` preference for RGB
-  raster output. The recorded step leaves out `acknowledgeLoss`.
+  `.svgz` name. Export As, Export Selection, Save for Office Documents, and Save for Web keep the effective
+  `richBlack` value when they record a raster export. An explicit `richBlack` value overrides the `blackOutput`
+  preference for RGB raster output. The recorded step leaves out `acknowledgeLoss`.
   The status bar explains when a file is written and the action skips its step. This applies to a save or export
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
   settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
@@ -14868,10 +14868,10 @@ stroke paints up to half its width along the curve's normals. `blackOnScreen`
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
 Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
-`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`), for the
-artboard renders of `screenshot`, `render_preview` and `document.compare`, which draw as a PNG export does, and for
-Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink exports and the document's
-colours stay as they are. `antiAliasedBitmaps` (off by default;
+`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
+`document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
+draw as a PNG export does, and for Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
+exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
@@ -18338,6 +18338,13 @@ With `clipToArtboard`, the artboard's background color is drawn behind its art, 
 the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
 the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
 `webExport.settings` and open the dialog again.
+
+Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
+dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
+`document.exportForWeb`, `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` or
+`webExport.optimizeToFileSize`; it is not one of the settings that `webExport.settings` and the presets keep.
+A recorded `document.exportForWeb` or `document.exportForWeb.saveColorTable` step holds the `richBlack` value the call
+used, so it writes the same black after the preference changes.
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
