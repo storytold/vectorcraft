@@ -6,9 +6,10 @@
 //! the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog) and Expand (`object.repeat.expand`): icon buttons that stay on the
 //! panel whether or not a Repeater is selected. Release, Options… and Expand act on the Repeater
-//! the panel shows. Make is dimmed when Make Repeater would refuse the selection, and Release,
-//! Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip
-//! gives the reason. During an interaction the panel skips the check, so Make keeps its last
+//! the panel shows. Make is dimmed when Make Repeater would refuse the selection. A Repeater that
+//! would go past the canvas range is refused after the click, with the reason in the status bar.
+//! Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's
+//! tooltip gives the reason. During an interaction the panel skips the check, so Make keeps its last
 //! result for the active document or is dimmed with "Finish the active edit first." if there
 //! is no result. With no Repeater selected the panel shows how to make one, with the
 //! Repeater tool (`object.repeater.tool`). The panel menu saves the Repeater's geometry as a
@@ -751,16 +752,16 @@ fn actions_enabled(app: &mut VectorcraftApp, shown: bool) -> ([bool; 4], Option<
 thread_local! { static MAKE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// [`vectorcraft_engine::cmd::can_make_repeater`] for the active document's selection, kept for
-/// (document uid, revision, full selection) as [`selected`] keeps the panel's options. During an
-/// interaction the check does not run and the cache stays as it is: the result kept for the active
-/// document stands. `None` with no document open, or during an interaction with no result kept for
-/// the active document. The latter case leaves Make dimmed until the edit finishes.
+/// (document uid, revision, full selection, plug-in revision). During an interaction the check
+/// does not run and the result kept for the active document stands. `None` with no document open,
+/// or during an interaction with no result kept for the active document. The latter case leaves
+/// Make dimmed until the edit finishes.
 fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
     let st = app.session.active()?;
     if app.session.in_interaction() {
         return app.canvas.repeater_make.as_ref().filter(|(cached, _)| cached.0 == st.uid).map(|(_, value)| value);
     }
-    let key = (st.uid, st.revision, st.selection.clone());
+    let key = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision());
     if app.canvas.repeater_make.as_ref().is_none_or(|(cached, _)| *cached != key) {
         #[cfg(test)]
         MAKE_READS.with(|n| n.set(n.get() + 1));
@@ -844,18 +845,18 @@ enum MenuLine {
 }
 
 /// The panel menu in its order, each command row with its state: one list for [`menu_rows`] and
-/// [`menu_states`], so a row and its state cannot part. Every row acts on the Repeater the panel
-/// shows, `shown`, and is dimmed while there is none. Only [`menu_rows`] lists the saved names.
+/// [`menu_states`], so each command and its state use the same ID and parameters. Each command
+/// carries `shown` as its target ID, or a null ID while dimmed with no Repeater shown.
+/// Only [`menu_rows`] lists the saved names.
 fn menu_lines(app: &VectorcraftApp, shown: Option<u64>) -> Vec<MenuLine> {
     let on = shown.is_some();
     let row = |id: &str, params: Value, enabled: bool, label: &str| {
         MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled).title(label))
     };
-    // With no Repeater shown, Copy and Paste carry `{"id": null}` so their dimmed states apply only to these rows.
     let target = json!({ "id": shown });
     vec![
-        row(SAVE_STYLE, Value::Null, on, tl!("Save Geometry Style…")),
-        row(SAVE_PRESET, Value::Null, on, tl!("Save Geometry Preset…")),
+        row(SAVE_STYLE, target.clone(), on, tl!("Save Geometry Style…")),
+        row(SAVE_PRESET, target.clone(), on, tl!("Save Geometry Preset…")),
         MenuLine::Saved(tl!("Apply Geometry Style"), "style"),
         MenuLine::Saved(tl!("Apply Geometry Preset"), "preset"),
         MenuLine::Separator,
@@ -897,18 +898,28 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
 }
 
-/// Runs the panel menu's own rows: Save Geometry Style… and Save Geometry Preset… ask for a name,
-/// then save the shown Repeater's geometry under it (`object.repeater.geometry.save`). OK saves
-/// nothing once another document is the active one (`__doc`). `None` for another id.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+/// Opens a name dialog to save the geometry of the Repeater named by `params.id` in the active
+/// document. A missing or null ID uses the shown Repeater. An invalid target returns an error
+/// before opening a dialog. OK saves only while the original document is active (`__doc`).
+/// `None` for commands other than Save Geometry Style… and Save Geometry Preset….
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let (scope, heading, base) = match id {
         SAVE_STYLE => ("style", "Save Geometry Style", "Geometry Style"),
         SAVE_PRESET => ("preset", "Save Geometry Preset", "Geometry Preset"),
         _ => return None,
     };
-    let Some((repeater, doc)) = shown_id(app).zip(app.session.active().map(|st| st.uid)) else {
+    let repeater = match params.get("id") {
+        None | Some(Value::Null) => shown_id(app),
+        Some(id) => id.as_u64(),
+    };
+    let target = repeater.zip(app.session.active()).filter(|(id, st)| {
+        matches!(st.doc.node(vectorcraft_doc::NodeId(*id)).map(|n| &n.kind),
+            Some(vectorcraft_doc::NodeKind::Repeat(spec)) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_)))
+    });
+    let Some((repeater, st)) = target else {
         return Some(Err(tl!("Select a Repeater.").to_owned()));
     };
+    let doc = st.uid;
     // The first free "<base> N", as Save Gradient Preset… suggests one.
     let names = saved_names(app, scope);
     let name = (1..).map(|n| format!("{base} {n}")).find(|n| !names.contains(n)).unwrap_or_default();
@@ -1321,6 +1332,51 @@ mod tests {
         assert_eq!(styles.get("Saved spacing").unwrap().space_x, first_spacing);
     }
 
+    #[test]
+    fn a_save_row_keeps_its_target_when_selection_changes_before_dispatch() {
+        let panel = panel();
+        let mut app = panel.app();
+        let first = shown_id(&app).unwrap();
+        let first_spacing = selected(&mut app).unwrap()["spaceX"].as_f64().unwrap();
+        let (command, enabled) = menu_row(&app, "Save Geometry Style…");
+        assert!(enabled);
+
+        app.run("edit.duplicate", json!({"dx": 200})).unwrap();
+        let second = shown_id(&app).unwrap();
+        assert_ne!(first, second);
+        app.run("object.repeater.options", json!({"ids": [second], "spaceX": 30})).unwrap();
+        assert_eq!(shown_id(&app), Some(second));
+        let second_spacing = selected(&mut app).unwrap()["spaceX"].as_f64().unwrap();
+        assert_ne!(first_spacing, second_spacing);
+        assert!(app.session.active().unwrap().doc.repeater_styles.is_empty());
+        assert!(crate::tests::picks::open_dialogs(&app).is_empty());
+
+        app.run(&command.id, command.params).unwrap();
+        let dialog = crate::tests::picks::open_dialogs(&app).first().map(|d| d.id).expect("the name dialog");
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("name", json!("Saved spacing"))], true);
+        assert!(crate::tests::picks::open_dialogs(&app).is_empty());
+        let styles = &app.session.active().unwrap().doc.repeater_styles;
+        assert_eq!(styles.get("Saved spacing").unwrap().space_x, first_spacing);
+    }
+
+    #[test]
+    fn a_save_row_rejects_a_target_that_is_not_a_repeater() {
+        let panel = panel();
+        let mut app = panel.app();
+        let repeater = shown_id(&app).unwrap();
+        let other = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        assert!(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other)).is_some());
+        assert!(!is_repeater(&app, other));
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        assert_eq!(shown_id(&app), Some(repeater));
+        assert!(crate::tests::picks::open_dialogs(&app).is_empty());
+
+        for id in [json!(other), json!(repeater.to_string())] {
+            assert_eq!(app.run(SAVE_STYLE, json!({"id": id})).unwrap_err(), "Select a Repeater.");
+            assert!(crate::tests::picks::open_dialogs(&app).is_empty());
+        }
+    }
+
     /// A save dialog's OK saves nothing after Undo took its Repeater away and a new Repeater took the same id: the
     /// dialog stays open and asks to be reopened.
     #[test]
@@ -1417,6 +1473,7 @@ mod tests {
     /// interaction is canceled checks at most once.
     #[test]
     fn make_eligibility_cache_tracks_selection_and_revision() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let reads = MAKE_READS.with(|n| n.get());
         let mut panel = panel();
         panel.frame();
@@ -1444,6 +1501,40 @@ mod tests {
         panel.app().session.cancel_interaction().unwrap();
         panel.frame();
         MAKE_READS.with(|n| assert!(n.get() <= reads + 4, "the first draw after canceling checks at most once"));
+    }
+
+    #[test]
+    fn make_eligibility_cache_tracks_the_plugin_revision() {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+        use vectorcraft_render::effects::plugin_revision;
+
+        let _steady = steady_plugins();
+        let plugin = "test.ui.repeater.make";
+        assert!(registry::get(plugin).is_none());
+        let revision = plugin_revision();
+        let mut panel = panel();
+        let document_key = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            (st.uid, st.revision, st.selection.clone())
+        };
+        let key = document_key(&panel.app());
+        assert!(panel.app().canvas.repeater_make.is_some());
+        assert!(!panel.app().session.in_interaction());
+        let reads = MAKE_READS.with(|n| n.get());
+
+        let effect = tpl::module(&tpl::manifest(plugin, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed_revision = plugin_revision();
+        panel.frame();
+        let first_frame_reads = MAKE_READS.with(|n| n.get());
+        panel.frame();
+        let second_frame_reads = MAKE_READS.with(|n| n.get());
+        assert!(registry::remove(plugin));
+
+        assert_ne!(installed_revision, revision);
+        assert_eq!(document_key(&panel.app()), key);
+        assert_eq!(first_frame_reads, reads + 1, "the plug-in revision invalidates the cache");
+        assert_eq!(second_frame_reads, first_frame_reads, "the next frame reuses the new check");
     }
 
     /// Two documents with the same revision and selection keep separate Make results, even during an interaction.

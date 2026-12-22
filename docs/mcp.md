@@ -10986,8 +10986,9 @@ While the selected targets or their repeat kinds differ from those Repeat Option
 and OK keeps the dialog open and asks you to reopen it.
 
 The Repeater panel's footer shows the Make, Release, Options… and Expand buttons whether or not a Repeater is selected.
-Make is dimmed when Make Repeater would refuse the selection, and Release, Options… and Expand
-are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
+Make is dimmed when Make Repeater would refuse the selection. A Repeater that would go past the canvas range is
+refused after the click, with the reason in the status bar.
+Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
 During an interaction the panel skips the check, so Make keeps its last result for the active document
 or is dimmed with "Finish the active edit first." if there is no result.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.

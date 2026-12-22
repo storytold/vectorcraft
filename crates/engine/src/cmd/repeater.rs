@@ -1089,7 +1089,7 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
 /// Whether Make Repeater (`object.repeater.make`) can make a Repeater from the selection with its default options,
 /// else the reason it refuses. It runs the command's checks (`make_plan`), then wraps the selection and writes back
 /// any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]). These edits
-/// run on a copy of the document.
+/// run on a copy of the document. Only the command itself checks that the result stays within the canvas range.
 pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let (roots, boundary, grid) = make_plan(s, &json!({})).map_err(|err| match err {
         crate::EngineError::BadParams { msg, .. } => msg,
