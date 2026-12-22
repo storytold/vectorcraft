@@ -137,32 +137,6 @@ impl ColorModel for WorkingRgb {
     }
 }
 
-pub(crate) struct DocumentRgb(pub Arc<cms::Cms>);
-
-impl ColorModel for DocumentRgb {
-    fn id(&self) -> &'static str {
-        WorkingRgb.id()
-    }
-    fn name(&self) -> &'static str {
-        WorkingRgb.name()
-    }
-    fn channels(&self) -> &[Channel] {
-        static RGB: RgbModel = RgbModel;
-        RGB.channels()
-    }
-    fn from_srgb(&self, c: Srgba) -> ModelValues {
-        let rgb = self.0.srgb_to_rgb([c.r, c.g, c.b]);
-        ModelValues::new("rgb", &rgb.map(|value| (value * 255.0).clamp(0.0, 255.0)))
-    }
-    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
-        let [r, g, b] = self.0.display_rgb(&Color::rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0));
-        Srgba::rgb(r, g, b)
-    }
-    fn default_on(&self) -> DefaultOn {
-        WorkingRgb.default_on()
-    }
-}
-
 /// The colour's values in its own model (working RGB 0 to 255, CMYK %, K %, Lab L*a*b*), which the
 /// framework's rows show and edit.
 pub fn model_values(c: &Color) -> ModelValues {
@@ -236,16 +210,19 @@ pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
 
 /// [`gamut`] for a painter without the app.
 fn active_gamut() -> Gamut<'static> {
-    Gamut::new(|c: Srgba| {
-        let cms = cms::active();
-        // The panel tests display sRGB: the same color in the working RGB space.
-        let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
-        if !cms.out_of_gamut(&color) {
-            return c;
-        }
-        let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
-        Srgba::new(r, g, b, c.a)
-    })
+    Gamut::new(active_printable)
+}
+
+/// `c`, or its reproduction in the active CMYK space when it is out of that gamut.
+pub(crate) fn active_printable(c: Srgba) -> Srgba {
+    let cms = cms::active();
+    // The panel tests display sRGB: the same color in the working RGB space.
+    let color = crate::screen_color::sampled(&cms, [c.r, c.g, c.b]);
+    if !cms.out_of_gamut(&color) {
+        return c;
+    }
+    let [r, g, b] = cms.convert(&color, cms::Model::Cmyk, cms.settings().intent).to_rgb();
+    Srgba::new(r, g, b, c.a)
 }
 
 /// The printable test of [`gamut`] in the CMYK space of `inks` instead of the active one, for a

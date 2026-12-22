@@ -738,17 +738,36 @@ fn encode_carrying_at(
     let art = pdf_art(doc, set);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the band warning covers the art they write.
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
     let (written, band) = super::export::with_band_warning_over(
         &art,
         &art,
-        &regions,
+        &shown,
         if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
         || write_pages(cmd, &art, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
-            if let Ok((flat, ..)) = flatten_for(cmd, art, &opts.settings, p, &regions) {
-                let _ = super::super::rasterfx::flatten_raster_effects(flat.as_ref().unwrap_or(art));
-            }
+            let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
+            // As in write_pages, crop the art to the exact page areas before preparing raster effects.
+            let prepared = {
+                let source = flat.as_ref().unwrap_or(art);
+                let cropped = super::export::trim_raster_export_source(source, &regions);
+                // The crop leaves out flattener images the pages do not write, and the fallbacks they hold.
+                if let std::borrow::Cow::Owned(d) = &cropped {
+                    let all = super::export::image_bytes(source);
+                    let kept: std::collections::HashSet<_> = super::export::image_bytes(d).iter().map(Arc::as_ptr).collect();
+                    vectorcraft_render::leave_out_band_fallback_images(all.iter().filter(|b| !kept.contains(&Arc::as_ptr(b))));
+                }
+                match super::super::rasterfx::flatten_raster_effects(&cropped) {
+                    Some(d) => Some(d),
+                    None => match cropped {
+                        std::borrow::Cow::Owned(d) => Some(d),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    },
+                }
+            };
+            prepared.or(flat)
         },
     );
     let (r, flattened, flat_notes, fallback) = written?;
