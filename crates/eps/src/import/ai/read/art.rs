@@ -711,13 +711,17 @@ impl<'a> Reader<'a> {
             paint
         });
         let gray1 = *bits == 1.0 && channels == 1 && opacity.is_none();
+        let mask = image_mask && channels == 1 && *bits == 1.0;
         // Small 8-bit gray images keep the same channels as large ones. An image
         // in one ink still needs the colorization below.
         let gray8 = channels == 1 && *bits == 8.0 && !image_mask && ink.is_none();
         if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 {
             // An image mask keeps the color that colorizes it, an ink image its ink.
-            let colorize = if image_mask && channels == 1 && *bits == 1.0 { Some(self.mask_paint()) } else { ink };
-            return self.large_image(samples, opacity, shape, k, &m, colorize);
+            let colorize = if mask { Some(self.mask_paint()) } else { ink };
+            let nodes = self.nodes;
+            let read = self.large_image(samples, opacity, shape, k, &m, colorize);
+            self.mask_tail = mask && self.nodes > nodes;
+            return read;
         }
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps a CMYK
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
@@ -727,9 +731,12 @@ impl<'a> Reader<'a> {
         {
             return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
         }
-        if image_mask && channels == 1 && *bits == 1.0 {
+        if mask {
             let paint = self.mask_paint();
-            return self.colorized_raster(samples, (row, 1), opacity, &m, (w as u32, h as u32), paint);
+            let nodes = self.nodes;
+            let read = self.colorized_raster(samples, (row, 1), opacity, &m, (w as u32, h as u32), paint);
+            self.mask_tail = self.nodes > nodes;
+            return read;
         }
         if let Some(paint) = ink {
             return self.colorized_raster(samples, (row, *bits as u8), opacity, &m, (w as u32, h as u32), paint);
@@ -816,6 +823,23 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `N` after an image mask's `%AI5_EndRaster`: Illustrator didn't colorize it (it writes `F`
+    /// when it does), and the page paints it black, whatever fill an earlier object left in
+    /// effect. It stays an image mask, colorized black.
+    pub(super) fn uncolorized_mask(&mut self) {
+        self.mask_tail = false;
+        if !self.image_tail {
+            return;
+        }
+        if let Some(n) = self.last_object()
+            && matches!(n.kind, NodeKind::Image(_))
+            && n.extras().colorize.is_some()
+        {
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(vectorcraft_color::Color::BLACK)));
+            n.extras_mut().colorize_overprint = false;
+        }
+    }
+
     /// `XF` (§8.2): an image whose pixels are in the file the `XG` before it names becomes a linked
     /// image of that file, of its `w` × `h` pixels placed as the matrix maps them, as `XI` places an
     /// image. The data keeps no pixels or preview of it, so a placeholder is spread over those pixels
@@ -867,7 +891,9 @@ impl<'a> Reader<'a> {
         // A 1-bit image mask (ImageMask 1) keeps the color that colorizes it once its file is relinked.
         let image_mask = bits == 1.0 && n.get(7) == Some(&1.0) && n.get(11) == Some(&1.0);
         let colorize = image_mask.then(|| self.mask_paint());
-        self.add_image_colorized(im, None, colorize, hidden)
+        self.add_image_colorized(im, None, colorize, hidden)?;
+        self.mask_tail = image_mask;
+        Ok(())
     }
 
     /// An image of `s` past [`raster::SMALL`] pixels, or reduced by the step `k`, or 1-bit gray:
@@ -1028,6 +1054,7 @@ impl<'a> Reader<'a> {
         node.extras_mut().colorize = colorize.map(Box::new);
         self.add(node, hidden)?;
         self.image_tail = self.after_object;
+        self.mask_tail = false;
         Ok(())
     }
 

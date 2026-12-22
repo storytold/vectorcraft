@@ -638,9 +638,7 @@ fn has_pasteboard_art(doc: &Document) -> bool {
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
     let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
-    let set = &opts.settings;
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    Ok(crate::cmd::fonts::export_text_warnings(doc, printed.as_deref().unwrap_or(&doc.layers), &areas))
+    Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
@@ -733,20 +731,15 @@ fn encode_carrying_at(
         .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
+    let art = pdf_art(doc, set);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
-    // other artboards, the layers that don't print): the band warning covers the art they write.
-    let printed = if set.include_non_printing || set.create_layers { None } else { emptied_non_printing(&doc.layers) };
-    let written = printed.map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
+    // other artboards): the band warning covers the art they write.
     let (written, band) = super::export::with_band_warning_over(
-        doc,
-        written.as_ref().unwrap_or(doc),
+        &art,
+        &art,
         &regions,
         if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
-        || write_pages(cmd, doc, &opts, p, &regions),
+        || write_pages(cmd, &art, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
             if let Ok((flat, ..)) = flatten_for(cmd, art, &opts.settings, p, &regions) {
@@ -783,10 +776,11 @@ fn encode_carrying_at(
     Ok((r.bytes, notes))
 }
 
-/// The PDF pages `opts` export of `doc`, which shows art over `regions`: its transparency flattened
-/// when the file needs that ([`flatten_for`]), then its raster effects drawn and the pages written.
-/// → the written file, the flattener's options when it flattened, what the flattening reports
-/// ([`OutputNotes`]), and whether the flattening drew a complex stroke without trimming it.
+/// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
+/// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
+/// and the pages written. → the written file, the flattener's options when it flattened, what the
+/// flattening reports ([`OutputNotes`]), and whether the flattening drew a complex stroke without
+/// trimming it.
 fn write_pages(
     cmd: &str,
     doc: &Document,
@@ -815,14 +809,13 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
     FlattenOptions::for_export(Some(name), p.get("flattener"), &[]).map(Some).map_err(|e| bad(cmd, format!("PDF flattener: {e}")))
 }
 
-/// `doc` with its transparency flattened for a PDF 1.3 file (asked for, or PDF/X-1a and PDF/X-3,
-/// whose files have none), with `flattenerPreset` (default High Resolution) and `p`'s `flattener`
-/// options over it; images with see-through pixels and colorized images, including those in
-/// pattern tiles, count as transparency. Rasterized areas are clipped to their regions and keep no
-/// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
-/// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is),
-/// whether its transparency was flattened, and whether an image made on the pages holds a gradient
-/// or mesh or misses an image that couldn't be decoded.
+/// `doc`, the art the pages draw ([`pdf_art`]), with its transparency flattened for a PDF 1.3 file
+/// (asked for, or PDF/X-1a and PDF/X-3, whose files have none), with `flattenerPreset` (default High
+/// Resolution) and `p`'s `flattener` options over it; images with see-through pixels and colorized
+/// images, including those in pattern tiles, count as transparency. Rasterized areas are clipped to
+/// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
+/// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
+/// made on the pages holds a gradient or mesh or misses an image that couldn't be decoded.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -831,12 +824,6 @@ fn flatten_for(
     regions: &[craft_geom::Rect],
 ) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    let shown = printed.map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
@@ -844,26 +831,20 @@ fn flatten_for(
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
     o.preserve_alpha = false;
-    let (flat, notes) = flatten_document_noting_in(shown.as_ref().unwrap_or(doc), &o, regions)?;
+    let (flat, notes) = flatten_document_noting_in(doc, &o, regions)?;
     Ok(match flat {
         Some(flat) => (Some(flat), Some(o), notes),
-        None => (shown, None, OutputNotes::default()),
+        None => (None, None, OutputNotes::default()),
     })
 }
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
-/// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out (non-printing ones,
-/// unless asked for) are left out of them too. A canceled export stops before the next page.
+/// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out ([`pdf_art`]) are left
+/// out of them too. A canceled export stops before the next page.
 pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
-    let set = &opts.settings;
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    let shown = printed.map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
-    let doc = shown.as_ref().unwrap_or(doc);
+    let art = pdf_art(doc, &opts.settings);
+    let doc = &*art;
     let mut r = vectorcraft_render::Renderer::new();
     let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
     areas
@@ -878,39 +859,40 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
         .collect()
 }
 
-/// `layers` with the non-printing layers among them (at any depth) hidden; `None` when there are
-/// none.
-fn without_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
-    super::encode::hidden_nodes(layers, &|l| matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+/// `doc` without the art of the layers and sublayers that a PDF with the settings `set` leaves out:
+/// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
+/// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
+/// they are evaluated.
+fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+    match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
+        Some(layers) => {
+            let mut d = doc.clone();
+            d.layers = layers;
+            Cow::Owned(d)
+        }
+        None => Cow::Borrowed(doc),
+    }
 }
 
-/// The layers and sublayers that do not print are hidden and emptied, and lose their appearance
-/// and opacity mask, so the symbols and patterns that only they or their art name count as unused;
-/// `None` when nothing changes. Sublayers under a layer with a container appearance stay because
-/// that layer draws them into its image.
-fn emptied_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
-    let mut changed = false;
-    let layers = layers
-        .iter()
-        .map(|l| {
-            let NodeKind::Layer { children, printable, .. } = &l.kind else { return l.clone() };
-            let children = if !printable {
-                vec![]
-            } else if !vectorcraft_render::effects::has_container_appearance(l) {
-                let Some(children) = emptied_non_printing(children) else { return l.clone() };
-                children
-            } else {
-                return l.clone();
-            };
-            changed = true;
-            let mut n = if *printable { (**l).clone() } else { Node { visible: false, ..Node::new(l.id, l.kind.clone()) } };
-            if let NodeKind::Layer { children: out, .. } = &mut n.kind {
-                *out = children;
-            }
-            Arc::new(n)
-        })
-        .collect();
-    changed.then_some(layers)
+/// `nodes` with the template layers among them and, unless `non_printing`, the layers that do not
+/// print, at any depth, hidden and emptied, without their appearance and opacity mask, so the
+/// symbols and patterns that only they or their art name count as unused. `None` when it holds none.
+fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let left_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || non_printing));
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &n.kind else { continue };
+        let children = if left_out { Some(vec![]) } else { without_left_out(children, non_printing) };
+        let Some(children) = children else { continue };
+        let mut new = if left_out { Node { visible: false, ..Node::new(n.id, n.kind.clone()) } } else { (**n).clone() };
+        if let Some(held) = new.children_mut() {
+            *held = children;
+        }
+        if let Some(slot) = out.get_or_insert_with(|| nodes.to_vec()).get_mut(i) {
+            *slot = Arc::new(new);
+        }
+    }
+    out
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
