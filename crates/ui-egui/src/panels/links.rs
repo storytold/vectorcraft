@@ -297,11 +297,18 @@ fn canvas_selection(app: &VectorcraftApp) -> Option<(u64, u64, Vec<u64>)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.selection.objects.iter().map(|id| id.0).collect()))
 }
 
+/// Whether the active document, its revert count and its ordered selection still match the saved panel pick.
+fn same_canvas_selection(app: &VectorcraftApp, (uid, reverts, objects): &(u64, u64, Vec<u64>)) -> bool {
+    app.session
+        .active()
+        .is_some_and(|st| (st.uid, st.reverts) == (*uid, *reverts) && st.selection.objects.iter().map(|id| id.0).eq(objects.iter().copied()))
+}
+
 /// Returns the live picks for the active document and canvas selection, checking them against the
 /// current revision even before [`drop_stale_picks`] runs. A revert invalidates every pick.
 fn nested_picks(app: &VectorcraftApp) -> Vec<u64> {
     let (Some(picks), Some(st)) = (&app.ui.links.nested, app.session.active()) else { return vec![] };
-    if Some(&picks.at) != canvas_selection(app).as_ref() {
+    if !same_canvas_selection(app, &picks.at) {
         return vec![];
     }
     if picks.revision == st.revision { picks.ids.clone() } else { live_links(&st.doc, picks.ids.clone()) }
@@ -316,7 +323,7 @@ fn live_links(doc: &vectorcraft_doc::Document, ids: Vec<u64>) -> Vec<u64> {
 /// permanently forgets any picks that are no longer live. Runs around commands and once per frame.
 pub(crate) fn drop_stale_picks(app: &mut VectorcraftApp) {
     let Some(picks) = &app.ui.links.nested else { return };
-    if Some(&picks.at) != canvas_selection(app).as_ref() {
+    if !same_canvas_selection(app, &picks.at) {
         app.ui.links.nested = None;
         return;
     }
@@ -370,7 +377,12 @@ fn map_selected_objects<T>(
 
 /// The rows of `list` whose image is selected.
 fn selected_rows<'a>(list: &'a Value, selected: &[u64]) -> Vec<&'a Value> {
-    list["links"].as_array().into_iter().flatten().filter(|r| r["id"].as_u64().is_some_and(|id| selected.contains(&id))).collect()
+    if selected.is_empty() {
+        return vec![];
+    }
+    let set = (selected.len() > 1).then(|| selected.iter().copied().collect::<std::collections::HashSet<_>>());
+    let contains = |id| set.as_ref().map_or_else(|| selected.contains(&id), |set| set.contains(&id));
+    list["links"].as_array().into_iter().flatten().filter(|r| r["id"].as_u64().is_some_and(contains)).collect()
 }
 
 /// The ids of `rows` that `keep` accepts.
