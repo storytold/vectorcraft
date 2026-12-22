@@ -378,7 +378,9 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
         }
         ColorRow::Light { targets, index } => {
             let mut lights = targets.first().map(|(_, t)| light_list(&t.params).to_vec()).unwrap_or_default();
-            let Some(light) = lights.get_mut(*index).and_then(Value::as_object_mut) else { return Ok(()) };
+            let Some(light) = lights.get_mut(*index).and_then(Value::as_object_mut) else {
+                return Err(tl!("This light can't take a color.").to_owned());
+            };
             // A light with no color of its own is white.
             if same(light.get("color").and_then(Value::as_str).unwrap_or("#ffffff")) {
                 return Ok(());
