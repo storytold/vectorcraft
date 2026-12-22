@@ -68,10 +68,12 @@ fn a_missing_font_keeps_the_hyphenated_part_of_its_family() {
     assert_eq!(crate::family_style("MyriadPro-BoldCond"), ("Myriad Pro".to_string(), "Bold Condensed".to_string()));
     assert_eq!(crate::family_style("Black-Ops-One"), ("Black Ops One".to_string(), "Regular".to_string()));
     // Shown type and the `.ai` text readers name the font the same way. With 28 Days Later
-    // installed under another PostScript name, the name is kept as well, so only the family and
-    // style are compared; the made-up names are installed nowhere.
+    // installed, the family comes in its installed spelling and the PostScript name is kept as
+    // well, so only the family, ignoring case, and the style are compared; the made-up names are
+    // installed nowhere.
     let (family, style, _, _) = crate::import::text::document_font_kept("28-Days-Later-Regular", None, None);
-    assert_eq!((family.as_str(), style.as_str()), ("28 Days Later", "Regular"));
+    assert!(family.eq_ignore_ascii_case("28 Days Later"), "{family}");
+    assert_eq!(style, "Regular");
     assert_eq!(
         crate::import::text::document_font_kept("Zqx-Hyphen-Fixture-Regular", None, None),
         ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, None)
