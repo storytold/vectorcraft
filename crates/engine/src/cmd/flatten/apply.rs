@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushLookup};
 use vectorcraft_doc::coverage;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
@@ -1295,8 +1296,24 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and
 /// its `clip` reach a pixel further. An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
-/// Fails on cancellation or when the image can't be encoded.
+/// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
+/// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
+    if !vectorcraft_render::tracks_band_fallback_images() {
+        return draw_raster(doc, art, rect, ppi, clip, o);
+    }
+    let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+    let raster = draw_raster(doc, art, rect, ppi, clip, o)?;
+    let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+    if drawn > 0 {
+        let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+        vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), [&raster.blob.bytes]);
+    }
+    Ok(raster)
+}
+
+/// [`render_raster`] without noting its Rasterize band fallbacks.
+fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
@@ -1982,18 +1999,21 @@ pub(crate) fn mask_drops_on<'a>(
             || !effects::appearance_graphic_symbols(appearance).is_empty()
     }
 
-    fn place_unlinked_masks(n: &mut Node, xf: Affine) -> Result<()> {
+    // Moves the masks of `n`, in `outer`, that did not move with it.
+    fn place_unlinked_masks(n: &mut Node, xf: Affine, outer: MaskScope) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
+        let scope = outer.at(n);
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
-            if mask.linked {
-                place_unlinked_masks(art, xf)?;
+            if moved {
+                place_unlinked_masks(art, xf, scope.mask_art())?;
             } else {
                 vectorcraft_doc::pattern::place_art(art, xf, true);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            place_unlinked_masks(Arc::make_mut(child), xf)?;
+            place_unlinked_masks(Arc::make_mut(child), xf, scope)?;
         }
         vectorcraft_doc::cancel::check()?;
         Ok(())
@@ -2201,7 +2221,7 @@ pub(crate) fn mask_drops_on<'a>(
                 let mut art = (*def.art).clone();
                 art.transform(resolved.xf * inline.xf * doc.symbol_natural_xf(&run.symbol), true);
                 if placed_xf != Affine::IDENTITY
-                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
                 {
                     return Break(Err(e));
                 }
@@ -2280,7 +2300,7 @@ pub(crate) fn mask_drops_on<'a>(
         let Some(mut art) = placed else { return Continue(None) };
         // Inside a placed file, the unlinked masks of the definition are drawn with the placement.
         if placed_xf != Affine::IDENTITY
-            && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+            && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
         {
             return Break(Err(e));
         }
