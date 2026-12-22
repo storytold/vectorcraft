@@ -97,9 +97,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "{defaultsOnly?: bool} set the active proxy (fill or stroke) to None, as paint.setFill or paint.setStroke with none does (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool, or with `defaultsOnly: true`, only the default changes) → {objects}",
             has_doc,
             |s, p| {
-                let f = s.fill_active;
                 let only = switch_or(p, "defaultsOnly", false, "paint.none")?;
-                set_paint(s, &with_defaults_only(json!({"none": true}), only), f)
+                let mut params = with_defaults_only(json!({"none": true}), only);
+                let mut fill = s.fill_active;
+                if s.replaying() && p.get("recordedTypePath") == Some(&Value::Bool(true)) {
+                    fill = !stroke_param(s, p, "paint.none")?;
+                    for key in ["recordedTypePath", "recordedLiteralTypePathRow", "item"] {
+                        if let Some(value) = p.get(key) {
+                            params[key] = value.clone();
+                        }
+                    }
+                }
+                set_paint(s, &params, fill)
             }
         ),
         cmd!(
@@ -1296,6 +1305,10 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let span = spans_targets(p, paint.as_ref().unwrap_or(&Paint::None)).map_err(|e| bad(cmd, e))?;
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object during replay, as `given_nodes` reads it.
+    if recorded.is_some() && super::edit::typing_in_progress(s) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::edit::settle_interaction(s)?;
+    }
     let on_characters = recorded.is_none() && !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
     // An opacity for the characters is refused before their typing session ends, so the session
     // and its undo step stay as they are.
@@ -1391,7 +1404,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
         let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
-        super::typepath::note_frame_edit(s, p, row, None);
+        super::typepath::note_frame_edit(s, p, row, Some(!fill));
         if p.get("item").is_none() && p.get("aligned") == Some(&Value::Bool(true)) {
             // An implicit row was resolved by its literal index across all frames.
             s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
