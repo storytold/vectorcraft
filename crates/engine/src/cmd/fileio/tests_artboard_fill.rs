@@ -244,9 +244,13 @@ fn editing_only_ai_saves_blank_pdf_pages_and_reopens_art_on_a_colored_artboard()
     assert!(container.illustrator_data().is_some());
 
     let print = vectorcraft_pdf::import(&bytes).unwrap();
+    assert_eq!(print.artboards.len(), 2, "the two artboards still have PDF pages");
     let board = &print.artboards[0];
     let pixels = vectorcraft_render::Renderer::new().render_region(&print, board.rect, 1.0, false).to_straight();
-    assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0), "the PDF page must not paint the artboard background");
+    let (rgba, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty(), "the rendered page contains complete RGBA pixels");
+    assert_eq!(rgba.len(), 60 * 40, "the full 60 by 40 page was rendered");
+    assert!(rgba.iter().all(|pixel| pixel[3] == 0), "the PDF page must not paint the artboard background");
 
     let mut reopened = opened("art.ai", &bytes);
     let rendered = png(&mut reopened, json!({"artboard": 0}));
