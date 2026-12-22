@@ -285,7 +285,8 @@ fn an_edit_that_clears_the_undone_entry_releases_its_return() {
     assert!(back.redo.is_empty() && back.before.is_none() && back.entry.is_none() && back.outer.is_none());
 }
 
-/// A script that takes its own edit back makes no step, so the redo steps stay as they were.
+/// A script that takes its own edit back makes no step, so the redo steps stay as they were, also
+/// when the edit went over the memory budget during the run.
 #[test]
 fn a_script_that_undoes_its_edit_keeps_the_redo_steps_of_the_undone_entry() {
     for in_second_entry in [false, true] {
@@ -295,9 +296,11 @@ fn a_script_that_undoes_its_edit_keeps_the_redo_steps_of_the_undone_entry() {
         }
         let steps = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
         let before = steps(&s);
+        let budget = std::mem::replace(&mut s.doc_mut().unwrap().history.byte_budget, 0);
         let source = "vc.run('shape.rectangle', {x: 5, y: 5, width: 5, height: 5}); app.undo();";
         run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
         assert_eq!(steps(&s), before);
+        s.doc_mut().unwrap().history.byte_budget = budget;
         if in_second_entry {
             run(&mut s, "symbol.exitEditing", json!({}));
         }

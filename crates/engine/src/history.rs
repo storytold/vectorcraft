@@ -961,8 +961,12 @@ impl History {
 
     /// Where the parked returns start in the chain of the symbol editing return: 0 once the step
     /// that entered symbol editing for it is among the redo steps, else 1, because leaving symbol
-    /// editing now can give its redo steps back.
+    /// editing now can give its redo steps back. A script's working history parks none: the run can
+    /// take its edits back, and the budget applies again to the history the run ends with.
     fn first_parked_return(&self) -> usize {
+        if self.swatch_prefix.is_some() {
+            return usize::MAX;
+        }
         let top = &self.symbol_edit_return;
         usize::from(!self.redo.iter().any(|e| top.entered_by(e)))
     }
