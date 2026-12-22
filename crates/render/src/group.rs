@@ -75,7 +75,7 @@ impl Renderer {
             if c.mask.is_none()
                 && self.twice_drawn < MAX_TWICE_DRAWN
                 && let Some(r) = region(ctx, f, c.bounds)
-                && self.offscreen_fits(ctx, r, false)
+                && self.offscreen_fits(ctx, r, PROBE_PIXMAPS)
             {
                 return self.group_probe(ctx, &frame, c, r, draw);
             }
@@ -105,7 +105,7 @@ impl Renderer {
             let Some(r) = region(ctx, f, c.bounds) else { return };
             // Past the budget for offscreen pixels, the group is drawn as a layer (isolated).
             // A masked group is drawn offscreen whatever the budget: its mask scales its pixels.
-            if c.mask.is_some() || self.offscreen_fits(ctx, r, c.isolated) {
+            if c.mask.is_some() || self.offscreen_fits(ctx, r, group_pixmaps(c.isolated, c.blend)) {
                 return self.group_offscreen(ctx, f, c, r, draw);
             }
             // A band's crop can change whether the group fits and blends with its backdrop.
@@ -166,48 +166,52 @@ impl Renderer {
         self.group(ctx, f, c, draw);
     }
 
-    /// Whether a group drawn offscreen over region `r` keeps the offscreen pixels alive within
-    /// [`OFFSCREEN_FRAMES`] times the frame `ctx` (the frame's own context when none is alive).
-    fn offscreen_fits(&self, ctx: &RenderContext, r: Region, isolated: bool) -> bool {
+    /// Whether an offscreen drawing over region `r` that keeps `pixmaps` pixmaps of it alive keeps
+    /// the offscreen pixels alive within [`OFFSCREEN_FRAMES`] times the frame `ctx` (the frame's
+    /// own context when none is alive).
+    fn offscreen_fits(&self, ctx: &RenderContext, r: Region, pixmaps: u64) -> bool {
         let budget =
             if self.offscreen_live == 0 { OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height()) } else { self.offscreen_budget };
-        self.offscreen_live.saturating_add(offscreen_cost(r, isolated)) <= budget
+        self.offscreen_live.saturating_add(offscreen_cost(r, pixmaps)) <= budget
     }
 
-    /// Charge the pixels kept alive by an offscreen drawing and return its cost.
-    fn begin_offscreen(&mut self, ctx: &RenderContext, r: Region, isolated: bool) -> u64 {
+    /// Charge the pixels kept alive by an offscreen drawing over `r` (`pixmaps` pixmaps of it) and
+    /// return their number.
+    fn begin_offscreen(&mut self, ctx: &RenderContext, r: Region, pixmaps: u64) -> u64 {
         if self.offscreen_live == 0 {
             self.offscreen_budget = OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height());
         }
-        let cost = offscreen_cost(r, isolated);
+        let cost = offscreen_cost(r, pixmaps);
         self.offscreen_live = self.offscreen_live.saturating_add(cost);
         cost
     }
 
     /// Recover mark coverage in an editor visibility probe, then composite the art in the
     /// group's blend mode and the marks in Normal mode. Scale the art's coverage so their
-    /// shared coverage attenuates the backdrop only once.
+    /// shared coverage attenuates the backdrop only once. Keeps at most [`PROBE_PIXMAPS`] pixmaps
+    /// of `r` alive, except where the art also blends with the backdrop and the budget has room.
     fn group_probe(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
         let Some(value) = f.editor_probe else { return };
         let (clip, opacity) = (c.clip, c.opacity);
         let before = self.draw_work();
         let art = Frame { neutral_editor_marks: true, ..*f };
-        let probes = self.probe_marks(ctx, f, r, value, before, draw);
+        let probes = self.probe_marks(ctx, f, r, before, draw);
         self.set_draw_work(before);
         let isolated_art = c.isolated || !c.blends;
         if !isolated_art && probes.is_none() {
             return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
         }
-        let marks_cost = if probes.is_some() { self.begin_offscreen(ctx, r, true) } else { 0 };
-        let alone_cost = if probes.is_some() { self.begin_offscreen(ctx, r, true) } else { 0 };
-        let art_cost = self.begin_offscreen(ctx, r, true);
+        // The coverages of the marks and the content and the mask made from them hold a byte a
+        // pixel each: less than one pixmap.
+        let coverage_cost = if probes.is_some() { self.begin_offscreen(ctx, r, 1) } else { 0 };
+        let art_cost = self.begin_offscreen(ctx, r, 1);
         let extra_pass = u32::from(probes.is_some());
         self.twice_drawn += extra_pass;
         let mut content = self.offscreen(r, &frame_over(&art, r), None, draw);
         self.twice_drawn -= extra_pass;
         let mut mask = None;
         let marks = probes.map(|(marks, alone)| {
-            let scales = marks.data().iter().zip(alone.data()).map(|(mark, a)| (mark.a, a.a));
+            let scales = marks.iter().copied().zip(alone);
             let scale = |m: u8, a: u8, b: u8| {
                 if m == 0 || b == 0 {
                     return 1.0;
@@ -227,7 +231,6 @@ impl Renderer {
             }
             marks
         });
-        self.offscreen_live = self.offscreen_live.saturating_sub(alone_cost);
         if isolated_art {
             ctx.set_transform(f.view);
             if let Some((_, rule)) = clip {
@@ -241,48 +244,50 @@ impl Renderer {
             drop(content);
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
             self.set_draw_work(before);
-            let isolated = !self.offscreen_fits(ctx, r, false);
+            let isolated = !self.offscreen_fits(ctx, r, group_pixmaps(false, c.blend));
             self.group(ctx, &art, Composite { editor_marks: false, mask, isolated, ..c }, draw);
         }
         let Some(marks) = marks else { return };
+        let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
+        let mut painted = blank_pixmap(r.w, r.h);
+        for (p, cover) in painted.data_mut().iter_mut().zip(marks) {
+            let scale = |v: u8| ((u32::from(v) * u32::from(cover) + 127) / 255) as u8;
+            (p.r, p.g, p.b, p.a) = (scale(red), scale(green), scale(blue), cover);
+        }
         ctx.set_transform(f.view);
         if let Some((_, rule)) = clip {
             ctx.set_fill_rule(fill_rule(rule));
         }
         ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(Blend::Normal)), Some(opacity), None, None);
-        draw_pixmap(ctx, Arc::new(marks), (f64::from(r.x), f64::from(r.y)));
+        draw_pixmap(ctx, Arc::new(painted), (f64::from(r.x), f64::from(r.y)));
         ctx.pop_layer();
-        self.offscreen_live = self.offscreen_live.saturating_sub(marks_cost);
+        self.offscreen_live = self.offscreen_live.saturating_sub(coverage_cost);
     }
 
-    /// Draw both probe values to recover the coverage of visible marks and the content's alpha.
+    /// Draw both probe values to recover the coverage of visible marks and the content's alpha,
+    /// for each pixel of `r` (row-major); `None` when no mark shows.
     fn probe_marks(
         &mut self,
         ctx: &RenderContext,
         f: &Frame,
         r: Region,
-        value: u8,
         before: (u64, u64, u64, u64, u64, u32),
         draw: &mut Content,
-    ) -> Option<(Pixmap, Pixmap)> {
-        let cost = self.begin_offscreen(ctx, r, false);
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        // Both drawings are charged alike, so the groups in them fit the budget alike.
+        let cost = self.begin_offscreen(ctx, r, PROBE_PIXMAPS);
         let sub = frame_over(f, r);
-        let [mut marks, light] = [0, 255].map(|value| {
+        let [dark, light] = [0, 255].map(|value| {
             // Both start with the same allowances as the art pass, so they draw the same objects.
             self.set_draw_work(before);
             self.twice_drawn += 1;
             self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw)
         });
-        let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
-        let mut shown = false;
-        for (p, l) in marks.data_mut().iter_mut().zip(light.data()) {
-            let cover = p.r.abs_diff(l.r).max(p.g.abs_diff(l.g)).max(p.b.abs_diff(l.b));
-            shown |= cover > 0;
-            let scale = |v: u8| ((u32::from(v) * u32::from(cover) + 127) / 255) as u8;
-            (p.r, p.g, p.b, p.a) = (scale(red), scale(green), scale(blue), cover);
-        }
+        let marks: Vec<u8> =
+            dark.data().iter().zip(light.data()).map(|(d, l)| d.r.abs_diff(l.r).max(d.g.abs_diff(l.g)).max(d.b.abs_diff(l.b))).collect();
+        drop(dark);
         self.offscreen_live = self.offscreen_live.saturating_sub(cost);
-        shown.then_some((marks, light))
+        marks.iter().any(|&m| m > 0).then(|| (marks, light.data().iter().map(|p| p.a).collect()))
     }
 
     fn group_offscreen(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
@@ -296,7 +301,7 @@ impl Renderer {
         let twice = !isolated && blend != Blend::Normal;
         let isolated = isolated || twice && self.twice_drawn >= MAX_TWICE_DRAWN;
         let twice = twice && !isolated;
-        let cost = self.begin_offscreen(ctx, r, isolated);
+        let cost = self.begin_offscreen(ctx, r, group_pixmaps(isolated, blend));
         let sub = frame_over(f, r);
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
@@ -317,7 +322,8 @@ impl Renderer {
         match backdrop {
             // The backdrop under the content, mixed with it by opacity, mask and clip: take that
             // share of the backdrop out, then add the same share of the content.
-            Some(_) if blend == Blend::Normal => {
+            Some(b) if blend == Blend::Normal => {
+                drop(b);
                 push(ctx, BlendMode::new(Mix::Normal, Compose::DestOut));
                 if mask.is_some() {
                     let mut black = Pixmap::new(r.w, r.h);
@@ -541,7 +547,7 @@ impl Renderer {
             return;
         }
         let Some((r, sub)) = area(ctx, f, bounds) else { return };
-        let cost = self.begin_offscreen(ctx, r, backdrop.is_none());
+        let cost = self.begin_offscreen(ctx, r, if backdrop.is_none() { 1 } else { 3 });
         let shape = Arc::new(self.offscreen(r, &sub, None, &mut |s, cx, fr| {
             if as_shape || mask.is_none() {
                 return s.knockout_pass(cx, fr, c, Compose::SrcOver);
@@ -630,10 +636,24 @@ thread_local! {
 /// nested blending groups are drawn as layers instead (#3581).
 const OFFSCREEN_FRAMES: u64 = 4;
 
-/// The pixels a group drawn offscreen over `r` keeps alive: its content, and when it isn't
-/// isolated the backdrop copy and the content drawn alone.
-fn offscreen_cost(r: Region, isolated: bool) -> u64 {
-    u64::from(r.w) * u64::from(r.h) * if isolated { 1 } else { 3 }
+/// The pixmaps of its region that [`Renderer::group_probe`] keeps alive: the content drawn with both
+/// probe values, then its art and the coverages found from them.
+const PROBE_PIXMAPS: u64 = 2;
+
+/// The pixmaps of its region that a group composited with `blend` keeps alive when it is drawn
+/// offscreen ([`Renderer::group_offscreen`]): its content, when it isn't isolated the backdrop copy,
+/// and when it also blends as an object of its own the content drawn alone.
+fn group_pixmaps(isolated: bool, blend: Blend) -> u64 {
+    match (isolated, blend) {
+        (true, _) => 1,
+        (false, Blend::Normal) => 2,
+        (false, _) => 3,
+    }
+}
+
+/// The pixels in `pixmaps` pixmaps of region `r`.
+fn offscreen_cost(r: Region, pixmaps: u64) -> u64 {
+    u64::from(r.w) * u64::from(r.h) * pixmaps
 }
 
 /// The pixel region of `ctx` that `bounds` (document space) covers, with a margin for

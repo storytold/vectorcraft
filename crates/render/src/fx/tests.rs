@@ -2773,7 +2773,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let before = crate::rasterize_band_fallbacks();
         let from_frame = RASTERIZED_FROM_FRAME.get();
         // The isolated group covers the band. The two backdrop-copy groups together exceed the
-        // remaining budget in the first band because their padded bounds cover over half of it.
+        // remaining budget in the first band because their padded bounds cover over 60% of it.
         let budget = RASTERIZE_BUDGET.replace(384.0);
         let mut r = Renderer::new();
         let mut bands_attempted = 0;

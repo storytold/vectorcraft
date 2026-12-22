@@ -1686,6 +1686,63 @@ fn solo_plate_visibility_reaches_guides_under_a_blended_group_with_guides() {
     }
 }
 
+/// White art in a Multiply group with a guide leaves the guide of a group below it as visible as
+/// where no art lies over it, when both groups cover most of the view inside a third group: a
+/// blended, translucent or masked one.
+#[test]
+fn solo_plate_visibility_reaches_guides_under_large_nested_blended_groups() {
+    use vectorcraft_color::BlendMode as Blend;
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for (name, blend, opacity, masked) in [
+        ("Multiply", Blend::Multiply, 1.0, false),
+        ("Multiply at 50%", Blend::Multiply, 0.5, false),
+        ("Normal at 50%", Blend::Normal, 0.5, false),
+        ("masked", Blend::Normal, 1.0, true),
+    ] {
+        let mut doc = Document::new_with_mode(40.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = Some(doc.layers[0].id);
+        let shape = |id, rect, paint| Node::path(id, shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0));
+        let guide = |id, rect| {
+            let mut guide = shape(id, rect, Paint::None);
+            if let NodeKind::Path { guide, .. } = &mut guide.kind {
+                *guide = true;
+            }
+            Arc::new(guide)
+        };
+        let multiplied = |id, children| {
+            let mut group = Node::group(id, children);
+            group.blend = Blend::Multiply;
+            Arc::new(group)
+        };
+        let ink = shape(doc.alloc_id(), page, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        doc.insert(layer, 0, ink).unwrap();
+        // The guides lie on half coordinates, so their lines cover whole pixels.
+        let below = guide(doc.alloc_id(), Rect::new(3.5, 4.5, 36.5, 35.5));
+        let below = multiplied(doc.alloc_id(), vec![below]);
+        let white = Arc::new(shape(doc.alloc_id(), Rect::new(8.0, 0.0, 40.0, 40.0), Paint::solid(Color::WHITE)));
+        let own = guide(doc.alloc_id(), Rect::new(12.5, 10.5, 30.5, 28.5));
+        let above = multiplied(doc.alloc_id(), vec![white, own]);
+        let mut both = Node::group(doc.alloc_id(), vec![below, above]);
+        (both.blend, both.opacity) = (blend, opacity);
+        if masked {
+            let art = shape(doc.alloc_id(), page, Paint::solid(Color::WHITE));
+            both.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        }
+        doc.insert(layer, 1, both).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let preview = Renderer::new().render(&doc, 40, 40, Affine::IDENTITY, &opts);
+        let apart = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        let (bare, ink) = (preview.pixel(5, 4), preview.pixel(1, 20));
+        assert!(apart(bare, ink) > 30, "{name}: the bare guide {bare:?} differs from the ink {ink:?}");
+        for (x, y, what) in [(20, 4, "the guide below under white art"), (20, 10, "the guide of the group above")] {
+            let shown = preview.pixel(x, y);
+            assert!(apart(shown, bare) <= 4, "{name}: {what} is {shown:?}, the bare guide {bare:?}");
+        }
+        let art = preview.pixel(20, 20);
+        assert!(apart(art, ink) <= 4, "{name}: the white art is {art:?}, the ink beside it {ink:?}");
+    }
+}
+
 /// Ink in a Multiply group covers a guide below it wholly, also where a guide of the group covers
 /// half of each pixel over that ink.
 #[test]

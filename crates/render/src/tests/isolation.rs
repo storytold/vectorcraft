@@ -165,6 +165,22 @@ fn a_non_isolated_group_inside_an_isolated_one_blends_with_its_siblings_below() 
     assert_near(render(&d).pixel(50, 50), lerp(G, blend_rgb(Blend::Multiply, G, S), 0.5), "multiplied with the sibling");
 }
 
+/// Two translucent groups in each other, both as large as the page, fit the offscreen budget: the
+/// Multiply child reaches the backdrop through both.
+#[test]
+fn a_multiply_child_of_two_page_sized_translucent_groups_multiplies_with_the_backdrop() {
+    let d = doc(|d| {
+        let m = multiply_in(d, Rect::new(0.0, 0.0, 100.0, 100.0), S);
+        let inner = group(d, vec![m], 0.9, Blend::Normal, false);
+        group(d, vec![inner], 0.9, Blend::Normal, false)
+    });
+    let mut r = Renderer::new();
+    let frame = render_with(&mut r, &d, &RenderOptions::default());
+    assert_near(frame.pixel(50, 50), lerp(B, blend_rgb(Blend::Multiply, B, S), 0.81), "multiplied through both groups");
+    assert_eq!(r.stats.view_sized, 0, "both groups fit the budget");
+    assert_eq!(r.offscreen_live, 0);
+}
+
 #[test]
 fn a_non_isolated_knockout_group_composites_its_children_against_the_backdrop() {
     // Two Multiply squares overlapping at 40..60 in a knockout group: in the overlap the top one
