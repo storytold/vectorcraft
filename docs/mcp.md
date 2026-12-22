@@ -336,6 +336,10 @@ characters, and `regular` and `comparison` entries. Each outline entry has a
 source character of that family as `masterSource` to compare it instead.
 `masterSource` requires `masterCharacter`; supplying a source alone is an error.
 When neither selection option is supplied, the audit returns its usual report without the extra outlines.
+Selecting a family first validates all weight master rule declarations. An invalid
+declaration, including one for another family, returns a command error in a
+selected-family request; the ordinary audit reports it in `weightError`.
+An unknown selected regular glyph or source also returns a command error.
 While `weightError` is set, no master contours are compared and no base glyph
 of a weight master rule is checked at its custom bearing. The recipes a
 `componentError` affects are not compared. The command does not change the drawing.
