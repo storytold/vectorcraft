@@ -445,14 +445,18 @@ enum Settings {
 /// The Format of the selected 3D assets (all when no asset is selected): a row shown only when there are some, set to their
 /// format (blank when they differ). Returns those assets and the format picked for them.
 fn format_3d(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<(Vec<u64>, &'static str)> {
-    // The default (all assets) needs only one pass through the already ordered document list.
-    let three_d: Vec<(u64, &str)> = if ids.is_empty() {
-        st.doc.assets.iter().filter_map(|a| Some((a.id, a.format_3d.as_deref()?))).collect()
-    } else {
-        ids.iter().filter_map(|id| Some((*id, st.doc.asset(*id)?.format_3d.as_deref()?))).collect()
-    };
-    let first = three_d.first()?.1;
-    let current = if three_d.iter().all(|(_, f)| *f == first) { FORMATS_3D.iter().position(|f| *f == first) } else { None };
+    // Use document order when nothing is selected, otherwise follow the selected IDs. Only collect
+    // IDs when a format is chosen, and stop looking for mixed formats as soon as one differs.
+    let all_count = if ids.is_empty() { st.doc.assets.len() } else { 0 };
+    let mut three_d = st
+        .doc
+        .assets
+        .iter()
+        .take(all_count)
+        .chain(ids.iter().filter_map(|id| st.doc.asset(*id)))
+        .filter_map(|a| Some((a.id, a.format_3d.as_deref()?)));
+    let (first_id, first) = three_d.next()?;
+    let current = if three_d.clone().all(|(_, f)| f == first) { FORMATS_3D.iter().position(|f| *f == first) } else { None };
     let entries: Vec<Entry<u8>> = FORMATS_3D.iter().enumerate().map(|(i, f)| Entry::new(i as u8, format_3d_label(f))).collect();
     let label = format!("3D {}", tl!("Format:"));
     let mut picked = None;
@@ -461,7 +465,7 @@ fn format_3d(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<(Vec<u64>, &'sta
         let out = Select::new(label.clone(), Bind::given(value), &entries).show(ui);
         picked = out.events.committed().copied().and_then(|i| FORMATS_3D.get(usize::from(i)).copied());
     });
-    picked.map(|f| (three_d.into_iter().map(|(id, _)| id).collect(), f))
+    picked.map(|f| (std::iter::once(first_id).chain(three_d.map(|(id, _)| id)).collect(), f))
 }
 
 /// The text of field `key` in `fields`.

@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::artboard_options::ArtboardOptionsDialog;
 use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
+use crate::i18n::LangExt;
 
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
@@ -55,6 +56,35 @@ fn enabled_state(app: &VectorcraftApp, id: &'static str) -> bool {
     let mut states = CommandStates::new();
     menu_states(app, &mut states);
     states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled)
+}
+
+#[test]
+fn cached_artboard_rows_show_the_guide_label_and_refresh_its_name() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        artboard_rows(&st.doc, st.revision)
+    };
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(rows(&app)[0].color_label.is_none(), "an artboard with No Label has no marker");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "Light Blue"})).unwrap();
+    let english = rows(&app);
+    assert_eq!(english[0].color_label.as_ref().unwrap().name, "Light Blue");
+    assert_eq!(english[0].color_label.as_ref().unwrap().rgb, vectorcraft_doc::LAYER_COLORS[0].1);
+    assert!(Rc::ptr_eq(&english, &rows(&app)), "ordinary passes keep the cached rows");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("ja").unwrap());
+    let japanese = rows(&app);
+    assert_eq!(japanese[0].color_label.as_ref().unwrap().name, "ライトブルー");
+    assert!(!Rc::ptr_eq(&english, &japanese), "changing language refreshes accessible labels");
+    crate::i18n::set_current(previous);
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "#123456"})).unwrap();
+    let custom = rows(&app);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().rgb, [0x12, 0x34, 0x56]);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().name, "#123456");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": null})).unwrap();
+    assert!(rows(&app)[0].color_label.is_none());
 }
 
 /// Every event the list reports and every row of the panel menu reaches the artboard commands: the
