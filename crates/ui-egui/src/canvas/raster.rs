@@ -454,6 +454,7 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32>
 /// rendered on their own, with its [`vectorcraft_render::FrameStats::moved`]. None when a part draws
 /// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`])
 /// or leaves stacked images for a later frame ([`vectorcraft_render::FrameStats::stacks_deferred`]).
+/// The parts share the stack budget of `r` as tiles do ([`CanvasTiles::draw`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
     mut words: Vec<u32>,
@@ -466,6 +467,7 @@ fn composed_frame(
     for [x0, y0, x1, y1] in parts {
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
+        r.set_stack_spent(r.stack_work());
         // A part that left stacks for a later frame would keep their wrong pixels in the next pans.
         if r.stats.view_sized > 0 || r.stats.stacks_deferred > 0 || r.stats.contour_fallbacks > 0 {
             return None;
@@ -1605,7 +1607,7 @@ mod tests {
 
     /// The tiles of a frame share its stack budget: a tile may use what the tiles before it left,
     /// so stacks that fit the budget in a whole frame fit it in tiles too, and stacks past it do
-    /// not, whether one tile or two show them.
+    /// not, whether one tile or two show them. The two parts a diagonal pan exposes share it too.
     #[test]
     fn the_tiles_of_a_frame_share_its_stack_budget() {
         let mut fixture = OverWorkerFrame::new(12.0);
@@ -1672,20 +1674,48 @@ mod tests {
         let mut kept = Some(KeptFrame { key, opts, view, pixels: None, tiles: Some(tiles()) });
         assert!(render_job(&mut renderer, &mut kept, &job).deferred, "the upper stack waits");
         assert!(!render_job(&mut renderer, &mut kept, &job).deferred, "the next frame makes it");
+
+        // A pan right and down exposes a column and a row: the lower stack lies in both, the upper
+        // one only in the row.
+        for (budget, tone) in [(both, 0.37), (both - 1, 0.39)] {
+            TEST_STACK_BUDGET.with(|b| b.set(budget));
+            job.doc = stacks(TILE_SIDE as f64 + 50.0, tone);
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let (key, opts, view) = (job.key.clone(), job.opts.clone(), Affine::translate((-10.0, -10.0)) * job.view);
+            let pixels = Some(vec![0; job.w as usize * job.h as usize * 4]);
+            let mut kept = Some(KeptFrame { key, opts, view, pixels, tiles: None });
+            let panned = render_job(&mut renderer, &mut kept, &job);
+            let fits = budget == both;
+            assert_eq!((panned.reused, panned.deferred), (fits, !fits), "a budget of {budget} for {both} pixels");
+            assert_eq!(renderer.stack_work(), if fits { both } else { lower });
+        }
         TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     }
 
     #[test]
     fn a_disconnected_render_worker_draws_the_changed_view_inline() {
-        let mut fixture = OverWorkerFrame::new(12.0);
-        let (worker, jobs, done) = crate::render_worker::Worker::test_channel();
-        fixture.app.canvas.worker = Some(worker);
-        drop(jobs);
-        drop(done);
-        fixture.look_at(2.0, Point::new(220.0, 150.0));
-        fixture.frame(12.0);
-        assert!(fixture.app.canvas.worker.is_none());
-        assert!(fixture.shows_latest());
+        with_default_colors(|| {
+            let mut fixture = OverWorkerFrame::new(12.0);
+            let before = fixture.picture.clone().unwrap();
+            // The frame a working worker is asked for in the changed view, rendered on its own.
+            fixture.look_at(2.0, Point::new(220.0, 150.0));
+            fixture.frame(12.0);
+            let job = fixture.jobs.try_recv().expect("the worker is asked for the changed view");
+            let mut renderer = vectorcraft_render::Renderer::new();
+            renderer.threads = 0;
+            let fresh = color_image_owned(crate::render_worker::render(&mut renderer, &mut None, job).img);
+            assert!(fresh != before, "the view shows other pixels");
+
+            let (worker, jobs, done) = crate::render_worker::Worker::test_channel();
+            fixture.app.canvas.worker = Some(worker);
+            drop(jobs);
+            drop(done);
+            assert_eq!(fixture.frame(12.0), 0, "the whole frame is drawn");
+            assert!(fixture.app.canvas.worker.is_none() && !fixture.app.canvas.from_worker);
+            let key = fixture.app.canvas.key.as_ref().unwrap();
+            assert_eq!((key.zoom, key.cx, key.cy), (2.0, 220.0, 150.0));
+            assert!(fixture.picture.as_ref() == Some(&fresh), "the changed view's pixels show");
+        });
     }
 
     /// Run the normal canvas caller and apply the actual egui uploads, counting partial updates.
