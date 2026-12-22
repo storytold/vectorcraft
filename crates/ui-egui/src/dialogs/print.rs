@@ -1280,11 +1280,17 @@ fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: boo
     }
 }
 
+/// Announce the image warning once when it appears. While Print is `submitting`, a new warning waits for the
+/// next pass: Print can be refused, and the dialog then stays open.
 fn announce_image_warning(ctx: &egui::Context, open: &mut Open, preview: Option<&Value>, submitting: bool) {
     let visible = preview
         .and_then(|v| v["warnings"].as_array())
         .is_some_and(|warnings| warnings.iter().any(|w| w.as_str() == Some(vectorcraft_engine::cmd::rasterfx::UNDECODED)));
-    if visible != std::mem::replace(&mut open.image_warning, visible) && visible && !submitting {
+    if visible && submitting && !open.image_warning {
+        ctx.request_repaint();
+        return;
+    }
+    if visible != std::mem::replace(&mut open.image_warning, visible) && visible {
         announce(ctx, image_warning(), Politeness::Polite);
     }
 }
@@ -2474,6 +2480,27 @@ mod plate_cache_tests {
         layout["warnings"].to_string().contains("couldn't be decoded")
     }
 
+    /// How many times the next three frames announce the image warning in a live region. The frames are a second
+    /// apart, longer than the live region holds an announcement, so each announcement counts once.
+    fn image_warning_announcements(app: &mut VectorcraftApp) -> usize {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        let start = ctx.input(|i| i.time);
+        (0..3)
+            .map(|frame| {
+                let raw = egui::RawInput { time: Some(start + f64::from(frame)), ..Default::default() };
+                let update = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.unwrap();
+                let announces = |node: &egui::accesskit::Node| {
+                    node.role() == Role::Status
+                        && node.live() == Some(Live::Polite)
+                        && node.label().is_some_and(|label| label.contains(image_warning()))
+                };
+                update.nodes.iter().filter(|(_, node)| announces(node)).count()
+            })
+            .sum()
+    }
+
     /// Done checks the settings without decoding the images that nothing has tried to decode.
     #[test]
     fn done_keeps_the_settings_without_decoding_the_images() {
@@ -2500,8 +2527,6 @@ mod plate_cache_tests {
     /// can't be decoded, a live region says so and the preview is made again and names it.
     #[test]
     fn print_dialog_names_a_damaged_image_after_checking_it_in_the_background() {
-        use egui::accesskit::{Live, Role};
-
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
         let (id, png) = place_png(&mut app, 23, 11);
@@ -2515,21 +2540,54 @@ mod plate_cache_tests {
         assert!(open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(), "one check at a time");
         check();
         app.print_dialog.open = Some(open);
-        let ctx = app.ui_ctx.clone().unwrap();
-        let announced = (0..3).any(|time| {
-            let raw = egui::RawInput { time: Some(f64::from(time)), ..Default::default() };
-            let update = crate::testing::app_frame(&mut app, &ctx, raw).platform_output.accesskit_update.unwrap();
-            update.nodes.iter().any(|(_, node)| {
-                node.role() == Role::Status && node.live() == Some(Live::Polite) && node.label().is_some_and(|label| label.contains(image_warning()))
-            })
-        });
-        assert!(announced, "the finding enters the live region");
+        assert_eq!(image_warning_announcements(&mut app), 1, "the finding enters the live region once");
         let mut open = app.print_dialog.open.take().unwrap();
         assert!(named(dialog_preview(&mut app, &mut open, &settings)));
         assert!(
             !open.preview_art.found_undecodable() && open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(),
             "the preview has the answer"
         );
+    }
+
+    /// An image check that finishes in the frame of a refused Print is announced once the dialog stays open.
+    #[test]
+    fn print_dialog_announces_a_damaged_image_after_print_is_refused() {
+        use super::super::tests_print::{hold_confirmation, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, _jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-refused-damaged-image");
+        // The preview watches a linked file only when the document holds a reduced copy of its image.
+        reopen_linked_print_preview(&mut app, &dir);
+        let (id, png) = place_png(&mut app, 31, 17);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        cut_png(&mut app, id, png);
+        // The preview shown leaves the cut image unchecked, and the check ends just before Print is served.
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = open.preview.take().unwrap().0.settings;
+        open.preview_art.clear();
+        assert!(!names_undecoded(&dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the cut image yet");
+        open.preview_art.start_image_check(0.0).unwrap()();
+        assert!(open.preview_art.found_undecodable() && open.preview_art.watches_links());
+        let now = open.links_checked.unwrap();
+        app.print_dialog.open = Some(open);
+
+        hold_confirmation(&mut app);
+        serve_print_at(&mut app, now);
+        assert_eq!(downloads.get(), 0, "the new preview needs review before it prints");
+        assert!(is_open(&app));
+        let open = app.print_dialog.open.as_ref().unwrap();
+        assert!(names_undecoded(&open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0));
+        assert_eq!(image_warning_announcements(&mut app), 1, "the warning held back by Print is announced once");
     }
 
     #[test]

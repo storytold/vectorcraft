@@ -77,7 +77,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -1030,6 +1030,8 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
+#[cfg(test)]
+pub(crate) use object::lengths_measured;
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1089,6 +1091,10 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
+
+/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
+/// Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

@@ -77,6 +77,11 @@
 //! nothing more, and on a window that is not showing it throws an `Error`. A dialog takes the
 //! person's events once the running handler returns.
 //!
+//! Each window and control has a `graphics` object with its colors, its font and a drawing path.
+//! Before each description, the `onDraw` of each visible element that has one runs and draws on it,
+//! and the description gives what it drew, or the error it threw; `ScriptUIGraphics` and
+//! `ScriptUI.newFont` are globals. The module `graphics` holds the rules and limits.
+//!
 //! An element keeps its kind, its container, its controls and a list's items in properties that a
 //! script cannot change. The description lists the dialog first and every control after the
 //! container that holds it; it is read with a loop, and a dialog with more than [`MAX_CONTROLS`]
@@ -87,6 +92,11 @@
 //! read the dialog again, and a dialog that changes again throws an `Error`. A `text` getter
 //! that changes a list or a container while `remove(text)` looks for an item or a control makes
 //! `remove` throw an `Error`.
+
+mod graphics;
+
+pub(crate) use graphics::PathPart;
+pub use graphics::{CHAR, DEFAULT_FONT_SIZE, ELLIPSE_POINTS, LINE, MAX_DRAW_OPS, MAX_DRAW_POINTS, MAX_FONT_SIZE, MAX_PATH_POINTS, measure};
 
 use crate::HostItem;
 use crate::builtins::{arg, constructor, data, method, native, pausable_method};
@@ -202,6 +212,14 @@ pub(crate) struct Classes {
     above: Vec<ObjId>,
     /// The id the next element gets: a number no other element of the run has.
     next_id: f64,
+    /// The prototype of `graphics` objects, and the `graphics` getter.
+    graphics_proto: ObjId,
+    graphics_get: ObjId,
+    /// The drawing of the `onDraw` that runs; shared, so a copy of these classes does not copy it.
+    recording: std::rc::Rc<std::cell::RefCell<Option<graphics::Recording>>>,
+    /// The drawing operations and path points of the description being made.
+    draw_ops: usize,
+    draw_points: usize,
 }
 
 impl Classes {
@@ -218,7 +236,10 @@ impl Classes {
             self.selection_set,
             self.radio_get,
             self.radio_set,
+            self.graphics_proto,
+            self.graphics_get,
         ];
+        all.extend(self.recording.borrow().as_ref().map(|r| r.element));
         all.extend(self.showing);
         all.extend(self.palettes.iter().copied());
         all.extend(self.dispatching.iter().copied());
@@ -244,6 +265,7 @@ pub(crate) fn end_run(i: &mut Interp) {
         c.showing = None;
         c.dispatching.clear();
         c.above.clear();
+        c.recording.replace(None);
     }
 }
 
@@ -1940,7 +1962,7 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
         if event == "close" {
             close_palette(i, win)?;
         } else {
-            let (desc, nodes, ..) = describe(i, win)?;
+            let (desc, nodes, ..) = describe_for_event(i, win, id.clone())?;
             // A getter read in the description may have closed the palette.
             if !still_takes(i, win, ev, None)? {
                 return Ok(Value::Undefined);
@@ -2496,15 +2518,46 @@ fn margins(i: &mut Interp, v: &Value) -> JsResult<Data> {
 /// a list item's text, or adds or removes a control, after it was read, the dialog is read again
 /// once; a dialog that changes again throws an `Error`.
 fn describe(i: &mut Interp, win: ObjId) -> JsResult<Described> {
-    for _ in 0..2 {
-        let mark = i.temp_roots.len();
-        let r = describe_rooted(i, win);
-        i.temp_roots.truncate(mark);
-        if let Some(d) = r? {
-            return Ok(d);
-        }
+    describe_window(i, win, None)
+}
+
+/// Report any errors in the event's temporary description without publishing its controls.
+fn describe_for_event(i: &mut Interp, win: ObjId, palette: Value) -> JsResult<Described> {
+    describe_window(i, win, Some(palette))
+}
+
+fn describe_window(i: &mut Interp, win: ObjId, palette: Option<Value>) -> JsResult<Described> {
+    let mark = i.temp_roots.len();
+    i.temp_roots.push(Value::Object(win));
+    let recording = i.script_ui.as_ref().map(|classes| classes.recording.clone());
+    let outer = recording.as_ref().and_then(|recording| recording.take());
+    if let Some(outer) = &outer {
+        i.temp_roots.push(Value::Object(outer.element));
     }
-    Err(error(i, "show: a list's items or a container's controls changed while the dialog was read"))
+    let result = (|| {
+        let drawn = graphics::run_draws(i, win)?;
+        for _ in 0..2 {
+            let mark = i.temp_roots.len();
+            let description = describe_rooted(i, win, &drawn);
+            i.temp_roots.truncate(mark);
+            if let Some(d) = description? {
+                if let Some(id) = &palette
+                    && drawn.values().any(|drawing| drawing.error.is_some())
+                {
+                    i.temp_roots.extend([d.0.clone(), Value::Object(d.1), Value::Object(d.4)]);
+                    let f = host_fn(i, "paletteUpdate")?;
+                    i.call(&f, &Value::Undefined, &[d.0.clone(), id.clone(), Value::Bool(true)])?;
+                }
+                return Ok(d);
+            }
+        }
+        Err(error(i, "show: a list's items or a container's controls changed while the dialog was read"))
+    })();
+    if let Some(recording) = recording {
+        recording.replace(outer);
+    }
+    i.temp_roots.truncate(mark);
+    result
 }
 
 /// A description, the elements in its order, the default and cancel elements, and the lists' items.
@@ -2542,7 +2595,7 @@ fn tree_unchanged(i: &Interp, order: &[(ObjId, String, f64)], tree: &[Value]) ->
     Ok(true)
 }
 
-fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
+fn describe_rooted(i: &mut Interp, win: ObjId, drawn: &std::collections::HashMap<ObjId, graphics::Drawn>) -> JsResult<Option<Described>> {
     let mut order: Vec<(ObjId, String, f64)> = Vec::new();
     let mut tree = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2701,6 +2754,9 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
             }
             _ => {}
         }
+        if let Some(g) = graphics::describe(i, o, drawn.get(&o))? {
+            d.push(("graphics".into(), g));
+        }
         nodes.push(Data::Object(d));
         snapshot.push(listed);
         selections.push(selected);
@@ -2786,6 +2842,7 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
         i.temp_roots.push(Value::Object(radio_get));
         let radio_set = native(i, "value", radio_set, 1, NativeKind::Plain, false)?;
         i.temp_roots.push(Value::Object(radio_set));
+        let drawing = graphics::install(i, window_proto, control_proto)?;
         i.script_ui = Some(Classes {
             window_proto,
             control_proto,
@@ -2803,6 +2860,11 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
             dispatching: Vec::new(),
             above: Vec::new(),
             next_id: 0.0,
+            graphics_proto: drawing.proto,
+            graphics_get: drawing.getter,
+            recording: std::rc::Rc::default(),
+            draw_ops: 0,
+            draw_points: 0,
         });
         let window = native(i, "Window", window_ctor, 4, NativeKind::Plain, true)?;
         constructor(i, "Window", window, window_proto)?;

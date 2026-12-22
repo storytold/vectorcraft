@@ -511,17 +511,22 @@ pub(super) struct PreflightContext<'a> {
     pub bitmap: bool,
     pub pages: Vec<(Rect, Affine)>,
     pub warnings: Vec<String>,
+    /// Actual artboards in the saved Print scope; none when Print ignores artboards.
+    pub saved_artboards: Option<Vec<usize>>,
 }
 
 pub(super) fn preflight_context<'a>(
     s: &'a Session,
-    indices: &[usize],
+    indices: Option<&[usize]>,
     cache: Option<&mut PreviewArtCache>,
     changed_plates: &BTreeSet<vectorcraft_doc::NodeId>,
 ) -> Result<PreflightContext<'a>> {
     let state = s.doc()?;
-    let settings =
-        json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
+    let settings = if let Some(indices) = indices {
+        json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } })
+    } else {
+        json!({})
+    };
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &state.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
@@ -534,9 +539,14 @@ pub(super) fn preflight_context<'a>(
     let filled = full.with_artboard_fills(0..full.artboards.len());
     let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;
     let pages = printed_areas_with_transforms(&pv);
+    let saved_artboards = (indices.is_none() && !matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore)).then(|| {
+        let mut seen = BTreeSet::new();
+        pv.sheets.iter().filter_map(|sheet| sheet.artboard).filter(|index| seen.insert(*index)).collect()
+    });
+    pv.setting_notes.extend(super::printadvanced::bitmap_notes("document.preflight", filled.as_ref().unwrap_or(&full), &set)?);
     pv.warnings.append(&mut pv.setting_notes);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings })
+    Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings, saved_artboards })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
@@ -888,7 +898,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
-        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
+        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -964,7 +974,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
     warnings.extend(transparency_warning);
-    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
+    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -997,16 +1007,19 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
-/// came from preparing the raster effects of all of `art`, and count only when the art over the
-/// printed `areas` reports one too. Later fallbacks came from drawing what prints.
-fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
+/// come from preparing the raster effects of all of `art`, and count only when the art over the
+/// printed `areas`, extended by 1 pt on each side for vector printing only, reports one too.
+/// Later fallbacks come from drawing what prints.
+fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool) -> Option<String> {
     // The export helper interprets no regions as the whole document. An empty print layout
     // instead means that no artwork was printed.
     if areas.is_empty() {
         return None;
     }
-    let printed =
-        vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
+    // Vector pages write objects within 1 pt of their area.
+    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
+    let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 

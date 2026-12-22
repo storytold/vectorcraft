@@ -289,7 +289,7 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
         true => FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?,
         false => run,
     };
-    let (who, params) = named(&run, p);
+    let (who, params) = named("plugin.run", &run, p);
     let plugin = run.plugin().id().to_string();
     let (tx, done) = channel();
     let shown = Progress::new();
@@ -306,10 +306,15 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
 }
 
 /// The quoted name of `run`'s filter, and command params `p` that apply its output.
-fn named(run: &FilterRun, p: Value) -> (String, Value) {
+fn named(command: &str, run: &FilterRun, p: Value) -> (String, Value) {
     let who = format!("“{}”", run.plugin().manifest().name.trim_end_matches('…'));
     let mut params = p;
-    params["ids"] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    if !run.has_scoped_input() {
+        let selection =
+            command == "plugin.run" && params.get("params").is_some() && params.get("useSelection").and_then(Value::as_bool) == Some(true);
+        let key = if selection && params.get("ids").is_none() { plugin::RESOLVED_SELECTION_IDS } else { "ids" };
+        params[key] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    }
     (who, params)
 }
 
@@ -368,7 +373,7 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
         false => run,
     };
     let calls = run.calls();
-    let (who, params) = named(&run, p);
+    let (who, params) = named(c, &run, p);
     let (job, run) = match calls {
         true => (FilterRun::begin_calls(&mut app.session, c, &params).map_err(|e| e.to_string())?, None),
         false => (run.job(), Some(run)),
