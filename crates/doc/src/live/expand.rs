@@ -52,6 +52,10 @@ pub struct Hooks<'a> {
     pub visible_appearance_only: bool,
     /// Distort Pattern Fills: the tiles a pattern fill lays (see [`PatternTiles`]).
     pub pattern: Option<PatternTiles<'a>>,
+    /// In a clipping path, the `appearance` and `pattern` hooks of painted art, which the linked
+    /// opacity masks in it bend with.
+    #[doc(hidden)]
+    pub painted_hooks: Option<(Outliner<'a>, Option<PatternTiles<'a>>)>,
     /// The document whose symbols' art counts toward the instance budget of a Repeat of their
     /// instances ([`crate::RepeatSpec::expand`]).
     pub symbols: Option<&'a crate::Document>,
@@ -79,6 +83,12 @@ impl Hooks<'_> {
 
     fn member(self, is_clip: bool) -> Self {
         self.child().with_clipping(|clipping| clipping || is_clip)
+    }
+
+    /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
+    fn mask_art(self) -> Self {
+        let hooks = self.child().with_clipping(|_| false);
+        if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
     }
 
     /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])?
@@ -206,6 +216,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             hooks: Hooks {
                 appearance: w.hooks.appearance.filter(|_| w.hooks.clipping),
                 type_appearance: None,
+                painted_hooks: None,
                 visible_appearance_only: false,
                 ..w.hooks
             },
@@ -299,7 +310,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // A linked opacity mask bends with the object it masks; an unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-        let hooks = w.hooks.child().with_clipping(|_| false);
+        let hooks = w.hooks.mask_art();
         m.art = Arc::new(map_node(&m.art, &Warper { hooks, ..*w })?);
     }
     match &mut out.kind {
@@ -321,7 +332,16 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 let hidden = w.hidden || (index >= geometry_children && (w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let is_clip = index == 0 && clips;
                 let hooks = w.hooks.member(is_clip);
-                let hooks = if is_clip { Hooks { appearance: hooks.clip_appearance, pattern: None, ..hooks } } else { hooks };
+                let hooks = if is_clip {
+                    Hooks {
+                        painted_hooks: hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern))),
+                        appearance: hooks.clip_appearance,
+                        pattern: None,
+                        ..hooks
+                    }
+                } else {
+                    hooks
+                };
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
         }
