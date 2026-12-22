@@ -377,7 +377,9 @@ pub(crate) fn painted_brush_tip(symbols: &SymbolBoxes, symbol: &str) -> f64 {
         let mut tip: f64 = 1.0;
         symbols.measure_art(symbol, |art| {
             art.walk(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+                    && painted_brush_width(symbols, symbol).is_some()
+                {
                     tip = tip.max(symbols.placed_brush_tip(symbol, painted_brush_tip(symbols, symbol), *xf));
                 }
                 if let Some(pieces) = painted_art(symbols, n) {

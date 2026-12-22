@@ -1030,9 +1030,11 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// The most `tip`, of brushed strokes in the art of the symbol named `name`, can be in an
-    /// instance placed with `xf`. 9-slice guides stretch parts of the art more than others.
+    /// instance placed with `xf`, for a symbol whose art has any. 9-slice guides stretch each part of
+    /// the art by its own amount, which can turn even a straight path as sharply as any where it
+    /// crosses a guide. An instance around this one can stretch it too, so that holds whatever `xf` is.
     pub fn placed_brush_tip(&self, name: &str, tip: f64, xf: Affine) -> f64 {
-        if self.doc.symbol_nine_slice(name).is_some() { brush_room::sharpened(tip) } else { brush_room::placed_tip(tip, xf) }
+        if self.doc.symbol_nine_slice(name).is_some() { brush_room::most() } else { brush_room::placed_tip(tip, xf) }
     }
 
     /// The width `measure` gives for the symbol named `name`, measured once for these boxes for each
@@ -1533,7 +1535,9 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
                 if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
                 }
-                brush_tip = brush_tip.max(symbols.placed_brush_tip(symbol, symbols.brush_tip(symbol), *xf));
+                if nested.brush.is_some() {
+                    brush_tip = brush_tip.max(symbols.placed_brush_tip(symbol, nested.brush_tip, *xf));
+                }
                 sliced |= nested.sliced;
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
@@ -2682,6 +2686,43 @@ mod tests {
         scaled.scale_art_strokes(2.0);
         let b = scaled.visual_bounds_with(&plain).unwrap();
         assert_eq!(scaled.visual_bounds_with(&brushed), Some(b.inflate(40.0, 40.0)));
+    }
+
+    /// A straight path in a symbol with 9-slice guides turns where it crosses them when an instance
+    /// is stretched, and the box leaves room for the points there, also in a symbol that holds the
+    /// instance. Guides on art without a brushed stroke leave the room as it is.
+    #[test]
+    fn boxes_with_brush_art_leave_room_for_corners_9_slice_guides_make() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut slash = Node::path(
+            d.alloc_id(),
+            shapes::line((0.0, 0.0).into(), (40.0, 40.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        slash.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+        symbol(&mut d, "Slash", vec![slash.clone()]);
+        let frame = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+        symbol(&mut d, "Panel", vec![frame]);
+        for name in ["Slash", "Panel"] {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+        }
+        let wide = Affine::scale_non_uniform(4.0, 1.0);
+        let (sliced, panel) = (instance(&mut d, "Slash", wide), instance(&mut d, "Panel", wide));
+        symbol(&mut d, "Holder", vec![sliced.clone()]);
+        symbol(&mut d, "Beside", vec![slash, panel]);
+        let (holder, beside) = (instance(&mut d, "Holder", Affine::IDENTITY), instance(&mut d, "Beside", Affine::IDENTITY));
+
+        let art = d.place_symbol_art("Slash", &d.symbols[0].art, wide).unwrap();
+        let mut turned: f64 = 1.0;
+        art.walk(&mut |n| turned = turned.max(brush_room::tip(n)));
+        let (plain, needed) = (brush_room::room(1.0, 1.0), brush_room::room(1.0, turned));
+        assert!(needed > plain, "the guides turn the path into a corner: {turned}");
+        let (boxes, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+        let pad = |n: &Node| n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&brushed).unwrap().x0;
+        for (name, n) in [("sliced", &sliced), ("held", &holder)] {
+            assert!(pad(n) >= needed - 1e-6, "{name}: {} for {needed}", pad(n));
+        }
+        assert!((pad(&beside) - plain).abs() < 1e-6, "guides on art without a brush: {}", pad(&beside));
     }
 
     /// The point brush art runs to at a corner in a symbol's art is in the box of its instances, and

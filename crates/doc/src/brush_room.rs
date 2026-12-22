@@ -22,7 +22,7 @@ pub fn point_at(cos: f64) -> f64 {
 }
 
 /// [`point_at`] the sharpest turn that gets a point.
-fn most() -> f64 {
+pub(crate) fn most() -> f64 {
     1.0 / (MAX_MITER_DEG / 2.0).to_radians().cos()
 }
 
@@ -57,7 +57,7 @@ pub fn placed_tip(tip: f64, xf: Affine) -> f64 {
 
 /// `tip` of art stretched by an unknown amount: its corners can turn as sharply as any, and its
 /// joints that are smooth but for rounding stay so.
-pub(crate) fn sharpened(tip: f64) -> f64 {
+fn sharpened(tip: f64) -> f64 {
     if tip < SMOOTH { tip } else { most() }
 }
 
