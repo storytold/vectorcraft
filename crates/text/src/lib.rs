@@ -62,6 +62,7 @@ pub use fontdb::{
     RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts, UnloadedFile, WantedFont,
     WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files,
     set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
+    with_deep_stack,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};

@@ -124,6 +124,46 @@ fn placing_a_document_whose_composite_font_names_an_installed_font_brings_it_und
     }
 }
 
+/// Type in an installed font, placed into a document whose composite font has the font's name, names
+/// the font by another spelling and keeps its glyphs.
+#[test]
+fn placed_type_in_an_installed_font_does_not_take_the_look_of_the_documents_composite_font() {
+    let _context = FontContext::hold();
+    let clash = CompositeFont::new("Native Placed Installed", "JetBrains Mono", "Regular");
+    let mut source = font_document(&clash);
+    source.composite_fonts = Vec::new().into();
+    let names = ("Native Placed Installed", "Regular", "1.0", "NativePlacedInstalled-Regular");
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap());
+    let dir = TempDir::new("native-installed-family-placed");
+    let path = dir.join("installed-family.vectorcraft");
+    write_native(&path, &source);
+    let advances = |root: &Node| {
+        let mut found = Vec::new();
+        root.walk(&mut |node| {
+            if let NodeKind::Text(text) = &node.kind {
+                found.extend(vectorcraft_text::layout(FontDb::global(), text).glyphs.iter().map(|glyph| glyph.advance));
+            }
+        });
+        found
+    };
+    for linked in [false, true] {
+        let mut alone = destination(&[]);
+        let id = place(&mut alone, &path, linked);
+        assert_eq!(placed_family(&alone, id), "Native Placed Installed", "CONTROL: nothing hides the font");
+        let in_installed = advances(document(&alone).node(id).unwrap());
+        assert_eq!(in_installed.len(), 2, "CONTROL: both letters are laid out");
+        // Opened with its font: a new composite font can't take an installed font's name.
+        let mut front = Document::new(100.0, 80.0);
+        front.composite_fonts = vec![clash.clone()].into();
+        let mut session = Session::new();
+        session.add_document(front, None);
+        let id = place(&mut session, &path, linked);
+        assert_eq!(advances(document(&session).node(id).unwrap()), in_installed, "drawn in the installed font");
+        assert_eq!(placed_family(&session, id), "NativePlacedInstalled");
+        assert_eq!(document(&session).composite_fonts.as_slice(), std::slice::from_ref(&clash));
+    }
+}
+
 #[test]
 fn native_composite_meanings_survive_editable_and_embedded_placement() {
     let _context = FontContext::hold();

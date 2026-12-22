@@ -224,9 +224,38 @@ fn composite_alias(base: &str, reserved: &BTreeSet<String>, cmd: &str) -> Result
     }
 }
 
-/// Give `family`, the font of a part of an incoming composite font, its name in `names`, or a free
-/// one that it joins `names` and `reserved` under, when `target` defines a composite font of that
-/// name and the incoming fonts (`source_names`) do not.
+/// Another spelling of `family` that names the same installed font: the font database reads a
+/// font's name by its letters and digits alone, while a composite font is named by the exact name
+/// (in any case). `None` when no font is installed by the name, or when each spelling tried is
+/// another installed font's own name, a composite font of `target` or of the incoming ones
+/// (`source_names`), or longer than a dimension's options keep.
+fn installed_spelling(family: &str, source_names: &BTreeSet<String>, target: &Document) -> Option<String> {
+    let db = FontDb::global();
+    if !db.has_installed_family(family) {
+        return None;
+    }
+    let (own, style) = db.canonical(family, "Regular");
+    let same_font = |name: &str| {
+        let (named, named_style) = db.canonical(name, "Regular");
+        named.eq_ignore_ascii_case(&own) && named_style == style
+    };
+    let free = |name: &str| !source_names.contains(&name.to_lowercase()) && CompositeFont::named(&target.composite_fonts, name).is_none();
+    let joined: String = family.split_whitespace().collect();
+    let spellings = std::iter::once(joined).chain(["-", "_", "."].map(|mark| format!("{}{mark}", family.trim())));
+    spellings.into_iter().find(|name| name.len() <= ALIAS_BYTES_MAX && free(name) && same_font(name))
+}
+
+/// The name an incoming use of `family` takes when `target` defines a composite font of that name
+/// and the incoming fonts (`source_names`) do not: a spelling that still names the installed font
+/// ([`installed_spelling`]), else a name nothing has, not in `reserved`, so type in a missing font
+/// stays in one.
+fn undefined_alias(family: &str, reserved: &BTreeSet<String>, source_names: &BTreeSet<String>, target: &Document, cmd: &str) -> Result<String> {
+    installed_spelling(family, source_names, target).map_or_else(|| composite_alias(family, reserved, cmd), Ok)
+}
+
+/// Give `family`, the font of a part of an incoming composite font, its name in `names`, or
+/// another one ([`undefined_alias`]) that it joins `names` and `reserved` under, when `target`
+/// defines a composite font of that name and the incoming fonts (`source_names`) do not.
 fn alias_part(
     family: &mut String,
     names: &mut BTreeMap<String, String>,
@@ -240,7 +269,7 @@ fn alias_part(
         return Ok(());
     }
     if !names.contains_key(&key) {
-        let name = composite_alias(family, reserved, cmd)?;
+        let name = undefined_alias(family, reserved, source_names, target, cmd)?;
         reserved.insert(name.to_lowercase());
         names.insert(key.clone(), name);
     }
@@ -269,7 +298,7 @@ pub(super) fn plan_import(
             return Err(bad(cmd, format!("two incoming composite fonts are named `{}`", font.name)));
         }
     }
-    // A part set in a font that the target defines as a composite font takes a free name, as type
+    // A part set in a font that the target defines as a composite font takes another name, as type
     // in that font does: a part can't be set in a composite font.
     let mut names = BTreeMap::new();
     let mut part_reserved = source_families.clone();
@@ -291,8 +320,9 @@ pub(super) fn plan_import(
         target_taken.extend(font.part_fonts().map(str::to_lowercase));
     }
     // Families the source names without defining them as composite fonts, which the target does
-    // define: they stay undefined under a free name instead of taking the target's meaning, also
-    // when an installed font has the name, which the target's composite font hides.
+    // define: they take a name that is no composite font instead of the target's meaning. An
+    // installed font of the name, which the target's composite font hides, is named by another
+    // spelling.
     let undefined: Vec<String> = source_families
         .iter()
         .filter(|family| !source_names.contains(*family) && !names.contains_key(*family))
@@ -337,7 +367,7 @@ pub(super) fn plan_import(
     }
     alias_reserved.extend(names.values().map(|name| name.to_lowercase()));
     for family in undefined {
-        let name = composite_alias(&family, &alias_reserved, cmd)?;
+        let name = undefined_alias(&family, &alias_reserved, &source_names, target, cmd)?;
         alias_reserved.insert(name.to_lowercase());
         names.insert(family.to_lowercase(), name);
     }

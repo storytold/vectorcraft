@@ -225,6 +225,33 @@ fn lent_composite_fonts_last_as_long_as_a_guard() {
     drop(lent);
 }
 
+/// Work handed to a thread with a deep stack uses the composite fonts lent where it was handed
+/// over, the latest loan of a database last, and the caller's loans stay as they are.
+#[test]
+fn a_deep_stack_thread_has_the_callers_loans() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("CF Front"));
+    let (outer, mut inner) = (mixed("CF Deep"), mixed("CF Deep"));
+    inner.parts.roman.size = 75.0;
+    let seen = || (db.composite_font("CF Deep").map(|f| f.parts.roman.size), db.composite_font("CF Front").is_some(), db.generation());
+    let unlent = seen();
+    assert_eq!((unlent.0, unlent.1), (None, true));
+    assert_eq!(with_deep_stack(seen), unlent);
+    let first = db.lend_composite_fonts(std::slice::from_ref(&outer));
+    let second = db.lend_composite_fonts(std::slice::from_ref(&inner));
+    let lent = seen();
+    assert_eq!((lent.0, lent.1), (Some(75.0), false));
+    assert_eq!(with_deep_stack(seen), lent);
+    assert_eq!(seen(), lent, "the caller's loans stay");
+    drop(second);
+    assert_eq!(with_deep_stack(|| seen().0), Some(50.0));
+    let none = db.lend_document_composite_fonts(&[]);
+    assert_eq!(with_deep_stack(|| (seen().0, seen().1)), (None, false), "a loan of no fonts too");
+    drop(none);
+    drop(first);
+    assert_eq!(seen(), unlent);
+}
+
 /// A composite font named like the font a part set in a composite font falls back to is looked up
 /// once: a file whose definitions name each other, or themselves, still lays out.
 #[test]

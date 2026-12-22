@@ -15843,14 +15843,18 @@ too, showing the art `link: false` places (clipped to its bounding box, or its a
 with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
-composite font of that name, the placed type gets a free name such as "Name 2" so it does not take that composite
-font's look. The free name is listed as a missing font, also when an installed font has the original name.
+composite font of that name, the placed type names its font another way so it does not take that composite font's look.
+When an installed font has the name, the type takes another spelling of it that still names the installed font, without its
+spaces ("SampleSerif" for Sample Serif) or with a mark after it ("Sample-"), and keeps that font. SVG export lists the
+font's own name after such a spelling. With no such font or spelling, the type takes a free name such as "Name 2", which is
+listed as a missing font.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
 A composite font of the placed file that is named like an installed font comes in under a free name, and the placed type
-follows it. One whose own name or part values are out of range does not come in: the file's type was laid out without it,
-and keeps that font. A part set in a font that is a composite font of the document takes a free name too, and is listed
-as a missing font. Two definitions of one name that both come in still refuse the placement.
+follows it, unless the document already has the same definition under that name, which is reused without a rename. One
+whose own name or part values are out of range does not come in: the file's type was laid out without it, and keeps that
+font. A part set in a font that is a composite font of the document takes another name the same way type does. Two
+definitions of one name that both come in still refuse the placement.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
@@ -15988,8 +15992,11 @@ a missing one added, and one of the same name that differs is added renamed ("Ma
 added is reused), which the pasted objects follow. Linked colours show the document's swatch at their tint (a Lab
 spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
 and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
-the document, joins under a free name such as "Name 2". A family that is no composite font where it was copied and is one
-in the document also takes a free name. The result reports `{ids, added, merged, renamed: [{kind, from,
+the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is
+reused, and no rename is reported. A family that is no composite font where it was copied and is one in the document takes
+another spelling that still names the installed font, or a free name when there is no such font or spelling.
+`edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
+composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,
 to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.
 
 `edit.pasteWithoutFormatting` sets the labels of a pasted graph in a new graph's label character style and

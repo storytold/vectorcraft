@@ -176,7 +176,11 @@ impl FontDb {
     /// is the one of its face nearest an upright Regular, loaded or installed.
     pub fn family_traits(&self, family: &str) -> FontTraits {
         let base = self.composite_base(family);
-        let family = base.as_ref().map_or(family, |(base, _)| base);
+        self.installed_family_traits(base.as_ref().map_or(family, |(base, _)| base))
+    }
+
+    /// [`FontDb::family_traits`] of the font of the name, also when a composite font hides it.
+    pub fn installed_family_traits(&self, family: &str) -> FontTraits {
         let loaded = loaded_traits(&self.read_faces(), Some(family)).remove(&family.to_ascii_lowercase());
         // Of a loaded family, what the scan found once it has run, without starting it.
         let installed = if loaded.is_none() || self.catalog.is_ready() { self.installed_traits(family) } else { None };
@@ -598,6 +602,17 @@ impl FontDb {
     pub fn has_installed_family(&self, family: &str) -> bool {
         let (family, _) = self.canonical(family, "");
         self.is_loaded(&family) || self.is_installed(&family)
+    }
+
+    /// The own name of the installed font that `family` names by another spelling: the same letters
+    /// and digits (in any case) with other spaces or punctuation. Programs that compare a name as
+    /// written need it. `None` for a font's own name, for its other names and for a composite font.
+    pub fn respelled_family(&self, family: &str) -> Option<String> {
+        if self.composite_font(family).is_some() {
+            return None;
+        }
+        let (own, _) = self.canonical(family, "Regular");
+        (!own.eq_ignore_ascii_case(family) && norm_chars(&own).eq(norm_chars(family))).then_some(own)
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {

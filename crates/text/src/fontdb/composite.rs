@@ -58,7 +58,19 @@ thread_local! {
 /// The number of the next loan.
 static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 
+/// Run `f` on a thread with a deep stack ([`vectorcraft_doc::depth::with_deep_stack`]), with the
+/// composite fonts the guards of this thread lend lent there too: a file read under a guard is
+/// measured in the same fonts on that thread.
+pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
+    let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
+    vectorcraft_doc::depth::with_deep_stack(|| {
+        let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
+        f()
+    })
+}
+
 /// The composite fonts one guard lends, on the thread that made it.
+#[derive(Clone)]
 struct Loan {
     /// The lending database's [`FontDb::id`].
     db: u64,
@@ -515,6 +527,15 @@ pub struct LentCompositeFonts<'a> {
     /// The loan's number, when it lends any font.
     number: Option<u64>,
     thread: PhantomData<(&'a FontDb, *const ())>,
+}
+
+impl LentCompositeFonts<'_> {
+    /// Lend what `loan` lends, on this thread.
+    fn again(loan: &Loan) -> Self {
+        let number = NEXT_LOAN.fetch_add(1, Ordering::Relaxed);
+        let pushed = LENT.try_with(|l| l.borrow_mut().push(Loan { number, ..loan.clone() })).is_ok();
+        Self { number: pushed.then_some(number), thread: PhantomData }
+    }
 }
 
 impl Drop for LentCompositeFonts<'_> {
