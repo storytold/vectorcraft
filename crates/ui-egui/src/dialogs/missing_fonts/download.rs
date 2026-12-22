@@ -229,7 +229,34 @@ pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
     })
 }
 
-/// Under the fonts: what Download does, Download All, and the running download.
+/// Explain what downloading does before the first per-font button.
+pub(super) fn consent(ui: &mut Ui, part: &Part) -> Option<Ask> {
+    if part.offers.is_empty() {
+        return None;
+    }
+    match part.access {
+        Some(Access::On) => {
+            Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
+        }
+        Some(Access::NotChosen) => {
+            Text::new(tl!(
+                "Download gets the font files from the internet and installs them for every Craft app. It also turns on font and language pack downloads in every Craft app."
+            ))
+                .shade(Shade::Muted)
+                .show(ui);
+        }
+        Some(Access::Off) => {
+            Notice::new(Tone::Warn, tl!("Font and language pack downloads are turned off in every Craft app.")).show(ui);
+            if clicked(&Button::new(tl!("Turn On Font and Language Pack Downloads")).id_salt("downloads-on").show(ui)) {
+                return Some(Ask::TurnOn(caller(ui)));
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+/// Under the fonts: Download All, lookup errors and any running download.
 pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
     if let Some(error) = &part.list_error {
         let text = crate::i18n::fmt(tl!("The list of fonts to download couldn't be read: {error}"), &[("error", &translated(error))]);
@@ -237,25 +264,6 @@ pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
     }
     let mut ask = None;
     if !part.offers.is_empty() {
-        match part.access {
-            Some(Access::On) => {
-                Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
-            }
-            Some(Access::NotChosen) => {
-                Text::new(tl!(
-                    "Download gets the font files from the internet and installs them for every Craft app. It also turns on font and language pack downloads in every Craft app."
-                ))
-                .shade(Shade::Muted)
-                .show(ui);
-            }
-            Some(Access::Off) => {
-                Notice::new(Tone::Warn, tl!("Font and language pack downloads are turned off in every Craft app.")).show(ui);
-                if clicked(&Button::new(tl!("Turn On Font and Language Pack Downloads")).id_salt("downloads-on").show(ui)) {
-                    ask = Some(Ask::TurnOn(caller(ui)));
-                }
-            }
-            None => {}
-        }
         if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
             part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
             ask = Some(Ask::Download(caller(ui)));
@@ -460,6 +468,7 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
         part.access = app.font_downloads.access();
     }
     part.last_focused = Some(focused);
+    let awaiting_list = !part.looked_up && part.list_error.is_none();
     if part.access.is_some() && !part.looked_up && part.list_error.is_none() {
         match app.font_downloads.index() {
             Ok(Some(list)) => {
@@ -476,13 +485,19 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
     part.busy = progress.is_some();
     part.progress = progress.filter(|p| part.job == Some(p.id));
     let reading = part.reading;
+    let list_completed = awaiting_list && (part.looked_up || part.list_error.is_some());
     dialogs.with(|h| {
         if let Some(dialog) = h.get_mut::<MissingFontsDialog>() {
             dialog.state.download = part;
         }
     });
-    if let Some(ctx) = app.ui_ctx.as_ref().filter(|_| reading) {
-        ctx.request_repaint_after(POLL);
+    if let Some(ctx) = app.ui_ctx.as_ref() {
+        if reading {
+            ctx.request_repaint_after(POLL);
+        } else if list_completed {
+            // The dialog was drawn before this lookup completed.
+            ctx.request_repaint();
+        }
     }
 }
 

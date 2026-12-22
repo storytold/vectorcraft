@@ -280,6 +280,9 @@ impl StackDialog for MissingFontsDialog {
                         .shade(Shade::Muted)
                         .show(ui);
                     }
+                    if let Some(ask) = download::consent(ui, download) {
+                        act = Some(Act::Download(ask));
+                    }
                     for f in fonts.iter() {
                         let (note, tone) = crate::find_font::font_note(f);
                         let name = format!("{} {}{note}", f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
