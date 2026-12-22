@@ -127,7 +127,12 @@ fn a_knockout_group_of_opaque_art_needs_no_masks() {
 /// A 20 × 20 square in `rgb` at 50% opacity, in a group at `opacity` whose members don't knock each
 /// other out: the group's knockout shape is half opaque.
 fn half_opaque_group(d: &mut Document, rgb: [u8; 3], opacity: f32) -> Node {
-    let mut square = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), rgb);
+    half_opaque(d, Rect::new(0.0, 0.0, 20.0, 20.0), rgb, opacity)
+}
+
+/// [`half_opaque_group`] with the square `r`.
+fn half_opaque(d: &mut Document, r: Rect, rgb: [u8; 3], opacity: f32) -> Node {
+    let mut square = rect(d, r, rgb);
     square.opacity = 0.5;
     let mut group = Node::group(d.alloc_id(), vec![square.into()]);
     (group.opacity, group.knockout) = (opacity, vectorcraft_doc::Knockout::Off);
@@ -242,9 +247,158 @@ fn a_blend_mode_in_a_knockout_element_does_not_reach_the_elements_below() {
     }
 }
 
-/// Neighbors in a knockout group drawn at different opacities take masks nested in each other, up
-/// to a limit over all the knockout groups around them: past it the elements left share one level,
-/// with a warning, and the file draws as the canvas does where the shapes are opaque.
+/// Whether a masked group of `svg` is inside another.
+fn masks_nest(svg: &str) -> bool {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    xml.descendants().filter(|n| n.has_attribute("mask")).any(|n| n.ancestors().skip(1).any(|a| a.has_attribute("mask")))
+}
+
+/// A blend that fades has a step at each of many opacities. A mask hides all the art under an opaque
+/// shape at any of them, so the steps are siblings, each in one mask, the export doesn't warn, and
+/// the file draws as the canvas does.
+#[test]
+fn a_fading_blend_of_opaque_shapes_nests_no_masks() {
+    let mut d = Document::new(200.0, 200.0);
+    let backdrop = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), [230, 200, 50]);
+    add(&mut d, backdrop);
+    let mut a = rect(&mut d, Rect::new(20.0, 50.0, 120.0, 150.0), [255, 0, 0]);
+    a.opacity = 0.2;
+    let mut b = rect(&mut d, Rect::new(60.0, 50.0, 160.0, 150.0), [0, 0, 255]);
+    b.opacity = 0.8;
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(20), ..Default::default() };
+    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![a.into(), b.into()], spec: Box::new(spec) });
+    blend.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, blend);
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The two objects and the steps between them, all but the top one in a mask.
+    assert_eq!(svg.matches("<mask ").count(), 21, "{svg}");
+    assert!(!masks_nest(&svg), "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 200, 200), render_artboard(&d));
+    for (x, y) in [(30, 100), (45, 100), (100, 100), (150, 100), (10, 10)] {
+        let (f, c) = (file.over_white(x, y), canvas.over_white(x, y));
+        assert!(within(f, c, 3), "{x},{y}: file {f:?}, canvas {c:?}");
+    }
+}
+
+/// Along the antialiased edge of an opaque shape, a mask allows for the opacity of that element and
+/// not for that of a partly transparent one beside it, so the edge shows as much of the art below as
+/// on the canvas.
+#[test]
+fn the_edge_of_an_opaque_shape_keeps_its_opacity_beside_a_partly_transparent_shape() {
+    let mut d = Document::new(40.0, 20.0);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [200, 0, 0]);
+    let beside = half_opaque(&mut d, Rect::new(30.0, 0.0, 40.0, 20.0), [0, 160, 0], 0.9);
+    // Its left edge covers half of the pixels at 5.
+    let mut top = rect(&mut d, Rect::new(5.5, 0.0, 20.0, 20.0), [0, 0, 200]);
+    top.opacity = 0.2;
+    let mut group = Node::group(d.alloc_id(), vec![below.into(), beside.into(), top.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    // One mask around the element below, with a filter for each of the two opacities.
+    assert_eq!((svg.matches("<mask ").count(), svg.matches("<filter ").count()), (1, 2), "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 40, 20), render_artboard(&d));
+    for x in [2, 5, 10, 35] {
+        let (f, c) = (file.over_white(x, 10), canvas.over_white(x, 10));
+        assert!(within(f, c, 6), "{x}: file {f:?}, canvas {c:?}\n{svg}");
+    }
+}
+
+/// Opaque knockout shapes at different opacities each let the art below show through their
+/// antialiased edges as on the canvas.
+#[test]
+fn the_edges_of_opaque_shapes_keep_their_own_opacities() {
+    let mut d = Document::new(40.0, 20.0);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [200, 0, 0]);
+    let mut left = rect(&mut d, Rect::new(5.5, 0.0, 15.0, 20.0), [0, 0, 200]);
+    let mut right = rect(&mut d, Rect::new(25.5, 0.0, 35.0, 20.0), [0, 0, 200]);
+    left.opacity = 0.2;
+    right.opacity = 0.8;
+    let mut group = Node::group(d.alloc_id(), vec![below.into(), left.into(), right.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<mask ").count(), 1, "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 40, 20), render_artboard(&d));
+    for x in [5, 25] {
+        let (f, c) = (file.over_white(x, 10), canvas.over_white(x, 10));
+        assert!(within(f, c, 6), "{x}: file {f:?}, canvas {c:?}\n{svg}");
+    }
+}
+
+/// Elements of a knockout group at different opacities nest their masks only when their shapes can
+/// be partly transparent. Object opacity, blend modes and effects that reshape paths don't make them
+/// so.
+#[test]
+fn only_partly_transparent_shapes_nest_knockout_masks() {
+    let pixels = |alpha: u8| {
+        let mut out = Vec::new();
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 200, alpha]));
+        image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::new("image/png", out)
+    };
+    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image"];
+    let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image"];
+    for (case, nests) in opaque.map(|c| (c, false)).into_iter().chain(partly.map(|c| (c, true))) {
+        let mut d = Document::new(60.0, 60.0);
+        d.images.insert("opaque image".into(), pixels(255));
+        d.images.insert("clear image".into(), pixels(128));
+        let dot = rect(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0), [0; 3]);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![dot.into()]));
+        let square = Rect::new(10.0, 10.0, 50.0, 50.0);
+        let mut art = rect(&mut d, square, [0, 0, 200]);
+        art.opacity = if case == "symbol art" { 0.5 } else { 1.0 };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+        let mut elements = vec![std::sync::Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [200, 0, 0]))];
+        for i in 0..10 {
+            let mut element = rect(&mut d, square, [0, 160, 0]);
+            let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            match case {
+                "multiply" => element.blend = BlendMode::Multiply,
+                "roughen" => element.appearance.effects.push(effect("distort.roughen", serde_json::json!({"size": 2.0}))),
+                "blur" => element.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 3.0}))),
+                "fill" => element.appearance.items.iter_mut().for_each(|i| {
+                    if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                        f.opacity = 0.5;
+                    }
+                }),
+                "pattern" => element.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots")),
+                "group" | "member" => {
+                    element.opacity = if case == "member" { 0.5 } else { 1.0 };
+                    element = Node::group(d.alloc_id(), vec![element.into()]);
+                }
+                "symbol" | "symbol art" => {
+                    let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    element = Node::new(d.alloc_id(), kind);
+                }
+                "type" => {
+                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", CharStyle::default());
+                    element = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                }
+                "opaque image" | "clear image" => {
+                    let xf = craft_geom::Affine::translate((10.0, 10.0)) * craft_geom::Affine::scale(20.0);
+                    let (link, placement, pixels) = (None, Default::default(), None);
+                    let image = vectorcraft_doc::ImageObject { key: case.into(), width: 2, height: 2, xf, link, placement, pixels };
+                    element = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+                }
+                _ => {}
+            }
+            element.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(element.into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(masks_nest(&svg), nests, "{case}: {svg}");
+        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), nests, "{case}: {warnings:?}");
+    }
+}
+
+/// Neighbors in a knockout group with partly transparent shapes, drawn at different opacities, take
+/// masks nested in each other, up to a limit over all the knockout groups around them: past it the
+/// elements left share one level, with a warning.
 #[test]
 fn a_knockout_group_of_many_opacities_stays_shallow() {
     let mut d = Document::new(200.0, 200.0);
@@ -255,9 +409,8 @@ fn a_knockout_group_of_many_opacities_stays_shallow() {
         let mut elements: Vec<std::sync::Arc<Node>> = inner.take().into_iter().map(Into::into).collect();
         for i in 0..20 {
             let x = f64::from(i) * 2.0;
-            let mut s = rect(&mut d, Rect::new(20.0 + x, 50.0, 120.0 + x, 150.0), colors[i as usize % 3]);
-            s.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
-            elements.push(s.into());
+            let opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(half_opaque(&mut d, Rect::new(20.0 + x, 50.0, 120.0 + x, 150.0), colors[i as usize % 3], opacity).into());
         }
         let mut group = Node::group(d.alloc_id(), elements);
         group.knockout = vectorcraft_doc::Knockout::On;
@@ -267,14 +420,10 @@ fn a_knockout_group_of_many_opacities_stays_shallow() {
     let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
     assert!(warnings.iter().any(|w| w.contains("many different opacities")), "{warnings:?}");
     let depth = element_depth(&svg);
-    assert!(depth < 20, "{depth}");
+    // Twenty nested masks for one of the groups alone would be deeper.
+    assert!(depth < 24, "{depth}");
     let (_, notes) = vectorcraft_svg::import_with_report(&svg).unwrap();
     assert!(!notes.contains(&vectorcraft_doc::depth::merged_note()), "{notes:?}");
-    let (file, canvas) = (resvg_render(&svg, 200, 200), render_artboard(&d));
-    for (x, y) in [(20, 100), (30, 100), (100, 100), (150, 100), (10, 10)] {
-        let (f, c) = (file.over_white(x, y), canvas.over_white(x, y));
-        assert!(within(f, c, 3), "{x},{y}: file {f:?}, canvas {c:?}");
-    }
 }
 
 /// An instance under as many knockout masks as may nest shares its definition with one outside
@@ -290,14 +439,8 @@ fn an_instance_under_many_knockout_masks_does_not_change_the_others() {
     let instance = |d: &mut Document, x: f64| {
         Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::translate((x, 0.0)) })
     };
-    let mut elements: Vec<std::sync::Arc<Node>> = vec![instance(&mut d, 0.0).into()];
-    for i in 0..8 {
-        let mut s = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 160, 0]);
-        s.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
-        elements.push(s.into());
-    }
-    let mut group = Node::group(d.alloc_id(), elements);
-    group.knockout = vectorcraft_doc::Knockout::On;
+    let under = instance(&mut d, 0.0);
+    let group = under_eight_masks(&mut d, vec![under]);
     add(&mut d, group);
     let beside = instance(&mut d, 40.0);
     add(&mut d, beside);
@@ -309,14 +452,13 @@ fn an_instance_under_many_knockout_masks_does_not_change_the_others() {
     }
 }
 
-/// A knockout group of `bottom` under eight 10 × 10 squares at its top left, which alternate between
-/// two opacities: `bottom` is in as many knockout masks as may nest.
+/// A knockout group of `bottom` under eight half opaque 10 × 10 squares at its top left, which
+/// alternate between two opacities: `bottom` is in as many knockout masks as may nest.
 fn under_eight_masks(d: &mut Document, bottom: Vec<Node>) -> Node {
     let mut elements: Vec<std::sync::Arc<Node>> = bottom.into_iter().map(Into::into).collect();
     for i in 0..8 {
-        let mut s = rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 160, 0]);
-        s.opacity = if i % 2 == 0 { 0.6 } else { 0.5 };
-        elements.push(s.into());
+        let opacity = if i % 2 == 0 { 0.6 } else { 0.5 };
+        elements.push(half_opaque(d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 160, 0], opacity).into());
     }
     let mut group = Node::group(d.alloc_id(), elements);
     group.knockout = vectorcraft_doc::Knockout::On;
@@ -335,6 +477,8 @@ fn knockout_masks_in_mask_art_and_pattern_tiles_are_counted_on_their_own() {
         art.knockout = vectorcraft_doc::Knockout::On;
         let mut bottom = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [90, 90, 90]);
         if case == "mask" {
+            // A partly transparent shape, which shares no level with the squares over it.
+            bottom = half_opaque_group(&mut d, [90, 90, 90], 1.0);
             bottom.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
         } else {
             d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![art.into()]));
@@ -350,19 +494,34 @@ fn knockout_masks_in_mask_art_and_pattern_tiles_are_counted_on_their_own() {
 }
 
 /// Past the limit on nested knockout masks, an element that overlaps nothing below it needs no
-/// more of them: the export warns only when one that needs a mask is left.
+/// more of them, and one with an opaque shape needs only a mask of its own on the art below: the
+/// export warns when one with a partly transparent shape is left over other art.
 #[test]
-fn a_knockout_element_over_nothing_needs_no_mask_past_the_limit() {
-    for (x, warns) in [(40.0, false), (5.0, true)] {
+fn a_knockout_element_past_the_limit_warns_only_when_its_mask_would_nest() {
+    for (x, opaque, warns) in [(40.0, false, false), (5.0, false, true), (5.0, true, false)] {
         let mut d = Document::new(60.0, 40.0);
         let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
-        // Clear of the eight squares, and over the one below only in the second case.
-        let mut beside = rect(&mut d, Rect::new(x, 15.0, x + 15.0, 30.0), [0, 0, 200]);
-        beside.opacity = 0.5;
-        let group = under_eight_masks(&mut d, vec![below, beside]);
+        // Clear of the eight squares.
+        let r = Rect::new(x, 15.0, x + 15.0, 30.0);
+        let mut beside = half_opaque(&mut d, r, [0, 0, 200], 0.5);
+        if opaque {
+            beside = rect(&mut d, r, [0, 0, 200]);
+            beside.opacity = 0.5;
+        }
+        // Painted as its shape, it keeps the element beside it out of the masks of the squares.
+        let between = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [90, 90, 90]);
+        let group = under_eight_masks(&mut d, vec![below, beside, between]);
         add(&mut d, group);
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
-        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), warns, "x {x}: {warnings:?}\n{svg}");
+        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), warns, "x {x}, opaque {opaque}: {warnings:?}\n{svg}");
+        // Without the warning, the file draws as the canvas does.
+        if !warns {
+            let (file, canvas) = (resvg_render(&svg, 60, 40), render_artboard(&d));
+            for (px, py) in [(15, 17), (15, 25), (45, 25)] {
+                let (f, c) = (file.over_white(px, py), canvas.over_white(px, py));
+                assert!(within(f, c, 4), "x {x}, opaque {opaque}, {px},{py}: file {f:?}, canvas {c:?}\n{svg}");
+            }
+        }
     }
 }
 

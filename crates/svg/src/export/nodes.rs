@@ -485,6 +485,10 @@ const MAX_MASKED_ELEMENTS: usize = 2048;
 /// deep elements nest.
 const MAX_KNOCKOUT_LEVELS: usize = 8;
 
+/// The most groups of shapes drawn through filters in one knockout mask: each filter covers the
+/// whole mask region.
+const MAX_KNOCKOUT_FILTERS: usize = 8;
+
 /// What a knockout group that needs more than [`MAX_KNOCKOUT_LEVELS`] is written as.
 const KNOCKOUT_LEVELS: &str =
     "knockout groups whose elements have many different opacities hide too much of the art under their partly transparent elements";
@@ -494,10 +498,9 @@ const KNOCKOUT_LEVELS: &str =
 const KNOCKOUT_TABLE_STEPS: u32 = 51;
 
 /// A mask over elements of a knockout group: the elements above them whose knockout shapes it
-/// holds, by index, and the opacity those are drawn at ([`knockout_opacity`]).
+/// holds, by index, in groups by the opacity those are taken to be drawn at ([`knockout_opacity`]).
 struct KnockoutMask {
-    shapes: Vec<usize>,
-    opacity: f32,
+    groups: Vec<(f32, Vec<usize>)>,
 }
 
 /// How the elements of a knockout group are masked ([`Writer::knockout_plan`]).
@@ -1375,7 +1378,7 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, Masked::Knockout { elements: all.len(), region: region.clone() }, |w| {
             let after = w.symbol_nodes;
             let mut shapes: Vec<Option<String>> = vec![None; all.len()];
-            for &j in planned().flatten().flat_map(|m| &m.shapes) {
+            for &j in planned().flatten().flat_map(|m| &m.groups).flat_map(|(_, shapes)| shapes) {
                 if shapes[j].is_none() {
                     let (before, _, masks) = &written[j];
                     (w.symbol_nodes, w.knockout_levels) = (*before, outer + levels(j));
@@ -1432,10 +1435,13 @@ impl Writer<'_> {
     }
 
     /// The masks of the elements of a knockout group. From the top down, the elements that paint
-    /// as their knockout shapes take no masks, and neighbors drawn at one opacity
+    /// as their knockout shapes are in no masks, and neighbors drawn at one opacity
     /// ([`knockout_opacity`]) form a run: each is masked by those above it in the run, and one
-    /// mask of the run goes around all the elements below it when they overlap the run. Past
-    /// [`MAX_KNOCKOUT_LEVELS`] of those, with the ones around the group, a run that overlaps an
+    /// mask of the run goes around all the elements below it when they overlap the run. An element
+    /// with an opaque shape ([`Self::opaque_shape`]) fits in a run of any opacity, since a mask
+    /// hides all the art under it at each one, and so does an element that paints as its shape
+    /// where no shape above it in the run is partly transparent. Past [`MAX_KNOCKOUT_LEVELS`] of
+    /// the masks around lower elements, with the ones around the group, a run that overlaps an
     /// element below it merges with the elements left into one run masked by 1 − their
     /// shapes, which hides too much where a shape is partly transparent, with a warning. A mask
     /// holds the shapes of the elements whose painted boxes overlap what it covers (all of them
@@ -1451,33 +1457,84 @@ impl Writer<'_> {
             (Some(Some(a)), Some(Some(b))) => a.x0 <= b.x1 + 2.0 && b.x0 <= a.x1 + 2.0 && a.y0 <= b.y1 + 2.0 && b.y0 <= a.y1 + 2.0,
             _ => true,
         };
-        let mut held = 0usize;
-        let mut mask = |below: std::ops::Range<usize>, above: std::ops::Range<usize>, opacity: f32| {
-            let shapes: Vec<usize> = above.filter(|&j| below.clone().any(|i| overlap(i, j))).collect();
-            held = held.checked_add(shapes.len()).filter(|&s| s <= MAX_KNOCKOUT_MASK_SHAPES)?;
-            Some((!shapes.is_empty()).then_some(KnockoutMask { shapes, opacity }))
-        };
         let opacities: Vec<Option<f32>> = elements.iter().map(|c| knockout_opacity(c)).collect();
+        let images = std::cell::RefCell::default();
+        let partial: Vec<bool> = elements.iter().zip(&opacities).map(|(c, o)| o.is_some() && !self.opaque_shape(c, &images)).collect();
+        let mut held = 0usize;
+        // The mask over `below` of the elements `above` in its run, or of `all` of them merged. The
+        // shapes are grouped by opacity. Past the filter limit, the partly transparent shapes
+        // share their one opacity and the opaque shapes share the lowest of theirs, which hides
+        // the most along their antialiased edges.
+        let mut mask = |below: std::ops::Range<usize>, above: std::ops::Range<usize>, all: bool| {
+            let shapes: Vec<usize> = above.filter(|&j| (all || opacities[j].is_some()) && below.clone().any(|i| overlap(i, j))).collect();
+            held = held.checked_add(shapes.len()).filter(|&s| s <= MAX_KNOCKOUT_MASK_SHAPES)?;
+            let groups: Vec<(f32, Vec<usize>)> = if all {
+                vec![(0.0, shapes)]
+            } else {
+                let mut groups: Vec<(f32, Vec<usize>)> = Vec::new();
+                for &j in &shapes {
+                    let opacity = opacities[j]?;
+                    if let Some((_, members)) = groups.iter_mut().find(|(o, _)| *o == opacity) {
+                        members.push(j);
+                    } else {
+                        groups.push((opacity, vec![j]));
+                        if groups.len() > MAX_KNOCKOUT_FILTERS {
+                            break;
+                        }
+                    }
+                }
+                if groups.len() > MAX_KNOCKOUT_FILTERS {
+                    let (clear, solid): (Vec<usize>, Vec<usize>) = shapes.into_iter().partition(|&j| partial[j]);
+                    let lowest = |g: Vec<usize>| (g.iter().filter_map(|&j| opacities[j]).fold(1.0, f32::min), g);
+                    vec![lowest(clear), lowest(solid)]
+                } else {
+                    groups
+                }
+            };
+            let groups: Vec<_> = groups.into_iter().filter(|(_, shapes)| !shapes.is_empty()).collect();
+            Some((!groups.is_empty()).then_some(KnockoutMask { groups }))
+        };
         let mut plan = KnockoutPlan { own: elements.iter().map(|_| None).collect(), below: vec![] };
         let mut merged = false;
         let mut end = elements.len();
         while end > 0 {
-            let Some(opacity) = opacities[end - 1] else {
+            if opacities[end - 1].is_none() {
                 end -= 1;
                 continue;
-            };
-            let start = opacities[..end].iter().rposition(|o| *o != Some(opacity)).map_or(0, |i| i + 1);
-            let (start, opacity) =
-                if self.knockout_levels + plan.below.len() >= MAX_KNOCKOUT_LEVELS && (start..end).any(|j| (0..start).any(|i| overlap(i, j))) {
-                    merged = true;
-                    (0, 0.0)
-                } else {
-                    (start, opacity)
-                };
-            for (i, own) in plan.own.iter_mut().enumerate().take(end).skip(start) {
-                *own = mask(i..i + 1, i + 1..end, opacity)?;
             }
-            if let Some(m) = mask(0..start, start..end, opacity)? {
+            // The run may reach down to `start`, `masked` is its lowest element that others are
+            // masked by, and `shared` is the opacity of its partly transparent shapes.
+            let (mut start, mut masked, mut shared) = (end, end, None);
+            for (i, o) in opacities[..end].iter().enumerate().rev() {
+                match *o {
+                    None if shared.is_some() => break,
+                    None => {}
+                    Some(o) if partial[i] => {
+                        if shared.is_some_and(|s: f32| s != o) {
+                            break;
+                        }
+                        (shared, masked) = (Some(o), i);
+                    }
+                    Some(_) => masked = i,
+                }
+                start = i;
+            }
+            let full = self.knockout_levels + plan.below.len() >= MAX_KNOCKOUT_LEVELS;
+            let nests = |start: usize| (start..end).any(|j| opacities[j].is_some() && (0..start).any(|i| overlap(i, j)));
+            // Elements at the bottom of the run that need no masks of their own share the one
+            // around the lower elements, unless that would be a level too many.
+            let (start, all) = if !full || !nests(masked) {
+                (masked, false)
+            } else if !nests(start) {
+                (start, false)
+            } else {
+                merged = true;
+                (0, true)
+            };
+            for (i, own) in plan.own.iter_mut().enumerate().take(end).skip(start) {
+                *own = mask(i..i + 1, i + 1..end, all)?;
+            }
+            if let Some(m) = mask(0..start, start..end, all)? {
                 plan.below.push((start, m));
             }
             end = start;
@@ -1486,6 +1543,50 @@ impl Writer<'_> {
             self.warn(KNOCKOUT_LEVELS);
         }
         Some(plan)
+    }
+
+    /// Whether the knockout shape of `c`, an element drawn at a [`knockout_opacity`], is opaque
+    /// wherever it paints: nothing in it is translucent, has an effect that paints, or is art that
+    /// can be partly transparent, such as a pattern or a brush. `images` keeps, by key, whether
+    /// each of the document's images looked at has transparent pixels.
+    fn opaque_shape(&self, c: &Node, images: &std::cell::RefCell<HashMap<String, bool>>) -> bool {
+        let clear = |e: &[vectorcraft_doc::Effect]| e.iter().any(|e| e.visible && !vectorcraft_effects::is_geometry_only(&e.id));
+        let see_through = |p: &Paint| match p {
+            Paint::None | Paint::Solid { .. } => false,
+            Paint::Gradient(g) => {
+                g.gradient.stops.iter().any(|s| s.opacity < 1.0) || g.freeform.iter().flat_map(|f| &f.points).any(|p| p.opacity < 1.0)
+            }
+            Paint::Pattern { .. } => true,
+        };
+        let translucent = |n: &Node| {
+            let kind = match &n.kind {
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
+                NodeKind::Image(im) => {
+                    let e = n.extras();
+                    let pixels = || match &im.pixels {
+                        Some(b) => b.has_transparency(),
+                        None => *images
+                            .borrow_mut()
+                            .entry(im.key.clone())
+                            .or_insert_with(|| self.doc.images.get(&im.key).is_none_or(|b| b.has_transparency())),
+                    };
+                    e.color_mask.is_some() || e.colorize.is_some() || pixels()
+                }
+                _ => false,
+            };
+            kind || n.opacity < 1.0
+                || n.extras().mask.as_deref().is_some_and(|m| !m.disabled)
+                || node_appearances(n).any(|ap| {
+                    clear(&ap.effects)
+                        || ap.items.iter().filter(|i| item_paints(i)).any(|i| {
+                            i.opacity() < 1.0
+                                || clear(i.effects())
+                                || see_through(i.paint())
+                                || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())
+                        })
+                })
+        };
+        c.knockout_outline().is_none() && !self.holds(&[&shape_art(c)], translucent)
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
@@ -1498,13 +1599,7 @@ impl Writer<'_> {
                 self.symbol_nodes = self.symbol_nodes.saturating_add(mask.nodes);
             }
         }
-        let shape = if c.knockout_shape {
-            c.clone()
-        } else {
-            let mut s = c.clone().with_mask(None);
-            s.opacity = 1.0;
-            s
-        };
+        let shape = shape_art(c);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         let art = self.detached_picture(2, |w| {
             w.masks.again = masks;
@@ -1548,15 +1643,17 @@ impl Writer<'_> {
     /// in `shapes`; [`Self::knockout_shape`]) painted black ([`Self::knockout_filter`]). `region`
     /// is the attributes of the mask's region ([`Self::region_attrs`]). Returns the mask id.
     fn knockout_mask(&mut self, mask: &KnockoutMask, shapes: &[Option<String>], region: &str) -> String {
-        let filter = self.knockout_filter(region, mask.opacity);
+        let filters: Vec<String> = mask.groups.iter().map(|(opacity, _)| self.knockout_filter(region, *opacity)).collect();
         let mid = self.fresh_id("knockout");
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
         self.def(2, &format!("<rect {region} fill=\"white\"/>"));
-        self.def(2, &format!("<g filter=\"url(#{filter})\">"));
-        for id in mask.shapes.iter().filter_map(|&j| shapes[j].as_deref()) {
-            self.def(3, &format!("<use xlink:href=\"#{id}\"/>"));
+        for ((_, group), filter) in mask.groups.iter().zip(filters) {
+            self.def(2, &format!("<g filter=\"url(#{filter})\">"));
+            for id in group.iter().filter_map(|&j| shapes[j].as_deref()) {
+                self.def(3, &format!("<use xlink:href=\"#{id}\"/>"));
+            }
+            self.def(2, "</g>");
         }
-        self.def(2, "</g>");
         self.def(1, "</mask>");
         mid
     }
@@ -2029,6 +2126,17 @@ pub(super) fn doc_path(paths: &[&PathData]) -> BezPath {
         bp.extend(p.to_bezpath());
     }
     bp
+}
+
+/// The art of `n`'s knockout shape: `n` at full object opacity without its own mask, unless those
+/// define the shape.
+fn shape_art(n: &Node) -> Node {
+    if n.knockout_shape {
+        return n.clone();
+    }
+    let mut s = n.clone().with_mask(None);
+    s.opacity = 1.0;
+    s
 }
 
 /// The opacity of `n`'s knockout shape: `None` when it paints as its shape does, and 0 for
