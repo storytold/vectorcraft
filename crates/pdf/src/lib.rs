@@ -56,6 +56,8 @@ mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
+mod import_profile;
+pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
 mod import_text;
