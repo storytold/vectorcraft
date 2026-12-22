@@ -271,17 +271,24 @@ fn a_copy_that_takes_an_undone_repeaters_id_does_not_count() {
 
 #[test]
 fn a_make_in_a_canceled_undo_group_supplies_its_settings() {
-    let mut s = session();
-    last_settings(&mut s, true);
-    shapes(&mut s);
-    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
-    let (b, sq) = shapes(&mut s);
-    s.begin_undo_group();
-    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
-    s.end_undo_group(true);
-    assert!(s.doc().unwrap().doc.node(made).is_none());
-    s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0]})).unwrap();
-    assert_eq!(info(&mut s)["spaceX"], json!(3.0));
+    for joined in [false, true] {
+        let mut s = session();
+        last_settings(&mut s, true);
+        shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+        let (b, sq) = shapes(&mut s);
+        s.begin_undo_group();
+        let scope = joined.then(|| s.begin_undo_scope().unwrap());
+        let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+        s.execute("object.transform", &json!({"ids": [made.0], "matrix": [2, 0, 0, 2, 0, 0]})).unwrap();
+        if let Some(scope) = scope {
+            s.end_undo_scope(scope, true);
+        }
+        s.end_undo_group(!joined);
+        assert!(s.doc().unwrap().doc.node(made).is_none());
+        s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0]})).unwrap();
+        assert_eq!(info(&mut s)["spaceX"], json!(6.0), "joined scope: {joined}");
+    }
 }
 
 /// The journal records the settings the preference supplied as `data`; saved steps take theirs
@@ -329,7 +336,14 @@ fn make_starts_from_given_data_and_refuses_a_bad_packet() {
     shrunk["geometry"]["extentW"] = json!(-5);
     let mut mistyped = packet.clone();
     mistyped["geometry"]["extentW"] = json!("10");
-    for (data, named) in [(other, "copied Repeater geometry"), (shrunk, "extentW"), (mistyped, "invalid Repeater geometry")] {
+    let mut backdrop = packet.clone();
+    backdrop["geometry"]["backdrop"] = json!({"scaleMax": 2000});
+    for (data, named) in [
+        (other, "copied Repeater geometry"),
+        (shrunk, "extentW"),
+        (mistyped, "invalid Repeater geometry"),
+        (backdrop, "invalid Repeater backdrop values"),
+    ] {
         let err = s.execute("object.repeater.make", &json!({"data": data})).unwrap_err().to_string();
         assert!(err.contains(named), "{err}");
         assert_eq!(undo_steps(&s), steps, "{err}");
@@ -341,7 +355,7 @@ fn make_starts_from_given_data_and_refuses_a_bad_packet() {
 
 /// When the last Repeater has the Template geometry, a make whose shapes match none of the
 /// template's areas uses the Grid geometry with the other settings and records those as `data`.
-/// The same settings given as `data` are refused.
+/// Explicit Template geometry and the same settings given as `data` are refused.
 #[test]
 fn a_make_whose_shapes_match_no_template_area_uses_the_grid_geometry() {
     let mut s = session();
@@ -372,6 +386,8 @@ fn a_make_whose_shapes_match_no_template_area_uses_the_grid_geometry() {
     let (boundary, square) = shapes(&mut s);
     let error = s.execute("object.repeater.make", &json!({"data": packet})).unwrap_err().to_string();
     assert!(error.contains("match a template area"), "{error}");
+    let error = s.execute("object.repeater.make", &json!({"geometry": "template"})).unwrap_err().to_string();
+    assert!(error.contains("match a template area"), "{error}");
     s.execute("object.repeater.make", &json!({})).unwrap();
     let (command, params) = s.journal.last().unwrap().clone();
     let i = info(&mut s);
@@ -382,6 +398,28 @@ fn a_make_whose_shapes_match_no_template_area_uses_the_grid_geometry() {
     s.replay(&command, &params).expect("the entry replays with the preference off");
     let i = info(&mut s);
     assert_eq!((i["geometry"].clone(), i["spaceX"].clone()), (json!("grid"), json!(7.0)), "the replay uses the recorded Grid settings");
+}
+
+#[test]
+fn a_make_with_a_new_matching_template_keeps_template_geometry() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (boundary, source) = shapes(&mut s);
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    let (new_boundary, new_source) = shapes(&mut s);
+    let new_area = rect(&mut s, 180.0, 0.0, 20.0, 20.0);
+    s.edit("Name template fixtures", |doc, _| {
+        for (id, name) in [(source, "Tile"), (area, "Tile"), (new_source, "New Tile"), (new_area, "New Tile")] {
+            doc.node_mut(id).unwrap().name = Some(name.into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let new_template = id_of(&s.execute("object.group", &json!({"ids": [new_area.0]})).unwrap());
+    s.execute("object.repeater.make", &json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0})).unwrap();
+    s.execute("object.repeater.make", &json!({"ids": [new_boundary.0, new_source.0], "templateId": new_template.0})).unwrap();
+    assert_eq!(info(&mut s)["geometry"], json!("template"));
 }
 
 /// A preview counts once it is committed. A canceled one leaves the Repeater new ones start from
@@ -407,6 +445,53 @@ fn a_preview_counts_once_it_is_committed() {
     s.execute("object.repeater.make", &json!({})).unwrap();
     let i = info(&mut s);
     assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(3.0), json!(45.0)), "the committed preview");
+}
+
+#[test]
+fn a_replaced_preview_does_not_supply_the_last_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+
+    s.begin_interaction("Repeater Options").unwrap();
+    s.preview("object.repeater.options", &json!({"ids": [older.0], "spaceX": 9})).unwrap();
+    s.preview("shape.rectangle", &json!({"x": 60, "y": 60, "width": 10, "height": 10})).unwrap();
+    s.commit_interaction().unwrap();
+
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0));
+}
+
+#[test]
+fn a_preview_replaced_by_a_queued_tool_preview_does_not_supply_the_last_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 7})).unwrap();
+
+    s.prefs.real_time_drawing = false;
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("rectangle", view).unwrap();
+    s.begin_interaction("Repeater Options").unwrap();
+    s.preview("object.repeater.options", &json!({"ids": [older.0], "spaceX": 9})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 60.0, 60.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 85.0, 85.0), view).unwrap();
+    assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview_queued);
+    // A direct edit replaces the queued rectangle before the tool commits.
+    let square = rect(&mut s, 60.0, 60.0, 5.0, 5.0);
+    s.pointer(&PointerEvent::new(PointerKind::Up, 85.0, 85.0), view).unwrap();
+    assert!(!s.in_interaction());
+    assert!(s.doc().unwrap().doc.node(square).is_some());
+
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0));
 }
 
 /// A make run inside an interaction counts on commit. Canceling the interaction or discarding

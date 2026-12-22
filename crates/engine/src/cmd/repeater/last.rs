@@ -132,7 +132,11 @@ pub(crate) fn refresh(s: &mut Session) {
 /// starts from the defaults when no `data` is given and the journal cannot record its settings.
 pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = p.get("data") {
-        return Ok(Some(copied(packet_geometry(packet, command)?)));
+        let geometry = copied(packet_geometry(packet, command)?);
+        if !geometry.backdrop.valid() {
+            return Err(super::bad(command, "invalid Repeater backdrop values"));
+        }
+        return Ok(Some(geometry));
     }
     if !s.prefs.repeater_last_settings || s.replaying() || s.depth != s.note_depth {
         return Ok(None);
