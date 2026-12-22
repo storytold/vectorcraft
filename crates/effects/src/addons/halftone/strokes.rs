@@ -249,6 +249,10 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a st
     if not_drawn(n, false) || n.opacity <= 0.0 {
         return 0;
     }
+    // Each copy of a Transform effect is an object of its own.
+    if crate::geometry_makes_copies(&n.appearance.effects) {
+        return 2;
+    }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let mut leaves = 0;

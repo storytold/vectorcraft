@@ -24505,13 +24505,14 @@ White strokes are not halftoned. A visible stroke whose paint is a solid white i
 ink in CMYK or gray, or white in Lab), at 100% opacity in Normal mode, stays a stroke with its width, dashes, arrowheads,
 width profile, alignment and brush, and the dots are made from the rest of the art. A white stroke with no art under it
 is drawn whole below the dots and shows between the dots of the art above it, unless `invert` is on and the dots are unclipped or the stroke reaches a clip group or an unfilled path.
-Art counts as under a stroke when its bounds reach the stroke. Other strokes are drawn above the dots and clipped where
+Art counts as under a stroke when its bounds reach the stroke, or with unclipped dots when the dots outside its bounds
+can. Other strokes are drawn above the dots and clipped where
 art covers them. A blend mode other than Normal anywhere in the art sends every stroke through this second rule.
 The part of a stroke under see-through art is sampled and drawn below the dots. The sample keeps the whole stroke
 when another painted row is above it on the same object or a shadow needs it. When the dots are clipped, an object's
 Drop Shadow or Outer Glow is cast without its white strokes only when it is the only drawn leaf object in the sampled
-art and its fills are solid. A live object such as a blend, and a symbol instance with appearance changes of its own, count
-as several objects.
+art and its fills are solid. A live object such as a blend, an object with Transform copies, and a symbol instance with appearance
+changes of its own count as several objects.
 A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
 effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:
 

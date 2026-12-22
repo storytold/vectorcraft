@@ -246,13 +246,18 @@ fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
             assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), warns, "{command}");
         }
     }
+    let warned = |s: &mut Session, slices: &str| {
+        let result = s.execute("document.exportForWeb", &json!({"slices": slices, "output": "html"})).unwrap();
+        result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING))
+    };
     // A slice without an image does not show the dots.
     s.execute("object.slice.select", &json!({"slices": [over]})).unwrap();
     s.execute("object.slice.options", &json!({"kind": "noImage"})).unwrap();
     for slices in ["all", "selected"] {
-        let result = s.execute("document.exportForWeb", &json!({"slices": slices, "output": "html"})).unwrap();
-        assert!(!result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), "{slices}");
+        assert!(!warned(&mut s, slices), "{slices}");
     }
+    // Without slices the image shows them.
+    assert!(warned(&mut s, "none"));
 }
 
 /// The dot path Vector Halftone makes from a gray square with `params`.

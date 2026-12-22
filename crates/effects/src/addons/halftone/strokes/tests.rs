@@ -482,6 +482,20 @@ fn a_clipped_shadow_beside_later_see_through_art_keeps_the_white_stroke() {
 }
 
 #[test]
+fn a_clipped_shadow_on_transform_copies_keeps_their_white_strokes() {
+    let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    n.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 10, "y": 0, "blur": 0})).unwrap());
+    let sampled = |n: Node| {
+        let mut stroked = 0;
+        apart(vec![n]).art.iter().for_each(|n| n.walk(&mut |n| stroked += usize::from(n.appearance.stroke().is_some())));
+        stroked
+    };
+    assert_eq!(sampled(n.clone()), 0);
+    n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"copies": 1, "moveH": 10, "moveV": 5})).unwrap());
+    assert_ne!(sampled(n), 0);
+}
+
+#[test]
 fn a_clipped_shadow_on_the_objects_of_a_blend_keeps_their_white_strokes() {
     let mut key = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     key.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 10, "y": 0, "blur": 0})).unwrap());
