@@ -14567,7 +14567,9 @@ on, a tool group torn off a toolbar opens as one row of tools; strips already op
 button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
 on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
 menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
-and Add Menu Item submenus), `displayPrintSize` (on by
+and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
+For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -14649,6 +14651,15 @@ There `prefs.set` still stores the value without changing tab titles. Its reply 
 the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
 row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
 Import Preferences… in the Preferences window shows that warning in the status bar.
+
+With `menuToggleCheckmarks` on, a checkmark means the named item is visible for Show Edges, Show Template,
+Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
+Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Artboards, Show Rulers,
+Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
+Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
+checked when perspective rulers are enabled. They appear while the perspective grid is visible.
+Outline is checked in Outline view. Global Rulers is checked when the document uses global rulers.
+Lock Guides is checked when guides are locked. Lock Grid in the Perspective Grid submenu is checked when that grid is locked.
 
 `monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last
