@@ -263,7 +263,7 @@ fn rename(mut data: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
 }
 
 /// The fonts in `faces` as one collection (TTC) file.
-fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"ttcf".to_vec();
     out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
     out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
