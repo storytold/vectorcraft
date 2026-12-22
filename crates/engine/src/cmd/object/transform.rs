@@ -27,8 +27,17 @@ fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     }
     // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre.
     let st = s.doc()?;
+    let copy = bool_or(p, "copy", false);
+    let drawn_anchors = is_drawn(p) && !st.selection.anchors.is_empty() && p.get("ids").is_none_or(Value::is_null);
+    if !copy
+        && drawn_anchors
+        && let Some(bounds) = s.selection_page_bounds()
+    {
+        return Ok(bounds.center());
+    }
     let shown = measured_doc(st, p, ids);
-    if !bool_or(p, "copy", false)
+    if !copy
+        && !drawn_anchors
         && let Some(b) = effects::preview::anchor_bounds_with(&st.selection, &shown, s.bounds_measure())
     {
         return Ok(b.center());

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::hit::{drawn_document, placed_within};
+use vectorcraft_doc::hit::placed_within;
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -327,12 +327,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         } else {
             effects::preview::page_bounds_readout_with(d, &whole, how).map(|readout| readout.rect)
         };
-        let anchors = if drawn {
-            let shown = drawn_document(&st.doc, st.selection.anchors.keys().copied());
-            st.selection.anchors_box(&shown)
-        } else {
-            st.selection.anchors_box(d)
-        };
+        let anchors = if drawn { st.selection.drawn_anchors_box(&st.doc) } else { st.selection.anchors_box(d) };
         Ok(craft_geom::union_opt(objects, anchors).map(|bounds| (bounds, anchors, whole)))
     };
     if anchors

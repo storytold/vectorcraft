@@ -53,8 +53,7 @@ impl Session {
             return readout(st.selection.objects.clone());
         }
         let objects = readout(st.selection.whole());
-        let shown = drawn_document(&st.doc, st.selection.anchors.keys().copied());
-        let anchors = st.selection.anchors_box(&shown);
+        let anchors = st.selection.drawn_anchors_box(&st.doc);
         craft_geom::union_opt(objects.map(|r| r.rect), anchors)
             .map(|rect| effects::preview::PageBoundsReadout { rect, approximate: objects.is_some_and(|r| r.approximate) })
             .or_else(|| readout(st.selection.objects.clone()))

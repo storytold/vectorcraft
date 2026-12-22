@@ -1,9 +1,9 @@
 //! Selection state (objects and, for direct selection, anchors and segments; ruler guides).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{Affine, PathData};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -496,11 +496,23 @@ impl Selection {
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        self.anchors_box_in(doc, |_| Affine::IDENTITY)
+    }
+
+    /// The box around selected anchors where the canvas draws them.
+    pub fn drawn_anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        let frames: HashMap<_, _> = crate::hit::drawn_transforms(doc, self.anchors.keys().copied()).into_iter().collect();
+        self.anchors_box_in(doc, |id| frames.get(&id).copied().unwrap_or(Affine::IDENTITY))
+    }
+
+    fn anchors_box_in(&self, doc: &Document, frame: impl Fn(NodeId) -> Affine) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
+            let frame = frame(*id);
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
+                let p = if frame == Affine::IDENTITY { a.p } else { frame * a.p };
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(p, p)));
             }
         }
         acc
