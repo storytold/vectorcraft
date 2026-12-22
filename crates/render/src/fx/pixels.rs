@@ -1403,7 +1403,7 @@ impl Renderer {
                 RasterFx::Feather { radius } => {
                     effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
                     if let Some((g, rule)) = outline {
-                        self.clip_pixels(pm, frame, g, rule);
+                        self.feather_pixels(pm, frame, g, rule, radius / space.px);
                     }
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
@@ -1621,8 +1621,8 @@ impl Renderer {
         true
     }
 
-    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (Feather's clip).
-    fn clip_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) {
+    /// The silhouette of `g` filled by `rule` as `frame` draws it, on a grid the size of `pm`.
+    fn silhouette(&mut self, pm: &vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) -> vello_cpu::Pixmap {
         let mut m = frame.offscreen_context(pm.width(), pm.height());
         m.set_transform(frame.view);
         m.set_fill_rule(fill_rule(rule));
@@ -1631,10 +1631,41 @@ impl Renderer {
         m.flush();
         let mut mask = vello_cpu::Pixmap::new(pm.width(), pm.height());
         m.render(&mut mask, &mut self.resources);
-        for (p, c) in pm.data_mut().iter_mut().zip(mask.data()) {
-            let keep = |v: u8| ((v as u32 * c.a as u32 + 127) / 255) as u8;
-            *p = vello_cpu::color::PremulRgba8 { r: keep(p.r), g: keep(p.g), b: keep(p.b), a: keep(p.a) };
+        mask
+    }
+
+    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (Feather's clip).
+    fn clip_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) {
+        let mask = self.silhouette(pm, frame, g, rule);
+        scale_pixels(pm, mask.data().iter().map(|c| c.a));
+    }
+
+    /// Feather's fade: `pm` within the silhouette `g`, clear on the outline and full `radius`
+    /// pixels inside it, by each pixel's distance from the outline. The blurred content alone is
+    /// still half opaque on the outline, so clipping it there left a hard edge (#9761). A grid too
+    /// large to measure is clipped as before.
+    fn feather_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule, radius: f64) {
+        let mask = self.silhouette(pm, frame, g, rule);
+        let coverage: Vec<u8> = mask.data().iter().map(|c| c.a).collect();
+        let (w, h) = (pm.width() as usize, pm.height() as usize);
+        // Below half scale the grid's margin is under a pixel, so an outline near the grid's edge
+        // can leave no clear pixel outside it there. Where the silhouette ends inside the grid,
+        // nothing past that edge is covered, so a clear pixel is added beyond it; an edge that
+        // cuts the silhouette is not, as the shape goes on past it.
+        let shape = frame.view.transform_rect_bbox(g.bounding_box());
+        let pad = |inside: bool| usize::from(inside);
+        let (l, t) = (pad(shape.x0 >= 0.0), pad(shape.y0 >= 0.0));
+        let (r, b) = (pad(shape.x1 <= w as f64), pad(shape.y1 <= h as f64));
+        let pw = w + l + r;
+        let mut padded = vec![0u8; pw * (h + t + b)];
+        for (y, row) in coverage.chunks_exact(w.max(1)).enumerate() {
+            let at = (y + t) * pw + l;
+            padded[at..at + w].copy_from_slice(row);
         }
+        let fade = effects::pixel::feather_fade(&padded, pw, h + t + b, radius)
+            .map(|fade| fade.chunks_exact(pw).skip(t).take(h).flat_map(|row| row[l..l + w].to_vec()).collect::<Vec<u8>>())
+            .unwrap_or(coverage);
+        scale_pixels(pm, fade);
     }
 
     /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly
@@ -1925,4 +1956,12 @@ fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, 
             .unwrap_or(bounds);
     }
     bounds.inflate(outset, outset)
+}
+
+/// Multiply each of `pm`'s premultiplied pixels by the matching value in `alphas` (0 clear, 255 kept).
+fn scale_pixels(pm: &mut vello_cpu::Pixmap, alphas: impl IntoIterator<Item = u8>) {
+    for (p, a) in pm.data_mut().iter_mut().zip(alphas) {
+        let keep = |v: u8| ((v as u32 * a as u32 + 127) / 255) as u8;
+        *p = vello_cpu::color::PremulRgba8 { r: keep(p.r), g: keep(p.g), b: keep(p.b), a: keep(p.a) };
+    }
 }
