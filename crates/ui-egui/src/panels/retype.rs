@@ -15,8 +15,9 @@
 use craft::behavior::{EditEvent, Mixed, keyed};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, Link};
-use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::primitives::ContentPainterCx;
@@ -109,6 +110,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     Divider::horizontal().show(ui);
+    if similar::shown(app) {
+        Stack::new().id_salt("retype-results").fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+            show_results(app, ui, &mut run);
+            similar::show(app, ui);
+        });
+    } else {
+        show_results(app, ui, &mut run);
+    }
+    if let Some((id, p)) = run
+        && let Err(e) = app.run(id, p)
+    {
+        app.status(e);
+    }
+}
+
+fn show_results(app: &mut VectorcraftApp, ui: &mut Ui, run: &mut Option<(&str, Value)>) {
     let view = &app.ui.retype;
     if view.searched && view.truncated {
         Text::new(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.")).shade(Shade::Muted).show(ui);
@@ -158,12 +175,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 Divider::horizontal().show(ui);
                 for (size, name, _) in SIZES {
                     if MenuItem::new(size_label(size)).check(view.size == size).show(ui).ran {
-                        run = Some(("retype.preview", json!({ "size": name })));
+                        *run = Some(("retype.preview", json!({ "size": name })));
                     }
                 }
                 Divider::horizontal().show(ui);
                 if MenuItem::new(tl!("Reset Retype Panel")).show(ui).ran {
-                    run = Some(("retype.reset", json!({})));
+                    *run = Some(("retype.reset", json!({})));
                 }
             });
         }
@@ -176,14 +193,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             crate::font_menu::apply_family(app, event, Some(f.style.clone()));
         }
         if has_more && Link::new(tl!("Find more font matches")).show(ui).clicked() {
-            run = Some(("retype.find", json!({ "more": true })));
+            *run = Some(("retype.find", json!({ "more": true })));
         }
-    }
-    similar::show(app, ui);
-    if let Some((id, p)) = run
-        && let Err(e) = app.run(id, p)
-    {
-        app.status(e);
     }
 }
 

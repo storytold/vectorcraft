@@ -81,7 +81,7 @@ pub(crate) struct Similar {
     rows: Vec<Row>,
     /// Whether this search can offer font downloads.
     has_store: bool,
-    /// The window's focus when the panel was last drawn.
+    /// The window's focus on the last poll.
     focused: bool,
     wanted: Option<Wanted>,
     /// The download running. It outlives the list it was asked from.
@@ -174,6 +174,14 @@ pub(super) fn look(app: &mut VectorcraftApp) {
 
 /// Takes what the search found, looks it up in the font list and starts the download asked for (each frame).
 pub(crate) fn poll(app: &mut VectorcraftApp) {
+    if let Some(ctx) = &app.ui_ctx {
+        let focused = ctx.input(|i| i.focused);
+        // Another app may have changed the shared setting.
+        if focused && !app.similar_fonts.focused && !app.similar_fonts.rows.is_empty() {
+            app.font_downloads.access();
+        }
+        app.similar_fonts.focused = focused;
+    }
     if let (Some(ctx), Some((_, id))) = (&app.ui_ctx, &app.similar_fonts.download_focus)
         && ctx.memory(|mem| mem.focused().is_some_and(|focused| focused != *id))
     {
@@ -351,13 +359,18 @@ enum Ask {
     TurnOn,
 }
 
+pub(super) fn shown(app: &VectorcraftApp) -> bool {
+    let similar = &app.similar_fonts;
+    !similar.rows.is_empty()
+        || similar.refusal.is_some()
+        || (similar.access(&app.font_downloads).is_some() && (similar.searching() || similar.searched))
+        || app.font_downloads.progress().is_some_and(|p| similar.job == Some(p.id))
+}
+
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let focused = ui.input(|i| i.focused);
-    // Another app may have changed the shared setting.
-    if focused && !app.similar_fonts.focused && !app.similar_fonts.rows.is_empty() {
-        app.font_downloads.access();
+    if !shown(app) {
+        return;
     }
-    app.similar_fonts.focused = focused;
     let progress = app.font_downloads.progress();
     let similar = &app.similar_fonts;
     let access = similar.access(&app.font_downloads);
@@ -381,9 +394,6 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         None
     };
-    if status.is_none() && similar.rows.is_empty() && own.is_none() && similar.refusal.is_none() {
-        return;
-    }
     let mut ask = None;
     let mut focus_used = false;
     Divider::horizontal().show(ui);
@@ -447,7 +457,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Bad, download::translated(refusal)).announce(Politeness::Assertive).show(ui);
     }
     let caller = download::caller(ui);
-    if focus_used {
+    if focus_used && !ui.is_sizing_pass() {
         app.similar_fonts.download_focus = None;
     }
     let Some(ask) = ask else { return };

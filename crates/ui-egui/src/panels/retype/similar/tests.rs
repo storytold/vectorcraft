@@ -125,6 +125,57 @@ fn the_fonts_found_are_listed_with_where_they_come_from_and_nothing_is_requested
 }
 
 #[test]
+fn the_last_download_button_scrolls_into_view_in_a_short_panel() {
+    let store = Fake::new(Access::On);
+    let fonts = [
+        ("Arrival Sans3", "Regular"),
+        ("Closing Sans3", "Regular"),
+        ("Fetchme Sans3", "Regular"),
+        ("Halfway Sans3", "Regular"),
+        ("Likable Sans3", "Regular"),
+        ("Partial Sans3", "Regular"),
+        ("Refused Sans3", "Regular"),
+        ("Similar Sans3", "Regular"),
+        ("Stylish Sans3", "Bold"),
+        ("Zz Static", "Bold"),
+    ];
+    let mut app = listed(&store, &fonts);
+    assert_eq!(families(&similar(&mut app)).len(), fonts.len());
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 1 }];
+    let mut panel = Panel::showing(app, |app, ui| crate::dock::panel_body(app, ui, crate::panels::retype::ID));
+    panel.exact_window(egui::vec2(320.0, 300.0));
+    panel.frame();
+    assert!(panel.in_view("Source Sans 3 Regular"));
+    let last = "Download Zz Static Bold";
+    assert!(!panel.in_view(last));
+    panel.focus(last);
+    assert!(panel.focused(last));
+    assert!(panel.in_view(last), "focusing the last Download button scrolls it into view");
+}
+
+#[test]
+fn download_access_refreshes_when_the_window_regains_focus_with_the_panel_hidden() {
+    let store = Fake::new(Access::On);
+    let mut app = listed(&store, &[("Zz Static", "Bold")]);
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    let focus = |app: &mut VectorcraftApp, focused| {
+        let mut out = ctx.run_ui(egui::RawInput { focused, ..Default::default() }, |_| poll(app));
+        out.textures_delta.clear();
+    };
+    focus(&mut app, true);
+    assert_eq!(similar(&mut app)["downloadAccess"], "on");
+
+    focus(&mut app, false);
+    store.set_access(Access::Off);
+    focus(&mut app, false);
+    assert_eq!(similar(&mut app)["downloadAccess"], "on");
+
+    focus(&mut app, true);
+    assert_eq!(similar(&mut app)["downloadAccess"], "off");
+}
+
+#[test]
 fn a_command_downloads_a_listed_font_only_once_the_person_allowed_downloads() {
     let store = Fake::new(Access::NotChosen);
     let mut app = listed(&store, &[("Zz Static", "Bold")]);
