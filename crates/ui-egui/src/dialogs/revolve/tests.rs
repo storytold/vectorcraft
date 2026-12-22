@@ -1075,43 +1075,6 @@ fn light_list_add_select_edit_delete_and_reset_keep_each_light_independent() {
 }
 
 #[test]
-fn intensity_reset_restores_the_selected_lights_effect_default() {
-    for (effect, expected) in [(REVOLVE, 80.0), (CLASSIC_REVOLVE, 100.0)] {
-        let mut h = drawn(SQUARE, effect);
-        h.set("__page", json!("lighting"));
-        h.set("lightIntensity", json!(35.0));
-        h.press("Add Light");
-        h.settle();
-        h.set("lightIntensity", json!(45.0));
-        let before = h.json("lights");
-        assert_eq!(before.as_array().map(Vec::len), Some(2));
-        assert_eq!(before[0]["intensity"], json!(35.0));
-        assert_eq!(before[1]["intensity"], json!(45.0));
-        let shapes = h.fixture.frame_shapes();
-        let texts = h.fixture.texts();
-        let label = texts.iter().find(|run| run.text.trim().trim_end_matches(':').trim_end() == "Intensity").expect("the light's Intensity caption");
-        let reset = shapes
-            .iter()
-            .filter_map(|shape| match shape {
-                egui::Shape::Circle(mark)
-                    if label.rect.y_range().contains(mark.center.y) && mark.center.x > label.rect.right() && mark.fill.a() > 0 =>
-                {
-                    Some(mark.center)
-                }
-                _ => None,
-            })
-            .min_by(|a, b| a.x.total_cmp(&b.x))
-            .expect("the filled Intensity reset dot");
-        h.fixture.click_at(reset).settle();
-        let after = h.json("lights");
-        assert_eq!(after.as_array().map(Vec::len), Some(2));
-        assert_eq!(after[0], before[0], "reset changes only the selected light");
-        assert_eq!(after[1]["intensity"], json!(expected), "the dot restores {effect}'s default");
-        h.cancel();
-    }
-}
-
-#[test]
 fn light_list_stops_at_ten_and_cancel_restores_the_source() {
     let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
     let before = source(&h);
@@ -1413,4 +1376,41 @@ fn isometric_presets_keep_their_exact_tilt_and_their_name() {
     assert_eq!(h.shown("Presets").as_deref(), Some("Isometric Right"));
     h.ok();
     assert_eq!(stored(&h, EXTRUDE), applied, "an untouched dialog keeps the exact angles");
+}
+
+#[test]
+fn intensity_reset_restores_the_selected_lights_effect_default() {
+    for (effect, expected) in [(REVOLVE, 80.0), (CLASSIC_REVOLVE, 100.0)] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("lighting"));
+        h.set("lightIntensity", json!(35.0));
+        h.press("Add Light");
+        h.settle();
+        h.set("lightIntensity", json!(45.0));
+        let before = h.json("lights");
+        assert_eq!(before.as_array().map(Vec::len), Some(2));
+        assert_eq!(before[0]["intensity"], json!(35.0));
+        assert_eq!(before[1]["intensity"], json!(45.0));
+        let shapes = h.fixture.frame_shapes();
+        let texts = h.fixture.texts();
+        let label = texts.iter().find(|run| run.text.trim().trim_end_matches(':').trim_end() == "Intensity").expect("the light's Intensity caption");
+        let reset = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(mark)
+                    if label.rect.y_range().contains(mark.center.y) && mark.center.x > label.rect.right() && mark.fill.a() > 0 =>
+                {
+                    Some(mark.center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("the filled Intensity reset dot");
+        h.fixture.click_at(reset).settle();
+        let after = h.json("lights");
+        assert_eq!(after.as_array().map(Vec::len), Some(2));
+        assert_eq!(after[0], before[0], "reset changes only the selected light");
+        assert_eq!(after[1]["intensity"], json!(expected), "the dot restores {effect}'s default");
+        h.cancel();
+    }
 }
