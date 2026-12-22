@@ -209,6 +209,12 @@ pub(crate) fn shown_state_with(
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
+        && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
+            || p.get("nest").and_then(Value::as_bool) != Some(true)
+            || app
+                .session
+                .active()
+                .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(vectorcraft_doc::pattern::is_repeat))))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -605,6 +611,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
+        "type.addSessionFonts" => crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

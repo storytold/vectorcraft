@@ -518,12 +518,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    let Some((mut fields, request)) = dialogs.with(|h| h.get_mut::<FindLinksDialog>().map(|d| (d.fields.clone(), d.request.take()))) else {
+    let taken = dialogs.with(|h| {
+        let d = h.get_mut::<FindLinksDialog>()?;
+        if d.request.is_none() && text(&d.fields, "state") != "searching" {
+            return None;
+        }
+        Some((d.fields.clone(), d.request.take()))
+    });
+    let Some((mut fields, request)) = taken else {
         return;
     };
-    if request.is_none() && text(&fields, "state") != "searching" {
-        return;
-    }
     let before = fields.clone();
     let done = match request {
         Some(Request::Search(folder)) => start_search(app, &mut fields, &folder),

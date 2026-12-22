@@ -2523,14 +2523,16 @@ fn a_click_on_a_selected_object_makes_it_the_key() {
 
 #[test]
 fn alt_click_sets_the_key_but_alt_drag_still_copies() {
-    let (doc, text) = doc_with_area_type();
+    let (mut doc, text) = doc_with_area_type();
     let rect = doc.layers[0].children().and_then(|children| children.first()).map(|node| node.id).unwrap();
+    doc.node_mut(rect).unwrap().edit_attrs(|attrs| attrs.show_center = Some(true));
     let paint = paint();
     let mut selection = Selection::default();
     selection.add(rect);
     selection.add(text);
-    for (x, y) in [(150.0, 150.0), (125.0, 125.0)] {
+    for (x, y, center) in [(150.0, 150.0, Some(rect)), (125.0, 125.0, None)] {
         let context = cx(&doc, &selection, &paint);
+        assert_eq!(hit_center(&context, Point::new(x, y), context.point_tol()).map(|(id, _)| id), center);
         let mut tool = SelectionTool::default();
         assert!(tool.pointer(&context, &alt(PointerKind::Down, x, y)).is_empty());
         assert_eq!(tool.pointer(&context, &alt(PointerKind::Up, x, y)), vec![Action::Exec("select.key".into(), json!({"id": rect.0}))]);
