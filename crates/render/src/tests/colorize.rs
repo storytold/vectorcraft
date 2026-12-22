@@ -1608,7 +1608,9 @@ fn solo_plate_guides_in_symbol_art_whose_root_is_hidden_keep_their_color() {
         let unmarked = Renderer::new().render(&visible, 40, 20, Affine::IDENTITY, &white).pixels;
         assert!(expected != unmarked, "{case}: the black guide shows");
         if case != "blended text" {
-            assert!(expected.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{case}: the guide takes no ink color");
+            for p in expected.as_chunks::<4>().0 {
+                assert!(p[0] == p[1] && p[1] == p[2], "{case}: the guide takes no ink color");
+            }
         }
         let hidden = page(case, false);
         let mut renderer = Renderer::new();
