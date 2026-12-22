@@ -3061,6 +3061,37 @@ fn show_and_hide_rows_draw_no_check_mark() {
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
 }
 
+/// Changing the preference updates a kept menu immediately; clicking still toggles the same state.
+#[test]
+fn checkmark_preference_keeps_show_and_hide_labels_fixed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.grid = true;
+    let mut menu = Panel::new(app, draw);
+    menu.click("View");
+    assert!(menu.shows("Hide Grid"));
+    assert_eq!(menu.toggled("Hide Grid"), None);
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": true})).unwrap();
+    menu.frame();
+    assert!(menu.shows("Show Grid"));
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(true)));
+    menu.click("Show Grid");
+    assert!(!menu.app().ui.view.grid);
+    menu.click("View");
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(false)));
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": false})).unwrap();
+    menu.frame();
+    assert_eq!(menu.toggled("Show Grid"), None);
+}
+
 /// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a
 /// document. Clicking a profile gives the open document that profile's default fill and stroke: here the shipped
 /// Print profile puts back the white fill and 1 pt black stroke that the document's Default Graphic Style had before

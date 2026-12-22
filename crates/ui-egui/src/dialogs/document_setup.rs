@@ -81,7 +81,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         if built.0 != lang {
             *built = (lang, tabs(mode, setup.clone(), presets.clone(), display.clone()));
         }
-        PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values)
+        PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values).collection_body(false)
     });
     super::host::open_held(app, dialog, |app, fields| confirm(app, fields).map(|_| ())).ok_or("no window to show the dialog in")?;
     app.document_setup_source = Some(source);
@@ -1465,6 +1465,9 @@ mod tests {
 
     #[test]
     fn grid_picker_preserves_display_rgb_in_working_space() {
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_picker_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };

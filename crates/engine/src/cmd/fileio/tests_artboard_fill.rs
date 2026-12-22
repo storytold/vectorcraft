@@ -231,3 +231,25 @@ fn export_for_screens_includes_the_fill_unless_unchecked() {
     assert_eq!(back.artboards[0].color, s.doc().unwrap().doc.artboards[0].color);
     assert_eq!(back.layers.len(), 1, "not as art");
 }
+
+#[test]
+fn editing_only_ai_saves_blank_pdf_pages_and_reopens_art_on_a_colored_artboard() {
+    let mut s = session();
+    let scratch = vectorcraft_testkit::TempDir::new("ai-editing-artboard");
+    let path = scratch.join("art.ai");
+    s.execute("file.saveAs", &json!({"path": path, "options": {"pdfCompatible": false, "nativeCopy": false, "editingData": true}})).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let container = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    assert!(!container.has_editing_file());
+    assert!(container.illustrator_data().is_some());
+
+    let print = vectorcraft_pdf::import(&bytes).unwrap();
+    let board = &print.artboards[0];
+    let pixels = vectorcraft_render::Renderer::new().render_region(&print, board.rect, 1.0, false).to_straight();
+    assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0), "the PDF page must not paint the artboard background");
+
+    let mut reopened = opened("art.ai", &bytes);
+    let rendered = png(&mut reopened, json!({"artboard": 0}));
+    assert_eq!(rendered.get_pixel(2, 2).0, RED, "the editing data retains the artboard color");
+    assert_eq!(rendered.get_pixel(20, 20).0, [255, 255, 255, 255], "the editing data reopens the white shape");
+}

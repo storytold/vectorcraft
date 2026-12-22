@@ -356,6 +356,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
@@ -414,7 +415,16 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "toolStripsInRow",
         "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
     ),
+    (
+        "addToolMenuBeside",
+        "The Add Tool… menu of a toolbar you made opens beside the toolbar so it does not cover the toolbar, on the side with more room when it does not fit after it, and under or over the + button when it fits on neither side; off, it opens under the + button.",
+    ),
+    (
+        "addToolSubmenus",
+        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",

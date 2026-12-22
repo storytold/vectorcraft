@@ -816,9 +816,13 @@ fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, r: craft_geom::Rect) {
     }
 }
 
-/// `doc` with empty layers: the pages of a `.ai` file saved without PDF content.
+/// `doc` without painted content: the pages of a `.ai` file saved without PDF content.
 fn blank_pages(doc: &Document) -> Document {
     let mut d = doc.clone();
+    // The editing representations use the original artboard colors, not this blank-page copy.
+    for board in &mut d.artboards {
+        board.color = None;
+    }
     for layer in &mut d.layers {
         if let Some(children) = Arc::make_mut(layer).children_mut() {
             children.clear();
