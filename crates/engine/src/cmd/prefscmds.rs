@@ -206,6 +206,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
+    p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
     p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
@@ -288,6 +289,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
+    p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
     p!("guideColor", "Guides & Grid", "Guides", "Guide Color", color),
@@ -323,6 +325,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
+    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
+    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
@@ -331,6 +335,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
+    p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
@@ -436,7 +441,6 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
-    p!("addToolMenuBeside", "User Interface", "", "Add Tool… Menu Beside the Toolbar", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
@@ -870,7 +874,11 @@ impl Session {
             self.trace_preset_changes.replaced();
         }
         self.note_export_presets(&p);
+        let dimension_defaults_changed = self.prefs.dimension_options_per_document != p.dimension_options_per_document;
         self.prefs = p;
+        if dimension_defaults_changed {
+            self.refresh_dimension_style();
+        }
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
         // measured again.
@@ -969,7 +977,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
             always,
             import
         ),
@@ -988,6 +996,9 @@ const MAX_PREFS_FILE_BYTES: usize = 1 << 20;
 /// Folder preferences, which name folders on one computer: a preferences file leaves them out, and
 /// under automation read roots one outside them is not shown.
 pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPrimary", "scratchSecondary", "recoveryFolder", "templatesFolder"];
+
+/// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
+const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
 
 /// The scratch disk choices that are not folders.
 pub const SCRATCH_CHOICES: [&str; 2] = ["Startup", "None"];
@@ -1029,8 +1040,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// The preferences in the bytes of a preferences file, unchecked: `Err` says why the file is not
-/// one this version reads.
+/// The preferences in the bytes of a preferences file, unchecked and without the [`REMOVED_PREFS`]:
+/// `Err` says why the file is not one this version reads.
 fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a preferences file: {e}"))?;
     let Some(file) = v.as_object() else {
@@ -1048,9 +1059,10 @@ fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, Stri
         Some(1..) => {}
         _ => return Err("not a preferences file: no `version`".into()),
     }
-    let Some(prefs) = file.get("prefs").and_then(Value::as_object) else {
+    let Some(mut prefs) = file.get("prefs").and_then(Value::as_object).cloned() else {
         return Err("not a preferences file: no `prefs`".into());
     };
+    prefs.retain(|k, _| !REMOVED_PREFS.contains(&k.as_str()));
     if prefs.is_empty() {
         return Err("the file holds no preferences".into());
     }
@@ -1059,7 +1071,7 @@ fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, Stri
     if let Some(key) = prefs.iter().find(|(k, v)| folder(k, v)).map(|(k, _)| k) {
         return Err(format!("`{key}` names a folder, which preferences files leave out"));
     }
-    Ok(prefs.clone())
+    Ok(prefs)
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {

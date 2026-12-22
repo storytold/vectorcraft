@@ -124,6 +124,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "objectSelectionByPathOnly",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
+                    "scissorsCutWidthProfile",
                     "selectWidthEditedPaths",
                     "widthToolStartArrow",
                     "highlightSimilarObjects",
@@ -179,7 +180,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
         id: "Units",
         sections: &[
             section("Units", &["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"]),
-            section("Options", &["numbersWithoutUnitsArePoints"]),
+            section("Options", &["numbersWithoutUnitsArePoints", "dimensionOptionsPerDocument"]),
             section("Object Identification", &["identifyObjectsBy"]),
         ],
     },
@@ -189,7 +190,17 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Guides", &["guideColor", "guideStyle", "lockGuidesByDefault", "cmdRulerDragArtboardGuides"]),
             section(
                 "Grid",
-                &["__snapToGrid", "forceSnapToGrid", "gridColor", "gridStyle", "gridlineEvery", "gridSubdivisions", "gridsInBack", "showPixelGrid"],
+                &[
+                    "__snapToGrid",
+                    "forceSnapToGrid",
+                    "preferSnapTargetsOverGrid",
+                    "gridColor",
+                    "gridStyle",
+                    "gridlineEvery",
+                    "gridSubdivisions",
+                    "gridsInBack",
+                    "showPixelGrid",
+                ],
             ),
             section("Pattern Editing", &["patternTileEdgeColor"]),
             section("Perspective Grid", &["openPerspectiveGridOptions"]),
@@ -219,6 +230,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
+            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[
@@ -253,7 +265,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
-                    "addToolMenuBeside",
                     "addToolSubmenus",
                     "uiToolIcons",
                     "__taskBar",

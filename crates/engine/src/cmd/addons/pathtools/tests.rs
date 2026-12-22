@@ -937,6 +937,33 @@ fn crossings_add_anchors_on_each_subpath_of_a_compound_path() {
 
 // ---------- Parametric Shape Tool ----------
 
+#[test]
+fn basic_shape_restores_defaults_and_keeps_placement_in_one_undo_step() {
+    let mut s = session();
+    let custom = id_of(&s.execute(
+        "addon.pathtools.shape.create",
+        &json!({"kind":"star","center":[200,150],"width":120,"height":80,"rotation":30,"count":7,"a":0.3,"radius":2,"sliceStart":30,"sliceEnd":90}),
+    ).unwrap());
+    let before = shape_of(&s, custom).unwrap();
+    let already_basic = star(&mut s);
+    select(&mut s, &[custom, already_basic]);
+    let undo = steps(&s);
+    let result = s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap();
+    assert_eq!(result["ids"], json!([custom.0]));
+    let after = shape_of(&s, custom).unwrap();
+    let expected = craft_pathops::addons::pathtools::shapes::ParametricShape {
+        rotation: before.rotation,
+        ..craft_pathops::addons::pathtools::shapes::ParametricShape::new(before.kind, before.center, before.width, before.height)
+    };
+    assert_eq!(after, expected);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![custom, already_basic]);
+    assert_eq!(steps(&s), undo + 1);
+    assert_eq!(s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap()["ids"], json!([]));
+    assert_eq!(steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shape_of(&s, custom), Some(before));
+}
+
 /// The parametric shape object `id` is now, as the tool reads it.
 fn shape_of(s: &Session, id: NodeId) -> Option<craft_pathops::addons::pathtools::shapes::ParametricShape> {
     vectorcraft_tools::addons::parametric_shape::read(s.doc().unwrap().doc.node(id).unwrap())
@@ -1153,6 +1180,140 @@ fn a_slice_cuts_the_shape_through_its_center_in_one_step() {
         "addon.pathtools.shape.set",
         &[json!({"id": id.0, "sliceStart": -10}), json!({"id": id.0, "sliceEnd": 361}), json!({"id": id.0, "sliceEnd": "90"})],
     );
+}
+
+#[test]
+fn reverse_slice_swaps_the_start_and_end_of_each_sliced_shape_in_one_step() {
+    let mut s = session();
+    let e = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap(),
+    );
+    let r = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [100, 100], "width": 80, "height": 80, "sliceStart": 30, "sliceEnd": 200}),
+        )
+        .unwrap(),
+    );
+    let whole = star(&mut s);
+    let plain = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+    let ring_before = path(&s, r);
+    select(&mut s, &[e, r, whole, plain]);
+    let n = steps(&s);
+    let out = s.execute("addon.pathtools.shape.reverseSlice", &json!({})).unwrap();
+    assert_eq!(out["ids"], json!([e.0, r.0]), "the whole star and the plain path are skipped");
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+    assert_eq!(shape_of(&s, r).map(|g| (g.slice_start, g.slice_end)), Some((200.0, 30.0)));
+    // The ellipse keeps the three quarters it left out, from the center.
+    let b = path(&s, e).bounds().unwrap();
+    assert!((b.x0 - 150.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y1 - 180.0).abs() < 1e-9, "{b:?}");
+    assert_eq!(path(&s, e).subpaths[0].anchors[0].p, Point::new(200.0, 150.0));
+    assert_ne!(path(&s, r), ring_before);
+    assert_eq!(shape_of(&s, whole).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 0.0)));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 4, "the selection stays");
+    // Reversed again: as it was; undo brings back each step.
+    s.execute("addon.pathtools.shape.reverseSlice", &json!({"ids": [r.0]})).unwrap();
+    assert_eq!(path(&s, r), ring_before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+    assert_eq!(path(&s, r), ring_before);
+    // Nothing sliced, unknown or locked: refused.
+    s.execute("object.setProps", &json!({"ids": [e.0], "locked": true})).unwrap();
+    refuses(
+        &mut s,
+        "addon.pathtools.shape.reverseSlice",
+        &[json!({"ids": [whole.0, plain.0]}), json!({"ids": [123456]}), json!({"ids": [e.0]}), json!({"ids": "all"})],
+    );
+    select(&mut s, &[whole]);
+    refuses(&mut s, "addon.pathtools.shape.reverseSlice", &[json!({})]);
+    // The left half of an ellipse at the coordinate limit: its right half would lie past it.
+    let edge = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [3_999_990, 0], "width": 100, "height": 100, "sliceStart": 180, "sliceEnd": 360}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[]);
+    refuses(&mut s, "addon.pathtools.shape.reverseSlice", &[json!({"ids": [edge.0]})]);
+}
+
+#[test]
+fn slice_commands_use_the_selected_compound_member() {
+    let mut s = session();
+    let member = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind":"ellipse","center":[200,150],"width":100,"height":60,"sliceStart":0,"sliceEnd":90}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[member]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[member]);
+
+    let reversed = s.execute("addon.pathtools.shape.reverseSlice", &json!({})).unwrap();
+    assert_eq!(reversed["ids"], json!([member.0]));
+    assert_eq!(shape_of(&s, member).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+
+    let duplicated = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({})).unwrap();
+    let copy = NodeId(duplicated["ids"][0].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    let children = st.doc.node(compound).unwrap().children().unwrap();
+    assert_eq!(children.iter().map(|child| child.id).collect::<Vec<_>>(), [member, copy]);
+    assert_eq!(st.selection.objects, [copy]);
+    assert_eq!(shape_of(&s, copy).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+}
+
+#[test]
+fn duplicate_and_reverse_slice_adds_the_other_part_above_each_shape_in_one_step() {
+    let mut s = session();
+    let e = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90}),
+        )
+        .unwrap(),
+    );
+    let whole = star(&mut s);
+    let before = path(&s, e);
+    select(&mut s, &[e, whole]);
+    let n = steps(&s);
+    let out = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let copies: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    let [copy] = copies.as_slice() else { panic!("one copy, of the sliced ellipse only: {out}") };
+    assert_ne!(*copy, e);
+    // The original keeps its quarter; the copy is the other three quarters, directly above it.
+    assert_eq!(path(&s, e), before);
+    assert_eq!(shape_of(&s, e).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+    assert_eq!(shape_of(&s, *copy).map(|g| (g.kind.id(), g.slice_start, g.slice_end)), Some(("ellipse", 90.0, 0.0)));
+    let b = path(&s, *copy).bounds().unwrap();
+    assert!((b.x0 - 150.0).abs() < 1e-9 && (b.x1 - 250.0).abs() < 1e-9 && (b.y1 - 180.0).abs() < 1e-9, "{b:?}");
+    let d = &s.doc().unwrap().doc;
+    let (at, up) = (d.index_paths([e, *copy]), d.parent_of(e));
+    assert_eq!(up, d.parent_of(*copy));
+    assert_eq!(at[copy].last().copied(), at[&e].last().map(|i| i + 1), "directly above the original");
+    assert_eq!(s.doc().unwrap().selection.objects, vec![*copy], "the copy is selected");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(*copy).is_none(), "undo removes the copy");
+    refuses(&mut s, "addon.pathtools.shape.duplicateReverseSlice", &[json!({"ids": [whole.0]}), json!({"ids": [123456]})]);
+    // A copy whose part would lie past the coordinate limit is refused.
+    let edge = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [3_999_990, 0], "width": 100, "height": 100, "sliceStart": 180, "sliceEnd": 360}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[]);
+    refuses(&mut s, "addon.pathtools.shape.duplicateReverseSlice", &[json!({"ids": [edge.0]})]);
 }
 
 #[test]

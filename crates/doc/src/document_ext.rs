@@ -422,6 +422,27 @@ impl Document {
         self.set_symbol_registration(to, reg);
     }
 
+    /// Where the registration point of symbol instance `n` is on the page: the point of its
+    /// symbol's art box (measured with `symbols`) on the 9-point grid of Symbol Options ›
+    /// Registration, placed by the instance's transform and its perspective projection, if any.
+    /// Other object kinds have no registration point.
+    /// The art box uses the same sizing fallback as an unplaced symbol instance.
+    pub fn instance_registration_point(&self, n: &Node, symbols: &crate::SymbolBoxes) -> Option<Point> {
+        let (flat, projected) = self.instance_registration_points(n, symbols)?;
+        Some(projected.unwrap_or(flat))
+    }
+
+    /// The same registration point before projection, and its projected position when it has one.
+    /// A size transform that collapses projected art keeps the existing projection, so its pivot
+    /// must be the flat point in that case.
+    pub fn instance_registration_points(&self, n: &Node, symbols: &crate::SymbolBoxes) -> Option<(Point, Option<Point>)> {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+        let own = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
+        let art = own.geometric_bounds_with(symbols)?;
+        let flat = *xf * craft_geom::reference_point(art, usize::from(self.symbol_registration(symbol).0));
+        Some((flat, n.projection().and_then(|projection| projection.apply(flat))))
+    }
+
     /// Symbol Options › Export Type for `name` (default: Movie Clip).
     pub fn symbol_export_type(&self, name: &str) -> SymbolExportType {
         self.unknown.get(SYMBOL_EXPORT_TYPE).and_then(|m| m.get(name)).and_then(SymbolExportType::from_value).unwrap_or_default()

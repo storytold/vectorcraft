@@ -286,16 +286,11 @@ fn encode_flattening(
     }
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
-        // Raster preparation uses sources whose image padding reaches the artboard and keeps
-        // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
-        // only the symbols and patterns that art uses.
-        let artwork = super::export::raster_art_over_any(doc, regions);
+        // The SVG writes the art over its artboards, and only the symbols and patterns that art
+        // uses: the warning covers the images made for them.
         let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
-        let written_band = match super::export::without_unused_resources(&artwork, hidden) {
-            None if regions.is_empty() => band,
-            used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
-        };
-        enc.warnings.extend(written_band.map(str::to_owned));
+        let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
+        enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
     }
     let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::build::{style_distance, style_italic, style_weight};
+use super::build::{StyleAsked, answers_style, rank_order};
 use super::names::norm;
 use super::traits::Alias;
 use super::wanted::WantedFont;
@@ -45,7 +45,7 @@ pub struct DocumentFont {
 }
 
 /// The face of `family` in `faces` for `style`: the first with that style name, then the first with
-/// it among its other style names, then the nearest in weight and slant.
+/// it among its other style names, then the nearest ([`StyleAsked`]).
 pub(super) fn find_in(faces: &[Arc<FontFace>], family: &str, style: &str) -> Option<Arc<FontFace>> {
     let cands: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.family.eq_ignore_ascii_case(family)).collect();
     if cands.is_empty() {
@@ -60,14 +60,16 @@ pub(super) fn find_in(faces: &[Arc<FontFace>], family: &str, style: &str) -> Opt
     if let Some(f) = cands.iter().find(|f| f.keys.styles.contains(&ns)) {
         return Some((*f).clone());
     }
-    let (tw, ti) = (style_weight(style), style_italic(style));
-    cands.iter().min_by(|a, b| style_distance(a, tw, ti).total_cmp(&style_distance(b, tw, ti))).map(|f| (*f).clone())
+    // The nearest face: a family's regular face is often named otherwise (Book), and which of its
+    // faces loaded first doesn't decide between faces of the same weight.
+    let asked = StyleAsked::new(style);
+    cands.iter().min_by(|a, b| rank_order(&asked.face_rank(a), &asked.face_rank(b))).map(|f| (*f).clone())
 }
 
-/// Whether `style` is one of the names of `f`'s style.
+/// Whether `f` is an exact match for `style`: the style answers it ([`answers_style`]: Book for
+/// Regular), or `style` is another of the style's names.
 pub(super) fn names_style(f: &FontFace, style: &str) -> bool {
-    let ns = norm(style);
-    norm(&f.style) == ns || f.keys.styles.contains(&ns)
+    answers_style(&f.style, style) || f.keys.styles.contains(&norm(style))
 }
 
 /// Whether `a` and `b` are the same face of files with the same bytes.

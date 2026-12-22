@@ -459,9 +459,9 @@ impl Session {
             && params.get("ids").is_none_or(Value::is_null)
             && params.get("id").and_then(Value::as_str).is_some_and(|e| !e.starts_with('$'));
         if cmd::params::id_stands_for_ids(spec.params) && !effect_named && self.active().is_some() {
-            // `effect.refreshDeferred` looks its objects up itself: they can also be in the art of
-            // a symbol, pattern, brush or opacity mask.
-            if id == "effect.refreshDeferred" {
+            // `effect.refreshDeferred` and `links.unembed` look their objects up themselves: they
+            // can also be in the art of a symbol, pattern, brush or opacity mask.
+            if matches!(id, "effect.refreshDeferred" | "links.unembed") {
                 cmd::given_object_ids(params, id)?;
             } else {
                 cmd::given_nodes(self, params, id, TAKES_GUIDE_IDS.contains(&id))?;
