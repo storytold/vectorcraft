@@ -1851,10 +1851,12 @@ existing modules load as before; a module's own manifest may not give `"js"`. A 
 
 `plugin.install {path}` and `plugin.inspect {path}` take the `.vcplugin` file, and File › Open and `plugin.reload`
 install it like a `.wasm` file. With Preferences › Plug-ins & Scratch Disks › Plug-ins › Look Inside .zip Archives on
-(off by default), Install Plug-in… also offers `.zip` files, and `plugin.install {path, entry?}` and
-`plugin.inspect {path, entry?}` read a `.wasm` or `.vcplugin` entry of a `.zip` archive of at most 64 MiB and 4,096
+(off by default), Install Plug-in… also offers `.zip` files, and `plugin.install {path, entry?, archiveHash?}` and
+`plugin.inspect {path, entry?, archiveHash?}` read a `.wasm` or `.vcplugin` entry of a `.zip` archive of at most 64 MiB and 4,096
 entries, with a `.vcplugin` entry's script from the same folder of the archive. `entry` names the plug-in when the
-archive holds several, and Install Plug-in… then asks which one to install. The module read from the archive is
+archive holds several, and Install Plug-in… then asks which one to install. `archiveHash` checks the SHA-256 of the
+whole archive, while `hash` checks the plug-in module. Both archive options require a `.zip` path without `dataBase64`.
+The module read from the archive is
 approved and stored like a plug-in file. The host refuses a manifest without `script`, with `source`, or with a `runtime` other
 than `"js"`, and refuses a manifest file over 64 KiB or a script over 8 MiB by its size before reading it; under
 automation read roots the script must be inside them too. The host reads the two files into one JSON object, the
