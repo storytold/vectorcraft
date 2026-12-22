@@ -815,7 +815,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(key) = limit_picked {
         set_limit(app, &json!({ "library": key })).ok();
     }
-    let cells = picked(app);
+    let needs_cells = matches!(tile_action, Some(TileAction::SaveGroup)) || matches!(footer_picked, Some(SAVE_SELECTED | SAVE_GROUP));
+    let cells = if needs_cells { picked(app) } else { Vec::new() };
     match tile_action {
         Some(TileAction::SaveColor(at)) => {
             if let Err(error) = save_tile(app, at) {

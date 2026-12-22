@@ -502,7 +502,8 @@ fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) 
     if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
         return Cow::Borrowed(menu);
     }
-    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+    let composite_names: HashSet<&str> = composites.iter().map(String::as_str).collect();
+    let mut families: Vec<String> = menu.iter().filter(|f| !composite_names.contains(f.as_str())).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }

@@ -36,13 +36,14 @@ use std::sync::{Arc, OnceLock};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
 use craft::host::PickRequest;
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
     SweepApply, SweepStep, ToggleColumn,
 };
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize, ToggleCell, ToggleState};
@@ -51,6 +52,7 @@ use craft::ui::primitives::{ContentPainterCx, fit_rect};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{FocusRequest, Initial};
 use craft::ui::runtime::measure;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -254,6 +256,9 @@ pub fn open(app: &mut VectorcraftApp) {
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
+        color_request: None,
+        coloring: None,
+        drawn_colors: None,
         extended: app.session.prefs.export_for_screens_extended,
         example: None,
         example_fields: None,
@@ -712,6 +717,12 @@ pub(crate) struct ExportForScreensDialog {
     /// The lead and anchor of the Artboards and the Assets view, by tab.
     leads: [Selection<u64>; 2],
     held: HeldAnswer<Map<String, Value>>,
+    /// A color swatch press in Format Settings waiting for the app's color picker, with the format it is for.
+    color_request: Option<(&'static str, ColorRequest)>,
+    /// The format the open color picker answers.
+    coloring: Option<&'static str>,
+    /// The color each Format Settings swatch draws in place of its own, for a format that writes CMYK.
+    drawn_colors: Option<DrawnColors>,
     /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
     extended: bool,
     /// The first file the export writes, for the extended options' example ("" while the settings
@@ -742,6 +753,11 @@ pub(crate) struct ExportForScreensDialog {
 }
 
 impl ExportForScreensDialog {
+    /// Whether the format whose Format Settings show writes CMYK colors.
+    pub(crate) fn settings_write_cmyk(&self) -> bool {
+        screen_formats::settings_write_cmyk(&self.fields)
+    }
+
     /// Counts the files the export writes when the export settings, the document or the export
     /// inputs changed since the last count, and shows the new count. If counting fails for settings
     /// with a PDF row, requests a repaint after a second and retries when at least a second has passed.
@@ -1050,7 +1066,11 @@ impl ExportForScreensDialog {
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let wanted = text(fields, "__settings");
         if SETTINGS.iter().any(|(id, _)| *id == wanted) {
-            screen_formats::settings(ui, fields, &self.pdf_presets);
+            let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
+            // A second pass of the frame has no press: only a request replaces what the first pass asked for.
+            if picking.is_some() {
+                self.color_request = picking;
+            }
             return;
         }
         let presets = self.presets.as_array().map_or(&[][..], Vec::as_slice);
@@ -1338,6 +1358,23 @@ impl StackDialog for ExportForScreensDialog {
 
     fn held_state(&self) -> Option<HeldOk> {
         self.held.state()
+    }
+
+    fn drawn_colors(&mut self, drawn: Option<DrawnColors>) {
+        self.drawn_colors = drawn;
+    }
+
+    fn take_color_request(&mut self) -> Option<ColorRequest> {
+        let (format, request) = self.color_request.take()?;
+        self.coloring = Some(format);
+        Some(request)
+    }
+
+    /// Writes the picked color into the settings of the format that asked, whichever format shows now.
+    fn answer_color(&mut self, key: &str, color: Srgba) {
+        if let Some(format) = self.coloring.take() {
+            screen_formats::answer_color(&mut self.fields, format, key, color);
+        }
     }
 
     fn json_fields(&self) -> Option<Value> {

@@ -1442,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1673,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
