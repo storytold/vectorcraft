@@ -830,33 +830,89 @@ fn dressed_layer(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, 
 /// effect, which measures them.
 const LOOKS: [&str; 2] = ["fill", "distort.transform"];
 
+/// The formats [`drawn_file`] is compared in: those that only draw the art, and EPS and SVG.
+const DRAWN_FORMATS: [&str; 12] = ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"];
+
+/// The bytes of `doc` as a `format` file that draw the page. In an EPS those are the preview and the
+/// PostScript without its comments, which hold the dates and the document.
+fn drawn_file(doc: &vectorcraft_doc::Document, format: &str) -> Vec<u8> {
+    let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
+    if format != "eps" {
+        return bytes;
+    }
+    let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
+    let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
+    drawn.extend_from_slice(preview.expect("a preview"));
+    drawn
+}
+
 /// A layer's own fill and geometry effect draw the same file whether or not a template sublayer
 /// holds art, in every format that only draws the art and on the page of an EPS and SVG.
 #[test]
 fn a_layers_appearance_leaves_out_its_template_sublayers() {
-    // The bytes that draw the page. In an EPS those are the preview and the PostScript without its
-    // comments, which hold the dates and the document.
-    let file = |doc: &vectorcraft_doc::Document, format: &str| -> Vec<u8> {
-        let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
-        if format != "eps" {
-            return bytes;
-        }
-        let (ps, preview) = vectorcraft_eps::sections(&bytes).unwrap();
-        let mut drawn: Vec<u8> = ps.split_inclusive(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).flatten().copied().collect();
-        drawn.extend_from_slice(preview.expect("a preview"));
-        drawn
-    };
     let mut wrong = vec![];
     for look in LOOKS {
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s).0);
-        for format in ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"] {
-            let without = file(&empty, format);
-            if file(&template, format) != without {
+        for format in DRAWN_FORMATS {
+            let without = drawn_file(&empty, format);
+            if drawn_file(&template, format) != without {
                 wrong.push((look, format, "draws the template"));
             }
-            if file(&art, format) == without {
+            if drawn_file(&art, format) == without {
                 wrong.push((look, format, "leaves out an ordinary sublayer"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A 100×80 pt page with a rectangle filled with a pattern. The tile's one object is a layer that
+/// holds a sublayer, with a blue square in the middle of the tile, below two green squares in
+/// opposite corners, so the tile's art has the same bounds with and without the blue one.
+fn patterned_doc(sublayer: Sublayer) -> vectorcraft_doc::Document {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, PatternDef, pattern::pattern_paint};
+
+    let mut doc = Document::new(100.0, 80.0);
+    let square = |doc: &mut Document, at: f64, c: Color| {
+        let path = shapes::rectangle(Rect::new(at, at, at + 5.0, at + 5.0));
+        Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+    };
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    let blue = square(&mut doc, 8.0, Color::rgb(0.0, 0.0, 1.0));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = sublayer != Sublayer::Art;
+        if sublayer != Sublayer::EmptyTemplate {
+            children.push(blue);
+        }
+    }
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    let greens = [0.0, 15.0].map(|at| square(&mut doc, at, Color::rgb(0.0, 1.0, 0.0)));
+    *art.children_mut().unwrap() = std::iter::once(Arc::new(notes)).chain(greens).collect();
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0));
+    let filled = Node::path(doc.alloc_id(), page, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, filled).unwrap();
+    doc
+}
+
+/// A pattern draws the same file whether or not a template layer in its art holds anything: in its
+/// tiles, and in the one color that stands for it in the formats without tiles.
+#[test]
+fn pattern_tiles_leave_out_their_template_layers() {
+    let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(patterned_doc);
+    let mut wrong = vec![];
+    for format in DRAWN_FORMATS {
+        let without = drawn_file(&empty, format);
+        if drawn_file(&template, format) != without {
+            wrong.push((format, "draws the template"));
+        }
+        if drawn_file(&art, format) == without {
+            wrong.push((format, "leaves out an ordinary sublayer"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");

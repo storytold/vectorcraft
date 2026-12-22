@@ -49,6 +49,7 @@ type TileKey = (
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
+    (bool, bool, bool),
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
@@ -336,6 +337,7 @@ fn rasterize(
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
         rasterize_bands,
         coverage_opacity: f.opts.coverage_opacity,
+        leaves_out: leaves_out(f.opts),
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
@@ -366,6 +368,16 @@ struct TileDraw<'a> {
     rasterize_bands: bool,
     /// Draw positive art opacity at full strength.
     coverage_opacity: bool,
+    /// The template layers and guides left out ([`leaves_out`]).
+    leaves_out: (bool, bool, bool),
+}
+
+/// What a frame drawn with `opts` leaves out of its art, its pattern tiles included:
+/// [`RenderOptions::skip_templates`], [`RenderOptions::hide_templates`] and
+/// [`RenderOptions::hide_guides`]. The first leaves out what the other two do, so it sets them too.
+fn leaves_out(opts: &RenderOptions) -> (bool, bool, bool) {
+    let skip = opts.skip_templates;
+    (skip, skip || opts.hide_templates, skip || opts.hide_guides)
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -395,7 +407,9 @@ fn rasterize_as<T>(
         coverage_opacity: tile.coverage_opacity,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
-        skip_templates: proof.is_some(),
+        skip_templates: tile.leaves_out.0 || proof.is_some(),
+        hide_templates: tile.leaves_out.1,
+        hide_guides: tile.leaves_out.2,
         ..Default::default()
     };
     r.draft_three_d(three_d_draft);
@@ -556,6 +570,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
+            leaves_out(f.opts),
         )
     };
     let cms = vectorcraft_color::cms::active();

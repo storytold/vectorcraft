@@ -109,8 +109,11 @@ fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     [r, g, b]
 }
 
-/// The first visible solid fill colour in `n` (a pattern tile's art).
+/// The first visible solid fill colour in `n` (a pattern tile's art), template layers left out.
 fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
+    if n.is_template() {
+        return None;
+    }
     let own = n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) if f.visible => f.paint.color(),
         _ => None,

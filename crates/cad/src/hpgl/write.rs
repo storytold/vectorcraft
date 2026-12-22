@@ -1107,10 +1107,10 @@ fn average(colors: impl Iterator<Item = [u8; 3]>) -> [u8; 3] {
     sum.map(|v| (v / f64::max(n, 1.0)).round().clamp(0.0, 255.0) as u8)
 }
 
-/// The first visible solid fill color in `n` (a pattern tile's art), hidden objects and objects
-/// or fills at 0% opacity left out.
+/// The first visible solid fill color in `n` (a pattern tile's art), template layers, hidden objects
+/// and objects or fills at 0% opacity left out.
 fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    if !n.visible || n.opacity <= 0.0 {
+    if !n.visible || n.is_template() || n.opacity <= 0.0 {
         return None;
     }
     let own = n.appearance.items.iter().find_map(|i| match i {

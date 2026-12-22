@@ -454,6 +454,68 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
 }
 
+/// The template layers and guides in a pattern's tile, and in the tile of a pattern that fills its
+/// art, are drawn when the frame draws them, and left out when an export or the view leaves them
+/// out. A layer with Preview off is an outline on screen only. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_leave_out_the_templates_and_guides_the_frame_does() {
+    use vectorcraft_doc::LayerColor;
+    let square = |id: u64, r: Rect, c: Color| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0));
+    let layer = |id: u64, held: Node, set: &dyn Fn(&mut NodeKind)| {
+        let mut n = Node::layer(NodeId(id), "Sublayer", LayerColor::Preset(1));
+        n.children_mut().unwrap().push(Arc::new(held));
+        set(&mut n.kind);
+        Arc::new(n)
+    };
+    let notes = layer(910, square(911, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(0.0, 0.0, 1.0)), &|k| {
+        if let NodeKind::Layer { template, .. } = k {
+            *template = true;
+        }
+    });
+    let outlined = layer(920, square(921, Rect::new(0.0, 10.0, 10.0, 20.0), Color::rgb(0.0, 1.0, 0.0)), &|k| {
+        if let NodeKind::Layer { preview, .. } = k {
+            *preview = false;
+        }
+    });
+    let mut guide = square(930, Rect::new(12.0, 12.0, 18.0, 18.0), Color::BLACK);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let guide = Arc::new(guide);
+    let tile = |added: &[&Arc<Node>], nested: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.patterns[0].art.extend(added.iter().map(|n| (*n).clone()));
+        if nested {
+            let mut cover = square(940, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+            cover.appearance = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0).into();
+            d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+            let filled = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        }
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let export = RenderOptions { skip_templates: true, ..screen.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..screen.clone() };
+    let no_guides = RenderOptions { hide_guides: true, ..screen.clone() };
+    let mut r = Renderer::new();
+    let mut draw = |d: &Document, opts: &RenderOptions| r.render(d, 80, 80, Affine::scale(2.0), opts);
+    for nested in [false, true] {
+        let all = tile(&[&notes, &outlined, &guide], nested);
+        let shown = draw(&all, &screen);
+        assert_eq!(shown.pixel(30, 10), [0, 0, 255, 255], "nested {nested}: the canvas shows the template");
+        assert_eq!(shown.pixel(10, 30), [255; 4], "nested {nested}: Preview is off");
+        let exported = draw(&all, &export);
+        assert_eq!(exported.pixel(10, 30), [0, 255, 0, 255], "nested {nested}: an export ignores Preview");
+        assert!(exported.pixels == draw(&tile(&[&outlined], nested), &export).pixels, "nested {nested}: an export leaves out both");
+        assert!(draw(&all, &no_templates).pixels == draw(&tile(&[&outlined, &guide], nested), &screen).pixels, "nested {nested}: Hide Template");
+        let without_guide = draw(&tile(&[&notes, &outlined], nested), &screen);
+        assert!(shown.pixels != without_guide.pixels, "nested {nested}: the canvas shows the guide");
+        assert!(draw(&all, &no_guides).pixels == without_guide.pixels, "nested {nested}: Hide Guides");
+        assert!(draw(&all, &screen).pixels == shown.pixels, "nested {nested}: the canvas shows both again");
+    }
+}
+
 /// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
 /// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
 /// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of

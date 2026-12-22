@@ -1582,8 +1582,11 @@ impl<'a> Scene<'a> {
     }
 }
 
-/// The first visible solid fill colour in `n` (pattern art).
+/// The first visible solid fill colour in `n` (pattern art), template layers left out.
 fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
+    if n.is_template() {
+        return None;
+    }
     let own = n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) if f.visible => f.paint.color(),
         _ => None,

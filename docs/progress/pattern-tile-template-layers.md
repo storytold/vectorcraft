@@ -1,0 +1,1 @@
+Exports, thumbnails and a Repeater's backdrop colors leave out the template layers in the art of a pattern, in its tiles and in the one color that stands for a pattern in formats that write it as a solid. View > Hide Template and Hide Guides leave the template layers and guides out of the tiles on the canvas.
