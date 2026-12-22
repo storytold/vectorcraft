@@ -987,9 +987,21 @@ impl<'a> Reader<'a> {
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
+                let compact = self.symbols_own_size
+                    && self.large_canvas.is_none()
+                    && self.symbol.is_none()
+                    && self.pattern.is_none()
+                    && self.canvas_scale > 1.0
+                    && !value.linked
+                    && on(crate::ai_editing::COMPACT_UNLINKED_MASK);
+                let assign = |n: &mut Node| {
+                    let mut extras = n.extras_mut();
+                    extras.mask = Some(Box::new(value.clone()));
+                    extras.compact_unlinked_mask = compact;
+                };
                 if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
-                    n.extras_mut().mask = Some(Box::new(value.clone()));
-                    self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
+                    assign(n);
+                    self.each_linked_frame(assign);
                 } else if !on("Disabled") {
                     self.unreadable("opacity masks without an owning object", false);
                 }

@@ -265,6 +265,9 @@ const TARGET_RESOLUTION: u32 = 800;
 /// The gridlines' gray: VectorCraft's default grid color (200 of 255).
 const GRID_GRAY: f64 = 200.0 / 255.0;
 
+/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
+pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
+
 /// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
 /// VectorCraft and the format's app, and holds no version number; the version is written on its
 /// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). The reader reads the symbols of data with
@@ -399,9 +402,11 @@ fn export_held_inner(
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
+    w.mask_canvas_scale = scale;
     for layer in &doc.layers {
         w.layer(layer);
     }
+    w.mask_canvas_scale = 1.0;
     if w.wrapped_type_cut() {
         return export_held_inner(source, o, max_objects, false, eps_page);
     }

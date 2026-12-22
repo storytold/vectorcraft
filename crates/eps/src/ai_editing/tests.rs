@@ -14021,6 +14021,75 @@ fn opacity_masks_keep_their_size_when_large_canvas_editing_data_is_read_alone() 
     }
 }
 
+#[test]
+fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page() {
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let origin = craft_geom::Vec2::new(40.0, 10.0);
+    doc.artboards[0].rect += origin;
+    let shape = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let ordinary = Rect::new(12.0, 16.0, 40.0, 36.0);
+    let symbol_mask = Rect::new(57.0, 16.0, 85.0, 36.0);
+    let mut owner = square(&mut doc, shape + origin, Color::BLACK);
+    owner.name = Some("Ordinary masked art".into());
+    let mask = rect_mask(doc.alloc_id().0, ordinary + origin, solid(Color::WHITE), true, false, false);
+    owner.extras_mut().mask = Some(Box::new(mask));
+    put(&mut doc, owner);
+
+    let mut member = square(&mut doc, shape, Color::BLACK);
+    let mask = rect_mask(doc.alloc_id().0, symbol_mask + origin, solid(Color::WHITE), true, false, false);
+    member.extras_mut().mask = Some(Box::new(mask));
+    doc.symbols.push(Symbol { name: "Masked symbol".into(), art: Arc::new(member.clone()), dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked symbol".into(), xf: Affine::translate(origin) });
+    put(&mut doc, instance);
+
+    let (private, _) = private_data(&doc, &opts()).unwrap();
+    let standalone = crate::ai_alone(&private.data).unwrap().0;
+    // Match the PDF page's rendered form: place the symbol while leaving its unlinked
+    // mask where it was, then move the entire page to its own origin for the comparison.
+    let mut page = doc.clone();
+    let layer = Arc::make_mut(&mut page.layers[0]);
+    let children = layer.children_mut().unwrap();
+    let placed = Arc::make_mut(&mut children[1]);
+    let mut member = member;
+    member.transform(Affine::translate(origin), false);
+    placed.kind = NodeKind::Group { children: vec![Arc::new(member)], clip: false };
+    let translate = Affine::translate(-origin);
+    layer.transform(translate, false);
+    fn move_mask(node: &mut Node, translate: Affine) {
+        if let Some(mask) = node.extras_mut().mask.as_mut() {
+            Arc::make_mut(&mut mask.art).transform(translate, false);
+        }
+        if let Some(children) = node.children_mut() {
+            for child in children {
+                move_mask(Arc::make_mut(child), translate);
+            }
+        }
+    }
+    move_mask(layer, translate);
+    page.artboards[0].rect = translate.transform_rect_bbox(page.artboards[0].rect);
+    let (reconciled, notes, layered) = crate::layered_ai(&private.data, page, vec![], false, false, 1.0).unwrap();
+    assert!(layered, "{notes:?}");
+
+    for document in [standalone, reconciled] {
+        let mut boxes = vec![];
+        document.layers[0].walk(&mut |node| {
+            assert!(!node.extras().compact_unlinked_mask);
+            if let Some(mask) = node.extras().mask.as_ref() {
+                assert!(!mask.linked);
+                boxes.push(mask.art.geometric_bounds().unwrap());
+            }
+        });
+        assert_eq!(boxes.len(), 2);
+        for (got, expected) in boxes.into_iter().zip([ordinary, symbol_mask]) {
+            assert!(
+                got.contains_rect(expected.inflate(-0.001, -0.001)) && expected.inflate(0.001, 0.001).contains_rect(got),
+                "{got:?} vs {expected:?}"
+            );
+        }
+        assert_eq!(document.symbols[0].art.extras().mask.as_ref().unwrap().art.geometric_bounds(), Some(symbol_mask + origin));
+    }
+}
+
 /// The record is written in the order the reader reads it: on `%_` lines the group holding the
 /// grid, its dictionary with the options, the contents' block and the kind, then the distorted art
 /// on plain lines and the plugin's `XP`. While the contents are edited, the group holds them and
