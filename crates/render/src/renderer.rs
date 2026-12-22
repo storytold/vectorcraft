@@ -285,10 +285,11 @@ impl Renderer {
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
             // Shown inks come from one mix per pixel: a frame drawn by ink planes is drawn fine
-            // enough to resolve its images first (#10546). Ink amounts average exactly at any size.
-            let composed = matches!(output, FrameOutput::Display | FrameOutput::Sample(_)) && Self::blends_in_cmyk(doc, opts);
-            let factor = if composed {
-                ink_supersample_factor(w, h, finest_image_pixel(doc, view, w, h, !opts.skip_templates))
+            // enough to resolve its images first (#10546). Every output of such a frame uses the
+            // same factor, so a layer's colors, alpha and inks drawn separately (a CMYK PSD layer)
+            // sample the same art.
+            let factor = if Self::blends_in_cmyk(doc, opts) {
+                ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
             } else {
                 supersample_factor(w, h)
             };
@@ -1117,55 +1118,209 @@ impl Renderer {
     }
 }
 
-/// The width, in pixels of a `w`×`h` render through `view`, of the narrowest image pixel of a
-/// visible image that reaches into it, also in the art of the symbols its instances show; `None`
-/// when none does. Template layers count only when `templates` draws them.
-fn finest_image_pixel(doc: &Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
-    /// Symbols inside symbols are followed this deep, so a symbol that shows itself ends.
-    const SYMBOL_DEPTH: u8 = 8;
-    struct Walk<'a> {
-        doc: &'a Document,
-        output: Rect,
-        templates: bool,
-        finest: Option<f64>,
+/// The finest image art in a space: the width of its narrowest image pixel, and the box its
+/// images reach (within the clipping paths around them).
+#[derive(Clone, Copy, Debug)]
+struct Fine {
+    px: f64,
+    reach: Rect,
+}
+
+impl Fine {
+    fn add(found: &mut Option<Fine>, more: Fine) {
+        *found = Some(match *found {
+            Some(f) => Fine { px: f.px.min(more.px), reach: f.reach.union(more.reach) },
+            None => more,
+        });
     }
-    fn visit(walk: &mut Walk<'_>, n: &Node, view: Affine, depth: u8) {
-        if !n.visible || (!walk.templates && matches!(n.kind, NodeKind::Layer { template: true, .. })) {
+}
+
+/// The most objects [`FineImages::finest`] looks at before it gives up and leaves the frame at
+/// the usual supersampling.
+const FINE_IMAGE_VISITS: u64 = 1 << 22;
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`FineImages`] looked at on this thread.
+    pub(crate) static FINE_IMAGE_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Finds the narrowest image pixel a frame draws ([`ink_supersample_factor`]). A symbol is
+/// measured once in its own space and placed by each instance, unless its art shows a symbol with
+/// 9-slice guides: those are cut by the transform they end up placed with, so their art is
+/// measured through the cells of each instance, as drawing places it.
+pub(crate) struct FineImages<'a> {
+    doc: &'a Document,
+    boxes: SymbolBoxes<'a>,
+    templates: bool,
+    /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
+    /// itself, which drawing leaves out) or when it shows no image.
+    symbols: HashMap<&'a str, Option<Fine>>,
+    /// Whether each symbol's art shows a symbol with 9-slice guides, by name.
+    sliced: HashMap<&'a str, bool>,
+    visits: u64,
+    stopped: bool,
+}
+
+impl<'a> FineImages<'a> {
+    /// The width, in pixels of a `w`×`h` render through `view`, of the narrowest image pixel of a
+    /// visible image that draws into it; `None` when none does, or when looking took too long or
+    /// was cancelled. Template layers count only when `templates` draws them.
+    pub(crate) fn finest(doc: &'a Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
+        let mut walk = FineImages {
+            doc,
+            boxes: doc.symbol_boxes().quick(),
+            templates,
+            symbols: HashMap::default(),
+            sliced: HashMap::default(),
+            visits: 0,
+            stopped: false,
+        };
+        let output = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+        let mut found = None;
+        for layer in &doc.layers {
+            walk.visit(layer, view, Affine::IDENTITY, output, 0, &mut found);
+        }
+        if walk.stopped {
+            return None;
+        }
+        found.map(|f| f.px).filter(|px| px.is_finite() && *px > 0.0)
+    }
+
+    /// Charges one object; false once the walk is past its budget or cancelled.
+    fn charge(&mut self) -> bool {
+        #[cfg(test)]
+        FINE_IMAGE_VISITED.with(|v| v.set(v.get() + 1));
+        self.visits += 1;
+        if self.visits > FINE_IMAGE_VISITS || (self.visits.is_multiple_of(1024) && vectorcraft_doc::cancel::is_cancelled()) {
+            self.stopped = true;
+        }
+        !self.stopped
+    }
+
+    /// Adds the images of `n` to `found`. `place` takes `n`'s art to the document, as instances
+    /// around it place it, and `view` takes the document to the space of `found`, where `clip`
+    /// bounds what shows. `depth` counts the objects and symbols around `n`, as drawing does.
+    fn visit(&mut self, n: &'a Node, view: Affine, place: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible || (!self.templates && n.is_template()) {
+            return;
+        }
+        let to = view * place;
+        match &n.kind {
+            NodeKind::Image(im) => Self::add(to * im.xf, Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), 1.0, clip, found),
+            NodeKind::SymbolInstance { symbol, xf } => self.instance(symbol, view, place * *xf, clip, depth + 1, found),
+            _ => {}
+        }
+        let Some(children) = n.children() else { return };
+        let (clip, children) = match children.split_first() {
+            // Only what lies inside the clipping path shows. Effects can move or grow the region
+            // it clips to: then everything inside counts.
+            Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                Some(b) if !rects_overlap(to.transform_rect_bbox(b), clip) => return,
+                Some(b) => (to.transform_rect_bbox(b).intersect(clip), rest),
+                None => (clip, rest),
+            },
+            _ => (clip, &children[..]),
+        };
+        for c in children {
+            self.visit(c, view, place, clip, depth + 1, found);
+        }
+    }
+
+    /// Adds the images of an instance of symbol `name` that `xf` places in the document.
+    fn instance(&mut self, name: &'a str, view: Affine, xf: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        let Some(sym) = self.boxes.symbol(name) else { return };
+        if let Some(map) = self.doc.symbol_slice_map(name, xf) {
+            // Each cell places its part of the art at its own scale.
+            if let Some(b) = sym.art.geometric_bounds_with(&self.boxes)
+                && !rects_overlap(view.transform_rect_bbox(map.placement_bounds(b)), clip)
+            {
+                return;
+            }
+            self.visit_sliced(&sym.art, &map, view, clip, depth, found);
+        } else if self.shows_sliced(name, &sym.art) {
+            // The 9-slice symbols in the art are cut by where this instance places them.
+            self.visit(&sym.art, view, xf, clip, depth, found);
+        } else if let Some(art) = self.symbol(name, &sym.art, depth) {
+            Self::add(view * xf, art.reach, art.px, clip, found);
+        }
+    }
+
+    /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`: each image
+    /// and each instance through every cell its box reaches.
+    fn visit_sliced(&mut self, n: &'a Node, map: &vectorcraft_doc::NineSliceMap, view: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible {
             return;
         }
         match &n.kind {
             NodeKind::Image(im) => {
-                let bounds = (view * im.xf).transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
-                if rects_overlap(bounds, walk.output) {
-                    // The smaller singular value of the image's pixel-to-output map: the width of an
-                    // image pixel across its narrowest direction.
-                    let [a, b, c, d, _, _] = (view * im.xf).as_coeffs();
-                    let sum = a * a + b * b + c * c + d * d;
-                    let det = a * d - b * c;
-                    let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
-                    let narrowest = det.abs() / widest;
-                    // A flat image (no area) draws no pixels and says nothing of their size.
-                    if narrowest.is_finite() && narrowest > 0.0 {
-                        walk.finest = Some(walk.finest.map_or(narrowest, |f| f.min(narrowest)));
-                    }
+                let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+                for cell in map.cells_reached(im.xf.transform_rect_bbox(pixels)) {
+                    Self::add(view * cell * im.xf, pixels, 1.0, clip, found);
                 }
             }
-            NodeKind::SymbolInstance { symbol, xf } if depth < SYMBOL_DEPTH => {
-                if let Some(def) = walk.doc.symbols.iter().find(|s| s.name == *symbol) {
-                    visit(walk, &def.art, view * *xf, depth + 1);
+            NodeKind::SymbolInstance { .. } => {
+                let cells = match n.geometric_bounds_with(&self.boxes) {
+                    Some(b) => map.cells_reached(b),
+                    None => vec![map.cell_at(craft_geom::Point::ZERO)],
+                };
+                for cell in cells {
+                    self.visit(n, view, cell, clip, depth, found);
                 }
             }
-            _ => {}
-        }
-        for c in n.children().into_iter().flatten() {
-            visit(walk, c, view, depth);
+            _ => {
+                for c in n.children().into_iter().flatten() {
+                    self.visit_sliced(c, map, view, clip, depth + 1, found);
+                }
+            }
         }
     }
-    let mut walk = Walk { doc, output: Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), templates, finest: None };
-    for layer in &doc.layers {
-        visit(&mut walk, layer, view, 0);
+
+    /// Whether the art of symbol `name` shows a symbol with 9-slice guides, found once a symbol.
+    fn shows_sliced(&mut self, name: &'a str, art: &Node) -> bool {
+        let boxes = &self.boxes;
+        *self.sliced.entry(name).or_insert_with(|| boxes.draws_sliced_symbols(art))
     }
-    walk.finest
+
+    /// The images of symbol `name` (whose art shows no 9-slice symbol) in symbol space, measured
+    /// the first time it is asked for.
+    fn symbol(&mut self, name: &'a str, art: &'a Node, depth: usize) -> Option<Fine> {
+        if let Some(kept) = self.symbols.get(name) {
+            return *kept;
+        }
+        self.symbols.insert(name, None);
+        let mut found = None;
+        let everywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        self.visit(art, Affine::IDENTITY, Affine::IDENTITY, everywhere, depth, &mut found);
+        self.symbols.insert(name, found);
+        found
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and whose images reach `reach`, both before
+    /// `to`, to `found` where it shows within `clip`. Through `to` the pixel is at least `px` times
+    /// `to`'s smaller singular value wide: the narrowest it can come out.
+    fn add(to: Affine, reach: Rect, px: f64, clip: Rect, found: &mut Option<Fine>) {
+        let bounds = to.transform_rect_bbox(reach);
+        if !rects_overlap(bounds, clip) {
+            return;
+        }
+        let [a, b, c, d, _, _] = to.as_coeffs();
+        let sum = a * a + b * b + c * c + d * d;
+        let det = a * d - b * c;
+        let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+        let narrowest = det.abs() / widest * px;
+        // Flat art (no area) draws no pixels and says nothing of their size.
+        if narrowest.is_finite() && narrowest > 0.0 {
+            Fine::add(found, Fine { px: narrowest, reach: bounds.intersect(clip) });
+        }
+    }
+}
+
+/// Whether live effects on clipping path `path`, or on what it clips by, may reshape the region it
+/// clips to ([`effects::clip_outline`]).
+fn reshapes(path: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    path.try_walk(&mut |n| if n.appearance.effects.is_empty() && !effects::has_item_geometry(n) { Continue(()) } else { Break(()) }).is_break()
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.

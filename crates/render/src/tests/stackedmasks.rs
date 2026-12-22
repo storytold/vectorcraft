@@ -503,3 +503,45 @@ fn cmyk_exports_show_fine_black_and_cyan_as_an_rgb_document_does() {
         assert!(close(got, want, 4.0), "{px} px/pt: CMYK {got:?}, RGB {want:?}");
     }
 }
+
+/// A CMYK PSD layer of a partly transparent black image finer than its pixels keeps solid black
+/// ink wherever it paints: the layer's alpha and its inks are drawn at the same supersampling, so
+/// dividing one by the other gives the image's own K100. The image is uneven and off the pixel
+/// grid, so the two would differ pixel by pixel at different supersampling.
+#[test]
+fn a_cmyk_psd_layer_of_fine_black_keeps_its_black_ink() {
+    use crate::encode::jpeg::ColorModel;
+    use crate::encode::psd::PsdOptions;
+    let mut d = Document::new(16.0, 16.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let black = |x: u32, y: u32| (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)) % 7 < 3;
+    d.images.insert("k".into(), ImageBlob::new("image/tiff", bilevel_tiff(64, 64, black)));
+    let im = ImageObject {
+        key: "k".into(),
+        width: 64,
+        height: 64,
+        xf: Affine::translate((0.3, 0.45)) * Affine::scale(0.23),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    for ppi in [18.0, 36.0] {
+        let o = encode::RasterExportOptions {
+            ppi,
+            psd: PsdOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..PsdOptions::default() },
+            ..Default::default()
+        };
+        let file = Renderer::new().export_region(&d, Rect::new(0.0, 0.0, 16.0, 16.0), encode::RasterFormat::Psd, &o).unwrap();
+        let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+        let layer = psd.iter_layers().find(|l| !l.record.rect.is_empty()).expect("a layer with pixels");
+        let (alpha, k) = (layer.channel_bytes(-1).unwrap(), layer.channel_bytes(3).unwrap());
+        assert!(alpha.iter().any(|a| (1..255).contains(a)), "{ppi} ppi: partly transparent, alpha {alpha:?}");
+        // Inverted: 0 is solid ink.
+        let painted: Vec<u8> = alpha.iter().zip(&k).filter(|(a, _)| **a > 0).map(|(_, k)| 255 - k).collect();
+        assert!(!painted.is_empty() && painted.iter().all(|k| *k >= 250), "{ppi} ppi: black ink where it paints, got {painted:?}");
+    }
+}

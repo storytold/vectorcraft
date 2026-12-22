@@ -22,6 +22,7 @@ mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod guardband;
+mod inksupersample;
 mod isolation;
 mod keptpath;
 mod knockout;
