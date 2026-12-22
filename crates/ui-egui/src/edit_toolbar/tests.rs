@@ -76,6 +76,13 @@ fn drawer(nodes: &Nodes) -> Rect {
     named(nodes, EDIT).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the drawer is open")
 }
 
+/// The rail's Edit Toolbar button while the drawer is open: the node of that name outside the drawer, whose title has
+/// the name too. Its size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
+fn rail_button(nodes: &Nodes) -> Rect {
+    let open = drawer(nodes);
+    named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
+}
+
 /// The toolbar button of `tool`: the rail names a tool by its label (its shortcut is in its tip).
 fn button_name(tool: &str) -> String {
     tl!(tool_info(tool).unwrap().label).to_string()
@@ -202,6 +209,7 @@ fn toggling_draw_mode_controls_keeps_the_drawer_open() {
             let (mut nodes, mut time) = open_drawer(&mut app, &ctx, size);
             for n in 0..4 {
                 let at = inside(&nodes, label, drawer(&nodes)).center();
+                let before = rail_button(&nodes);
                 frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), button(at, true)]);
                 frame_in(&mut app, &ctx, size, time + 0.05, vec![button(at, false)]);
                 for k in 2..5 {
@@ -210,6 +218,15 @@ fn toggling_draw_mode_controls_keeps_the_drawer_open() {
                 time += 0.5;
                 assert_eq!(app.ui.toolbar_show.draw_mode, n % 2 == 1, "click {} on {label} should toggle the row", n + 1);
                 assert!(app.ui.tools_drawer, "click {} on {label} closed the drawer (two columns {double}, window {size:?})", n + 1);
+                // The tall window shows the whole rail; the short one clips the button's bounds to the rail's view.
+                if size == SCREEN {
+                    let after = rail_button(&nodes);
+                    assert!(
+                        (after.center().y - before.center().y).abs() > 1.0,
+                        "click {} on {label} should move the Edit Toolbar button: {before:?} to {after:?} (two columns {double})",
+                        n + 1
+                    );
+                }
             }
             assert!(app.ui.toolbar_show.draw_mode, "four clicks on {label} leave it on (two columns {double}, window {size:?})");
         }
@@ -231,12 +248,6 @@ fn scrolling_the_tools_panel_keeps_the_drawer_open() {
     let mut app = app();
     let ctx = ctx();
     let (nodes, mut time) = open_drawer(&mut app, &ctx, size);
-    // The rail's Edit Toolbar button is the node of that name outside the drawer, whose title has the name too. Its
-    // size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
-    let rail_button = |nodes: &Nodes| {
-        let open = drawer(nodes);
-        named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
-    };
     let at = pos2(rail_button(&nodes).center().x, size.y / 2.0);
     frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(-5000.0)]);
     for _ in 0..4 {
