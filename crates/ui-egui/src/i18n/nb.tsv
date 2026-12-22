@@ -4408,6 +4408,7 @@ theme	Appearance	Utseende
 @msg	fonts not copied: {fonts}	skrifter som ikke ble kopiert: {fonts}
 @msg	(fonts not copied: {fonts})	(skrifter som ikke ble kopiert: {fonts})
 @msg	({note}) ({more})	({note}) ({more})
+@msg	{note}) ({more}	{note}) ({more}
 @msg	a new document refuses this file because of these variables: {names}	et nytt dokument avviser denne filen på grunn av disse variablene: {names}
 	3D Export Format	3D-eksportformat
 	Align to Pixel Grid	Still mot pikselrutenett
@@ -4534,15 +4535,15 @@ theme	Appearance	Utseende
 	Symbol Libraries	Symbolbiblioteker
 	Symbol Library	Symbolbibliotek
 	Symbol Options…	Symbolalternativer…
-	Symbol Screener Tool	Verktyg for symbolopacitet
-	Symbol Scruncher Tool	Verktyg for å dra ihop symboler
-	Symbol Shifter Tool	Verktyg for å flytta symboler
-	Symbol Sizer Tool	Verktyg for symbolstorlek
-	Symbol Spinner Tool	Verktyg for å rotera symboler
+	Symbol Screener Tool	Verktøy for symbolgjennomsiktighet
+	Symbol Scruncher Tool	Verktøy for å trekke sammen symboler
+	Symbol Shifter Tool	Verktøy for å flytte symboler
+	Symbol Sizer Tool	Verktøy for symbolstørrelse
+	Symbol Spinner Tool	Verktøy for å rotere symboler
 	Symbol Sprayer	Symbolsprayer
 	Symbol Sprayer Tool	Symbolsprayeverktøy
 	Symbol Stainer Tool	Fargeleggingsverktøy for symboler
-	Symbol Styler Tool	Verktyg for symbolstil
+	Symbol Styler Tool	Verktøy for symbolstil
 	Symbolism Tool	Symbolverktøy
 	System Layout	Systemoppsett
 	System Title Bar	Systemets tittellinje
@@ -4560,7 +4561,7 @@ theme	Appearance	Utseende
 	Text Tweaker	Tekstjusteringsverktøy
 	Text Tweaker…	Tekstjusteringsverktøy…
 	Text Wrap	Tekstombryting
-	Text Wrap Options…	Alternativ for textombrytning…
+	Text Wrap Options…	Alternativer for tekstombryting…
 	Texturizer…	Tekstureffekt…
 	Thin Space	Tynn mellomrom
 	Third Space	Tredjedelsmellomrom
@@ -4650,7 +4651,7 @@ theme	Appearance	Utseende
 	Update Dimensions	Oppdater mått
 	Update Links	Oppdater koblinger
 	Update Selection	Oppdater utvalg
-	Update While Dragging	Uppdatera ved dragning
+	Update While Dragging	Oppdater mens du drar
 	Use Compression	Bruk komprimering
 	Use Japanese Crop Marks	Bruk japanske beskjæringsmerker
 	Use Library Item	Bruk bibliotekobjekt
@@ -4716,7 +4717,7 @@ theme	Appearance	Utseende
 	Vertical Distribute Space	Fordel mellomrommet vertikalt
 	Vertical Distribute Top	Fordel toppen vertikalt
 	Vertical Type on a Path Tool	Verktøy for loddrett tekst på bane
-	View Opacity Mask	Visa opasitetsmaske
+	View Opacity Mask	Vis dekningsmaske
 	Warp Tool	Forvrengingsverktøy
 	Water Paper…	Vannpapir…
 	Watercolor…	Akvarell…
@@ -4796,28 +4797,28 @@ theme	Appearance	Utseende
 	Swap start and end arrowheads	Bytt start- og sluttpilspisser
 	Swatch Conflict	Fargeprøvekonflikt
 	Swatch Name:	Navn på fargeprøve:
-	Swatch Tiles	Rutvy for fargeruter
+	Swatch Tiles	Ruteflis for fargeprøver
 	Swatch exchange files keep solid colors only.	Filer for fargeprøveutveksling lagrer bare heltrukne farger.
 	Switch workspace	Bytt arbeidsområde
 	Switch x/y	Bytt x/y
 	Symbol Options	Symbolalternativer
 	Symbol Set Density:	Tetthet for symbolsett:
 	Symbol Type:	Symboltype:
-	Symbolism Tools Options	Alternativ for symbolverktyg
+	Symbolism Tools Options	Alternativer for symbolverktøy
 	Syntax newer than ES3	Syntaks nyere enn ES3
 	System Title Bar takes precedence over this option while it is on.	Systemets tittellinje har forrang foran dette valget så lenge den er på.
 	Tate-chu-yoko Settings	Innstillinger for tate-chu-yoko
 	Template literal not closed	Malstrengen er ikke avsluttet
 	Templates…	Maler…
 	Text Displayed in Cell:	Tekst vist i cellen:
-	Text Export Options	Alternativ for textexport
+	Text Export Options	Alternativer for teksteksport
 	Text Flow	Tekstflyt
-	Text Import Options	Alternativ for textimport
+	Text Import Options	Alternativer for tekstimport
 	Thai	Thai
 	The Print Tiling tool placed the pages.	Verktøyet Utskriftsoppdeling plasserte sidene.
 	The VECTORCRAFT_TITLEBAR environment variable chooses the title bar while it is set.	Miljøvariabelen VECTORCRAFT_TITLEBAR bestemmer tittellinjen så lenge den er satt.
 	The active document changed while the screen color sampler was open	Det aktive dokumentet ble endret mens fargevelgeren fra skjermen var åpen
-	The art keeps its own colors.	Grafiken behåller sina egna farger.
+	The art keeps its own colors.	Grafikken beholder sine egne farger.
 	The bounds of the visible art.	Grensene for den synlige grafikken.
 	The cell shows the type object's text as HTML.	Cella viser tekstobjektets tekst som HTML.
 	The dialog was closed before its file dialog answered	Dialogen ble lukket før fildialogen svarte
@@ -4860,7 +4861,7 @@ theme	Appearance	Utseende
 	Tools take a single key (optionally with Shift)	Verktøy tar én enkelt tast (eventuelt med Shift)
 	Top Left:	Uppe til venstre:
 	Top Right:	Uppe til høyre:
-	Top to Bottom	Uppifrån og ned
+	Top to Bottom	Ovenfra og ned
 	Top-Justified Tab	Toppenjustert tabulator
 	Top-to-Top Leading	Linjeavstand overkant til overkant
 	Total Width:	Total bredde:
@@ -4894,7 +4895,7 @@ theme	Appearance	Utseende
 	Unlink the mask	Koble fra masken
 	Unlock Variables	Lås opp variabler
 	Unnamed Objects	Navnløse objekter
-	Unprintable margin:	Utskrivbar marg:
+	Unprintable margin:	Ikke-utskrivbar marg:
 	Unshift	Uten forskjøving
 	Up/Down:	Opp/ned:
 	Update Link	Oppdater kobling
@@ -4937,7 +4938,7 @@ theme	Appearance	Utseende
 	Vertically Scaled	Skalert loddrett
 	Video Ruler Pixel Aspect Ratio:	Pixelproportion for videolinjaler:
 	View Artboard Only	Vis bare monteringsflaten
-	View PDF after saving	Visa PDF etter sparning
+	View PDF after saving	Vis PDF etter lagring
 	Viewing Angle:	Synsvinkel:
 	Viewing Distance:	Siktsavstand:
 	Volume	Volum
@@ -4953,7 +4954,7 @@ theme	Appearance	Utseende
 	Write Layers	Skriv lag
 	Write the document as a file in its own format	Skriv dokumentet som en fil i eget format
 	Writes, moves or deletes files	Skriver, flytter eller sletter filer
-	XML literal not closed	XML-literalen er ikke avslutad
+	XML literal not closed	XML-literalen er ikke avsluttet
 	Your browser downloads the files (several as one .zip).	Nettleseren din laster ned filene (flere samlet i én .zip).
 	Your changes will be lost if you don't save them.	Endringene dine går tapt hvis du ikke lagrer dem.
 	[Default] is protected: New… starts an editable copy.	[Standard] er beskyttet: Ny… starter en redigerbar kopi.
@@ -4961,8 +4962,8 @@ theme	Appearance	Utseende
 	above	over
 	dash	bindestrek
 	e.g. 1-3, 5	f.eks. 1-3, 5
-	from the format's public description	fra formatets offentliga beskrivning
-	from your earlier imports	fra dina tidigare importer
+	from the format's public description	fra formatets offentlige beskrivelse
+	from your earlier imports	fra dine tidligere importer
 	gap	mellomrom
 	glyph {id}	glyff {id}
 	hyphens	bindestreker
@@ -4976,7 +4977,7 @@ theme	Appearance	Utseende
 	not known yet	ikke kjent ennå
 	of characters used	av tegnene som er brukt
 	of {count}	av {count}
-	or more spaces with a tab	eller flere blanksteg med en tabb
+	or more spaces with a tab	eller flere mellomrom med en tabulator
 	per slice	per snitt
 	slices across, evenly spaced	skiver bortover, jevnt fordelt
 	slices down, evenly spaced	skiver nedover, jevnt fordelt
@@ -5000,7 +5001,7 @@ theme	Appearance	Utseende
 	{shortcut} with the tool sizes the brush	{shortcut} med verktøyet endrer penselstørrelsen
 	{title} (selection)	{title} (utvalg)
 	{tool} Options	Alternativ for {tool}
-	{tool} Tool Options	Valg for verktoyet {tool}
+	{tool} Tool Options	Valg for verktøyet {tool}
 	{warning}: click to correct to the closest color ({hex})	{warning}: klikk for å rette til nærmeste farge ({hex})
 	“{file}” is protected by a password.	«{file}» er passordbeskyttet.
 	Symbol Screener	Symbolfremhever
@@ -5012,7 +5013,7 @@ theme	Appearance	Utseende
 	Symbol Styler	Symbolstyler
 	Temperature/Tint	Temperatur/fargetone
 	Text Orientation	Tekstretning
-	Text Wrap Options	Alternativ for textombrytning
+	Text Wrap Options	Alternativer for tekstombryting
 	Typing	Skriving
 	Wrinkle	Rynker
 swatch	Azure	Asurblå
@@ -5088,10 +5089,10 @@ swatch	[Registration]	[Passmerke]
 @msg	Text options: {e}	Tekstvalg: {e}
 @msg	`align` is start, center or end	`align` er start, center eller end
 @msg	`anchors` must be an array of [subpath, anchor] pairs	`anchors` må være en array av [subpath, anchor]-par
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` må liste ankarpunktsindex (0, 1, 2…), ikke {k}
-@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` må liste ankarpunktsindex (0, 1, 2…), ikke {v}
-@msg	`artboards` must be a list of artboard indices	`artboards` må være en liste med ritytsindex
-@msg	`asset` is the asset id (see assets.list)	`asset` er resursens id (se assets.list)
+@msg	`anchors` must list anchor indices (0, 1, 2…), not {k}	`anchors` må liste ankerpunktindekser (0, 1, 2…), ikke {k}
+@msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` må liste ankerpunktindekser (0, 1, 2…), ikke {v}
+@msg	`artboards` must be a list of artboard indices	`artboards` må være en liste med monteringsflateindekser
+@msg	`asset` is the asset id (see assets.list)	`asset` er ressursens id (se assets.list)
 @msg	`at` must be a byte offset	at må være en byteforskyvning
 @msg	`autoLeading` must be a number	autoLeading må være et tall
 @msg	`burasagari` must be "none", "standard" or "forced"	`burasagari` må være "none", "standard" eller "forced"
@@ -5099,7 +5100,7 @@ swatch	[Registration]	[Passmerke]
 @msg	`charAlign` must be "romanBaseline", "emBoxTop", "emBoxCenter", "emBoxBottom", "icfTop" or "icfBottom"	`charAlign` må være "romanBaseline", "emBoxTop", "emBoxCenter", "emBoxBottom", "icfTop" eller "icfBottom"
 @msg	`charDirection` must be "default", "leftToRight" or "rightToLeft"	`charDirection` må være "default", "leftToRight" eller "rightToLeft"
 @msg	`clearStroke` requires `stroke: false`, `ids: []` and no `stop`	clearStroke krever stroke: false, ids: [] og ingen stopp
-@msg	`clear` must be a list of type object ids, not {v}	`clear` må være en liste med id:n for textobjekt, ikke {v}
+@msg	`clear` must be a list of type object ids, not {v}	`clear` må være en liste med id-er for tekstobjekter, ikke {v}
 @msg	`clear` must list type objects; {_1} is not one	clear må liste opp tekstobjekter; {_1} er ikke et tekstobjekt
 @msg	`clear` must not list `id`	`clear` får ikke liste `id`
 @msg	`color` needs a `rule` to make the theme from	color trenger en rule å bygge temaet fra
@@ -5109,17 +5110,17 @@ swatch	[Registration]	[Passmerke]
 @msg	`commands` must not be empty	`commands` kan ikke være tom
 @msg	`contents` goes with `to`	contents hører sammen med to
 @msg	`corners` must be sharp, round or square, not `{other}`	`corners` må være sharp, round eller square, ikke `{other}`
-@msg	`corners` must list anchor indices (0, 1, 2…), not {v}	`corners` må liste ankarpunktsindex (0, 1, 2…), ikke {v}
+@msg	`corners` must list anchor indices (0, 1, 2…), not {v}	`corners` må liste ankerpunktindekser (0, 1, 2…), ikke {v}
 @msg	`dataBase64` is larger than the module limit	dataBase64 er større enn modulgrensen
-@msg	`dataBase64` is not valid base64	`dataBase64` er ikke giltig base64
-@msg	`defaultsOnly` cannot be combined with `ids`, `reverse` or `append`	`defaultsOnly` kan ikke kombineras med `ids`, `reverse` eller `append`
+@msg	`dataBase64` is not valid base64	`dataBase64` er ikke gyldig base64
+@msg	`defaultsOnly` cannot be combined with `ids`, `reverse` or `append`	`defaultsOnly` kan ikke kombineres med `ids`, `reverse` eller `append`
 @msg	`depth` and `childLimit` slice the summary: pass `summary: true`	depth og childLimit begrenser sammendraget: oppgi summary: true
 @msg	`design` is a design name, or null for plain columns	design er et designnavn, eller null for vanlige kolonner
 @msg	`design` is a design name, or null for the default marker	design er et designnavn, eller null for standardmarkøren
 @msg	`destinationFolder` is required when destination is `folder`	destinationFolder kreves når destination er folder
 @msg	`destination` must be `none`, `saveAndClose` or `folder`	`destination` må være `none`, `saveAndClose` eller `folder`
 @msg	`digits` must be one of {_1}	`digits` må være én av {_1}
-@msg	`dimImages` is a percentage or false	`dimImages` er en procentsats eller false
+@msg	`dimImages` is a percentage or false	`dimImages` er en prosentandel eller false
 @msg	`direction` must be "auto", "leftToRight" or "rightToLeft"	`direction` må være "auto", "leftToRight" eller "rightToLeft"
 @msg	`each` is the value one design stands for, more than 0	each er verdien én design står for, større enn 0
 @msg	`end` must be "start" or "end"	`end` må være "start" eller "end"
@@ -5129,11 +5130,11 @@ swatch	[Registration]	[Passmerke]
 @msg	`expand` must be true or false	`expand` må være true eller false
 @msg	`files` must be 1 to 1000 paths of font files the last text.findFontFiles search found	files må være 1 til 1000 stier til skriftfiler som siste text.findFontFiles-søk fant
 @msg	`folder` must be an absolute folder path	folder må være en absolutt mappesti
-@msg	`fontAxes` must be an object of axis tags and values, such as {"wght"}	fontAxes må være et objekt med aksetagger og verdier, som {"wght"}
+@msg	`fontAxes` must be an object of axis tags and values, such as {{"wght": 650}}	`fontAxes` må være et objekt med aksetagger og verdier, som {{"wght": 650}}
 @msg	`format` must be a string	`format` må være en streng
 @msg	`format` must be one of {_1}	`format` må være én av {_1}
 @msg	`fractions` is chop or scale	`fractions` er chop eller scale
-@msg	`from` and `to` must differ	`from` og `to` må skilja sig åt
+@msg	`from` and `to` must differ	`from` og `to` må være forskjellige
 @msg	`from` has an empty frame	`from` har en tom ramme
 @msg	`from` must be a non-negative integer	from må være et ikke-negativt heltall
 @msg	`from` must be area type or type on a path	`from` må være områdetekst eller tekst på bane
@@ -5144,7 +5145,7 @@ swatch	[Registration]	[Passmerke]
 @msg	`id` must be a node id	id må være en node-ID
 @msg	`id` must be an object id, not {v}	id må være en objekt-id, ikke {v}
 @msg	`ids` must name Objects on Path groups or objects in them	`ids` må navngi Objekter på bane-grupper eller objekt i dem
-@msg	`ids` takes at most {MAX_INSPECT_IDS} ids	`ids` tar høyst {MAX_INSPECT_IDS} id:n
+@msg	`ids` takes at most {MAX_INSPECT_IDS} ids	`ids` tar maksimalt {MAX_INSPECT_IDS} id-er
 @msg	`imageMap` must be none, rectangle or polygon	`imageMap` må være none, rectangle eller polygon
 @msg	`in` must be [x, y]	`in` må være [x, y]
 @msg	`includeArtboardFill` must be true or false	`includeArtboardFill` må være true eller false
@@ -5176,20 +5177,20 @@ swatch	[Registration]	[Passmerke]
 @msg	`mode` must be "straight", "bezier" or "arc"	`mode` må være "straight", "bezier" eller "arc"
 @msg	`mode` must be one of {_1}	`mode` må være én av {_1}
 @msg	`mojikumi` must be "none" or "lineEndHalf"	`mojikumi` må være "none" eller "lineEndHalf"
-@msg	`name` must be 1-64 printable characters	`name` må være 1-64 utskrivbara tegn
+@msg	`name` must be 1-64 printable characters	`name` må være 1–64 utskrivbare tegn
 @msg	`names` is a list of preset names	names er en liste med navn på forhåndsvalg
 @msg	`names` lists preset names	names lister opp navn på forhåndsvalg
 @msg	`names` must be a list of names	`names` må være en liste med navn
 @msg	`names` must be a list of swatch names	`names` må være en liste med navn på fargeruter
 @msg	`names` must be an array of style names	`names` må være en array med stilnavn
 @msg	`new` is a design name, or true	new er et designnavn eller true
-@msg	`path` must be a folder	`path` må være en mapp
+@msg	`path` must be a folder	`path` må være en mappe
 @msg	`path` must be a path object	path må være et baneobjekt
 @msg	`pivot` must be a whole number from 0 to 8	pivot må være et heltall fra 0 til 8
 @msg	`points` must be a list of [x, y] points	`points` må være en liste med punkter [x, y]
-@msg	`points` must be a list of point indexes	`points` må være en liste med punktindex
-@msg	`points` must be an array of point indices	`points` må være en array med punktindex
-@msg	`points` must be point indexes	`points` må være punktindex
+@msg	`points` must be a list of point indexes	`points` må være en liste med punktindekser
+@msg	`points` must be an array of point indices	`points` må være en array med punktindekser
+@msg	`points` must be point indexes	`points` må være punktindekser
 @msg	`port` must be "in" or "out"	`port` må være "in" eller "out"
 @msg	`position` is above or below	`position` er above eller below
 @msg	`preset` must be a string	`preset` må være en streng
@@ -5207,14 +5208,14 @@ swatch	[Registration]	[Passmerke]
 @msg	`shift` must be a number of points	`shift` må være et antall punkter
 @msg	`showCenter` must be true or false	`showCenter` må være true eller false
 @msg	`singleWordJustification` must be "fullJustify", "alignLeft", "alignCenter" or "alignRight"	`singleWordJustification` må være "fullJustify", "alignLeft", "alignCenter" eller "alignRight"
-@msg	`size` is a percentage of the base text's size, 1 to 100	`size` er en prosentandel av bastextens størrelse, 1 til 100
+@msg	`size` is a percentage of the base text's size, 1 to 100	`size` er en prosentandel av grunnskriftens størrelse, 1 til 100
 @msg	`source` and `target` are the same object	source og target er samme objekt
 @msg	`source` must be `folder` or `datasets`	`source` må være `folder` eller `datasets`
 @msg	`spacing` must be a number	spacing må være et tall
 @msg	`spacing` must be a number of points, 0 or more, or "auto"	`spacing` må være et antall punkter, 0 eller mer, eller "auto"
 @msg	`start` must be a finite number	start må være et endelig tall
-@msg	`starts` must be an array of anchor indices (or nulls)	`starts` må være en array med ankarpunktsindex (eller null)
-@msg	`status` must be linked, embedded, missing or modified, or a list of them	`status` må være linked, embedded, missing eller modified, eller en liste med sådana
+@msg	`starts` must be an array of anchor indices (or nulls)	`starts` må være en array med ankerpunktindekser (eller null)
+@msg	`status` must be linked, embedded, missing or modified, or a list of them	`status` må være linked, embedded, missing eller modified, eller en liste av dem
 @msg	`stop` must be a stop index	stop må være en stoppindeks
 @msg	`story` styles the whole story: give no `start` or `end`	`story` formaterer hele teksten: ikke oppgi `start` eller `end`
 @msg	`story` takes the whole story: give no `start` or `end`	`story` tar hele teksten: ikke oppgi `start` eller `end`
@@ -5228,10 +5229,10 @@ swatch	[Registration]	[Passmerke]
 @msg	`tint` must be a number (%)	tint må være et tall (%)
 @msg	`tint` needs a global or spot colour	tint trenger en globalfarge eller punktfarge
 @msg	`to` is already threaded	`to` er allerede sammenlenket
-@msg	`to` is the design's new name	`to` er designens nya navn
+@msg	`to` is the design's new name	`to` er designets nye navn
 @msg	`to` must be a closed path, area type or type on a path other than `from`	`to` må være en lukket bane, områdetekst eller tekst på bane som ikke er `from`
 @msg	`to` must be a whole number	to må være et heltall
-@msg	`to` takes the rows of one object's stack, not aligned rows	`to` tar raderna i et objekts stapel, ikke justerade rader
+@msg	`to` takes the rows of one object's stack, not aligned rows	`to` tar radene i ett objekts stabel, ikke justerte rader
 @msg	`useLab` must be true or false	`useLab` må være true eller false
 @msg	`vAlign` must be default, top, middle, baseline or bottom	`vAlign` må være default, top, middle, baseline eller bottom
 @msg	`values` must be a list	`values` må være en liste
@@ -5240,11 +5241,11 @@ swatch	[Registration]	[Passmerke]
 @msg	`values` names a kind twice	`values` navngir en type to ganger
 @msg	`version`, `description` or `author` is too long	`version`, `description` eller `author` er for lang
 @msg	`warnings` must be a list of strings	warnings må være en liste med strenger
-@msg	`{_1}` can't be edited or removed	`{_1}` kan ikke redigeras eller tas bort
-@msg	`{_1}` is a live effect: apply it with effect.apply {{"effect"}"}}	`{_1}` er en liveeffekt: legg den på med effect.apply {{"effect"}"}}
+@msg	`{_1}` can't be edited or removed	`{_1}` kan ikke redigeres eller fjernes
+@msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` er en liveeffekt: legg den på med effect.apply {{"effect": "{_2}"}}
 @msg	`{_1}` is a {_2}, not an exporter	`{_1}` er av typen {_2}, ikke en eksportfunksjon
 @msg	`{_1}` is an exporter: export with document.export {{"format": "{_2}"}}	`{_1}` er en eksportfunksjon: eksporter med document.export {{"format": "{_2}"}}
-@msg	`{_1}` is built in and always listed	`{_1}` er innebygd og listas alltid
+@msg	`{_1}` is built in and always listed	`{_1}` er innebygd og listes alltid
 @msg	`{_1}` is not a font file the last text.findFontFiles search found	{_1} er ikke en skriftfil som det siste text.findFontFiles-søket fant
 @msg	`{_1}` would be overwritten by the package: choose a different folder or name	{_1} ville blitt overskrevet av pakken: velg en annen mappe eller et annet navn
 @msg	`{file}` has no art to place	`{file}` har ingen grafikk å plassere
@@ -5264,11 +5265,11 @@ swatch	[Registration]	[Passmerke]
 @msg	`{key}` must be a profile name or null	{key} må være et profilnavn eller null
 @msg	`{key}` must be a whole number of at least 0, not {n}	{key} må være et heltall på minst 0, ikke {n}
 @msg	`{key}` must be an appearance item index (paint order) or null	{key} må være en indeks for et utseendeobjekt (malingsrekkefølge) eller null
-@msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` må være en array med resurs-id:n (se assets.list)
+@msg	`{key}` must be an array of asset ids (see assets.list)	`{key}` må være en array med ressurs-id-er (se assets.list)
 @msg	`{key}` must be from 0 to 180 degrees, not {a}	`{key}` må være fra 0 til 180 grader, ikke {a}
 @msg	`{key}` must be from {_1} to {shift_max}	`{key}` må være fra {_1} til {shift_max}
 @msg	`{key}`: not a colour: {v}	`{key}`: ikke en farge: {v}
-@msg	`{k}.family` is required	`{k}.family` er obligatoriskt
+@msg	`{k}.family` is required	`{k}.family` er påkrevd
 @msg	`{k}` is a number 0..1	{k} er et tall 0..1
 @msg	`{k}` is true or false	`{k}` er true eller false
 @msg	`{k}` isn't an export setting: {_1}	{k} er ikke en eksportinnstilling: {_1}
@@ -5281,14 +5282,14 @@ swatch	[Registration]	[Passmerke]
 @msg	`{l}` isn't a global or spot colour	`{l}` er ikke en global farge eller spesialfarge
 @msg	`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText	{m} er ikke et punktgrafikkobjekt: bruk clipboard.importSvg, importPdf eller importText
 @msg	`{name}` can't be deleted	`{name}` kan ikke tas bort
-@msg	`{name}` can't be duplicated	`{name}` kan ikke dupliceras
-@msg	`{name}` can't be edited	`{name}` kan ikke redigeras
+@msg	`{name}` can't be duplicated	`{name}` kan ikke dupliseres
+@msg	`{name}` can't be edited	`{name}` kan ikke redigeres
 @msg	`{name}` can't be edited this way	{name} kan ikke redigeres på denne måten
 @msg	`{name}` can't be renamed	Det går ikke å gi nytt navn til `{name}`
 @msg	`{name}` can't name a folder	{name} kan ikke brukes som mappenavn
 @msg	`{name}` has no art to place	`{name}` har ingen grafikk å plassere
 @msg	`{name}` has no text to place	`{name}` har ingen tekst å plassere
-@msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` i Word-dokumentet er ikke UTF-8- eller UTF-16-text
+@msg	`{name}` in the Word document is not UTF-8 or UTF-16 text	`{name}` i Word-dokumentet er ikke UTF-8- eller UTF-16-tekst
 @msg	`{name}` in the Word document is not well-formed XML: {e}	{name} i Word-dokumentet er ikke velformet XML: {e}
 @msg	`{name}` in the Word document nests elements more than {MAX_NESTING} deep	{name} i Word-dokumentet nøster elementer dypere enn {MAX_NESTING}
 @msg	`{name}` is a built-in preset and is read-only: save it under another name	{name} er en innebygd forhåndsvalg og er skrivebeskyttet: lagre den under et annet navn
@@ -5300,13 +5301,13 @@ swatch	[Registration]	[Passmerke]
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	{name}: Minimum kan ikke overstige Ønsket, og Ønsket kan ikke overstige Maksimum
 @msg	`{n}` can't be deleted	`{n}` kan ikke tas bort
 @msg	`{n}` can't be merged	`{n}` kan ikke slås sammen
-@msg	`{n}` can't be moved	`{n}` kan ikke flyttas
+@msg	`{n}` can't be moved	`{n}` kan ikke flyttes
 @msg	`{n}` is not a colour swatch	`{n}` er ingen fargerute
 @msg	`{n}` isn't a solid colour	`{n}` er ingen enhetlig farge
 @msg	`{n}`: colour groups hold solid colours only	{n}: fargegrupper inneholder bare heltrukne farger
 @msg	`{other}` doesn't trace an image	`{other}` spor ikke et bilde
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	{s}: trinnets referanser kopierer inn mer enn {_1} MB verdier
-@msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` er ingen axeltagg: en tagg består av fyra tegn, til exempel "wght"
+@msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` er ingen aksetagg: en tagg består av fire tegn, for eksempel "wght"
 @msg	`{to}` is empty or already used	{to} er tomt eller allerede i bruk
 @msg	`{what}` is longer than {MAX_TEXT} bytes	{what} er lengre enn {MAX_TEXT} byte
 @msg	`{what}` must be text	`{what}` må være text
@@ -5358,7 +5359,7 @@ swatch	[Registration]	[Passmerke]
 @msg	a workspace keeps at most {MAX} toolbars	et arbeidsområde rommer maksimalt {MAX} verktøyfelt
 @msg	a {_1} series can't go in a {_2} graph	en serie av typen {_1} kan ikke inngå i et diagram av typen {_2}
 @msg	aiVersion {v}: "pdf" (PDF-compatible, the default) or "7" (legacy .ai, version 7)	aiVersion {v}: pdf (PDF-kompatibel, standard) eller 7 (eldre .ai, versjon 7)
-@msg	already editing an opacity mask	redigerar allerede en opasitetsmaske
+@msg	already editing an opacity mask	redigerer allerede en dekningsmaske
 @msg	already editing another object's opacity mask	redigerer allerede et annet objekts opasitetsmaske
 @msg	already in pattern editing mode	allerede i modus for mønsterredigering
 @msg	an artboard is listed twice	en monteringsflate er oppfort to ganger
@@ -5377,7 +5378,7 @@ swatch	[Registration]	[Passmerke]
 @msg	an unread object holds a frame of threaded type	et ulest objekt inneholder en ramme med sammenkoblet tekst
 @msg	an unread object is missing from its layer	et ulest objekt mangler i laget sitt
 @msg	anchor `smooth` must be true or false	ankarpunktens `smooth` må være true eller false
-@msg	anchor `{key}` must be [x, y]	ankarpunktens `{key}` må være [x, y]
+@msg	anchor `{key}` must be [x, y]	ankerpunktets `{key}` må være [x, y]
 @msg	anchor `{key}` must be a number	ankerpunktets {key} må være et tall
 @msg	angle and roundness must be finite	vinkel og rundhet må være endelige
 @msg	angles must be a list as long as pins (degrees or null)	angles må være en liste lika lång som pins (grader eller null)
@@ -5390,7 +5391,7 @@ swatch	[Registration]	[Passmerke]
 @msg	arrowScale must be [start, end]	arrowScale må være [start, end]
 @msg	artboard is a 0-based index	artboard er en 0-basert indeks
 @msg	artboard must be a 0-based index	artboard må være en 0-basert indeks
-@msg	artboard {i} doesn't print	monteringsflate {i} skrivs ikke ut
+@msg	artboard {i} doesn't print	monteringsflate {i} skrives ikke ut
 @msg	artboardLayout must be {layout?, columns?, spacing?, rightToLeft?}	artboardLayout må være {layout?, columns?, spacing?, rightToLeft?}
 @msg	artboardLayout.columns must be 1 or more	artboardLayout.columns må være 1 eller mer
 @msg	artboardLayout.layout must be gridByRow, gridByColumn, row or column	artboardLayout.layout må være gridByRow, gridByColumn, row eller column
@@ -5399,32 +5400,32 @@ swatch	[Registration]	[Passmerke]
 @msg	artboards must be a non-empty list	artboards må være en liste som ikke er tom
 @msg	artboards must be a number	artboards må være et tall
 @msg	asset `{_1}` has no art to export	ressursen {_1} har ingen grafikk å eksportere
-@msg	at most {MAX_KEYWORDS} keywords	høyst {MAX_KEYWORDS} nyckelord
+@msg	at most {MAX_KEYWORDS} keywords	maksimalt {MAX_KEYWORDS} nøkkelord
 @msg	at most {MAX_MATCHES} matches are kept	maksimalt {MAX_MATCHES} treff beholdes
 @msg	at most {MAX_POINTS} points	høyst {MAX_POINTS} punkter
 @msg	at most {MAX_QUEUE} files	høyst {MAX_QUEUE} filer
 @msg	at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`	maksimalt {MAX_UNGROUPED} parametre utenfor grupper: gi de andre en group
-@msg	at/rect lie outside the canvas	at/rect ligger utenfor arbetsytan
+@msg	at/rect lie outside the canvas	at/rect ligger utenfor lerretet
 @msg	attribute must be size|leading|tracking|kerning|baselineShift	attribute må være size|leading|tracking|kerning|baselineShift
 @msg	attrs must be an object	attrs må være et objekt
 @msg	automation path rejected: the folder's name isn't valid text	automatiseringsstien ble avvist: mappenavnet er ikke gyldig tekst
 @msg	automation path rejected: {_1} isn't valid text	automatiseringsstien ble avvist: {_1} er ikke gyldig tekst
 @msg	automation path rejected: {why}: {path}	automatiseringsstien ble avvist: {why}: {path}
 @msg	backgroundContents must be transparent or white	backgroundContents må være transparent eller white
-@msg	bad AES key	ugyldig AES-nyckel
+@msg	bad AES key	ugyldig AES-nøkkel
 @msg	bad `runs`: {e}	ugyldig verdi for `runs`: {e}
 @msg	bad arrowScale	ugyldig arrowScale
 @msg	bad base64	ugyldig base64
 @msg	bad colour	ugyldig farge
 @msg	bad colour in `colors`	ugyldig farge i `colors`
 @msg	bad colour {v} in groupColors	ugyldig farge {v} i groupColors
-@msg	bad cross-reference entry	ugyldig korsreferenspost
-@msg	bad cross-reference table	ugyldig korsreferenstabell
+@msg	bad cross-reference entry	ugyldig kryssreferanseoppføring
+@msg	bad cross-reference table	ugyldig kryssreferansetabell
 @msg	bad current colour {v}	ugyldig aktuell farge {v}
 @msg	bad dataBase64	ugyldig dataBase64
 @msg	bad edit	ugyldig redigering
 @msg	bad fill {v}	ugyldig fylling {v}
-@msg	bad fit: {e}	ugyldig anpassning: {e}
+@msg	bad fit: {e}	ugyldig tilpasning: {e}
 @msg	bad model {other} (keep, new or document)	ugyldig modell {other} (keep, new eller document)
 @msg	bad new colour {v}	ugyldig ny farge {v}
 @msg	bad object	ugyldig objekt
@@ -5433,9 +5434,9 @@ swatch	[Registration]	[Passmerke]
 @msg	bad path data: {e}	ugyldige banedata: {e}
 @msg	bad point {v}: expected [x, y] or [x, y, pressure]	ugyldig punkt {v}: ventet [x, y] eller [x, y, trykk]
 @msg	bad reference	ugyldig referens
-@msg	bad trailer size	ugyldig trailerstorlek
+@msg	bad trailer size	ugyldig trailerstørrelse
 @msg	bad {k} colour	ugyldig {k}-farge
-@msg	batches cannot nest	batchar kan ikke kapslas
+@msg	batches cannot nest	partier kan ikke nøstes
 @msg	bind something to a variable first	bind noe til en variabel først
 @msg	bleed must be 0–{MAX_BLEED} pt: a number, [top, bottom, left, right] or {{top, bottom, left, right}}	bleed må være 0–{MAX_BLEED} pt: et tall, [top, bottom, left, right] eller {{top, bottom, left, right}}
 @msg	brush must be a name or null	brush må være et navn eller null
@@ -5443,7 +5444,7 @@ swatch	[Registration]	[Passmerke]
 @msg	can't add page thumbnails: {why}	kan ikke legge til miniatyrbilder av sider: {why}
 @msg	can't add the editing data for other apps: {why}	kan ikke legge til redigeringsdata for andre apper: {why}
 @msg	can't edit the written PDF: {why}	kan ikke redigere den skrevne PDF-en: {why}
-@msg	can't encode the input	kan ikke koda indata
+@msg	can't encode the input	kan ikke kode inndataene
 @msg	can't encrypt the PDF: {why}	kan ikke kryptere PDF-filen: {why}
 @msg	can't linearise the PDF: {why}	kan ikke linearisere PDF-en: {why}
 @msg	can't open `{_1}`: {_2}	kan ikke åpne `{_1}`: {_2}
@@ -5501,22 +5502,22 @@ swatch	[Registration]	[Passmerke]
 @msg	dash lengths must be numbers, got {v}	stiplengder må være tall, fikk {v}
 @msg	dash must be a list of lengths or null, got {v}	stipling må være en liste med lengder eller null, fikk {v}
 @msg	data key `{k}`: letters, digits, -, _ and . (not name or vc-…)	datanøkkel {k}: bokstaver, siffer, -, _ og . (ikke name eller vc-…)
-@msg	data must be an object of key: value, not {v}	data må være et objekt med nyckel: verdi, ikke {v}
+@msg	data must be an object of key: value, not {v}	data må være et objekt med nøkkel: verdi, ikke {v}
 @msg	data set `{name}` holds a value for `{var}`, which the library doesn't declare	datasettet {name} inneholder en verdi for {var}, som biblioteket ikke deklarerer
 @msg	data set `{name}` holds two values for `{var}`	datasettet {name} inneholder to verdier for {var}
 @msg	data set `{name}` is declared twice	datasettet {name} er deklarert to ganger
-@msg	data takes at most {MAX_DATA} keys at once	data tar høyst {MAX_DATA} nycklar åt gången
+@msg	data takes at most {MAX_DATA} keys at once	data tar maksimalt {MAX_DATA} nøkler om gangen
 @msg	dataset `{name}` already exists	datasettet {name} finnes allerede
 @msg	dataset `{to}` already exists	datasettet {to} finnes allerede
 @msg	date `{d}`: YYYY-MM-DD	dato `{d}`: ÅÅÅÅ-MM-DD
-@msg	decoded data is too large	avkodade data er for stora
+@msg	decoded data is too large	avkodede data er for store
 @msg	detect must be true or false	detect må være true eller false
 @msg	direct-select anchor points of a path	velg ankerpunkter i en bane direkte
 @msg	distance must be > 0	distance må være > 0
 @msg	dx and dy give the arrow's direction	dx og dy gir pilens retning
 @msg	dx and dy must be numbers	dx og dy må være tall
-@msg	dxf fitTo must be [width, height], positive	dxf fitTo må være [width, height], positiva
-@msg	dxf must be an object of DXF import options	dxf må være et objekt med importalternativ for DXF
+@msg	dxf fitTo must be [width, height], positive	dxf fitTo må være [width, height], positive
+@msg	dxf must be an object of DXF import options	dxf må være et objekt med importalternativer for DXF
 @msg	dxf scale must be a positive number up to {_1}, not {s}	dxf scale må være et positivt tall opp til {_1}, ikke {s}
 @msg	dxf unit `{u}`: a unit such as mm, cm, in or pt	dxf-enhet `{u}`: en enhet som mm, cm, in eller pt
 @msg	each format is an object {format, scale?, suffix?}	hvert format er et objekt {format, scale?, suffix?}
@@ -5537,10 +5538,10 @@ swatch	[Registration]	[Passmerke]
 @msg	empty header in column {_1}	tom overskrift i kolonne {_1}
 @msg	encoding `{_1}`: utf8 or utf16	koding `{_1}`: utf8 eller utf16
 @msg	ends must be two of "first" and "last"	ends må være to av "first" og "last"
-@msg	every numbered name for the result is taken	alla numrerade navn for resultatet er upptagna
+@msg	every numbered name for the result is taken	alle nummererte navn for resultatet er opptatt
 @msg	expanded SVG styles exceed the import size limit	de utvidede SVG-stilene overstiger grensen for importstørrelse
-@msg	expected {"dataBase64"}	forventet {"dataBase64"}
-@msg	expected {"objects"}	forventet {"objects"}
+@msg	expected {{"dataBase64": "…"}}	forventet {{"dataBase64": "…"}}
+@msg	expected {{"objects": [...]}}	forventet {{"objects": [...]}}
 @msg	export `{name}`: {e}	eksport `{name}`: {e}
 @msg	export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes	filen med eksportforhåndsvalg er større enn {MAX_PRESET_FILE_BYTES} byte
 @msg	exportText must be editable or appearance	exportText må være editable eller appearance
@@ -5583,7 +5584,7 @@ swatch	[Registration]	[Passmerke]
 @msg	give `id` or `guide`, not both	oppgi `id` eller `guide`, ikke begge
 @msg	give `length` or `to`	oppgi `length` eller `to`
 @msg	give `matches`: [{kind, name, target}]	oppgi matches: [{kind, name, target}]
-@msg	give `name` (or edit a pattern)	oppgi name (eller rediger et monstern)
+@msg	give `name` (or edit a pattern)	oppgi name (eller rediger et mønster)
 @msg	give `name` or `names`	oppgi `name` eller `names`
 @msg	give `path` (a .wasm file) or `dataBase64` (the module)	oppgi `path` (en .wasm-fil) eller `dataBase64` (modulen)
 @msg	give `path`, `data` or `dataBase64`	oppgi `path`, `data` eller `dataBase64`
@@ -5605,7 +5606,7 @@ swatch	[Registration]	[Passmerke]
 @msg	give offset or by	oppgi offset eller by
 @msg	give one of `to`, `rect` or `at`	oppgi én av `to`, `rect` eller `at`
 @msg	give one of assets, layers, selection or fullDocument	oppgi én av assets, layers, selection eller fullDocument
-@msg	give only one of onto, above, below, icon and a column place	oppgi bare én av onto, above, below, icon og en kolumnplacering
+@msg	give only one of onto, above, below, icon and a column place	oppgi bare én av onto, above, below, icon og en kolonneplassering
 @msg	give origin: [x, y], or reset: true	oppgi origo: [x, y], eller reset: true
 @msg	give overprintFill, overprintStroke, showCenter, imageMap, url or note	oppgi overprintFill, overprintStroke, showCenter, imageMap, url eller note
 @msg	give path (a file) or folder	oppgi path (en fil) eller folder
@@ -5618,7 +5619,7 @@ swatch	[Registration]	[Passmerke]
 @msg	give the preset a `name`	gi forhåndsvalgen et name
 @msg	give the preset a name	gi forhåndsvalgen et navn
 @msg	give the preset a name (1–64 characters)	gi forhåndsvalgen et navn (1-64 tegn)
-@msg	give the settings to change, e.g. {"formats"}]}	oppgi innstillingene som skal endres, for eksempel {"formats"}]}
+@msg	give the settings to change, e.g. {{"formats": [{{"format": "png", "scale": "2x"}}]}}	oppgi innstillingene som skal endres, for eksempel {{"formats": [{{"format": "png", "scale": "2x"}}]}}
 @msg	give the style a name	gi stilen et navn
 @msg	give two or more style `names`	oppgi to eller flere stilnavn i `names`
 @msg	give two or more swatches	oppgi to eller flere fargeprøver
@@ -5626,7 +5627,7 @@ swatch	[Registration]	[Passmerke]
 @msg	give {key, value} or {values}	oppgi {key, value} eller {values}
 @msg	global must be true or false	global må være true eller false
 @msg	glyph {_1} is not drawn for {ch} with the character's style (such as All Caps, Small Caps or a numeral system)	glyffen {_1} tegnes ikke for {ch} med tegnets stil (som versaler, små versaler eller et tallsystem)
-@msg	glyph {g} is not an alternate of {ch} in {_1} {_2}	glyfen {g} er ikke et alternativ til {ch} i {_1} {_2}
+@msg	glyph {g} is not an alternate of {ch} in {_1} {_2}	glyffen {g} er ikke et alternativ til {ch} i {_1} {_2}
 @msg	gradient must be "objects" or "mesh"	gradient må være "objects" eller "mesh"
 @msg	grays must be "profile" or "black", not `{g}`	grays må være "profile" eller "black", ikke `{g}`
 @msg	gridColors must be a preset name or two colours	gridColors må være et forhåndsvalgsnavn eller to farger
@@ -5654,11 +5655,11 @@ swatch	[Registration]	[Passmerke]
 @msg	invalid colour {c}	ugyldig farge {c}
 @msg	invalid delta	ugyldig delta
 @msg	invalid id {_1}: use 1-64 characters from A-Z a-z 0-9 . _ -	ugyldig id {_1}: bruk 1-64 tegn fra A-Z a-z 0-9 . _ -
-@msg	invalid parameter name {k}	ugyldig parameternamn {k}
+@msg	invalid parameter name {k}	ugyldig parameternavn {k}
 @msg	invalid point	ugyldig punkt
 @msg	invalid size	ugyldig størrelse
 @msg	invalid t	ugyldig t
-@msg	invalid tolerance	ugyldig tolerans
+@msg	invalid tolerance	ugyldig toleranse
 @msg	its artboards all lie beyond the canvas (more than {_1} pt from the origin)	alle monteringsflatene ligger utenfor lerretet (mer enn {_1} pt fra origo)
 @msg	its clipping masks are nested too deeply	beskjæringsmaskene er nøstet for dypt
 @msg	its metadata has no description	metadataene mangler beskrivelse
@@ -5729,18 +5730,18 @@ swatch	[Registration]	[Passmerke]
 @msg	missing `value`	`value` mangler
 @msg	missing `{key}`	`{key}` mangler
 @msg	missing `{k}`	`{k}` mangler
-@msg	missing anchor	ankare mangler
-@msg	missing anchors	ankare mangler
+@msg	missing anchor	anker mangler
+@msg	missing anchors	ankere mangler
 @msg	missing anchors [[subpath, anchor]…]	ankere mangler [[subpath, anchor]…]
 @msg	missing array `{key}`	arrayen `{key}` mangler
 @msg	missing case	case mangler
 @msg	missing color	farge mangler
-@msg	missing commands	kommandon mangler
+@msg	missing commands	kommandoer mangler
 @msg	missing destination folder	målmapp mangler
 @msg	missing from	from mangler
-@msg	missing group	grupp mangler
-@msg	missing id or ids	id eller id:n mangler
-@msg	missing matrix [a,b,c,d,e,f]	matris mangler [a,b,c,d,e,f]
+@msg	missing group	gruppe mangler
+@msg	missing id or ids	id eller id-er mangler
+@msg	missing matrix [a,b,c,d,e,f]	matrise mangler [a,b,c,d,e,f]
 @msg	missing op	op mangler
 @msg	missing or invalid `color`	`color` mangler eller er ugyldig
 @msg	missing or unknown `tool`	`tool` mangler eller er ukjent
@@ -5751,7 +5752,7 @@ swatch	[Registration]	[Passmerke]
 @msg	missing points [[x,y]…]	punkter mangler [[x,y]…]
 @msg	missing segment	segment mangler
 @msg	missing stops	stopp mangler
-@msg	missing subpaths	delbanor mangler
+@msg	missing subpaths	delbaner mangler
 @msg	missing target	mål mangler
 @msg	missing to	to mangler
 @msg	missing x, y	x, y mangler
@@ -5770,7 +5771,7 @@ swatch	[Registration]	[Passmerke]
 @msg	name (a toolbar's name) is required	name (navnet på et verktøyfelt) er påkrevd
 @msg	name (a toolbar's name) must be a string	name (navnet på et verktøyfelt) må være en streng
 @msg	name must be a toolbar's name	name må være navnet på et verktøyfelt
-@msg	names must be an array of symbol names	names må være en array av symbolnamn
+@msg	names must be an array of symbol names	names må være en array av symbolnavn
 @msg	need `anchor` or `segment` + `t`	trenger anchor eller segment + t
 @msg	need at least one anchor	trenger minst ett anker
 @msg	need at least one point	trenger minst ett punkt
@@ -5885,12 +5886,12 @@ swatch	[Registration]	[Passmerke]
 @msg	not a perspective grid presets file: {e}	ikke en fil med forhåndsvalg for perspektivrutenett: {e}
 @msg	not a print presets file (format `{_1}`)	ikke en fil med utskriftsforhåndsvalg (format {_1})
 @msg	not a print presets file: {e}	ikke en fil med utskriftsforhåndsvalg: {e}
-@msg	not a stored or deflated central record	ikke en central katalogpost av typen stored eller deflated
-@msg	not a valid SVGZ file: {e}	ikke en giltig SVGZ-fil: {e}
+@msg	not a stored or deflated central record	ikke en lagret eller pakket sentral oppføring
+@msg	not a valid SVGZ file: {e}	ikke en gyldig SVGZ-fil: {e}
 @msg	not an RTF file: it doesn't start with {{\\rtf	ikke en RTF-fil: den begynner ikke med {{\\rtf
 @msg	not an image VectorCraft reads (see document.formats)	ikke et bilde VectorCraft kan lese (se document.formats)
 @msg	not area type (text in a frame) outside perspective	ikke områdetekst (tekst i en ramme) utenfor perspektivet
-@msg	not editing an opacity mask	redigerar ikke en opasitetsmaske
+@msg	not editing an opacity mask	redigerer ikke en dekningsmaske
 @msg	not type on a path outside perspective	ikke tekst på bane utenfor perspektivet
 @msg	nothing prints	ingenting skrives ut
 @msg	nothing to bind	ingenting å binde
@@ -5915,8 +5916,8 @@ swatch	[Registration]	[Passmerke]
 @msg	object {_1} is not an image or a placed document	objekt {_1} er ikke et bilde eller et plassert dokument
 @msg	object {_1} is not in this Intertwine group	objekt {_1} er ikke med i denne Flett-sammen-gruppen
 @msg	object {_1} needs a 3D effect at index {index}	objekt {_1} trenger en 3D-effekt ved posisjon {index}
-@msg	object {id} has anchors 0–{_1} for `corners`, not {past}	objekt {id} har ankarpunkterna 0–{_1} for `corners`, ikke {past}
-@msg	object {id} has {n} anchors, so no anchor {past}	objekt {id} har {n} ankarpunkter, så det finnes ingen ankarpunkt {past}
+@msg	object {id} has anchors 0–{_1} for `corners`, not {past}	objekt {id} har ankere 0–{_1} for `corners`, ikke {past}
+@msg	object {id} has {n} anchors, so no anchor {past}	objekt {id} har {n} ankere, så det finnes intet anker {past}
 @msg	objects must be none, move or copy	objects må være none, move eller copy
 @msg	objects were left out	objekter ble utelatt
 @msg	offset out of range	forskyvningen ligger utenfor området
@@ -5935,7 +5936,7 @@ swatch	[Registration]	[Passmerke]
 @msg	order must be leftToRight or rightToLeft	order må være leftToRight eller rightToLeft
 @msg	orientation must be portrait or landscape, not `{o}`	orientation må være portrait eller landscape, ikke `{o}`
 @msg	outlineText {v}: true or false	outlineText {v}: true eller false
-@msg	output intent profile: {e}	profil for utgångsavsikt: {e}
+@msg	output intent profile: {e}	profil for utdatahensikt: {e}
 @msg	output size ({what} is {len} bytes, limit {max})	utdatastørrelse ({what} er {len} byte, grensen er {max})
 @msg	output.destination: no RGB or CMYK profile is called “{name}”	output.destination: ingen RGB- eller CMYK-profil heter «{name}»
 @msg	output.destination: {_1} files are CMYK, and “{name}” is an RGB profile	output.destination: {_1}-filer er CMYK, og ”{name}” er en RGB-profil
@@ -5943,7 +5944,7 @@ swatch	[Registration]	[Passmerke]
 @msg	output.outputIntent: no profile is called “{name}”, and a {std} output intent embeds its profile	output.outputIntent: ingen profil heter {name}, og en {std}-utdatahensikt bygger inn profilen sin
 @msg	output.outputIntent: no profile is called “{name}”: a {std} output intent embeds a profile, or names a registered printing condition (outputConditionId and registry)	output.outputIntent: ingen profil heter {name}: en {std}-utdatahensikt bygger inn en profil, eller navngir en registrert trykkstandard
 @msg	output.outputIntent: {std} files print in CMYK, and “{name}” is an RGB profile	output.outputIntent: {std}-filer skrivs ut i CMYK, og ”{name}” er en RGB-profil
-@msg	output.outputIntent: “{name}” is a grey profile, which can't be a {std} output intent	output.outputIntent: ”{name}” er en gråskaleprofil, som ikke kan være en {std}-utgångsavsikt
+@msg	output.outputIntent: “{name}” is a grey profile, which can't be a {std} output intent	output.outputIntent: «{name}» er en gråtoneprofil, som ikke kan være en {std}-utdatahensikt
 @msg	overlap: {o} pt is half a tile or more	overlapp: {o} pt er en halv flis eller mer
 @msg	overlapping Shaper paths must be in the same layer or group	overlappende baner fra Formeverktøyet må ligge i samme lag eller gruppe
 @msg	overlapping edits	overlappende redigeringer
@@ -5982,10 +5983,10 @@ swatch	[Registration]	[Passmerke]
 @msg	points must be an array or null	points må være en array eller null
 @msg	points must be finite	points må være endelige
 @msg	points must be finite [x,y] pairs	points må være endelige [x,y]-par
-@msg	points must contain 1–4096 coordinates	points må innehålla 1–4096 koordinater
+@msg	points must contain 1–4096 coordinates	points må inneholde 1–4096 koordinater
 @msg	position must be normal, superscript or subscript	position må være normal, superscript eller subscript
 @msg	position must be topLeft, topRight, bottomLeft or bottomRight	position må være topLeft, topRight, bottomLeft eller bottomRight
-@msg	positions must be between 0 and 100000 pt	positionerna må være mellom 0 og 100 000 pt
+@msg	positions must be between 0 and 100000 pt	posisjonene må være mellom 0 og 100 000 pt
 @msg	ppi must be a positive number, not {ppi}	ppi må være et positivt tall, ikke {ppi}
 @msg	ppi must be between 1 and 2400	ppi må være mellom 1 og 2400
 @msg	preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill	preserve `{v}` er ikke transforms|bounds|fileDimensions|fit|fill
@@ -6017,7 +6018,7 @@ swatch	[Registration]	[Passmerke]
 @msg	rotation must be a number of degrees	rotation må være et antall grader
 @msg	rotation must be finite	rotation må være endelig
 @msg	rows and cols must be 1..50	rows og cols må være 1..50
-@msg	rows and columns must be 1..500	rader og kolumner må være 1..500
+@msg	rows and columns must be 1..500	rader og kolonner må være 1..500
 @msg	rows of objects whose appearances differ can't be reordered together	rader med objekter som har ulikt utseende kan ikke ordnes om sammen
 @msg	save the document first: copy puts the file in its folder	lagre dokumentet først: copy legger filen i dokumentets mappe
 @msg	scale `{s}`: a factor such as 2x, a width (100w), a height (100h) or a resolution (72ppi)	scale {s}: en faktor som 2x, en bredde (100w), en høyde (100h) eller en oppløsning (72ppi)
@@ -6044,7 +6045,7 @@ swatch	[Registration]	[Passmerke]
 @msg	select area type and closed paths (at least one area type object)	merk områdetekst og lukkede baner (minst ett områdetekstobjekt)
 @msg	select area type whose first line can fit its frame	velg flate tekst som får plass med sin første linje i rammen
 @msg	select artwork to add its colours	velg grafikk for å legge til fargene dens
-@msg	select artwork to make a group of its colours	merk grafik for å skapa en grupp av dess farger
+@msg	select artwork to make a group of its colours	velg grafikk for å lage en gruppe av fargene dens
 @msg	select artwork to recolour, or give a colour `group`	velg grafikk å fargelegge, eller oppgi en fargegruppe (`group`)
 @msg	select exactly two path ends to join	velg nøyaktig to baneender å knytte sammen
 @msg	select members of a compound shape	velg medlemmer av en sammensatt form
@@ -6056,9 +6057,9 @@ swatch	[Registration]	[Passmerke]
 @msg	select rows or objects to collect	velg rader eller objekter å samle
 @msg	select something to export	velg noe å eksportere
 @msg	select something to export (or turn off selectedOnly)	velg noe å eksportere (eller slå av selectedOnly)
-@msg	select text to redefine the style from	merk text å omdefiniera stilen fra
-@msg	select the art and, on top of it, the mask object	merk grafiken og, ovanpå den, maskobjektet
-@msg	select the art for the design	merk grafiken for designen
+@msg	select text to redefine the style from	velg tekst for å omdefinere stilen fra
+@msg	select the art and, on top of it, the mask object	velg grafikken og, oppå den, maskobjektet
+@msg	select the art for the design	velg grafikken for designet
 @msg	select the art for the pattern tile	velg grafikken til mønsterflisen
 @msg	select the art to add first	velg grafikken som skal legges til først
 @msg	select the art to collect (or give its ids)	velg grafikken som skal samles (eller oppgi id-ene)
@@ -6071,10 +6072,10 @@ swatch	[Registration]	[Passmerke]
 @msg	select the objects to attach to the path	velg objektene som skal festes til banen
 @msg	select the objects to bind	velg objektene som skal bindes
 @msg	select two or more objects to intertwine	velg to eller flere objekter å flette sammen
-@msg	select two or more slices to combine	merk to eller flere snitt a kombinere
+@msg	select two or more slices to combine	velg to eller flere snitt å kombinere
 @msg	select type on a path	velg tekst på bane
 @msg	selection `{m}`: one or each	utvalg `{m}`: one eller each
-@msg	settings is an object of document.exportForScreens params	settings er et objekt med parametrar for document.exportForScreens
+@msg	settings is an object of document.exportForScreens params	settings er et objekt med parametre for document.exportForScreens
 @msg	settings must be an object	settings må være et objekt
 @msg	show `{show}`: all, missing, modified or embedded	vis `{show}`: all, missing, modified eller embedded
 @msg	show must be true or false	show må være true eller false
@@ -6095,11 +6096,11 @@ swatch	[Registration]	[Passmerke]
 @msg	strokeMode must be within|along|across, got {m}	strokeMode må være within|along|across, men var {m}
 @msg	strokeOptions must be an object of stroke.set options	strokeOptions må være et objekt med alternativ for stroke.set
 @msg	strokeWidth must be a positive number of pixels	strokeWidth må være et positivt antall piksler
-@msg	subpath {si} is not an open subpath	delbana {si} er ikke en åpen delbana
+@msg	subpath {si} is not an open subpath	delbane {si} er ikke en åpen delbane
 @msg	subpaths required when joining the same path	delbaner kreves når samme bane skal bindes sammen
 @msg	swatchConflict must be "merge" or "add", not {v}	swatchConflict må være "merge" eller "add", ikke {v}
 @msg	text must be {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}	text må være {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}
-@msg	text transform is collapsed or unrepresentable	texttransformeringen er kollapsad eller kan ikke återges
+@msg	text transform is collapsed or unrepresentable	teksttransformasjonen er kollapset eller kan ikke gjengis
 @msg	text.replaceSpaces must be a whole number from 2 to 100	text.replaceSpaces må være et heltall fra 2 til 100
 @msg	text.{key} `{v}`: use "{_1}" or "{_2}"	text.{key} {v}: bruk {_1} eller {_2}
 @msg	textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it	textureImage: oppgi {path} eller {name, dataBase64} for en bildefil, eller en tekstur så som effect.list oppgir den
@@ -6107,7 +6108,7 @@ swatch	[Registration]	[Passmerke]
 @msg	that object is not in the overlap	det objektet er ikke med i overlappet
 @msg	the Affinity document has no page with a size	Affinity-dokumentet har ingen side med størrelse
 @msg	the CMYK image couldn't be written	CMYK-bildet kunne ikke skrives
-@msg	the PDF security settings were saved without their passwords: give openPassword or permissionsPassword again, or security without passwordRequired to export unprotected	PDF-sikkerhetsinnstillingene ble lagret uten passordene sine: oppgi openPassword eller permissionsPassword igjen, eller sikkerhet uten passwordRequired for a eksportere ukryptert
+@msg	the PDF security settings were saved without their passwords: give openPassword or permissionsPassword again, or security without passwordRequired to export unprotected	PDF-sikkerhetsinnstillingene ble lagret uten passordene sine: oppgi openPassword eller permissionsPassword igjen, eller sikkerhet uten passwordRequired for å eksportere ukryptert
 @msg	the RTF file has too many paragraphs or formatting changes to place as type (at most {MAX_PARAGRAPHS} paragraphs and {MAX_RUNS} runs)	RTF-filen har for mange avsnitt eller formateringsendringer til å plasseres som tekst (maks {MAX_PARAGRAPHS} avsnitt og {MAX_RUNS} forløp)
 @msg	the RTF file is too large to place as type (at most {_1} MB)	RTF-filen er for stor til å plasseres som tekst (høyst {_1} MB)
 @msg	the SVG expands to more than {0} nested SVG images	SVG-en utvider seg til flere enn {0} nøstede SVG-bilder
@@ -6141,20 +6142,20 @@ swatch	[Registration]	[Passmerke]
 @msg	the dialog it was opened over is no longer open	dialogen den ble åpnet over er ikke lenger åpen
 @msg	the dictionary stack overflowed	ordlistestabelen fløt over
 @msg	the editing data's hash has no place	redigeringsdataenes hash har ingen plass
-@msg	the entities the document declares expand to too much text	entiteterna som dokumentet deklarerar expanderar til for mye text
+@msg	the entities the document declares expand to too much text	entitetene som dokumentet deklarerer, utvider seg til for mye tekst
 @msg	the envelope's content has no bounds	konvoluttens innhold har ingen grenser
 @msg	the envelope's mesh is malformed	konvoluttens nett er feilutformet
 @msg	the file holds no `variableSets` element	filen inneholder ikke noe variableSets-element
 @msg	the file is larger than {_1} MB	filen er større enn {_1} MB
 @msg	the file is too large	filen er for stor
-@msg	the file was updated or encrypted already	filen har allerede uppdaterats eller krypterats
+@msg	the file was updated or encrypted already	filen er allerede oppdatert eller kryptert
 @msg	the first character of a line has no character before it to kern: it moves only up and down (dy)	det første tegnet på en linje har ingen tegn før seg å spore mellomrom for: det beveger seg bare opp og ned (dy)
 @msg	the font {_1} is not available	skrifttypen {_1} er ikke tilgjengelig
 @msg	the format has no file extension	formatet har ingen filendelse
 @msg	the graphic can't be read: {e}	grafikken kan ikke leses: {e}
-@msg	the graphic is empty	grafiken er tom
-@msg	the graphic's data is damaged	grafikens data er skadade
-@msg	the graphic's document has no artboard	grafikens dokument har ingen monteringsflate
+@msg	the graphic is empty	grafikken er tom
+@msg	the graphic's data is damaged	grafikkens data er skadet
+@msg	the graphic's document has no artboard	grafikkens dokument har ingen monteringsflate
 @msg	the image `{path}` isn't followed: {r}	bildet {path} følges ikke: {r}
 @msg	the image has no embedded pixels	bildet har ingen innebygde piksler
 @msg	the image is empty	bildet er tomt
@@ -6167,7 +6168,7 @@ swatch	[Registration]	[Passmerke]
 @msg	the job would print more than {_1} pages	jobben ville skrevet ut flere enn {_1} sider
 @msg	the layers hold no art to mask	lagene inneholder ingen grafikk å maskere
 @msg	the layout moved	oppsettet flyttet seg
-@msg	the library has a group `{name}` already	biblioteket har allerede en grupp `{name}`
+@msg	the library has a group `{name}` already	biblioteket har allerede en gruppe `{name}`
 @msg	the library has no group `{name}`	biblioteket har ingen gruppe `{name}`
 @msg	the library has no item `{item}`	biblioteket har ingen oppføring {item}
 @msg	the library has no item `{other}`	biblioteket har ingen oppføring {other}
@@ -6188,8 +6189,8 @@ swatch	[Registration]	[Passmerke]
 @msg	the path can't be extended	banen kan ikke forlenges
 @msg	the path can't be inside one of the objects to attach	banen kan ikke ligge inne i et av objektene som skal festes
 @msg	the path has no segments to measure	banen har ingen segmenter å måle
-@msg	the path is empty	banan er tom
-@msg	the path is too short to shorten that much	banan er for kort for å kortas så mye
+@msg	the path is empty	banen er tom
+@msg	the path is too short to shorten that much	banen er for kort til å forkortes så mye
 @msg	the picture has no objects	bildet har ingen objekter
 @msg	the program runs too long	programmet kjører for lenge
 @msg	the program uses too much memory	programmet bruker for mye minne
@@ -6204,7 +6205,7 @@ swatch	[Registration]	[Passmerke]
 @msg	the slice would leave the canvas	snittet ville havne utenfor lerretet
 @msg	the spot colour couldn't be added	punktfargen kunne ikke legges til
 @msg	the subpath has no ends to extend (it is closed or a single point)	delbanen har ingen ender å forlenge (den er lukket eller et enkelt punkt)
-@msg	the symbols are nested too deeply to expand their instances	symbolerna er kapslade for dypt for å deras instanser ska kunna expanderas
+@msg	the symbols are nested too deeply to expand their instances	symbolene er nøstet for dypt til at instansene deres kan utvides
 @msg	the text file is too large to place as type (at most {_1} MB)	tekstfilen er for stor til å plasseres som tekst (høyst {_1} MB)
 @msg	the text is empty	teksten er tom
 @msg	the text is over {_1} MB	teksten er over {_1} MB
@@ -6226,14 +6227,14 @@ swatch	[Registration]	[Passmerke]
 @msg	the window has no dock	vinduet har ingen dokk
 @msg	the written PDF has no catalog	den skrevne PDF-en har ingen katalog
 @msg	the written PDF has no cross-reference table	den skrevne PDF-en har ingen kryssreferansetabell
-@msg	the written PDF's metadata can't be edited	den skrivna PDF-filens metadata kan ikke redigeras
+@msg	the written PDF's metadata can't be edited	metadataene til den skrevne PDF-en kan ikke redigeres
 @msg	there are no colour swatches to draw	det finnes ingen fargeprøver å tegne
 @msg	there is already a design named `{name}`	det finnes allerede en design med navnet `{name}`
 @msg	there is already a design named `{to}`	det finnes allerede en design med navnet `{to}`
 @msg	there is already a toolbar named `{name}`	det finnes allerede et verktøyfelt med navnet {name}
 @msg	there is already a toolbar named `{to}`	det finnes allerede et verktøyfelt med navnet {to}
 @msg	there is no library: create one first	det finnes ingen bibliotek: lag et først
-@msg	these paths are too degenerate for Shaper	banorna er for degenererade for Formning
+@msg	these paths are too degenerate for Shaper	disse banene er for degenererte for formeverktøyet
 @msg	thumbnail: no page {v} (the {what} has {count})	miniatyrbilde: ingen side {v} ({what} har {count})
 @msg	tileRange of {what}: {e}	tileRange for {what}: {e}
 @msg	time budget	tidsbudsjett
@@ -6242,13 +6243,13 @@ swatch	[Registration]	[Passmerke]
 @msg	to must be fill or stroke	to må være fill eller stroke
 @msg	to must be smooth or corner	to må være smooth eller corner
 @msg	too large for a zip archive: package to a folder	for stort for et zip-arkiv: pakk til en mappe
-@msg	too many Shaper edits	for mange redigeringar med Formning
+@msg	too many Shaper edits	for mange redigeringer med formeverktøyet
 @msg	too many `points` (at most 100000)	for mange `points` (høyst 100 000)
 @msg	too many characters: at most {MAX_CHARS}	for mange tegn: høyst {MAX_CHARS}
 @msg	too many dots for this size: lower the frequency	for mange punkter til denne størrelsen: senk frekvensen
 @msg	too many filters over one file	for mange filter på en fil
 @msg	too many overlapping paths for Shaper	for mange overlappende baner til formeverktøyet
-@msg	too many saved clips	for mange lagrede klippbanor
+@msg	too many saved clips	for mange lagrede klippebaner
 @msg	too many saved graphics states	for mange lagrede grafikktilstander
 @msg	toolbar (a toolbar's name) must be a string	toolbar (navnet på et verktøyfelt) må være en streng
 @msg	toolbar name can't be empty	verktøyfeltets navn kan ikke være tomt
@@ -6260,20 +6261,20 @@ swatch	[Registration]	[Passmerke]
 @msg	unexpected resources	uventede ressurser
 @msg	unknown CMYK profile `{name}`	ukjent CMYK-profil `{name}`
 @msg	unknown File Info field `{k}`	ukjent felt i Filinformasjon: {k}
-@msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom; prefix - to turn off)	ukjent OpenType-funktion `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom; inled med - for å lukke av)
-@msg	unknown OpenType feature `{t}` in featureChanges (the tags `features` takes)	ukjent OpenType-funktion `{t}` i featureChanges (de taggene `features` tar emot)
+@msg	unknown OpenType feature `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom; prefix - to turn off)	ukjent OpenType-funksjon `{t}` (liga, calt, dlig, smcp, frac, onum, tnum, ordn, swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom; inled med - for å lukke av)
+@msg	unknown OpenType feature `{t}` in featureChanges (the tags `features` takes)	ukjent OpenType-funksjon `{t}` i featureChanges (de taggene `features` tar emot)
 @msg	unknown PDF preset `{name}` (presets: {_1})	ukjent PDF-forhåndsvalg {name} (forhåndsvalg: {_1})
 @msg	unknown Warp style	ukjent stil for Forvri
 @msg	unknown align `{other}`	ukjent justering `{other}`
 @msg	unknown alignToPath `{a}`	ukjent alignToPath-verdi `{a}`
-@msg	unknown arrowhead {v}	ukjent pilspets {v}
-@msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	ukjent artboardLayout-nyckel `{k}` (layout, columns, spacing, rightToLeft)
+@msg	unknown arrowhead {v}	ukjent pilspiss {v}
+@msg	unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)	ukjent artboardLayout-nøkkel `{k}` (layout, columns, spacing, rightToLeft)
 @msg	unknown attribute `{attribute}`	ukjent attribut `{attribute}`
 @msg	unknown attribute `{k}`	ukjent attribut `{k}`
-@msg	unknown axis `{other}` (vertical|horizontal|free)	ukjent axel `{other}` (vertical|horizontal|free)
+@msg	unknown axis `{other}` (vertical|horizontal|free)	ukjent akse `{other}` (vertical|horizontal|free)
 @msg	unknown blend mode `{b}`	ukjent blandingsmodus `{b}`
 @msg	unknown blend mode {b}	ukjent blandingsmodus {b}
-@msg	unknown brush type `{o}`	ukjent penseltyp `{o}`
+@msg	unknown brush type `{o}`	ukjent penseltype `{o}`
 @msg	unknown category `{c}`	ukjent kategori `{c}`
 @msg	unknown category `{c}` ({_1})	ukjent kategori `{c}` ({_1})
 @msg	unknown character `{c}`	ukjent tegn `{c}`
@@ -6282,16 +6283,16 @@ swatch	[Registration]	[Passmerke]
 @msg	unknown flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution or a saved one: see flattener.presets.list)	ukjent flattenerPreset `{name}` (High Resolution, Medium Resolution, Low Resolution eller en lagret: se flattener.presets.list)
 @msg	unknown format `{f}` (vcswatches, gpl, ase or css)	ukjent format `{f}` (vcswatches, gpl, ase eller css)
 @msg	unknown from {f}	ukjent from-verdi {f}
-@msg	unknown graph type `{t}`	ukjent diagramtyp `{t}`
+@msg	unknown graph type `{t}`	ukjent diagramtype `{t}`
 @msg	unknown grid colours `{name}` (one of {_1})	ukjente rutenettfarger {name} (én av {_1})
 @msg	unknown gridType `{t}`	ukjent gridType `{t}`
-@msg	unknown intent `{i}`	ukjent återgivningsmetod `{i}`
-@msg	unknown issue kind {id}	ukjent problemtyp {id}
-@msg	unknown issue kind {v}	ukjent problemtyp {v}
+@msg	unknown intent `{i}`	ukjent gjengivelsesmetode `{i}`
+@msg	unknown issue kind {id}	ukjent problemtype {id}
+@msg	unknown issue kind {v}	ukjent problemtype {v}
 @msg	unknown knockout state {k}	ukjent gjennomslagsmodus {k}
 @msg	unknown language `{language}` (one of {_1})	ukjent språk `{language}` (ett av {_1})
 @msg	unknown language `{l}` (one of {_1})	ukjent språk `{l}` (ett av {_1})
-@msg	unknown method `{m}` ({_1})	ukjent metod `{m}` ({_1})
+@msg	unknown method `{m}` ({_1})	ukjent metode `{m}` ({_1})
 @msg	unknown mode `{other}` (gray, rgb, hsb, lab, cmyk or web)	ukjent modus {other} (gray, rgb, hsb, lab, cmyk eller web)
 @msg	unknown mode `{other}` (mono|cmyk)	ukjent modus {other} (mono eller cmyk)
 @msg	unknown mode `{other}` (rgb|cmyk|gray|global)	ukjent modus {other} (rgb, cmyk, gray eller global)
@@ -6300,22 +6301,22 @@ swatch	[Registration]	[Passmerke]
 @msg	unknown mode {m}	ukjent modus {m}
 @msg	unknown model `{other}`	ukjent modell `{other}`
 @msg	unknown model `{other}` (keep, new or document)	ukjent modell `{other}` (keep, new eller document)
-@msg	unknown op {o}	ukjent operation {o}
-@msg	unknown order `{o}`: toggle, front, forward, backward or back	ukjent ordning `{o}`: toggle, front, forward, backward eller back
+@msg	unknown op {o}	ukjent operasjon {o}
+@msg	unknown order `{o}`: toggle, front, forward, backward or back	ukjent rekkefølge `{o}`: toggle, front, forward, backward eller back
 @msg	unknown panel	ukjent panel
 @msg	unknown pieLegend `{v}` (none, standard or wedges)	ukjent pieLegend `{v}` (none, standard eller wedges)
 @msg	unknown piePosition `{v}` (even, ratio or stacked)	ukjent piePosition `{v}` (even, ratio eller stacked)
 @msg	unknown pieSort `{v}` (none, all or first)	ukjent pieSort `{v}` (none, all eller first)
-@msg	unknown plate `{n}`	ukjent plåt `{n}`
+@msg	unknown plate `{n}`	ukjent plate `{n}`
 @msg	unknown profile {id} (see stroke.widthProfile.list)	ukjent profil {id} (se stroke.widthProfile.list)
 @msg	unknown proof target `{t}`	ukjent korrekturmål `{t}`
-@msg	unknown quotes key `{k}` (double, single)	ukjent quotes-nyckel `{k}` (double, single)
+@msg	unknown quotes key `{k}` (double, single)	ukjent quotes-nøkkel `{k}` (double, single)
 @msg	unknown resolution `{v}`	ukjent oppløsning {v}
 @msg	unknown rule `{rule}` ({_1})	ukjent regel `{rule}` ({_1})
 @msg	unknown rule `{r}` (see color.harmony)	ukjent regel `{r}` (se color.harmony)
 @msg	unknown setting `{k}`	ukjent innstilling {k}
 @msg	unknown shape `{v}` (circle|ellipse|square|diamond|line)	ukjent form `{v}` (circle|ellipse|square|diamond|line)
-@msg	unknown spacing `{o}` (smooth|steps|distance)	ukjent avstånd `{o}` (smooth|steps|distance)
+@msg	unknown spacing `{o}` (smooth|steps|distance)	ukjent avstand `{o}` (smooth|steps|distance)
 @msg	unknown tileType `{t}` ({_1})	ukjent tileType `{t}` ({_1})
 @msg	unknown units	ukjente enheter
 @msg	unknown units `{u}`	ukjente enheter `{u}`
@@ -6324,7 +6325,7 @@ swatch	[Registration]	[Passmerke]
 @msg	unknown warp style `{s}`	ukjent forvrengningsstil {s}
 @msg	unknown {key} `{v}` (none, short or full)	ukjent verdi for {key}: `{v}` (none, short eller full)
 @msg	unknown {key} profile `{n}`	ukjent {key}-profil `{n}`
-@msg	unknown {k} key `{key}` (size, position)	ukjent {k}-nyckel `{key}` (size, position)
+@msg	unknown {k} key `{key}` (size, position)	ukjent {k}-nøkkel `{key}` (size, position)
 @msg	unreadable object	uleselig objekt
 @msg	unsafe destination file name	usikkert filnavn for målfilen
 @msg	use paths or compound paths	bruk baner eller sammensatte baner
@@ -6344,7 +6345,7 @@ swatch	[Registration]	[Passmerke]
 @msg	warpStyle can only edit an applied Warp effect	warpStyle kan bare redigere en påført Forvri-effekt
 @msg	width factors must be finite	breddefaktorene må være endelige
 @msg	width must be positive	width må være positiv
-@msg	width out of range	bredden ligger utenfor tillåtet omfång
+@msg	width out of range	bredden ligger utenfor tillatt område
 @msg	width/height must be > 0	bredde/høyde må være > 0
 @msg	width/height must be positive and within the canvas	bredde/høyde må være positive og innenfor lerretet
 @msg	x and y must be finite numbers	x og y må være endelige tall
@@ -6364,7 +6365,7 @@ swatch	[Registration]	[Passmerke]
 @msg	{_1} files can't be opened yet	{_1}-filer kan ikke åpnes ennå
 @msg	{_1} files can't be password-protected: remove the passwords or choose no standard	{_1}-filer kan ikke passordbeskyttes: fjern passordene eller velg ingen standard
 @msg	{_1} files can't be {_2}	{_1}-filer kan ikke være {_2}
-@msg	{_1} files can't carry editing data: turn off preserveEditing	{_1}-filer kan ikke innehålla redigeringsdata: lukk av preserveEditing
+@msg	{_1} files can't carry editing data: turn off preserveEditing	{_1}-filer kan ikke inneholde redigeringsdata: slå av preserveEditing
 @msg	{_1} files can't have PDF layers: turn off createLayers	{_1}-filer kan ikke ha PDF-lager: lukk av createLayers
 @msg	{_1} files need a creation date, and this platform has no clock to give one	{_1}-filer trenger en opprettelsesdato, og denne plattformen har ingen klokke å gi en
 @msg	{_1} is not a file	{_1} er ikke en fil
@@ -6372,29 +6373,29 @@ swatch	[Registration]	[Passmerke]
 @msg	{_1} isn't a path	{_1} er ikke en bane
 @msg	{_1} objects (limit {MAX_OBJECTS})	{_1} objekt (høyst {MAX_OBJECTS})
 @msg	{_1} options: {e}	{_1}-valg: {e}
-@msg	{_1} paints nothing to rasterize	{_1} målar ingenting å rastrera
-@msg	{_1} passwords can have up to {MAX_LEGACY_PASSWORD} ASCII characters (PDF 1.7 and later take any)	{_1}-passord kan ha opptil {MAX_LEGACY_PASSWORD} ASCII-tegn (PDF 1.7 og tidligere tar emot alla)
+@msg	{_1} paints nothing to rasterize	{_1} maler ingenting å rasterisere
+@msg	{_1} passwords can have up to {MAX_LEGACY_PASSWORD} ASCII characters (PDF 1.7 and later take any)	{_1}-passord kan ha opptil {MAX_LEGACY_PASSWORD} ASCII-tegn (PDF 1.7 og senere tar emot alla)
 @msg	{_1} with linked images or an image map writes several files: use document.export	{_1} med koblede bilder eller et bildekart skriver flere filer: bruk document.export
 @msg	{_1} writes one file per artboard here: use document.export, or name one artboard	{_1} skriver én fil per monteringsflate her: bruk document.export, eller oppgi én monteringsflate
 @msg	{_1} × {_2} pixels is too large for {_3} (at most {max} pixels a side): lower the scale	{_1} x {_2} piksler er for stort for {_3} (maks {max} piksler per side): senk skaleringen
 @msg	{_1}: belongs to another account	{_1}: tilhører en annen konto
-@msg	{_1}: not a folder of its own	{_1}: ikke en egen mapp
+@msg	{_1}: not a folder of its own	{_1}: ikke en egen mappe
 @msg	{_1}: not a plain file	{_1}: ikke en vanlig fil
 @msg	{doc} has no folder	{doc} har ingen mappe
 @msg	{file} isn't linked	{file} er ikke lenket
 @msg	{folder} is not a package folder	{folder} er ikke en pakkemappe
 @msg	{folder}: more than {max} files and folders	{folder}: flere enn {max} filer og mapper
-@msg	{g} is not a Live Paint group	{g} er ikke en direktmålningsgrupp
-@msg	{id} is not a slice	{id} er ikke en skiva
+@msg	{g} is not a Live Paint group	{g} er ikke en direktefargingsgruppe
+@msg	{id} is not a slice	{id} er ikke et snitt
 @msg	{key} must be 0–{MAX_ADD_AROUND} pt	{key} må være 0–{MAX_ADD_AROUND} pt
-@msg	{key} must be a percentage {min}..100	{key} må være en procentsats {min}..100
+@msg	{key} must be a percentage {min}..100	{key} må være en prosentandel {min}..100
 @msg	{key} must be a positive number, not {n}	{key} må være et positivt tall, ikke {n}
 @msg	{key} must be a positive number, not {v}	{key} må være et positivt tall, ikke {v}
 @msg	{key} must be {_1}, got {s}	{key} må være {_1}, fikk {s}
-@msg	{key} must name a floating panel	{key} må være navnet på en flytande panel
+@msg	{key} must name a floating panel	{key} må navngi et flytende panel
 @msg	{key} must name a panel in another group	{key} må navngi en panel i en annen gruppe
-@msg	{key} must name a panel that shows	{key} må være navnet på en panel som visas
-@msg	{key} must name a registered panel	{key} må være navnet på en registrerad panel
+@msg	{key} must name a panel that shows	{key} må navngi et panel som vises
+@msg	{key} must name a registered panel	{key} må navngi et registrert panel
 @msg	{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)	{kind}-filer har ingen gjennomsiktighet, og filen ville hatt {what}: jevn ut transparensen først (object.flattenTransparency)
 @msg	{kind} images can't be opened (see document.formats)	{kind}-bilder kan ikke åpnes (se document.formats)
 @msg	{k} `{v}` is not one of the choices	{k} {v} er ikke et av valgene
@@ -6415,29 +6416,29 @@ swatch	[Registration]	[Passmerke]
 @msg	{name}: CRC or size mismatch	{name}: CRC eller størrelse stemmer ikke
 @msg	{name}: only this Affinity file's embedded preview could be read; use File › Open to see it with its warning, or export SVG or PDF from Affinity before placing	{name}: bare den innebygde forhåndsvisningen i denne Affinity-filen kunne leses; bruk Fil › Åpne for å se den med advarselen, eller eksporter SVG eller PDF fra Affinity
 @msg	{native}; its embedded preview can't be read either ({e})	{native}; den innebygde forhåndsvisningen kan ikke leses heller ({e})
-@msg	{std} files are CMYK, and the file would have colours in {_1}	{std}-filer er CMYK, og filen ville innehålla farger i {_1}
+@msg	{std} files are CMYK, and the file would have colours in {_1}	{std}-filer er CMYK, og filen ville inneholdt farger i {_1}
 @msg	{std} files embed their fonts, and the file would have one that isn't	{std}-filer bygger inn skrifttypene sine, og filen ville inneholde en som ikke er innebygd
 @msg	{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway	{target} er filen dette dokumentet ble lest fra, og lesingen lot ting være ({what}): å skrive over den ville miste dem for godt
 @msg	{ty} brushes need selected art (or params.{k})	{ty}-penler trenger valgt grafikk (eller params.{k})
 @msg	{v} is not an asset id	{v} er ikke en ressurs-ID
 @msg	{what} can't be intertwined	{what} kan ikke flettes sammen
 @msg	{what} doesn't fit the paper with its bleed and marks	{what} får ikke plass på arket med utfall og merker
-@msg	{what} points outside memory	{what} pekar utenfor minnet
+@msg	{what} points outside memory	{what} peker utenfor minnet
 @msg	{what} would print on more than {MAX_TILES} tiles: scale it down	{what} ville blitt skrevet ut på flere enn {MAX_TILES} fliser: skaler det ned
 @msg	PCX files with {bits}-bit pixels in {planes} planes can't be read	PCX-filer med {bits}-bits piksler i {planes} plan kan ikke leses
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` må være "emBox", "capHeight", "xHeight" eller "icfBox"
 @msg	`top` and `below` can't both be true	top og below kan ikke begge være true
-@msg	group must be the id of a Shaper Group	group må være id for en formgivargrupp
+@msg	group must be the id of a Shaper Group	group må være id-en til en formeverktøy-gruppe
 @msg	missing id	id mangler
 @msg	nothing selected is in a group	ingen av de merkede ligger i en gruppe
-@msg	source must be the id of a Shaper Group's original shape	source må være id for en originalform i en formgivargrupp
+@msg	source must be the id of a Shaper Group's original shape	source må være id-en til en originalform i en formeverktøy-gruppe
 @msg	stop editing the opacity mask first	slutt å redigere dekningsmasken først
 @msg	the Smooth slider is not open	Jevn ut-glidderen er ikke åpen
 @msg	the object is hidden or locked	objektet er skjult eller låst
 @msg	the object is outside the isolated group	objektet ligger utenfor den isolerade gruppen
 @msg	the open dialog has no Reset	åpne-dialogen har ingen Nullstill
-@msg	the shape is not an editable original shape of that Shaper Group	formen er ikke en redigerbar originalform i den formgivargruppen
-@msg	type objects can't be isolated	textobjekt kan ikke isoleras
+@msg	the shape is not an editable original shape of that Shaper Group	formen er ikke en redigerbar originalform i den formeverktøy-gruppen
+@msg	type objects can't be isolated	tekstobjekter kan ikke isoleres
 @msg	HEIC and HEIF images can't be opened in this build	HEIC- og HEIF-bilder kan ikke åpnes i denne versjonen
 @msg	`threshold` must be a number from 0 to 1	threshold må være et tall fra 0 til 1
 @msg	background {v}: a color such as "#808080"	background {v}: en farge som "#808080"
