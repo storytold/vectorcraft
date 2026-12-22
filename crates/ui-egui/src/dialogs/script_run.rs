@@ -1228,6 +1228,7 @@ mod tests {
             color: None,
             cmyk_document: false,
             profiles: (None, None),
+            picker_document: None,
         };
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.

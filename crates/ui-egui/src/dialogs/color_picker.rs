@@ -332,11 +332,23 @@ pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
 /// `before_preview` (over Recolor Artwork, whose `recolor.apply` reads them so), and the libraries
 /// it lists, which a pick's place in the view is read against.
 fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
-    let listed = view_libraries(app, before_preview);
+    let doc = app.session.active().map(|st| match &st.interaction {
+        Some(it) if before_preview => it.doc.as_ref(),
+        _ => st.doc.as_ref(),
+    });
+    swatch_view_for_document(app, doc, None)
+}
+
+fn swatch_view_for_document(
+    app: &VectorcraftApp,
+    doc: Option<&vectorcraft_doc::Document>,
+    profiles: Option<&Arc<cms::Cms>>,
+) -> (PickerSwatches, ViewSwatches) {
+    let listed = view_libraries(app, doc);
     let libraries = listed
         .iter()
         .map(|(_, name, swatches)| {
-            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect();
+            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba_in(&s.paint.color()?, profiles)))).collect();
             PickerLibrary::new(name.clone(), cells)
         })
         .collect();
@@ -350,14 +362,10 @@ pub(crate) type ViewSwatches = Vec<(String, Vec<vectorcraft_color::Swatch>)>;
 
 /// The libraries of [`swatch_view_of`] in its order, each with its Limit to Library key, its name
 /// and its colour swatches (the swatches the view lists, one for one).
-fn view_libraries(app: &VectorcraftApp, before_preview: bool) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
+fn view_libraries(app: &VectorcraftApp, doc: Option<&vectorcraft_doc::Document>) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
     let solid = |swatches: &mut dyn Iterator<Item = &vectorcraft_color::Swatch>| -> Vec<vectorcraft_color::Swatch> {
         swatches.filter(|s| s.paint.color().is_some()).cloned().collect()
     };
-    let doc = app.session.active().map(|st| match &st.interaction {
-        Some(it) if before_preview => &it.doc,
-        _ => &st.doc,
-    });
     let mut libraries = vec![(
         swatchlib::DOCUMENT_SWATCHES.to_string(),
         Label::from(DOCUMENT_SWATCHES),
@@ -492,7 +500,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
         (None, false) => "fill",
     };
     let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
-    let mut dialog = picker(app, key, &color, cmyk, None);
+    let mut dialog = picker(app, key, &color, cmyk, None).swatch_view(swatch_view(app));
     let start = opened_on(&dialog, &color);
     // The host replaces a picker only for the same document and artboard.
     if let Some((document, _, index, _)) = artboard {
@@ -528,7 +536,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
 }
 
 /// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
-/// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
+/// CMYK inks when `cmyk` is set. The caller supplies the appropriate swatch view. `inks`: the profiles of the
 /// document the picker edits when that is not the front document; it shows a CMYK color, tests the
 /// gamut and fills the CMYK fields through them. `None`: the active profiles.
 /// A CMYK color shows its inks in the CMYK fields in an RGB document too, through the CMYK profile of `inks` when
@@ -539,8 +547,7 @@ fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Opti
         .eyedropper(true)
         .add_to_swatches(false)
         .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
-        .working_rgb(WorkingRgb)
-        .swatch_view(swatch_view(app));
+        .working_rgb(WorkingRgb);
     in_own_model(dialog, color, converter.as_ref())
 }
 
@@ -596,12 +603,19 @@ fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>
 /// the run's own active document is in CMYK, which the session does not show between slices;
 /// `profiles`: the RGB and CMYK profiles that document is assigned, which OK converts the pick through. It
 /// previews nothing; its OK and Cancel answer the run ([`finish`]).
-pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool, profiles: (Option<String>, Option<String>)) {
+pub(crate) fn open_for_script(
+    app: &mut VectorcraftApp,
+    color: Color,
+    cmyk: bool,
+    profiles: (Option<String>, Option<String>),
+    doc: Option<&vectorcraft_doc::Document>,
+) {
     let Some(dialogs) = app.dialogs() else { return };
     // The given colour's own values, so that OK can tell an untouched pick from another model's.
     // The Only Web Colors setting of earlier pickers is not recalled, so the colour opens as given.
     let inks = script_inks(&profiles);
-    let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
+    let (swatches, view) = swatch_view_for_document(app, doc, Some(&inks));
+    let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).swatch_view(swatches).kept(model_values(&color)).web_colors_remembered(false);
     let start = opened_on(&dialog, &color);
     let id = dialogs.with(|h| h.open(dialog));
     app.color_dialogs.pickers.retain(|o| o.id != id);
@@ -614,7 +628,7 @@ pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool
         swatch_deleted: None,
         start_model: None,
         preview: LivePreview::default(),
-        view: Vec::new(),
+        view,
         row: None,
         canvas: None,
     });
