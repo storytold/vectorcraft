@@ -397,9 +397,10 @@ impl Headless {
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
         let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
         opts.trace_views = trace_views;
-        // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+        // Linked images and placed documents are drawn from their files, the artboard's background
+        // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
         let renderer = &mut self.renderer;
-        let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
+        let (img, warnings) = with_png_export_warnings(&doc, idx, |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
