@@ -1,9 +1,9 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks,
-    bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region, filter_region_within,
-    frame_banded_pixel_budget, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
+    BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks,
+    band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region,
+    filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
     rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap, transparent_bitmap,
 };
 #[cfg(test)]
@@ -107,8 +107,8 @@ struct PixelDraw<'a, 'f> {
     space: &'a effects::PixelSpace,
 }
 
-/// The work allowances that the live and coverage draws share.
-type BitmapWork = (u64, u64, u64, u64, u64, u32);
+/// The work allowances besides band pixels that the live and coverage draws share.
+type BitmapWork = (u64, u64, u64, u64, u32);
 
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
@@ -443,7 +443,7 @@ impl Renderer {
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
-            let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge);
+            let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge.clone());
             crate::paint::add_decode_failures(e.failed);
             if e.lobe_fallback {
                 note_lobe_fallback();
@@ -532,12 +532,31 @@ impl Renderer {
         // through its copy resampled to the view's pixels ([`Self::draw_kept`]).
         let low = key.is_some() && in_view.is_none() && k < 1.0 && content.kept.is_none_or(|k| k.shared) && !drag_keep;
         let mut kept_low = None;
+        let showed_still = crate::pattern::stills_in_draft() != stills;
+        let work_fallback = band_work_fallbacks() != work_fallbacks;
+        // An image over the limits keeps its frame-resolution raster for the draws after a split.
+        // Each placement of a copied image draws its own raster (`Kept::shared`).
+        let split_place = content
+            .kept
+            .filter(|kept| !kept.shared && kept.image(f.opts.coverage_opacity).borrow().is_none())
+            .map(|kept| (kept, f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k)));
+        if let Some((kept, place)) = split_place {
+            *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
+                image.clone(),
+                place,
+                failed,
+                image_left_out,
+                showed_still,
+                lobe_fallback,
+                contour_fallbacks,
+                band_fallbacks,
+                work_fallback,
+            ));
+        }
         // A cancelled export drew part of the content, and a draft raster around a pattern tile
         // kept at stored quality is not what later drafts draw: neither is kept for later frames.
         // Nor is a raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize
         // band that is being discarded.
-        let showed_still = crate::pattern::stills_in_draft() != stills;
-        let work_fallback = band_work_fallbacks() != work_fallbacks;
         if !vectorcraft_doc::cancel::is_cancelled()
             && !showed_still
             && !work_fallback
@@ -578,23 +597,13 @@ impl Renderer {
             self.keep_pixel_content(key, entry);
             kept_low = low.then_some(key);
         }
-        // An image over the limits was drawn at a frame's resolution: its raster is kept. The
-        // placements of a copied image each draw their own (`Kept::shared`).
-        match content.kept.filter(|kept| !kept.shared && kept.image(f.opts.coverage_opacity).borrow().is_none()) {
-            Some(kept) => {
-                let place = f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k);
-                *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
-                    image.clone(),
-                    place,
-                    failed,
-                    image_left_out,
-                    showed_still,
-                    lobe_fallback,
-                    contour_fallbacks,
-                    band_fallbacks,
-                    work_fallback,
-                ));
-                if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
+        match split_place {
+            Some((_, place)) => {
+                if f.view == call {
+                    draw_scaled(ctx, image, (x0, y0), k)
+                } else {
+                    draw_placed(ctx, image, call * place)
+                }
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
         }
@@ -656,9 +665,11 @@ impl Renderer {
     /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
     /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
     /// inks. Both passes start with the same symbol, image-stack, offscreen, and band pixel allowances.
-    /// In a banded frame, both passes charge their stack work to the frame. Within a band, the
-    /// CMY pass charges extra band work and the K pass charges the band. Nested transparent
-    /// Bitmap effects, including earlier ones in the same appearance stack, paint once in screen colors.
+    /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
+    /// planes. Both passes charge the band pixels they plan to the frame. In a banded frame, both charge
+    /// their stack work to it too. Within a band, the CMY pass charges extra band work and the K
+    /// pass charges the band. Nested transparent Bitmap effects, including earlier ones in the same
+    /// appearance stack, paint once in screen colors.
     fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
         let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
         let [cmy_ink, k_ink] = ink.planes();
@@ -666,28 +677,29 @@ impl Renderer {
         let inside_band = self.rasterize_band.is_some();
         let banded = !inside_band && draws_in_bands(frame.opts);
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work);
+        let band_pixels = self.band_pixels.clone();
         let mut cmy = vello_cpu::Pixmap::new(w, h);
-        paint(self, ctx, &Frame { ink: cmy_ink, ..*frame });
+        let ((), cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }));
         ctx.flush();
         ctx.render(&mut cmy, &mut self.resources);
-        let cmy_banded_pixels = self.banded_pixels;
         ctx.reset();
         (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.1, budgets.2, budgets.3);
         if inside_band {
             self.band_extra_symbol_nodes = self.band_extra_symbol_nodes.saturating_add(self.symbol_nodes.saturating_sub(budgets.0));
             self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(self.stack_work.saturating_sub(budgets.4));
         } else {
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work) = band_work;
         }
         self.symbol_nodes = budgets.0;
         if !banded {
             self.stack_work = budgets.4;
         }
         let mut k = vello_cpu::Pixmap::new(w, h);
-        self.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
-        // The enclosing draw keeps the larger band pixel charge from the two passes.
-        self.banded_pixels = self.banded_pixels.max(cmy_banded_pixels);
+        let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
+            r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
+        });
+        self.charge_bitmap_passes(band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -1217,7 +1229,8 @@ impl Renderer {
             (true, false) => crate::AntiAlias::Art,
         };
         // A transparent Bitmap on its own grid reads live colors and opacity for its cutoff.
-        // Pattern tiles inherit the output's banding mode and use their own work allowances.
+        // Pattern tiles inherit the output's banding mode and its band pixels, and use their own
+        // symbol and image-stack allowances.
         let bitmap_coverage = f.opts.coverage_opacity && transparent_bitmap(r);
         let opts = crate::RenderOptions { anti_alias, coverage_opacity: f.opts.coverage_opacity && !bitmap_coverage, ..f.opts.clone() };
         // The image's pixels are the output's.
@@ -1247,26 +1260,30 @@ impl Renderer {
     }
 
     /// Draw both Bitmap passes with the same starting work allowances and return the coverage result.
+    /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
+    /// passes. The enclosing draw is charged for the band pixels of both passes and the larger charge
+    /// of each other kind.
     fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
         let before = self.bitmap_work();
+        let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
         let live_opts = crate::RenderOptions { coverage_opacity: false, ..opts.clone() };
-        draw(self, &live_opts);
+        let (_, live_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, &live_opts));
         let live_work = self.bitmap_work();
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
-        let coverage = draw(self, opts);
-        let (symbols, stacks, band_symbols, band_stacks, band_pixels, twice_drawn) = self.bitmap_work();
+        let (coverage, coverage_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, opts));
+        self.charge_bitmap_passes(band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
+        let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((
             symbols.max(live_work.0),
             stacks.max(live_work.1),
             band_symbols.max(live_work.2),
             band_stacks.max(live_work.3),
-            band_pixels.max(live_work.4),
-            twice_drawn.max(live_work.5),
+            twice_drawn.max(live_work.4),
         ));
         self.rasterize_band = match (live_band, self.rasterize_band) {
             (Some(WorkDenied), _) | (_, Some(WorkDenied)) => Some(WorkDenied),
@@ -1278,12 +1295,12 @@ impl Renderer {
 
     /// Save the counters shared by the Bitmap's two passes.
     fn bitmap_work(&self) -> BitmapWork {
-        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn)
+        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.twice_drawn)
     }
 
     /// Restore the counters shared by the Bitmap's two passes.
     fn set_bitmap_work(&mut self, work: BitmapWork) {
-        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn) = work;
+        (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.twice_drawn) = work;
     }
 
     /// Draw the chain's source or the finished coverage when both passes need to run the chain.
@@ -1483,14 +1500,14 @@ impl Renderer {
         if !bands.is_empty()
             && (self.band_extra_symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
                 || (self.band_extra_stack_work > 0 && self.band_extra_stack_work >= self.stack_budget)
-                || band_pixels > frame_banded_pixel_budget().saturating_sub(self.banded_pixels))
+                || band_pixels > self.band_pixels.left())
         {
             note_band_work_fallback(true);
             add_rasterize_band_fallbacks(1);
             return None;
         }
         // The frame reserves the full plan even when the draw discards its bands.
-        self.banded_pixels += band_pixels;
+        self.band_pixels.reserve(band_pixels);
         if !bands.is_empty() {
             self.note_bands_admitted(self.band_extra_symbol_nodes + 1);
         }
@@ -1861,7 +1878,7 @@ impl Renderer {
                     && g.contour().is_some()
                 {
                     self.draw_contour(ctx, f, g, ig, rule, true);
-                } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut self.stats.contour_fallbacks) {
+                } else if paint::set_paint(ctx, &fl.paint, ib, f, self) {
                     ctx.set_fill_rule(fill_rule(rule));
                     Self::fill_effect_path(ctx, f, ig);
                 }

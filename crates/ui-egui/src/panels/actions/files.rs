@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 9, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 10, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -18,6 +18,8 @@
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
 //! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
+//! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
+//! and recorded batches.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
@@ -219,11 +221,11 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
     }
 }
 
-/// The version required by a raw step's automatic Align or point removal, including
-/// in excluded recorded batches and in the steps of a recorded Batch run (`action.batch`).
+/// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
+        "object.repeater.make" if params.get("data").is_some_and(|data| !data.is_null()) => 10,
         "edit.clear" if params.get("meshPoints").is_some() => 9,
         "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 8,
         "command.batch" | "action.batch" => params
@@ -263,6 +265,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
+        _ if step_version == 10 => 10,
         _ if step_version == 9 => 9,
         _ if step_version == 8 => 8,
         _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
@@ -287,7 +290,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=9) {
+    if !matches!(f.version, 1..=10) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
