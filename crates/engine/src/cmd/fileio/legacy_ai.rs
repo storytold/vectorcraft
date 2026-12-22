@@ -35,6 +35,7 @@
 //! 8-bit text can't hold and type with rotated characters always are).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
@@ -284,18 +285,50 @@ fn expand_around_templates(
 }
 
 /// Put the layers `templates` of `held`, listed in paint order, back into `d`: `held` with those
-/// layers emptied and its appearances expanded. Each takes the place of its emptied layer. One whose
-/// place is gone (the art around it became an image, or copies) goes into the innermost layer or
-/// group around it that is left, next to what the rest of the art there became: above it when no
-/// other art was above the template, else below it. It is then hidden and locked as the containers
-/// that are gone were, and clipped as those that no longer clip did.
+/// layers emptied and its appearances expanded. Containers whose clipping regions change clip
+/// runs of expanded art around the templates, so each template can keep its place and original
+/// clipping regions. A template whose place is gone (the art around it becomes an image or copies)
+/// goes into the innermost remaining layer or group, next to the expanded art. It goes above that
+/// art when no other art is above the template in `held`, and below it otherwise. It retains the
+/// visibility and locking of its missing containers and the clipping regions of containers that no longer clip it.
 fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
+    let mut places = HashSet::new();
+    let mut released = HashSet::new();
+    let mut releases = vec![];
+    for &id in templates {
+        let Some(up) = held.ancestry(id) else { continue };
+        for (i, &member) in up.iter().enumerate() {
+            if d.ancestry(member).is_some_and(|a| a == up[..=i]) {
+                places.insert(member);
+            }
+        }
+        let Some((_, around)) = up.split_last() else { continue };
+        let mut outer_released = false;
+        for (i, &container) in around.iter().enumerate() {
+            if d.ancestry(container).is_some_and(|a| a == around[..=i])
+                && d.node(container).is_some_and(|n| n.clips() && n.children().is_some_and(|ch| !ch.is_empty()))
+                && (outer_released || clip_changed(d, held, container))
+            {
+                outer_released = true;
+                if released.insert(container) {
+                    releases.push((i, container));
+                }
+            }
+        }
+    }
+    releases.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, container) in releases {
+        separate_changed_clip(d, container, &places);
+    }
     let mut put: Vec<NodeId> = vec![];
     for &id in templates {
         let (Some(up), Some(template)) = (held.ancestry(id), held.node(id)) else { continue };
         let Some((_, around)) = up.split_last() else { continue };
         let mut art = template.clone();
         if d.ancestry(id).as_ref() == Some(&up) {
+            for container in around.iter().rev().filter(|id| released.contains(*id)) {
+                art = original_template_clip(d, held, *container, art);
+            }
             if let Some(slot) = d.node_mut(id) {
                 *slot = art;
             }
@@ -311,7 +344,10 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         let Some(into) = d.node(around[at]) else { continue };
         let clips = into.clips();
         let children = into.children().map_or(&[][..], Vec::as_slice);
-        let rest = up.get(at + 1).and_then(|c| children.iter().position(|m| m.id == *c));
+        // A rasterized container can occupy its place inside a clipping group.
+        let rest = up
+            .get(at + 1)
+            .and_then(|c| children.iter().position(|m| m.id == *c || (m.clips() && m.children().is_some_and(|ch| ch.len() == 2 && ch[1].id == *c))));
         // In each container whose members became one with the art around the template.
         let on_top = around.iter().zip(up.iter().skip(1)).skip(at + usize::from(rest.is_some())).all(|(container, inside)| {
             let members = held.node(*container).and_then(Node::children).into_iter().flatten();
@@ -325,23 +361,105 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
         while children.get(index).is_some_and(|c| put.contains(&c.id)) {
             index += 1;
         }
-        for (i, container) in around.iter().enumerate().skip(at).rev() {
+        for (i, container) in around.iter().enumerate().rev() {
             let Some(n) = held.node(*container) else { continue };
             if i > at {
                 art.visible &= n.visible && n.opacity > 0.0;
                 art.locked |= n.locked;
             }
-            if n.clips()
-                && (i > at || !clips)
-                && let Some((outline, rule)) = n.children().and_then(|ch| ch.first()).and_then(|c| vectorcraft_render::effects::clip_outline(c))
-            {
-                let visible = art.visible;
-                art = super::super::rasterfx::clip_group(d, PathData::from_bezpath(&outline), rule, art);
-                art.visible = visible;
+            if i > at || (i == at && !clips) || released.contains(container) {
+                art = original_template_clip(d, held, *container, art);
             }
         }
         put.push(art.id);
         let _ = d.insert(Some(around[at]), index, art);
+    }
+}
+
+/// Wraps a template in the original clipping region of `container`, if it clips.
+fn original_template_clip(d: &mut Document, held: &Document, container: NodeId, mut art: Node) -> Node {
+    if let Some(n) = held.node(container).filter(|n| n.clips()) {
+        let region = n.children().and_then(|ch| ch.first()).and_then(|c| vectorcraft_render::effects::clip_outline(c));
+        if let Some((outline, rule)) = region.filter(|(outline, _)| !outline.elements().is_empty()) {
+            let visible = art.visible;
+            art = super::super::rasterfx::clip_group(d, PathData::from_bezpath(&outline), rule, art);
+            art.visible = visible;
+        } else if let Some(children) = art.children_mut() {
+            // An empty clipping region leaves out the art it clips, as the legacy writer does.
+            children.clear();
+        }
+    }
+    art
+}
+
+/// Whether the container's clipping region changes when its appearance expands.
+fn clip_changed(d: &Document, held: &Document, id: NodeId) -> bool {
+    let before = held.node(id).filter(|n| n.clips()).and_then(Node::children).and_then(|ch| ch.first());
+    let after = d.node(id).and_then(Node::children).and_then(|ch| ch.first());
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            !Arc::ptr_eq(before, after) && vectorcraft_render::effects::clip_outline(before) != vectorcraft_render::effects::clip_outline(after)
+        }
+        _ => true,
+    }
+}
+
+/// Releases a clipping region, painting its background, fill and stroke once around the clipped runs.
+fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>) {
+    let Some(mut container) = d.node(id).cloned() else { return };
+    let Some(children) = container.children_mut() else { return };
+    let clip = children.remove(0);
+    // An empty region hides the art it clips.
+    let region = vectorcraft_render::effects::clip_region_path(&clip).filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
+    let paint = clip.clip_paint();
+    let mut piece = |part: Node| {
+        let mut part = d.reid(&part);
+        part.set_clipping_path(false);
+        Arc::new(part)
+    };
+    let background = paint.background.map(&mut piece);
+    let stroke = paint.stroke.map(&mut piece);
+    if let Some(fill) = paint.fill.map(piece) {
+        children.insert(0, fill);
+    }
+    container.set_clips(false);
+    clip_around_templates(d, &mut container, region.as_ref(), places);
+    if let Some(children) = container.children_mut() {
+        if let Some(background) = background {
+            children.insert(0, background);
+        }
+        if let Some(stroke) = stroke {
+            children.insert(Node::guide_run_start(children), stroke);
+        }
+    }
+    if let Some(slot) = d.node_mut(id) {
+        *slot = container;
+    }
+}
+
+/// Clips consecutive members together, keeping templates, their containers and ruler guides in place.
+fn clip_around_templates(d: &mut Document, container: &mut Node, clip: Option<&Node>, places: &HashSet<NodeId>) {
+    let start = usize::from(container.clips());
+    let Some(children) = container.children_mut() else { return };
+    let mut members = children.split_off(start.min(children.len())).into_iter().peekable();
+    let boundary = |n: &Node| places.contains(&n.id) || n.is_ruler_guide();
+    while let Some(mut member) = members.next() {
+        let place = boundary(&member);
+        if place && (member.children().is_some() || member.is_ruler_guide()) {
+            clip_around_templates(d, Arc::make_mut(&mut member), clip, places);
+            children.push(member);
+        } else if let Some(clip) = clip {
+            let mut run = vec![Arc::new(d.reid(clip)), member];
+            // A rasterized container gets its own clipping group to keep the template beside it.
+            if !place {
+                while let Some(next) = members.next_if(|n| !boundary(n)) {
+                    run.push(next);
+                }
+            }
+            let mut group = Node::group(d.alloc_id(), run);
+            group.set_clips(true);
+            children.push(Arc::new(group));
+        }
     }
 }
 

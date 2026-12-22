@@ -1077,6 +1077,297 @@ fn a_legacy_file_keeps_the_clip_and_visibility_of_template_sublayers() {
     assert!(out.node(blue).is_some() && !out.is_visible(blue));
 }
 
+fn assert_bounds(actual: craft_geom::Rect, expected: craft_geom::Rect) {
+    let delta = [actual.x0 - expected.x0, actual.y0 - expected.y0, actual.x1 - expected.x1, actual.y1 - expected.y1];
+    assert!(delta.iter().all(|d| d.abs() < 0.01), "{actual:?}, expected {expected:?}");
+}
+
+fn clips(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> Vec<craft_geom::Rect> {
+    use craft_geom::Shape;
+
+    doc.ancestry(id)
+        .unwrap()
+        .iter()
+        .filter_map(|id| doc.node(*id))
+        .filter(|n| n.clips())
+        .map(|n| {
+            let (outline, _) = vectorcraft_render::effects::clip_outline(&n.children().unwrap()[0]).unwrap();
+            outline.bounding_box()
+        })
+        .collect()
+}
+
+/// A template sublayer keeps its original clipping region and stacking order when its layer's effect moves the clip.
+#[test]
+fn a_legacy_file_keeps_the_original_clip_of_template_sublayers() {
+    use craft_geom::Rect;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let original_clip = Rect::new(0.0, 0.0, 70.0, 80.0);
+    for look in LOOKS {
+        let (mut doc, layer, blue) = dressed_layer(look, Sublayer::Template);
+        let clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(original_clip), Appearance::default());
+        let red = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(50.0, 30.0, 75.0, 55.0)),
+            Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        let red_id = red.id;
+        let art = doc.node_mut(layer).unwrap();
+        if let Some(effect) = art.appearance.effects.first_mut() {
+            effect.params = json!({"moveH": 5});
+        }
+        let green = art.children().unwrap()[0].id;
+        art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
+        if look == "distort.transform" {
+            art.children_mut().unwrap().push(std::sync::Arc::new(red));
+        }
+        art.set_clips(true);
+        let ancestry = doc.ancestry(blue).unwrap();
+        super::legacy_ai::expand_appearances(&mut doc);
+
+        let NodeKind::Path { path, .. } = &doc.node(blue).unwrap().kind else { panic!("the blue square") };
+        assert_bounds(path.bounds().unwrap(), Rect::new(60.0, 40.0, 80.0, 60.0));
+        assert!(doc.is_visible(blue));
+        let template_clips = clips(&doc, blue);
+        assert_eq!(template_clips.len(), 1);
+        assert_bounds(template_clips[0], original_clip);
+        if look == "fill" {
+            assert_eq!(doc.ancestry(blue).unwrap(), ancestry);
+        } else {
+            for id in [green, red_id] {
+                assert!(doc.is_visible(id));
+                let art_clips = clips(&doc, id);
+                assert_eq!(art_clips.len(), 1);
+                assert_bounds(art_clips[0], Rect::new(5.0, 0.0, 75.0, 80.0));
+            }
+            let members = doc.node(layer).unwrap().children().unwrap();
+            let template_ancestry = doc.ancestry(blue).unwrap();
+            assert_eq!(template_ancestry[2..], ancestry[1..]);
+            assert_eq!(members.len(), 3);
+            for (member, id) in members.iter().zip([green, blue, red_id]) {
+                assert!(member.clips());
+                assert_eq!(doc.ancestry(id).unwrap()[1], member.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_legacy_file_paints_a_released_clip_once_around_template_sublayers() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, layer, _) = dressed_layer("distort.transform", Sublayer::Template);
+    let fill = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 0.0));
+    let mut clip =
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::basic(fill.clone(), stroke.clone(), 2.0));
+    clip.set_clipping_path(true);
+    let red = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 30.0, 75.0, 55.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let red_id = red.id;
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance.effects[0].params = json!({"moveH": 5});
+    let green = art.children().unwrap()[0].id;
+    art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
+    art.children_mut().unwrap().push(std::sync::Arc::new(red));
+    art.set_clips(true);
+    super::legacy_ai::expand_appearances(&mut doc);
+
+    let mut order = vec![];
+    let mut fills = vec![];
+    let mut strokes = vec![];
+    doc.walk(|n| {
+        order.push(n.id);
+        if n.clips() {
+            assert!(!vectorcraft_render::effects::clip_paints(&n.children().unwrap()[0]));
+        }
+        if n.appearance.fill().is_some_and(|f| f.paint == fill) {
+            assert!(!n.is_clipping_path());
+            fills.push(n.id);
+        }
+        if n.appearance.stroke().is_some_and(|s| s.paint == stroke) {
+            assert!(!n.is_clipping_path());
+            strokes.push(n.id);
+        }
+    });
+    let [fill_id] = fills.as_slice() else { panic!("one fill: {fills:?}") };
+    let [stroke_id] = strokes.as_slice() else { panic!("one stroke: {strokes:?}") };
+    let at = |id| order.iter().position(|n| *n == id).unwrap();
+    assert!(at(*fill_id) < at(green));
+    assert!(at(red_id) < at(*stroke_id));
+    assert_eq!(clips(&doc, *fill_id).len(), 1);
+    assert!(clips(&doc, *stroke_id).is_empty());
+}
+
+#[test]
+fn a_legacy_file_clips_the_paint_of_a_nested_clip_around_template_sublayers() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let outer = Rect::new(0.0, 0.0, 70.0, 80.0);
+    let inner = Rect::new(10.0, 0.0, 90.0, 70.0);
+    let fill = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let outer_clip = Node::path(doc.alloc_id(), shapes::rectangle(outer), Appearance::default());
+    let inner_clip = Node::path(doc.alloc_id(), shapes::rectangle(inner), Appearance::basic(fill.clone(), Paint::None, 0.0));
+    let mut sublayer = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance.effects[0].params = json!({"moveH": 5});
+    let children = art.children_mut().unwrap();
+    let members = sublayer.children_mut().unwrap();
+    members.push(std::sync::Arc::new(inner_clip));
+    members.append(children);
+    sublayer.set_clips(true);
+    children.extend([std::sync::Arc::new(outer_clip), std::sync::Arc::new(sublayer)]);
+    art.set_clips(true);
+    super::legacy_ai::expand_appearances(&mut doc);
+
+    let mut fills = vec![];
+    doc.walk(|n| {
+        if n.appearance.fill().is_some_and(|f| f.paint == fill) {
+            fills.push(n.id);
+        }
+    });
+    let [fill_id] = fills.as_slice() else { panic!("one fill: {fills:?}") };
+    let fill_clips = clips(&doc, *fill_id);
+    assert_eq!(fill_clips.len(), 2);
+    assert_bounds(fill_clips[0], Rect::new(5.0, 0.0, 75.0, 80.0));
+    assert_bounds(fill_clips[1], Rect::new(15.0, 0.0, 95.0, 70.0));
+    let template_clips = clips(&doc, blue);
+    assert_eq!(template_clips.len(), 2);
+    assert_bounds(template_clips[0], outer);
+    assert_bounds(template_clips[1], inner);
+}
+
+fn feathered_template_container(
+    above: bool,
+    group: bool,
+) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Effect, LayerColor, Node};
+
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::default());
+    let mut inner = if group { Node::group(doc.alloc_id(), vec![]) } else { Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2)) };
+    let inner_id = inner.id;
+    inner.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance.effects[0].params = json!({"moveH": 5});
+    let children = art.children_mut().unwrap();
+    if above {
+        children.swap(0, 1);
+    }
+    *inner.children_mut().unwrap() = std::mem::take(children);
+    children.extend([std::sync::Arc::new(clip), std::sync::Arc::new(inner)]);
+    art.set_clips(true);
+    (doc, layer, blue, inner_id)
+}
+
+#[test]
+fn a_legacy_file_restores_template_sublayers_inside_surviving_layers() {
+    use craft_geom::Rect;
+
+    for above in [false, true] {
+        let (mut doc, layer, blue, inner_id) = feathered_template_container(above, false);
+        let outer = Rect::new(0.0, 0.0, 70.0, 80.0);
+        super::legacy_ai::expand_appearances(&mut doc);
+
+        assert_eq!(doc.ancestry(inner_id).unwrap(), vec![layer, inner_id]);
+        let ancestry = doc.ancestry(blue).unwrap();
+        assert_eq!(ancestry[..2], [layer, inner_id]);
+        let members = doc.node(inner_id).unwrap().children().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[usize::from(!above)].id, ancestry[2]);
+        let mut images = vec![];
+        members[usize::from(above)].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                images.push(n.id);
+            }
+        });
+        let [image] = images.as_slice() else { panic!("one image: {images:?}") };
+        let image_clips = clips(&doc, *image);
+        assert_eq!(image_clips.len(), 1);
+        assert_bounds(image_clips[0], Rect::new(5.0, 0.0, 75.0, 80.0));
+        let template_clips = clips(&doc, blue);
+        assert_eq!(template_clips.len(), 1);
+        assert_bounds(template_clips[0], outer);
+    }
+}
+
+#[test]
+fn a_legacy_file_restores_template_sublayers_next_to_rasterized_groups() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    for above in [false, true] {
+        let (mut doc, layer, blue, image) = feathered_template_container(above, true);
+        let square = |doc: &mut vectorcraft_doc::Document, rect| {
+            Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0))
+        };
+        let before = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let after = square(&mut doc, Rect::new(40.0, 40.0, 50.0, 50.0));
+        let (before_id, after_id) = (before.id, after.id);
+        doc.insert(Some(layer), 1, before).unwrap();
+        doc.insert(Some(layer), usize::MAX, after).unwrap();
+        super::legacy_ai::expand_appearances(&mut doc);
+
+        assert!(matches!(doc.node(image).unwrap().kind, NodeKind::Image(_)));
+        let image_clips = clips(&doc, image);
+        assert_eq!(image_clips.len(), 1);
+        assert_bounds(image_clips[0], Rect::new(5.0, 0.0, 75.0, 80.0));
+        let template_clips = clips(&doc, blue);
+        assert_eq!(template_clips.len(), 1);
+        assert_bounds(template_clips[0], Rect::new(0.0, 0.0, 70.0, 80.0));
+        let members = doc.node(layer).unwrap().children().unwrap();
+        assert_eq!(members.len(), 4);
+        let order = if above { [before_id, blue, image, after_id] } else { [before_id, image, blue, after_id] };
+        for (member, id) in members.iter().zip(order) {
+            assert_eq!(doc.ancestry(id).unwrap()[1], member.id);
+        }
+    }
+}
+
+#[test]
+fn a_legacy_file_leaves_out_template_art_hidden_by_an_empty_clip() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let template = doc.parent_of(blue).unwrap();
+    let outer = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 80.0)), Appearance::default());
+    let a = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 80.0)), Appearance::default());
+    let b = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 80.0)), Appearance::default());
+    let mut clip = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(a), std::sync::Arc::new(b)]);
+    clip.extras_mut().clip_intersect = true;
+    assert!(vectorcraft_render::effects::clip_outline(&clip).is_none());
+    let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance.effects[0].params = json!({"moveH": 5});
+    let children = art.children_mut().unwrap();
+    let members = inner.children_mut().unwrap();
+    members.push(std::sync::Arc::new(clip));
+    members.append(children);
+    inner.set_clips(true);
+    children.extend([std::sync::Arc::new(outer), std::sync::Arc::new(inner)]);
+    art.set_clips(true);
+    super::legacy_ai::expand_appearances(&mut doc);
+
+    assert!(doc.node(blue).is_none());
+    let template = doc.node(template).unwrap();
+    assert!(template.is_template());
+    assert!(template.visible);
+    assert!(template.children().unwrap().is_empty());
+}
+
 /// The art of a template sublayer goes above the image that an effect makes of the layer around it
 /// when only templates were above it, and below the image when other art was, also art above a
 /// container of the template.
