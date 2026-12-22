@@ -6,9 +6,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use craft_geom::Rect;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, SymbolPart};
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::{OBJECTS_WALKS, select_anchor_items};
@@ -160,7 +160,7 @@ fn anchor_items_do_what_the_item_by_item_loop_does() {
                 let mut expected = start.clone();
                 item_by_item(&d, &mut expected, items.clone(), mode);
                 let mut got = start.clone();
-                select_anchor_items(&d, &mut got, items.clone(), mode);
+                select_anchor_items(&d, &mut got, items.clone(), mode, false);
                 assert_eq!(got, expected, "mode {mode}, items {items:?}, from {start:?}");
                 assert_eq!(got.new_art, expected.new_art);
             }
@@ -175,7 +175,7 @@ fn a_path_deselected_and_selected_again_goes_last_without_its_key() {
     let mut s = seeded(&r, group);
     // Toggling the selected anchors of 1 and 3 deselects them; toggling again selects them again.
     let items = vec![(r[1], anchors(&[(0, 0), (0, 1)])), (r[3], anchors(&[(0, 2)])), (r[1], anchors(&[(0, 0)])), (r[3], all)];
-    select_anchor_items(&d, &mut s, items, "toggle");
+    select_anchor_items(&d, &mut s, items, "toggle", false);
     assert_eq!(s.objects, [r[0], r[2], group, r[2], r[4], r[1], r[3]]);
     assert_eq!(s.anchors.get(&r[1]), Some(&anchors(&[(0, 0)])));
     assert_eq!(s.anchors.get(&r[3]), None);
@@ -202,10 +202,11 @@ fn anchor_items_walk_the_selected_objects_at_most_twice() {
         (all.clone(), marquee(&r), "toggle"),
         (all.clone(), every_anchor(&r), "subtract"),
         (all.clone(), every_anchor(&r).into_iter().chain(marquee(&r)).collect(), "toggle"),
+        (all.clone(), marquee(&r).into_iter().chain([(group, anchors(&[(0, 0)]))]).collect(), "replace"),
     ] {
         let mut s = start;
         OBJECTS_WALKS.set(0);
-        select_anchor_items(&d, &mut s, items, mode);
+        select_anchor_items(&d, &mut s, items, mode, mode == "replace");
         let walks = OBJECTS_WALKS.get();
         assert!(walks <= 2, "{mode}: {walks} walks over the selected objects");
     }
@@ -263,9 +264,9 @@ fn anchor_items_perf() {
                 // The two loops take turns going first.
                 if run % 2 == 0 {
                     old.push(time(|| item_by_item(&d, &mut a, ia, mode)));
-                    new.push(time(|| select_anchor_items(&d, &mut b, ib, mode)));
+                    new.push(time(|| select_anchor_items(&d, &mut b, ib, mode, false)));
                 } else {
-                    new.push(time(|| select_anchor_items(&d, &mut b, ib, mode)));
+                    new.push(time(|| select_anchor_items(&d, &mut b, ib, mode, false)));
                     old.push(time(|| item_by_item(&d, &mut a, ia, mode)));
                 }
                 assert_eq!(a, b, "{n} paths, {case}");

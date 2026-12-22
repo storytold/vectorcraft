@@ -2,10 +2,15 @@
 """Local regression checks for VectorCraft nightly workflow and signing-policy contracts."""
 import copy
 from decimal import Decimal
+import io
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLED_POLICY = ROOT / ".github/nightly-signing-policy.json"
@@ -607,9 +612,72 @@ def app_workflows():
     return {path.name: path.read_text() for path in sorted((ROOT / ".github/workflows").glob("*.y*ml"))}
 
 
-WORKFLOW_KEY = re.compile(
-    r'''((?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*|[^\s'"#{}\[\],:&*!|>%@`?-][^:#,{}]*|-[^\s:#][^:#,{}]*):(?:[ \t]+(.*))?$'''
-)
+PLAIN_KEY_FORBIDDEN_START = frozenset("'\"#{}[],:&*!|>%@`?-")
+PLAIN_KEY_STOP = frozenset(":#,{}")
+
+
+def _scan_double_quoted_key(text):
+    idx = 1
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == '"':
+            return idx + 1
+        idx += 1
+    return None
+
+
+def _scan_single_quoted_key(text):
+    idx = 1
+    while idx < len(text):
+        if text[idx] == "'":
+            if idx + 1 < len(text) and text[idx + 1] == "'":
+                idx += 2
+                continue
+            return idx + 1
+        idx += 1
+    return None
+
+
+def _scan_plain_key(text):
+    if text[0] == "-":
+        if len(text) < 2 or text[1].isspace() or text[1] in ":#":
+            return None
+        idx = 2
+    elif text[0].isspace() or text[0] in PLAIN_KEY_FORBIDDEN_START:
+        return None
+    else:
+        idx = 1
+    while idx < len(text) and text[idx] not in PLAIN_KEY_STOP:
+        idx += 1
+    return idx
+
+
+def _match_workflow_key(text):
+    """Parse one YAML mapping line into (raw_key, value) in linear time, or None."""
+    if not text:
+        return None
+    if text[0] == '"':
+        idx = _scan_double_quoted_key(text)
+    elif text[0] == "'":
+        idx = _scan_single_quoted_key(text)
+    else:
+        idx = _scan_plain_key(text)
+    if idx is None:
+        return None
+    if text[0] in "\"'":
+        while idx < len(text) and text[idx] in " \t":
+            idx += 1
+    if idx >= len(text) or text[idx] != ":":
+        return None
+    raw_key, rest = text[:idx], text[idx + 1:]
+    if not rest:
+        return raw_key, ""
+    if rest[0] not in " \t":
+        return None
+    return raw_key, rest.lstrip(" \t")
 
 
 def _workflow_key(text):
@@ -689,7 +757,7 @@ def workflow_entries(source):
             if not stripped or stripped.startswith("#"):
                 continue
             deeper = len(follow) - len(follow.lstrip(" ")) > indent
-            return deeper and not stripped.startswith("- ") and WORKFLOW_KEY.match(stripped) is None
+            return deeper and not stripped.startswith("- ") and _match_workflow_key(stripped) is None
         return False
 
     for index, raw in enumerate(lines):
@@ -713,10 +781,10 @@ def workflow_entries(source):
             body = body[2:].lstrip()
         if body == "?" or body.startswith("? "):
             refused.append(f"line {number}: explicit key"); continue
-        match = WORKFLOW_KEY.match(body)
+        match = _match_workflow_key(body)
         value = body
         if match is not None:
-            key, value = _workflow_key(match.group(1)), match.group(2) or ""
+            key, value = _workflow_key(match[0]), match[1]
             if key is None:
                 refused.append(f"line {number}: escaped double-quoted key"); continue
             if key == "<<":
@@ -740,14 +808,14 @@ def workflow_entries(source):
                 # The masked text only proves the shape: a quoted key ("uses", 'environment') keeps
                 # its identity, so the entries are read from the original mapping text, never ''.
                 for item in flow.group(1).split(","):
-                    entry = WORKFLOW_KEY.match(item.strip())
-                    key = _workflow_key(entry.group(1)) if entry else None
+                    entry = _match_workflow_key(item.strip())
+                    key = _workflow_key(entry[0]) if entry else None
                     if key is None:
                         refused.append(f"line {number}: unreadable flow mapping entry")
                     elif key in FLOW_FORBIDDEN_KEYS:
                         refused.append(f"line {number}: {key} in a flow mapping (must be block style)")
                     else:
-                        entries.append((number, key, _workflow_value(entry.group(2) or ""), False))
+                        entries.append((number, key, _workflow_value(entry[1]), False))
         if match is not None and is_block:
             block = indent
     return entries, refused
@@ -906,6 +974,93 @@ class NightlyDispatchTransport(unittest.TestCase):
     def test_the_request_names_the_signer_workflow_and_branch(self):
         self.assertIn("repos/storytold/" + APP_NAME + "/actions/workflows/nightly-sign.yml/dispatches", self.source)
         self.assertNotIn("'ref': 'release'", self.source)
+
+
+SONAR_SOURCE = "c" * 40
+
+
+def dispatch_script():
+    """The dispatch job's inline Python, as the runner's `shell: python` step receives it."""
+    source = (ROOT / ".github/workflows/nightly-dispatch.yml").read_text()
+    block = source.split("        run: |\n", 1)[1]
+    return textwrap.dedent(block)
+
+
+class FakeGitHub:
+    """Answers the dispatch script's API reads from scripted poll results and records every request."""
+
+    def __init__(self, polls, run=None):
+        self.polls = list(polls)
+        self.run = run
+        self.requests = []
+        self.now = 0.0
+
+    def open(self, request, timeout):
+        self.requests.append((request.get_method(), request.full_url))
+        if request.get_method() == "POST":
+            payload = b""
+            status = 204
+        elif "/check-runs?" in request.full_url:
+            done = self.polls.pop(0) if self.polls else False
+            rows = [{"head_sha": SONAR_SOURCE, "status": "completed" if done else "in_progress"}]
+            payload, status = json.dumps({"check_runs": rows}).encode(), 200
+        else:
+            runs = [self.run] if self.run else []
+            payload, status = json.dumps({"workflow_runs": runs}).encode(), 200
+        response = io.BytesIO(payload)
+        response.status = status
+        return response
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def run_dispatch(github):
+    producer = {"head_repository": {"full_name": "storytold/vectorcraft"}, "path": ".github/workflows/nightly.yml",
+                "head_branch": "main", "status": "completed", "conclusion": "success", "event": "schedule",
+                "id": 7, "run_attempt": 1, "head_sha": SONAR_SOURCE}
+    event = {"action": "completed", "repository": {"full_name": "storytold/vectorcraft"}, "workflow_run": producer}
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "event.json"
+        path.write_text(json.dumps(event))
+        env = {"GITHUB_REPOSITORY": "storytold/vectorcraft", "GITHUB_EVENT_NAME": "workflow_run",
+               "GITHUB_EVENT_PATH": str(path), "GH_TOKEN": "token"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("urllib.request.build_opener", return_value=github), \
+                mock.patch("time.monotonic", side_effect=lambda: github.now), \
+                mock.patch("time.sleep", side_effect=github.sleep), \
+                mock.patch("builtins.print"):
+            exec(compile(dispatch_script(), "nightly-dispatch.yml", "exec"), {})
+
+
+class NightlyDispatchWaitsForSonar(unittest.TestCase):
+    """The signer is dispatched only after the producer commit's SonarCloud check completes."""
+
+    def posts(self, github):
+        return [url for method, url in github.requests if method == "POST"]
+
+    def test_dispatch_waits_for_the_completed_check_of_the_producer_commit(self):
+        github = FakeGitHub([False, False, True])
+        run_dispatch(github)
+        checks = [url for method, url in github.requests if "/check-runs?" in url]
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(all("/commits/" + SONAR_SOURCE + "/" in url and "app_id=12526" in url for url in checks))
+        self.assertEqual(len(self.posts(github)), 1)
+        self.assertEqual(github.requests[-1][0], "POST", "the dispatch comes after the last check read")
+
+    def test_a_sonar_run_that_ended_without_a_check_stops_the_dispatch(self):
+        github = FakeGitHub([], run={"id": 9, "status": "completed", "conclusion": "failure"})
+        with self.assertRaisesRegex(RuntimeError, "ended without an analysis check"):
+            run_dispatch(github)
+        self.assertEqual(self.posts(github), [])
+        self.assertLessEqual(github.now, 21 * 60, "a finished run does not wait for the whole deadline")
+
+    def test_no_analysis_by_the_deadline_stops_the_dispatch(self):
+        github = FakeGitHub([])
+        with self.assertRaisesRegex(RuntimeError, "in time"):
+            run_dispatch(github)
+        self.assertEqual(self.posts(github), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

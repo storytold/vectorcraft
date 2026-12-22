@@ -5,8 +5,8 @@
 //! (x, y) ∈ [-1, 1]² (y down), [`warp_point`]. The path is split into short pieces whose control
 //! points are mapped (see `map_nonlinear`).
 
+use craft_geom::{PathData, Point, Rect};
 use serde_json::Value;
-use vectorcraft_geom::{PathData, Point, Rect};
 
 use crate::util::{map_nonlinear_within, num, text};
 

@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
+use craft_geom::{PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_color::{Color, Paint, Swatch, SwatchLibrary};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
-use vectorcraft_geom::{PathData, Point, Rect, SubPath, shapes};
 
 use super::Result;
 use super::clipboard::Clipboard;
-use super::clipboard::resources::{Imported, SwatchChoices};
+use super::clipboard::resources::{Imported, SwatchChoices, same_but_ids};
 use super::swatchlib::LibraryInfo;
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
@@ -280,15 +280,15 @@ fn probe_skipping(
     Ok((add, with_add, added))
 }
 
-/// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art under
-/// that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
+/// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
+/// (whatever ids the objects of each have) under that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
 pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
     let def = lib.pattern(name)?;
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
     let copy = |n: &str| {
         n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
-    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && p.art == def.art).collect();
+    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
 }
@@ -613,6 +613,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pattern_whose_art_has_other_ids_is_the_librarys() {
+        let with_square = |id: u64, side: f64| {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            let mut d = Document::new(100.0, 100.0);
+            d.patterns.push(PatternDef::new("Dots", vec![Arc::new(Node::path(NodeId(id), path, Appearance::default()))]));
+            d
+        };
+        let lib = with_square(3, 5.0);
+        assert_eq!(existing_pattern(&with_square(8, 5.0), &lib, "Dots").as_deref(), Some("Dots"));
+        assert_eq!(existing_pattern(&with_square(8, 6.0), &lib, "Dots"), None, "another square");
+    }
+
     fn grit_doc() -> Document {
         let mut d = Document::new(100.0, 100.0);
         grit_textures(&mut d);
@@ -679,7 +692,7 @@ mod tests {
     }
 
     /// The paths of pattern `p`'s art, each with its fill rule.
-    fn paths(p: &PatternDef) -> Vec<(&PathData, vectorcraft_geom::FillRule)> {
+    fn paths(p: &PatternDef) -> Vec<(&PathData, craft_geom::FillRule)> {
         p.art
             .iter()
             .map(|n| match &n.kind {
@@ -732,8 +745,8 @@ mod tests {
                         let inside = b.x0 <= at.x && at.x <= b.x1 && b.y0 <= at.y && at.y <= b.y1;
                         let turns = if inside { kurbo::Shape::winding(bp, at) } else { 0 };
                         match rule {
-                            vectorcraft_geom::FillRule::EvenOdd => turns % 2 != 0,
-                            vectorcraft_geom::FillRule::NonZero => turns != 0,
+                            craft_geom::FillRule::EvenOdd => turns % 2 != 0,
+                            craft_geom::FillRule::NonZero => turns != 0,
                         }
                     })
                 })
@@ -764,5 +777,5 @@ mod tests {
         }
     }
 
-    type BezPathFill = (vectorcraft_geom::BezPath, vectorcraft_geom::FillRule);
+    type BezPathFill = (craft_geom::BezPath, craft_geom::FillRule);
 }

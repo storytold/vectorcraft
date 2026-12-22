@@ -1,9 +1,9 @@
 //! Snap to Tangent with the Line Segment tool: a line dragged from one circle to another lands on
 //! their common tangent, drawn by `shape.line` as one undo step.
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Point, Vec2};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;

@@ -62,6 +62,41 @@ pub(super) fn is_rtf(bytes: &[u8]) -> bool {
     bytes.get(start..).is_some_and(|b| b.starts_with(b"{\\rtf"))
 }
 
+/// Does the RTF file `bytes` close every group it opens? A control symbol's escaped brace (`\{`,
+/// `\}`), an escaped backslash (`\\`) and the bytes of `\binN` binary data open and close nothing.
+/// A file that ends inside a group was cut short; bytes after the outermost group's closing brace
+/// are not checked.
+pub(super) fn is_complete(bytes: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' => {
+                let (word, n, end) = control_word(bytes, i + 1);
+                if word != "bin" {
+                    i += 2;
+                    continue;
+                }
+                // The binary data's length as `import` reads it; data that runs past the end of the
+                // file leaves the file incomplete.
+                let len = usize::try_from(n.unwrap_or(0)).unwrap_or(0);
+                match end.checked_add(len) {
+                    Some(next) if next <= bytes.len() => i = next,
+                    _ => return false,
+                }
+                continue;
+            }
+            b'{' => depth += 1,
+            // The document ends where its outermost group closes; bytes after it are not read.
+            b'}' if depth <= 1 => return true,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The text of an RTF file's `bytes` with its character and paragraph formatting.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
     if bytes.len() > text::MAX_TEXT {
@@ -717,6 +752,12 @@ mod tests {
         let deep = format!("{{\\rtf1 {}x{}}}", "{".repeat(5000), "}".repeat(5000));
         assert_eq!(text_of(&read(&deep)), "x");
         assert_eq!(text_of(&read(r"{\rtf1 unclosed {\b group")), "unclosed group");
+        assert!(!is_complete(br"{\rtf1 unclosed {\b group"), "cut short");
+        assert!(is_complete(br"{\rtf1 a \{ b \} c \\}"), "escaped braces");
+        assert!(is_complete(b"{\\rtf1 done}\r\n{ trailing bytes"), "bytes after the document's group");
+        assert!(is_complete(b"{\\rtf1 {\\*\\blipuid x}{\\pict\\bin3 {{{}}"), "binary data");
+        assert!(!is_complete(b"{\\rtf1 {\\pict\\bin9 }}"), "binary data past the end of the file");
+        assert!(!is_complete(b"{\\rtf1 {\\pict\\bin99999999999 }}"), "an overflowing binary length");
         assert!(import(b"{\\rt", "file.place").is_err(), "not RTF");
         assert!(import(b"Plain words", "file.place").is_err(), "not RTF");
     }

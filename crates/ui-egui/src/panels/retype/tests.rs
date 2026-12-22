@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
-use super::{ID, Size, show};
+use super::{Found, ID, Size, show};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
@@ -56,6 +56,41 @@ fn context() -> egui::Context {
 
 fn families(list: &Value) -> Vec<(String, String)> {
     list["fonts"].as_array().unwrap().iter().map(|f| (f["family"].as_str().unwrap().to_string(), f["style"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn matching_font_stars_share_favorites_and_filter_the_results() {
+    let mut app = app();
+    let live =
+        app.session.execute("text.create", &json!({"x": 20, "y": 40, "text": "Live type", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[live]);
+    assert!(super::live_text_selected(&app), "the star could otherwise apply a font to selected type");
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![
+        Found { family: "Inter".into(), style: "Regular".into(), matched: 4 },
+        Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 3 },
+    ];
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], show);
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    let row = center(&nodes, "Inter Regular").expect("matching Inter row");
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(row)], show);
+    let before = app.session.active().unwrap().doc.clone();
+    click(&mut app, &ctx, "Add to Favorites: Inter");
+    assert_eq!(crate::font_menu::picker_settings(&app).favorites, ["Inter"]);
+    assert_eq!(app.session.active().unwrap().doc, before, "marking a favorite does not apply the font");
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_none());
+    click(&mut app, &ctx, "Remove from Favorites: Inter");
+    assert!(crate::font_menu::picker_settings(&app).favorites.is_empty());
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_some());
+    assert_eq!(app.ui.retype.fonts.len(), 2, "filtering keeps the result list");
+    assert_eq!(app.session.active().unwrap().doc, before, "favorite changes do not modify the selected type");
 }
 
 #[test]
@@ -231,4 +266,126 @@ fn choosing_a_listed_font_sets_it_on_the_selected_live_text() {
     let before = app.session.active().unwrap().doc.clone();
     click(&mut app, &ctx, "Source Serif 4 Regular");
     assert!(app.session.active().unwrap().doc == before);
+}
+
+/// Live text in Source Sans 3, selected, and a list of two fonts → the app and the text's id.
+fn listed_with_live_text() -> (VectorcraftApp, u64) {
+    let mut app = app();
+    let font = |family: &str, style: &str| super::Found { family: family.into(), style: style.into(), matched: 1 };
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![font("Source Sans 3", "Bold"), font("Source Serif 4", "Regular")];
+    let t = app.session.execute("text.create", &json!({"x": 10, "y": 300, "text": "live", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[t]);
+    (app, t)
+}
+
+fn family_of(app: &VectorcraftApp, id: u64) -> String {
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    text.first_style().font_family.clone()
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+const SERIF: &str = "Source Serif 4 Regular";
+const SANS: &str = "Source Sans 3 Bold";
+
+#[test]
+fn a_fonts_menu_selects_its_row_without_setting_the_font() {
+    use craft::ui::contract::Role;
+
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    panel.secondary_click(SERIF);
+    assert!(panel.menu_item_enabled("Apply Font"), "live text is selected");
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "the secondary click sets no font");
+    assert_eq!(undo_len(&panel.app()), undo);
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    assert!(panel.selected(SERIF), "the row the menu opened on is selected");
+    assert!(!panel.selected(SANS));
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3");
+}
+
+#[test]
+fn apply_font_sets_the_rows_font_on_the_live_text_in_one_undo_step() {
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let undo = undo_len(&panel.app());
+    // A menu opened on another row first, then closed: the menu acts on the row it opened on last.
+    panel.secondary_click(SANS);
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.secondary_click(SERIF);
+    panel.click_menu_item("Apply Font");
+    assert_eq!(family_of(&panel.app(), t), "Source Serif 4", "the font of the row the menu opened on");
+    assert_eq!(undo_len(&panel.app()), undo + 1);
+}
+
+#[test]
+fn apply_font_is_off_without_live_text() {
+    let (mut app, t) = listed_with_live_text();
+    select(&mut app, &[]);
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(SERIF);
+    assert!(!panel.menu_item_enabled("Apply Font"));
+    assert!(panel.menu_item_enabled("Reset Retype Panel"), "the panel's own items stay on");
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "text that is not selected keeps its font");
+}
+
+#[test]
+fn the_fonts_menu_sets_the_sample_size_and_resets_the_panel() {
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+
+    let (app, _) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().ui.retype.size;
+    let (other, label) = if before == Size::Large { (Size::Small, "Small") } else { (Size::Large, "Large") };
+    panel.secondary_click(SERIF);
+    panel.click_role(label, Role::MENU_ITEM_CHECK_BOX);
+    assert_eq!(panel.app().ui.retype.size, other, "the size changed to the one chosen");
+    panel.secondary_click(SERIF);
+    assert_eq!(panel.toggled(label), Some(Mixed::Same(true)), "the size chosen is checked");
+    panel.click_menu_item("Reset Retype Panel");
+    assert!(!panel.app().ui.retype.searched, "the list is cleared");
+    assert_eq!(panel.app().ui.retype.size, other, "the size stays");
+}
+
+#[test]
+fn keyboard_opens_the_fonts_menu_and_escape_returns_focus() {
+    use craft::ui::contract::Role;
+
+    let (app, t) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    panel.focus(SERIF);
+    panel.key(egui::Key::F10, egui::Modifiers::SHIFT);
+    panel.frame();
+    assert!(panel.menu_item_enabled("Apply Font"));
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    assert!(panel.focused(SERIF));
+    assert_eq!(family_of(&panel.app(), t), "Source Sans 3", "opening and closing the menu sets no font");
+}
+
+#[test]
+fn the_fonts_menu_closes_when_the_list_or_the_document_changes() {
+    use craft::ui::contract::Role;
+
+    let (app, _) = listed_with_live_text();
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(SERIF);
+    assert!(panel.shows_role("Apply Font", Role::MENU_ITEM));
+    // Another search puts another font in the row's place.
+    panel.app().ui.retype.fonts.reverse();
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
+    panel.secondary_click(SERIF);
+    assert!(panel.shows_role("Apply Font", Role::MENU_ITEM));
+    panel.app().run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    panel.frame();
+    assert!(!panel.shows_role("Apply Font", Role::MENU_ITEM));
 }

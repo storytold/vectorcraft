@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use craft::ui::dialog::{HeldOk, OpenDialog, dialog_id};
 use craft::ui::shell::WindowDialogs;
+use craft_geom::{PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{PathData, Point, Rect};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -451,5 +451,61 @@ fn a_grid_dialog_sends_its_skews_switch_and_fill() {
             });
             assert_eq!(app.session.tool_options_of(kind), saved);
         }
+    }
+}
+
+/// The Tool Options requests in docs/control-protocol.md that the test sends.
+const CONTROL_TOOL_OPTIONS: [&str; 2] =
+    ["the dialog its click opens (kind = the tool id) without `x` and `y`", "whose `ui.dialog.confirm` runs `tool.setOption {tool, values}`"];
+
+/// The Tool Options of the Line Segment, Arc and grid tools as docs/control-protocol.md describes them, answered
+/// with requests sent as an agent sends them: the dialog's key is the tool id, it lists no `x` and `y`, and confirm
+/// sets the tool's options.
+#[test]
+fn the_documented_tool_options_requests_set_the_tool_options() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_TOOL_OPTIONS);
+    for (tool, field, value) in
+        [("lineSegment", "length", json!(42.0)), ("arc", "lengthX", json!(30.0)), (KIND, "rows", json!(7)), ("polarGrid", "concentric", json!(3))]
+    {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("tool.options", json!({"tool": tool})).unwrap();
+        super::tests::frame(&mut app, vec![]);
+        let ctx = app.ui_ctx.clone().expect("the app has a window");
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Tool Options is listed");
+        assert_eq!(listed["key"], tool, "{listed}");
+        for absent in ["x", "y", "__toolOptions"] {
+            assert!(listed["fields"].get(absent).is_none(), "{tool} Tool Options lists no `{absent}`: {listed}");
+        }
+        for (method, params) in [("ui.dialog.set", json!({"field": field, "value": value})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{tool}: {method} {params} is refused: {r}");
+        }
+        assert!(!is_open(&app, tool), "{tool} Tool Options closes");
+        assert_eq!(app.session.tool_options_of(tool)[field].as_f64(), value.as_f64(), "{tool}: confirm sets `{field}`");
+    }
+}
+
+/// The reference point of the Arc and grid tools' Tool Options in docs/control-protocol.md.
+const CONTROL_TOOL_REFERENCE: [&str; 1] = ["the arc's and the grids' `reference` is an index from 0 to 8, row by row from the top left"];
+
+/// The Arc and grid Tool Options list `reference` as the documented index, and confirm keeps the index set.
+#[test]
+fn the_documented_tool_options_reference_is_an_index() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_TOOL_REFERENCE);
+    for tool in ["arc", KIND, "polarGrid"] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"reference": 2}})).unwrap();
+        app.run("tool.options", json!({"tool": tool})).unwrap();
+        super::tests::frame(&mut app, vec![]);
+        let ctx = app.ui_ctx.clone().expect("the app has a window");
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Tool Options is listed");
+        assert_eq!(listed["fields"]["reference"], json!(2), "{tool} Tool Options lists the saved reference index: {listed}");
+        for (method, params) in [("ui.dialog.set", json!({"field": "reference", "value": 8})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{tool}: {method} {params} is refused: {r}");
+        }
+        assert_eq!(app.session.tool_options_of(tool)["reference"], json!(8), "{tool}: confirm keeps the bottom right");
     }
 }

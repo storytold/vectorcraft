@@ -115,6 +115,7 @@ fn unchanged_fields_keep_every_attribute_and_set_no_undo_step() {
     open(&mut app, "Body");
     let d = fields(&app);
     assert_eq!(d["justify"], json!("Left"));
+    assert_eq!(d["direction"], json!("rightToLeft"));
     assert_eq!(d["left_indent"], json!("0 pt"), "an explicit 0 is shown");
     assert_eq!(d["right_indent"], json!(""), "an indent the style leaves out is empty");
     assert!(d["composer"].is_null() && d["roman_hanging"].is_null() && d["hyphenate"].is_null());
@@ -127,6 +128,33 @@ fn unchanged_fields_keep_every_attribute_and_set_no_undo_step() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
     assert!(app.run("ui.paraStyleOptions", json!({"name": "Missing"})).is_err());
     assert!(app.run("ui.paraStyleOptions", json!({})).is_err());
+}
+
+#[test]
+fn normal_paragraph_style_direction_can_be_set_and_cleared() {
+    use vectorcraft_engine::doc::ParaDirection;
+    let mut app = app();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "One 123"})).unwrap()["id"].as_u64().unwrap();
+    open(&mut app, NORMAL_PARA);
+    assert!(fields(&app)["direction"].is_null());
+    set(&app, "direction", json!("leftToRight"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, NORMAL_PARA)["direction"], json!("leftToRight"));
+    assert_eq!(paras(&app, id)[0].direction, Some(ParaDirection::LeftToRight));
+    open(&mut app, NORMAL_PARA);
+    set(&app, "direction", json!("rightToLeft"));
+    assert!(ok(&mut app));
+    assert_eq!(paras(&app, id)[0].direction, Some(ParaDirection::RightToLeft));
+    open(&mut app, NORMAL_PARA);
+    set(&app, "direction", json!("auto"));
+    assert!(ok(&mut app));
+    assert_eq!(def(&app, NORMAL_PARA).get("direction"), Some(&Value::Null));
+    assert_eq!(paras(&app, id)[0].direction, None);
+    open(&mut app, NORMAL_PARA);
+    assert_eq!(fields(&app)["direction"], json!("auto"));
+    set(&app, "direction", json!(""));
+    assert!(ok(&mut app));
+    assert!(!def(&app, NORMAL_PARA).contains_key("direction"));
 }
 
 /// Each section's fields set their attributes: Alignment and a distance typed with a unit in Basic,
@@ -200,9 +228,13 @@ fn invalid_values_keep_the_dialog_open() {
         ("word_min", "120"),
     ] {
         open(&mut app, "Body");
-        // The hyphenation rows take input while Hyphenation is on.
+        // The hyphenation rows take input while Hyphenation is on, and Hyphenation Zone also with a
+        // single-line composer.
         if HYPHENATION_COUNTS.contains(&key) {
             set(&app, "hyphenate", json!(true));
+        }
+        if key == "hyphenation_zone" {
+            set(&app, "composer", json!("singleLine"));
         }
         set(&app, key, json!(value));
         assert!(!ok(&mut app), "{key} = {value}");
@@ -221,15 +253,79 @@ fn invalid_values_keep_the_dialog_open() {
     assert_eq!(def(&app, "Body")["justification"]["auto_leading"], json!(150.0));
 }
 
+/// Hyphenation Zone takes input only while Hyphenation is on and Composition is unset or a
+/// single-line composer.
+#[test]
+fn the_hyphenation_zone_is_disabled_for_every_line_composers_or_with_hyphenation_off() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    for composer in [None, Some("singleLine"), Some("standardSingleLine"), Some("everyLine"), Some("standardEveryLine")] {
+        for hyphenate in [false, true] {
+            open(&mut app, "Body");
+            if let Some(composer) = composer {
+                set(&app, "composer", json!(composer));
+            }
+            set(&app, "hyphenate", json!(hyphenate));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let changed = with_dialog(&app, |host, id| host.set_json_field(&ctx, id, "hyphenation_zone", json!("18")));
+            let takes_zone = matches!(composer, None | Some("singleLine" | "standardSingleLine"));
+            assert_eq!(changed.is_ok(), takes_zone && hyphenate, "composer {composer:?}, hyphenation {hyphenate}: {changed:?}");
+            cancel(&mut app);
+        }
+    }
+}
+
+/// An invalid zone left in the field does not block OK once an every-line composer disables it,
+/// and the style keeps its stored zone.
+#[test]
+fn an_invalid_zone_does_not_block_a_change_to_an_every_line_composer() {
+    let mut app = app();
+    let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": {"zone": 18.0}});
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": attrs})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "hyphenation_zone", json!("-1"));
+    assert!(!ok(&mut app), "the zone takes input and its value is invalid");
+    set(&app, "composer", json!("standardEveryLine"));
+    pump(&mut app);
+    assert!(ok(&mut app), "the disabled zone does not block OK");
+    let attrs = def(&app, "Body");
+    assert_eq!(attrs["composer"], json!("standardEveryLine"));
+    assert_eq!(attrs["hyphenation"]["zone"], json!(18.0));
+}
+
+/// An invalid value left in a Hyphenation option does not block OK once Hyphenation is turned off,
+/// and the style keeps its stored options.
+#[test]
+fn invalid_hyphenation_options_do_not_block_turning_hyphenation_off() {
+    let mut app = app();
+    let hyphenation = json!({"words_longer_than": 5, "after_first": 3, "before_last": 3, "hyphen_limit": 2, "zone": 18.0, "capitalized": false});
+    for (key, value) in
+        [("words_longer_than", "26"), ("after_first", "16"), ("before_last", "1.5"), ("hyphen_limit", "-1"), ("hyphenation_zone", "-1")]
+    {
+        let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": hyphenation});
+        app.run("paraStyle.new", json!({"name": key, "attrs": attrs})).unwrap();
+        let stored = def(&app, key);
+        open(&mut app, key);
+        set(&app, key, json!(value));
+        assert!(!ok(&mut app), "{key} = {value} takes input and is invalid");
+        set(&app, "hyphenate", json!(false));
+        pump(&mut app);
+        assert!(ok(&mut app), "{key} = {value} is disabled and does not block OK");
+        let attrs = def(&app, key);
+        assert_eq!(attrs["hyphenate"], json!(false), "{key}");
+        assert_eq!(attrs["hyphenation"], stored["hyphenation"], "{key} keeps the stored options");
+    }
+}
+
 /// Reset Panel clears only the section shown, and General has none.
 #[test]
 fn reset_panel_clears_only_its_section() {
     let mut app = app();
-    let all = json!({"justify": "Center", "space_after": 6.0, "composer": "singleLine", "roman_hanging": true, "hyphenate": true,
+    let all = json!({"justify": "Center", "direction": "rightToLeft", "space_after": 6.0, "composer": "singleLine", "roman_hanging": true, "hyphenate": true,
         "hyphenation": {"words_longer_than": 8}, "justification": {"auto_leading": 150.0}, "tabs": [{"position": 20.0}],
         "korean_line_break_anywhere": true, "bunri_kinshi": true});
     for (at, (section, cleared)) in [
-        ("basic", &["justify", "space_after"][..]),
+        ("basic", &["justify", "direction", "space_after"][..]),
         ("tabs", &["tabs"]),
         ("composition", &["composer", "roman_hanging"]),
         ("hyphenation", &["hyphenate", "hyphenation"]),

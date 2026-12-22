@@ -3,8 +3,8 @@
 //! Points does, without opening the path. Off (the default), Delete removes them with their
 //! segments.
 
+use craft_geom::{PathData, Point};
 use serde_json::json;
-use vectorcraft_geom::{PathData, Point};
 
 use super::history;
 use crate::*;

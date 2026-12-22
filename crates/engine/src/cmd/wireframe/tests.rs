@@ -188,7 +188,7 @@ fn objects_without_a_3d_effect_are_left_and_none_at_all_is_an_error() {
 /// swatches reshapes the edges, as it reshapes the drawn surface.
 #[test]
 fn a_painted_effect_after_a_fill_s_3d_effect_finds_the_document_s_swatches() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     let mut leaf = serde_json::to_value(vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap())).unwrap();
     leaf["swatch"] = json!("Leaf");
     let corners = [Point::new(300.0, 300.0), Point::new(320.0, 300.0), Point::new(320.0, 320.0), Point::new(300.0, 320.0)];

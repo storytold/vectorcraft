@@ -58,7 +58,7 @@ fn fold_command(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => {
             let [x, y] = finite_numbers::<2>(v).ok_or_else(|| bad(FOLD, "`base` must be a point: [x, y]"))?;
-            Some(vectorcraft_geom::Point::new(x, y))
+            Some(craft_geom::Point::new(x, y))
         }
     };
     let lines = lines(s, p, FOLD)?;

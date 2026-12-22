@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -147,15 +147,13 @@ fn type_tool_inserts_at_its_caret_and_deletes_the_graphic_whole() {
     assert_eq!(inline_count(&obj(&s, id)), 1);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end:
-/// a graphic inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A graphic inserted while typing keeps the typing first, as a step of its own, and goes in at the
+/// caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_while_deferred_typing_keeps_the_typing() {
+fn inserting_while_typing_keeps_the_typing() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
-    // The new type starts empty: the caret after "Pay " is past the end of the text until the
-    // typing is applied.
+    // The new type starts empty.
     s.prefs.placeholder_text = false;
     circle_symbol(&mut s, "Mana", 10.0);
     s.execute("symbol.setCurrent", &json!({"name": "Mana"})).unwrap();
@@ -215,7 +213,7 @@ fn art_text(s: &Session, name: &str) -> TextObject {
 }
 
 /// The bounds of the first inline graphic in `t`.
-fn inline_bounds(t: &TextObject) -> Option<vectorcraft_geom::Rect> {
+fn inline_bounds(t: &TextObject) -> Option<craft_geom::Rect> {
     t.runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds
 }
 
@@ -358,7 +356,7 @@ fn a_symbol_that_shows_itself_inline_is_an_empty_slot() {
 /// A rectangle `r` filled black, without a stroke.
 fn filled_rect(d: &mut vectorcraft_doc::Document, r: Rect) -> Arc<Node> {
     let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+    Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
 }
 
 /// An instance of symbol `name` placed by `xf`.
@@ -541,7 +539,7 @@ fn rect_groups(s: &mut Session, groups: usize, each: usize) -> Vec<Vec<NodeId>> 
             let kids: Vec<Arc<Node>> = (0..each)
                 .map(|i| {
                     let r = Rect::new(i as f64 * 6.0, g as f64 * 6.0, i as f64 * 6.0 + 5.0, g as f64 * 6.0 + 5.0);
-                    Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look.clone()))
+                    Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look.clone()))
                 })
                 .collect();
             ids.push(kids.iter().map(|k| k.id).collect());

@@ -8,12 +8,10 @@ pub mod contour;
 pub mod cutting;
 pub(crate) mod dialogs;
 pub mod document;
-pub mod enclosing_lasso;
 pub mod image;
 pub mod packaging;
 pub mod pathtools;
 pub mod pen;
-pub mod polygonal_lasso;
 pub mod select;
 pub mod shapes;
 pub mod typetools;
@@ -41,7 +39,7 @@ pub(crate) struct Panels {
 }
 
 /// The add-ons' submenus, then a separator: the head of Object › Plug-ins.
-pub fn plugin_menu() -> Vec<Node> {
+pub fn plugin_menu(show_centerline: bool) -> Vec<Node> {
     vec![
         sub("3D Box", shapes::menu()),
         sub("Arrange Tools", arrange::menu()),
@@ -51,11 +49,9 @@ pub fn plugin_menu() -> Vec<Node> {
         sub("Contour", contour::menu()),
         sub("Cutting Tools", cutting::menu()),
         sub("Document Tools", document::menu()),
-        sub("Enclosing Lasso", enclosing_lasso::menu()),
         sub("Image Tools", image::menu()),
         sub("Packaging Tools", packaging::menu()),
-        sub("Path Precision Tools", pathtools::menu()),
-        sub("Polygonal Lasso", polygonal_lasso::menu()),
+        sub("Path Precision Tools", pathtools::menu(show_centerline)),
         sub("Selection Tools", select::menu()),
         sub("Smart Pen", pen::menu()),
         sub("Type Tools", typetools::menu()),

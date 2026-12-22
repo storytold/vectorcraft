@@ -1,9 +1,9 @@
 //! Flare objects: the settings a flare group was drawn with (the Flare tool, `shape.flare`). Its
 //! children are ordinary paths for every renderer and exporter; the settings let it be drawn again.
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2, shapes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2, shapes};
 
 use crate::Appearance;
 use crate::node::{Node, NodeId, NodeKind};

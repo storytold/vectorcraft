@@ -4,7 +4,8 @@ use super::path_ops::PathOp;
 use super::simplify_slider::StripKind;
 use super::{
     blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
-    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, transform, transform_each, width_point,
+    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, step_repeat, transform, transform_each,
+    width_point,
 };
 use crate::VectorcraftApp;
 
@@ -15,6 +16,8 @@ pub(crate) struct ObjectDialogs {
     pub transform: Option<transform::Open>,
     /// The open Transform Each dialog's preview record.
     pub each: Option<transform_each::Open>,
+    /// The open Step and Repeat dialog's preview record.
+    pub step: Option<step_repeat::Open>,
     /// The open Average, Average & Join, Offset Path and Simplify dialogs' preview records.
     pub path: Vec<path_ops::Open>,
     /// The open Split Into Grid dialog's record.
@@ -27,12 +30,16 @@ pub(crate) struct ObjectDialogs {
     pub shape_link: bool,
     /// The open Blend Options dialog's drawing and live preview.
     pub blend: Option<blend_options::Open>,
+    /// The open Blend Options dialog of Make's drawing and live preview.
+    pub blend_make: Option<blend_options::Making>,
     /// The open Indexed Color dialog's live preview.
     pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
     pub dimension: Option<dimension::Pick>,
+    /// The Artboard Properties section's pending Guide Label color pick.
+    pub artboard_guide_label: Option<super::artboard_guide_label::Pick>,
 }
 
 /// Pushes app data into the open dialogs that read it, so a caller reaching an open dialog sees it current.
@@ -46,10 +53,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     sync(app);
     transform::pump(app, ctx);
     transform_each::pump(app, ctx);
+    step_repeat::pump(app, ctx);
     path_ops::pump(app, ctx);
     shapes::pump(app, ctx);
     flare_options::pump(app, ctx);
     dimension::pump(app, ctx);
+    super::artboard_guide_label::pump(app, ctx);
     option_form::pump(app, ctx);
     live_paint_gaps::pump(app, ctx);
     graph_type::pump(app, ctx);
@@ -73,6 +82,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> bool {
     }
     match id {
         "object.transformEach" => transform_each::open(app),
+        step_repeat::CMD => step_repeat::open(app),
         "path.average" => path_ops::open(app, PathOp::Average),
         "path.averageJoin" => path_ops::open(app, PathOp::AverageJoin),
         "object.path.offsetPath" => path_ops::open(app, PathOp::OffsetPath),

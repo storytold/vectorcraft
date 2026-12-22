@@ -16,10 +16,10 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, NodeKind};
+use vectorcraft_doc::{CharStyle, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
 
-use super::character::{any_style, shared, text_editing, text_style};
+use super::character::{each_style, shared, shared_styles, text_editing, text_style};
 use crate::VectorcraftApp;
 
 /// The panel menu's Reset OpenType Features command.
@@ -144,36 +144,52 @@ fn shown_figure(app: &VectorcraftApp) -> Option<usize> {
 /// counts, as in [`edit`]. There, and with the Selection tool, a run with no text (an empty
 /// frame's) counts only when no run has text.
 fn shown_flag(app: &VectorcraftApp, flag: Flag) -> Option<bool> {
-    shown(app, |s| flag.get(&OtFeatures::from_tags(s.features.iter().map(String::as_str))))
+    let features = feature_reader();
+    shown(app, |t, s| flag.get(&features(t, s).0))
+}
+
+fn feature_reader() -> impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool) {
+    let file_fonts = std::cell::RefCell::new(std::collections::HashMap::<*const TextObject, Vec<vectorcraft_doc::FileFont>>::new());
+    move |text, style| {
+        let retained = OtFeatures::has_file_ligature_override(style)
+            && file_fonts.borrow_mut().entry(std::ptr::from_ref(text)).or_insert_with(|| text.file_fonts_in_use().to_vec()).iter().any(|font| {
+                font.family == style.font_family
+                    && font.style == style.font_style
+                    && text.file_fonts.as_ref().and_then(|f| f.face(&font.key)).is_some()
+            })
+            && FontDb::global().resolve(&style.font_family, &style.font_style).is_none_or(|(_, m)| m != vectorcraft_text::FontMatch::Exact);
+        OtFeatures::for_style(style, retained)
+    }
 }
 
 /// Whether `on` holds for every character a menu item changes (`Some(true)`), for none of them
 /// (`Some(false)`), or only for some (`None`), read as [`shown_flag`] reads a feature.
-fn shown(app: &VectorcraftApp, on: impl Fn(&CharStyle) -> bool) -> Option<bool> {
+fn shown(app: &VectorcraftApp, on: impl Fn(&TextObject, &CharStyle) -> bool) -> Option<bool> {
     let runs = match whole_text_runs(app) {
         Some(runs) => Some(runs),
         // With the Selection tool: every run of every frame of the selected stories.
-        None if text_editing(app).is_none() => Some(super::character::selected_story_texts(app).into_iter().flat_map(|t| t.runs.iter()).collect()),
+        None if text_editing(app).is_none() => {
+            Some(super::character::selected_story_texts(app).into_iter().flat_map(|t| t.runs.iter().map(move |r| (t, r))).collect())
+        }
         None => None,
     };
     if let Some(mut runs) = runs {
         // A run with no text, such as an empty frame's, counts only when no run has text.
-        if runs.iter().any(|r| !r.text.is_empty()) {
-            runs.retain(|r| !r.text.is_empty());
+        if runs.iter().any(|(_, r)| !r.text.is_empty()) {
+            runs.retain(|(_, r)| !r.text.is_empty());
         }
-        let Some(first) = runs.first() else {
-            return shared(app, &on);
-        };
-        let v = on(&first.style);
-        return runs.iter().all(|r| on(&r.style) == v).then_some(v);
+        if let Some((t, first)) = runs.first() {
+            let v = on(t, &first.style);
+            return runs.iter().all(|(t, r)| on(t, &r.style) == v).then_some(v);
+        }
     }
-    shared(app, &on)
+    shared_styles(app, |t, _, style, _| Some(on(t, style)))
 }
 
 /// The runs the panel's commands style as a whole while the Type tool edits text: those of every
 /// frame of the story after Select All in threaded text, else at a caret (an empty selection)
 /// those of the text object. `None` for a range in one text object, or with no Type tool editing.
-fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextRun>> {
+fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<(&TextObject, &TextRun)>> {
     let (id, a, b) = text_editing(app)?;
     let st = app.session.active()?;
     let ids = match super::character::text_story(app) {
@@ -182,7 +198,7 @@ fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextRun
         None => return None,
     };
     let runs = ids.into_iter().filter_map(|id| match &st.doc.node(id)?.kind {
-        NodeKind::Text(t) => Some(t.runs.iter()),
+        NodeKind::Text(t) => Some(t.runs.iter().map(move |r| (t.as_ref(), r))),
         _ => None,
     });
     Some(runs.flatten().collect())
@@ -217,15 +233,16 @@ impl Change {
 /// Select All in a threaded story, the command styles all the text, so every character of it is
 /// checked ([`whole_text_runs`]).
 fn edit(app: &mut VectorcraftApp, change: Change) {
-    let same = |s: &CharStyle| {
-        let before = OtFeatures::from_tags(s.features.iter().map(String::as_str));
+    let features = feature_reader();
+    let same = |t: &TextObject, s: &CharStyle| {
+        let before = features(t, s).0;
         let mut after = before;
         change.apply(&mut after);
         after == before
     };
     let unchanged = match whole_text_runs(app) {
-        Some(runs) => Some(runs.iter().all(|r| same(&r.style))),
-        None => shared(app, same),
+        Some(runs) => Some(runs.iter().all(|(t, r)| same(t, &r.style))),
+        None => shared_styles(app, |t, _, s, _| Some(same(t, s))),
     };
     if unchanged != Some(true) {
         run_features(app, "featureChanges", OtFeatures::changes(|f| change.apply(f)));
@@ -342,11 +359,15 @@ fn feature_row_menu(app: &VectorcraftApp, ui: &mut Ui, flag: Flag, shown: Option
 /// Standard Ligatures on, tracked past [`vectorcraft_text::ligatures_suppressed_by`]'s limit and
 /// without an explicit `liga` or `clig` tag ([`vectorcraft_text::explicit_ligatures`]).
 fn tracking_drops_ligatures(app: &VectorcraftApp) -> bool {
-    any_style(app, |s| {
-        OtFeatures::from_tags(s.features.iter().map(String::as_str)).ligatures
-            && vectorcraft_text::ligatures_suppressed_by(s.tracking)
-            && !vectorcraft_text::explicit_ligatures(&s.features)
-    })
+    let features = feature_reader();
+    let mut drops = false;
+    each_style(app, |t, _, s, _| {
+        if !drops && vectorcraft_text::ligatures_suppressed_by(s.tracking) {
+            let (settings, explicit) = features(t, s);
+            drops = settings.ligatures && !explicit;
+        }
+    });
+    drops
 }
 
 /// The feature tag stylistic set `set` turns on.
@@ -457,7 +478,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     if app.session.prefs.show_east_asian_options {
         // Proportional Metrics: full-width glyphs on the font's proportional widths (`palt`, `vpal`),
         // the character attribute the Character panel menu's item sets.
-        let on = shown(app, |s| s.proportional_metrics) == Some(true);
+        let on = shown(app, |_, s| s.proportional_metrics) == Some(true);
         states.set(CommandRef::new(METRICS), CommandState::new().title(tl!("Proportional Metrics")).checked(on).enabled(has));
         for (label, flag) in east_asian_items() {
             if let Some(tag) = flag.tag() {
@@ -487,12 +508,12 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
 /// every character the item changes has it, else on, through the Character panel's format route
 /// ([`super::character::run_format`]). With no type it changes nothing.
 fn proportional_metrics(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     super::character::text_editing_kept(app)?;
     if text_style(app).is_none() {
         return Err(format!("{METRICS} is not available now"));
     }
-    let on = shown(app, |s| s.proportional_metrics) == Some(true);
+    let on = shown(app, |_, s| s.proportional_metrics) == Some(true);
     super::character::run_format(app, json!({ "proportionalMetrics": !on }))?;
     Ok(json!({ "on": !on }))
 }
@@ -502,7 +523,7 @@ fn toggle(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let tag = p.get("tag").and_then(Value::as_str).ok_or("`tag` must be an OpenType feature tag")?;
     let tag = EXTRA_FEATURES.iter().copied().find(|t| *t == tag).ok_or_else(|| format!("`{tag}` is not an OpenType feature the panel sets"))?;
     let flag = Flag::Extra(tag);
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     super::character::text_editing_kept(app)?;
     let on = shown_flag(app, flag) == Some(true);
     edit(app, Change::Toggle(flag, !on));
@@ -855,7 +876,39 @@ mod tests {
         let mut app = selected_text();
         let Some((st, _)) = text_style(&app) else { panic!("no text style") };
         let sets = set_entries(&app, &st);
-        // Builds without the bundled fonts have no face that offers sets.
+        // With the bundled fonts, the text's face offers sets. Without them, an installed face may.
+        assert!(!cfg!(feature = "bundled-fonts") || !sets.is_empty(), "the bundled face of the text offers stylistic sets");
+        // The submenu lists the `ss01` to `ss20` sets that the text's face offers, read here from
+        // the face itself, so the test returns early only when the face offers none.
+        let db = FontDb::global();
+        let available = db.has_family(&db.canonical(&st.font_family, &st.font_style).0);
+        let face_sets = if available { db.style_face(&st).map(|face| face.stylistic_sets()).unwrap_or_default() } else { Vec::new() };
+        let expected: Vec<String> = face_sets.iter().filter(|set| (1..=20).contains(&set.number)).map(|set| format!("ss{:02}", set.number)).collect();
+        let listed: Vec<String> = sets.iter().map(|(_, flag, _)| flag.tag().unwrap_or_default().to_string()).collect();
+        assert_eq!(listed, expected, "the submenu lists the stylistic sets of the text's face");
+        let rows = menu_rows(&app);
+        if expected.is_empty() {
+            assert!(!rows.iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out when the face offers no sets");
+        } else {
+            let submenu = rows.iter().find_map(|row| match row {
+                PanelRow::Submenu(_, sub) if (1..=20).any(|number| has_row(sub, &toggle_ref(&format!("ss{number:02}")))) => Some(sub),
+                _ => None,
+            });
+            let actual: Vec<&str> = submenu
+                .expect("the menu has a Stylistic Sets submenu")
+                .iter()
+                .filter_map(|row| match row {
+                    PanelRow::Command(c) if c.id == TOGGLE => Some(c.params["tag"].as_str().expect("a toggle has a tag")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, expected, "the submenu toggle tags match the face's sets in order");
+        }
+        for tag in &expected {
+            let r = toggle_ref(tag);
+            assert!(rows.iter().any(|row| matches!(row, PanelRow::Submenu(_, sub) if has_row(sub, &r))), "the submenu has a row for {tag}");
+        }
+        // Only an installed face without bundled fonts can offer no set; the rows above are checked.
         let Some((first, flag, _)) = sets.first() else { return };
         let (label, tag) = (set_label(first), flag.tag().unwrap());
         set(&mut app, OtFeatures { small_caps: true, ..Default::default() });
@@ -941,7 +994,9 @@ mod tests {
             assert_eq!(state_of(&app, &toggle_ref(tag)), Some(toggled(label, false)), "{label}");
             run(&mut app, TOGGLE, &json!({"tag": tag})).unwrap().unwrap();
             let runs = run_features(&mut app, &id, 8);
-            assert!(runs.iter().all(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))), "{label}: {runs:?}");
+            let tagged: String =
+                runs.iter().filter(|(_, f)| f.as_array().is_some_and(|f| f.iter().any(|x| x == tag))).map(|(t, _)| t.as_str()).collect();
+            assert_eq!(tagged, "かなAB", "{label}: {runs:?}");
         }
     }
 
@@ -992,6 +1047,11 @@ mod tests {
         }
     }
 
+    /// The characters of `runs` ([`metrics_runs`]) whose Proportional Metrics and features `keep` accepts.
+    fn text_where(runs: &[(String, bool, Vec<String>)], keep: impl Fn(bool, &[String]) -> bool) -> String {
+        runs.iter().filter(|(_, on, f)| keep(*on, f)).map(|(t, _, _)| t.as_str()).collect()
+    }
+
     /// Where the panel menu's top-level rows list the command `r`.
     fn row_index(rows: &[PanelRow], r: &CommandRef) -> Option<usize> {
         rows.iter().position(|row| matches!(row, PanelRow::Command(c) if c == r))
@@ -1037,13 +1097,14 @@ mod tests {
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": true}))));
         assert_eq!(undo_steps(&app), undo + 1);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
-        assert_eq!(runs.iter().map(|(t, _, f)| (t.as_str(), f.clone())).collect::<Vec<_>>(), [("か", vec!["smcp".to_string()]), ("なAB", vec![])]);
+        assert_eq!(runs, [("か".to_string(), true, vec!["smcp".to_string()]), ("なAB".to_string(), true, vec![])]);
         assert_eq!(state_of(&app, &metrics), Some(toggled("Proportional Metrics", true)));
         assert_eq!(run(&mut app, METRICS, &json!({})), Some(Ok(json!({"on": false}))));
         assert_eq!(undo_steps(&app), undo + 2);
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, f)| !*on && (f.is_empty() || *f == ["smcp"])), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "", "{runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f == ["smcp"]), "か", "each run keeps its features: {runs:?}");
+        assert_eq!(text_where(&runs, |_, f| f.is_empty()), "なAB", "{runs:?}");
     }
 
     /// With the Selection tool, Proportional Metrics turns on for the whole selected object. At a
@@ -1058,7 +1119,7 @@ mod tests {
         let id = app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "かなAB"})).unwrap()["id"].clone();
         app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
-        assert!(metrics_runs(&app, &id).iter().all(|(_, on, _)| *on), "{:?}", metrics_runs(&app, &id));
+        assert_eq!(text_where(&metrics_runs(&app, &id), |on, _| on), "かなAB");
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.session.prefs.show_east_asian_options = true;
@@ -1073,14 +1134,14 @@ mod tests {
         assert_eq!(state_of(&app, &CommandRef::new(METRICS)), Some(toggled("Proportional Metrics", false)));
         run(&mut app, METRICS, &json!({})).unwrap().unwrap();
         let runs = metrics_runs(&app, &id);
-        assert!(runs.iter().all(|(_, on, _)| *on), "{runs:?}");
+        assert_eq!(text_where(&runs, |on, _| on), "かなAB", "{runs:?}");
     }
 
-    /// With Real-time Drawing off, Proportional Metrics and H or V Style decide from the text with
-    /// the typing applied: after a Backspace not yet applied takes out the one character without
-    /// the setting, the rest has it, so running the item turns it off.
+    /// Proportional Metrics and H or V Style decide from the text with the typing in progress, with
+    /// Real-time Drawing off too: after a Backspace takes out the one character without the
+    /// setting, the rest has it, so running the item turns it off.
     #[test]
-    fn east_asian_items_decide_from_the_text_with_the_typing_applied() {
+    fn east_asian_items_decide_from_the_text_with_the_typing() {
         type Get = fn(&CharStyle) -> bool;
         let items: [(&str, &str, Value, Value, Get); 2] = [
             ("Proportional Metrics", METRICS, json!({}), json!({"proportionalMetrics": true}), |s| s.proportional_metrics),
@@ -1113,7 +1174,7 @@ mod tests {
                 NodeKind::Text(t) => (t.plain_text(), t.runs.iter().map(|r| get(&r.style)).collect::<Vec<_>>()),
                 _ => panic!("text"),
             };
-            assert_eq!(node(&app).0, "aか", "{label}: the Backspace is not applied yet");
+            assert_eq!(node(&app).0, "か", "{label}: the Backspace takes out the first character");
             run(&mut app, cmd, &params).unwrap().unwrap();
             assert_eq!(node(&app), ("か".to_string(), vec![false]), "{label}");
         }

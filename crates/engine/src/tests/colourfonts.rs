@@ -31,7 +31,7 @@ fn not_embeddable(mut font: Vec<u8>) -> Vec<u8> {
 }
 
 /// The fills of `pdf`'s art read back, and where each is.
-fn fills_of(pdf: &[u8]) -> Vec<(vectorcraft_color::Paint, vectorcraft_geom::Rect)> {
+fn fills_of(pdf: &[u8]) -> Vec<(vectorcraft_color::Paint, craft_geom::Rect)> {
     let back = vectorcraft_pdf::import_with_report(pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap().document;
     let mut fills = vec![];
     for l in &back.layers {
@@ -122,7 +122,7 @@ fn pdf_real_text_draws_the_outline_of_an_svg_glyph_without_art() {
     let d = s.doc().unwrap().doc.clone();
     let pdf = vectorcraft_pdf::export(&d, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
     // The `E`'s outline: from x 10 (its side bearing past it), 0.66 em tall, on the baseline at 50.
-    let e = vectorcraft_geom::Rect::new(12.0, 32.0, 20.0, 48.0);
+    let e = craft_geom::Rect::new(12.0, 32.0, 20.0, 48.0);
     assert!(fills_of(&pdf).iter().any(|(_, b)| b.intersect(e).area() > 10.0), "the glyph's outline");
 }
 
@@ -173,7 +173,7 @@ fn the_canvas_draws_svg_glyphs_as_their_art() {
     );
     let s = with_svg_type("Svgtest Canvas", &doc);
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let img = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, craft_geom::Affine::IDENTITY, &opts);
     // At 32 pt from x 10 on the baseline at y 50: 16 pt wide, 22.4 pt tall.
     assert_eq!(img.pixel(14, 40), [255, 0, 0, 255], "its own red");
     assert_eq!(img.pixel(22, 40), [0, 0, 0, 255], "the type's black fill");
@@ -253,7 +253,7 @@ fn svg_glyph_images_draw_and_outline() {
     );
     let mut s = with_svg_type("Svgtest Images", &doc);
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let img = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, craft_geom::Affine::IDENTITY, &opts);
     // At 32 pt from x 10 on the baseline at y 50: 16 pt wide, 22.4 pt tall.
     assert_eq!(img.pixel(18, 40), [0, 0, 255, 255], "the glyph's image");
     let r = ids(&s.execute("type.createOutlines", &json!({})).unwrap());
