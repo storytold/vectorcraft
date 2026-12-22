@@ -188,9 +188,9 @@ impl Sampler<'_> {
 }
 
 /// The Eyedropper's hit options: a click inside a fill or among characters samples it too,
-/// whatever Object and Type Object Selection by Path Only say.
+/// whatever Object and Type Object Selection by Path Only say. Hidden template layers do not supply color.
 fn sample_options(cx: &ToolContext) -> HitOptions {
-    HitOptions { path_only: false, type_path_only: false, ..cx.hit_options() }
+    HitOptions { path_only: false, type_path_only: false, hide_templates: cx.hide_templates, ..cx.hit_options() }
 }
 
 /// The visible object under `p`, using the Eyedropper's source selection rules.
@@ -1749,6 +1749,8 @@ mod tests {
             *template = true;
         }
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click)), "#00ff00");
+        let hidden_template = ToolContext { hide_templates: true, ..crate::testutil::cx(&d, &s, &p) };
+        assert!(EyedropperTool::default().pointer(&hidden_template, &click).is_empty(), "View > Hide Template removes its pixels from sampling");
         d.node_mut(l).unwrap().visible = false;
         assert!(EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click).is_empty());
         // Distorted with its left and right swapped, the blue pixel is drawn at the left.
@@ -2824,6 +2826,30 @@ mod tests {
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Halves".into(), xf: tiny });
         assert_eq!(sampled_hex(&at(&d, 150.05)), "#ff0000");
         assert_eq!(sampled_hex(&at(&d, 150.15)), "#0000ff");
+    }
+
+    #[test]
+    fn hidden_template_layers_in_pattern_tiles_do_not_supply_color() {
+        use craft_geom::Rect;
+        use vectorcraft_doc::{LayerColor, NodeId};
+        let (mut d, id) = doc_with_rect();
+        let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let blue = filled_rect(tile, Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut template = Node::layer(NodeId(0), "Template", LayerColor::Preset(0));
+        if let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind {
+            *is_template = true;
+            children.push(filled_rect(tile, Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+        }
+        let mut pattern = vectorcraft_doc::PatternDef::new("Template tile", vec![blue, std::sync::Arc::new(template)]);
+        pattern.tile = tile;
+        d.patterns.push(pattern);
+        d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Template tile"));
+        let (s, p) = (Selection::default(), paint());
+        let at = Point::new(135.0, 155.0);
+        let shown = cx(&d, &s, &p);
+        let hidden = ToolContext { hide_templates: true, ..cx(&d, &s, &p) };
+        assert_eq!(sample_color_at(&shown, at).map(|c| c.to_hex()), Some("#ff0000".into()), "the template supplies color while shown");
+        assert_eq!(sample_color_at(&hidden, at).map(|c| c.to_hex()), Some("#0000ff".into()), "hiding templates reveals the lower tile art");
     }
 
     /// Tile art painted with another pattern is sampled where that tile draws it: the inner
