@@ -18,6 +18,7 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Unit};
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::Readout;
@@ -274,13 +275,15 @@ pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines 
         );
         (font, line)
     });
+    // The tiles show a gradient between two spot inks as the document does.
+    let shown = |paint: &Paint| app.session.active().map_or_else(|| paint.clone(), |st| shown_paint(&st.doc, paint).into_owned());
     InfoLines {
         left: rows.left,
         right: rows.right,
         zoom,
         brush,
-        fill: PaintLines::of(f, fill_mixed, options),
-        stroke: PaintLines::of(s, stroke_mixed, options),
+        fill: PaintLines::of(shown(&f), fill_mixed, options),
+        stroke: PaintLines::of(shown(&s), stroke_mixed, options),
         type_block,
     }
 }

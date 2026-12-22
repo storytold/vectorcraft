@@ -299,6 +299,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("cmdRulerDragArtboardGuides", "Guides & Grid", "Guides", "Artboard Guides with Cmd/Ctrl + Ruler Drag", bool),
     p!("gridColor", "Guides & Grid", "Grid", "Grid Color", color),
     p!("gridStyle", "Guides & Grid", "Grid", "Grid Style", choice(LINE_STYLE)),
+    p!("snapKeyboardNudgesToGrid", "Guides & Grid", "Grid", "Snap Keyboard Nudges to Grid", bool),
     p!("gridlineEvery", "Guides & Grid", "Grid", "Gridline Every", len(1.0, 16383.0, General)),
     p!("gridSubdivisions", "Guides & Grid", "Grid", "Subdivisions", int(1, 1000)),
     p!("gridsInBack", "Guides & Grid", "Grid", "Grids in Back", bool),

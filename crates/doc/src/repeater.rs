@@ -158,6 +158,14 @@ pub struct RepeaterGrid {
     /// The grid's angle in degrees, clockwise.
     #[serde(default)]
     pub angle: f64,
+    /// The turn of every copy about its own center, in degrees clockwise (-360 to 360). The copies
+    /// a layout keeps, their positions and the sources they draw do not depend on this turn. In
+    /// every layout the copy turn acts in the grid's axes before the stretch that an uneven scale
+    /// of the whole Repeater left ([`RepeaterBackdrop::tone_aspect`]). Rotate by Tone adds its
+    /// angle in the Grid and guide layouts. The Template and Recursion layouts apply the copy turn
+    /// after their unstretched tone turn, so the angles add only without that stretch.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub copy_rotation: f64,
     /// Fit a whole number of center-to-center steps across and down the boundary's bounds,
     /// leaving the cell extents unchanged. Before shifts, the outer centers sit half a fitted
     /// step inside the edges.
@@ -212,6 +220,7 @@ impl RepeaterGrid {
             shift_y: 0.0,
             content: 100.0,
             angle: 0.0,
+            copy_rotation: 0.0,
             fixed_tile_count: false,
             reverse_rows: false,
             vertical_first: false,
@@ -222,8 +231,8 @@ impl RepeaterGrid {
     }
 
     /// Whether every option is a value the layout takes: finite numbers, cells wider and taller
-    /// than nothing, steps longer than nothing, shifts from -1000 to 1000 percent and a content
-    /// percentage from 0 to 1000.
+    /// than nothing, steps longer than nothing, shifts from -1000 to 1000 percent, a content
+    /// percentage from 0 to 1000 and a copy rotation from -360 to 360 degrees.
     pub fn valid(&self) -> bool {
         let finite = [self.extent_w, self.extent_h, self.space_x, self.space_y, self.shift_x, self.shift_y, self.content, self.angle];
         finite.iter().all(|v| v.is_finite())
@@ -236,6 +245,7 @@ impl RepeaterGrid {
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_x)
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_y)
             && (0.0..=1000.0).contains(&self.content)
+            && (-360.0..=360.0).contains(&self.copy_rotation)
             && self.backdrop.valid()
             && self.path_options.valid()
             && (!self.fixes_path_gap() || self.path_options.gap >= MIN_FIXED_SEGMENT_GAP)
@@ -246,6 +256,39 @@ impl RepeaterGrid {
             && self.recursion_options.valid()
             && self.template.as_deref().is_none_or(RepeaterTemplate::valid)
             && (self.geometry != RepeaterGeometry::Template || self.template.is_some())
+    }
+
+    /// Whether [`Self::copy_rotation`] turns the copies. A whole number of turns leaves them as
+    /// they are.
+    pub fn copy_turns(&self) -> bool {
+        self.copy_turn() != 0.0
+    }
+
+    /// [`Self::copy_rotation`] in radians, in (-π, π]. A whole turn gives zero.
+    fn copy_turn(&self) -> f64 {
+        let mut degrees = self.copy_rotation % 360.0;
+        if degrees > 180.0 {
+            degrees -= 360.0;
+        } else if degrees <= -180.0 {
+            degrees += 360.0;
+        }
+        degrees.to_radians()
+    }
+
+    /// The copy turn in stretched grid axes, with `axes` mapping the grid axes to the placement axes.
+    fn copy_turn_in(&self, axes: Affine) -> Affine {
+        let turn = self.copy_turn();
+        if turn == 0.0 {
+            return Affine::IDENTITY;
+        }
+        let aspect = self.backdrop.tone_aspect;
+        axes * Affine::scale_non_uniform(aspect, 1.0) * Affine::rotate(turn) * Affine::scale_non_uniform(1.0 / aspect, 1.0) * axes.inverse()
+    }
+
+    /// The copy turn's largest stretch in stretched grid axes, or 1 without a copy turn.
+    pub(crate) fn copy_stretch(&self) -> f64 {
+        let [a, b, c, d, ..] = self.copy_turn_in(Affine::IDENTITY).as_coeffs();
+        0.5 * (a + d).hypot(b - c) + 0.5 * (a - d).hypot(b + c)
     }
 
     /// A Recursion layout needs the boundary sample even without a colorizer or size adjustment.
@@ -352,6 +395,7 @@ impl RepeaterGrid {
         if reflected {
             self.shift_y = -self.shift_y;
             self.reverse_rows = !self.reverse_rows;
+            self.copy_rotation = -self.copy_rotation;
             if self.backdrop.rotate_by_tone {
                 self.backdrop.tone_rotation = -self.backdrop.tone_rotation;
             }
@@ -986,13 +1030,15 @@ fn boundary_has_area_measured(path: &BezPath, rule: FillRule, shared: Option<&dy
 /// transforms from the document to the document, in paint order. `source` is the shapes' bounds
 /// measured in [`RepeaterGrid::source_frame`]. In Grid, each transform scales the source to
 /// fit [`RepeaterGrid::content`] percent of a cell, flips it across the grid's axes as
-/// [`RepeaterGrid::flips`] says and centers it on its cell; the shapes keep the angle they have,
-/// so turning a whole Repeater turns each copy once. Clipped, a cell is kept when its
-/// center, a corner or the middle of an edge is inside the boundary, or its box meets the bounds
-/// of a boundary segment; unclipped, only when its center is. At most [`MAX_REPEATER_CELLS`] are
-/// kept. Invalid options, an empty boundary, a source with no size or traversal over the work
-/// limit give none, except that a scatter layout keeps its copies as
-/// [`checked_repeater_transforms`] says.
+/// [`RepeaterGrid::flips`] says, turns it about its center by the backdrop's tone turn and
+/// [`RepeaterGrid::copy_rotation`], and centers it on its cell. Apart from those turns, the shapes
+/// keep the angle they have, so turning a whole Repeater turns each copy once.
+/// Clipped, a cell is kept when its center, a corner or the middle of an edge is inside the
+/// boundary, or its box meets the bounds of a boundary segment; unclipped, only when its center
+/// is inside. The copies a layout keeps do not depend on the copy rotation.
+/// At most [`MAX_REPEATER_CELLS`] are kept. Invalid options, an empty boundary, a source
+/// with no size or traversal over the work limit give none, except that a scatter layout keeps
+/// its copies as [`checked_repeater_transforms`] says.
 pub fn repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Vec<Affine> {
     checked_repeater_transforms(grid, source, boundary, rule).unwrap_or_default()
 }
@@ -1018,12 +1064,16 @@ pub(crate) fn measured_repeater_transforms(
 
 pub(crate) struct RepeatInstance {
     pub transform: Affine,
+    /// The point where the layout sampled the backdrop for this copy, also used by backdrop
+    /// source selection. With `None`, source selection samples at the copy's transformed source center.
+    pub center: Option<Point>,
     pub color: Option<[u8; 3]>,
     pub ordinal: u64,
     /// A named Template area draws this source only; other layouts use the source policy.
     pub source: Option<usize>,
 }
 
+/// The backdrop's scale, tone turn in radians and color for the copy centered at `center`.
 fn backdrop_at(grid: &RepeaterGrid, center: Point) -> (f64, f64, Option<[u8; 3]>) {
     let backdrop = &grid.backdrop;
     if !backdrop.reads_art() {
@@ -1055,6 +1105,9 @@ fn recursion_instances(
     let source_to_doc = grid.source_frame().inverse();
     let doc_to_boundary = frame.inverse();
     let to_origin = Affine::translate(-(source_to_doc * source.center()).to_vec2());
+    let copy_turns = grid.copy_turns();
+    // The copy turn acts after the tone turn and follows the grid axes' stretch.
+    let copy = grid.copy_turn_in(Affine::rotate(grid.angle.to_radians()));
     for (ordinal, tile) in tiles.into_iter().enumerate() {
         work.charge(1)?;
         let at = from_layout.transform_rect_bbox(tile.bounds).center();
@@ -1062,26 +1115,26 @@ fn recursion_instances(
             continue;
         }
         let center = frame * at;
-        let (scale, rotation, mut color) = backdrop_at(grid, center);
+        let (scale, tone_turn, mut color) = backdrop_at(grid, center);
         if grid.recursion_options.sample_colors {
             color = Some(grid.backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center)));
         }
         let fit = |extent: f64, size: f64| if size > 0.0 { extent / size } else { f64::INFINITY };
         let fit = fit(tile.bounds.width(), source.width()).min(fit(tile.bounds.height(), source.height()));
-        let transform = Affine::translate(center.to_vec2())
-            * Affine::rotate(rotation)
-            * Affine::scale(fit * grid.path_options.scaling / 100.0 * scale)
-            * to_origin;
+        let scaling = Affine::scale(fit * grid.path_options.scaling / 100.0 * scale);
+        let placed = |copy: Affine| Affine::translate(center.to_vec2()) * copy * Affine::rotate(tone_turn) * scaling * to_origin;
+        let transform = placed(copy);
         if !transform.is_finite() {
             return None;
         }
         if grid.clipped {
-            let bounds = (doc_to_boundary * transform * source_to_doc).transform_rect_bbox(source);
+            let judged = if copy_turns { placed(Affine::IDENTITY) } else { transform };
+            let bounds = (doc_to_boundary * judged * source_to_doc).transform_rect_bbox(source);
             if !index.overlaps_fill(bounds, &mut work)? {
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, ordinal: ordinal as u64, source: None });
+        result.push(RepeatInstance { transform, center: Some(center), color, ordinal: ordinal as u64, source: None });
     }
     Some(result)
 }
@@ -1128,6 +1181,9 @@ fn template_instances(
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
     let mut result = Vec::new();
     let source_frame = grid.source_frame();
+    let copy_turns = grid.copy_turns();
+    // The copy turn acts after the tone turn and follows the grid axes' stretch.
+    let copy = grid.copy_turn_in(Affine::IDENTITY);
     for placement in template.placements(candidates, sources, grid.reverse_rows)? {
         work.charge(1)?;
         let area = placement.area_transform.transform_rect_bbox(template.areas().get(placement.area)?.bounds);
@@ -1135,20 +1191,23 @@ fn template_instances(
             continue;
         }
         let at = area.center().to_vec2();
-        let (scale, rotation, color) = backdrop_at(grid, frame * area.center());
-        let adjustment = Affine::translate(at) * Affine::rotate(rotation) * Affine::scale(scale) * Affine::translate(-at);
-        let transform = frame * adjustment * placement.art_transform * source_frame;
+        let center = frame * area.center();
+        let (scale, tone_turn, color) = backdrop_at(grid, center);
+        let adjustment = |copy: Affine| Affine::translate(at) * copy * Affine::rotate(tone_turn) * Affine::scale(scale) * Affine::translate(-at);
+        let turned = adjustment(copy);
+        let transform = frame * turned * placement.art_transform * source_frame;
         if !transform.is_finite() {
             return None;
         }
         if grid.clipped {
             let source = sources.get(placement.source)?.bounds;
-            let bounds = (adjustment * placement.art_transform).transform_rect_bbox(source);
+            let judged = if copy_turns { adjustment(Affine::IDENTITY) } else { turned };
+            let bounds = (judged * placement.art_transform).transform_rect_bbox(source);
             if !index.overlaps_fill(bounds, &mut work)? {
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, ordinal: 0, source: Some(placement.source) });
+        result.push(RepeatInstance { transform, center: Some(center), color, ordinal: 0, source: Some(placement.source) });
     }
     Some(result)
 }
@@ -1184,6 +1243,7 @@ fn guide_instances(
     let local_to_guide = Affine::scale_non_uniform(1.0, handedness);
     let grid_axes = Affine::rotate(grid.angle.to_radians());
     let aspect = grid.backdrop.tone_aspect;
+    let copy_turn = grid.copy_turn();
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
     let mut result = vec![];
     // Set when a copy's transform is not finite, which fails the layout rather than running out of work.
@@ -1195,30 +1255,35 @@ fn guide_instances(
         work.charge(1)?;
         let at = local_to_guide * place.at;
         let center = frame * at;
-        let (scale, rotation, color) = backdrop_at(grid, center);
+        let (scale, tone_turn, color) = backdrop_at(grid, center);
         let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() {
             (grid.angle - grid.guide_art_angle).to_radians() + handedness * place.angle
         } else {
             0.0
         };
-        // A tone turn follows the grid axes' stretch, as in the Grid layout.
-        let turn = grid_axes
-            * Affine::scale_non_uniform(aspect, 1.0)
-            * Affine::rotate(rotation)
-            * Affine::scale_non_uniform(1.0 / aspect, 1.0)
-            * grid_axes.inverse();
-        let transform = Affine::translate(center.to_vec2()) * turn * Affine::rotate(tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin;
+        // The tone and copy turns follow the grid axes' stretch, as in the Grid layout.
+        let placed = |rotation: f64| {
+            let turn = grid_axes
+                * Affine::scale_non_uniform(aspect, 1.0)
+                * Affine::rotate(rotation)
+                * Affine::scale_non_uniform(1.0 / aspect, 1.0)
+                * grid_axes.inverse();
+            Affine::translate(center.to_vec2()) * turn * Affine::rotate(tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin
+        };
+        let transform = placed(tone_turn + copy_turn);
         if !transform.is_finite() {
             non_finite.set(true);
             return None;
         }
         if !around_boundary && !on_boundary(at, work)? {
-            let copy = (doc_to_guide * transform * source_to_doc).transform_rect_bbox(source);
+            // Judge boundary overlap before copy rotation so each layout keeps the same candidates.
+            let judged = if copy_turn != 0.0 { placed(tone_turn) } else { transform };
+            let copy = (doc_to_guide * judged * source_to_doc).transform_rect_bbox(source);
             if !(grid.clipped && index.overlaps(copy, work)?) {
                 return Some(None);
             }
         }
-        Some(Some(RepeatInstance { transform, color, ordinal: 0, source: None }))
+        Some(Some(RepeatInstance { transform, center: Some(center), color, ordinal: 0, source: None }))
     };
     let mut next_ordinal = 0;
     let visit = |place, work: &mut LayoutWork<'_>| {
@@ -1232,7 +1297,8 @@ fn guide_instances(
     if grid.geometry.is_scatter() {
         let backdrop = &grid.backdrop;
         let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
-        // A tone turn in stretched grid axes can widen a copy by the stretch ratio.
+        // A tone turn in stretched grid axes can widen a copy by the stretch ratio. The copy rotation
+        // is left out, so that it turns the copies where they are.
         let tone_stretch = if backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 { aspect.max(aspect.recip()) } else { 1.0 };
         let footprint = source.width().hypot(source.height()) * p.scaling / 100.0 * tone_scale * tone_stretch;
         // A candidate counts toward the scatter count only once it passes the boundary test. The
@@ -1390,17 +1456,17 @@ pub(crate) fn measured_repeater_instances_with_sources(
             let flip = Affine::scale_non_uniform(if flip_x { -1.0 } else { 1.0 }, if flip_y { -1.0 } else { 1.0 });
             let center = frame * c.at;
             let backdrop = &grid.backdrop;
-            let (scale, turn, color) = backdrop_at(grid, center);
+            let (scale, tone_turn, color) = backdrop_at(grid, center);
             let transform = Affine::translate(center.to_vec2())
                 * rotate
                 * Affine::scale_non_uniform(backdrop.tone_aspect, 1.0)
-                * Affine::rotate(turn)
+                * Affine::rotate(tone_turn + grid.copy_turn())
                 * Affine::scale_non_uniform(1.0 / backdrop.tone_aspect, 1.0)
                 * flip
                 * Affine::scale(s * scale)
                 * to_origin
                 * unrotate;
-            transform.is_finite().then_some(RepeatInstance { transform, color, ordinal, source: None })
+            transform.is_finite().then_some(RepeatInstance { transform, center: Some(center), color, ordinal, source: None })
         })
         .collect()
 }
@@ -2721,6 +2787,281 @@ mod tests {
         assert!((d.x.abs() - d.y.abs()).abs() < 1e-9, "a neighbor along the diagonal: {d:?}");
         let along = v[0] * Point::new(10.0, 5.0) - v[0] * Point::new(0.0, 5.0);
         assert!((along.x - 10.0).abs() < 1e-9 && along.y.abs() < 1e-9, "{along:?}");
+    }
+
+    #[test]
+    fn copy_rotation_turns_each_copy_about_its_own_center_and_keeps_the_layout() {
+        let source = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let boundary = square(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let turn = 30f64.to_radians();
+        let cases = [
+            (RepeaterGeometry::Grid, 0.0, false),
+            (RepeaterGeometry::Grid, 25.0, false),
+            (RepeaterGeometry::Grid, 25.0, true),
+            (RepeaterGeometry::AlongPath, 0.0, false),
+            (RepeaterGeometry::Random, 0.0, false),
+            (RepeaterGeometry::Random, 0.0, true),
+            (RepeaterGeometry::Recursion, 0.0, false),
+            (RepeaterGeometry::Recursion, 0.0, true),
+        ];
+        for (geometry, angle, tone) in cases {
+            let mut plain = RepeaterGrid { geometry, angle, clipped: false, ..RepeaterGrid::for_source(source) };
+            if tone {
+                plain.backdrop.rotate_by_tone = true;
+                plain.backdrop.tone_rotation = 20.0;
+                plain.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+            }
+            let turned = RepeaterGrid { copy_rotation: 30.0, ..plain.clone() };
+            let measured = plain.source_frame().transform_rect_bbox(source);
+            let before = repeater_transforms(&plain, measured, &boundary, FillRule::NonZero);
+            let after = repeater_transforms(&turned, measured, &boundary, FillRule::NonZero);
+            assert!(before.len() > 1, "{geometry:?} {angle} tone={tone}");
+            assert_eq!(after.len(), before.len(), "{geometry:?} {angle} tone={tone}");
+            // The document point the source frame measures as the source's center.
+            let center = plain.source_frame().inverse() * measured.center();
+            for (b, a) in before.iter().zip(&after) {
+                let at = *b * center;
+                assert!((*a * center).distance(at) < 1e-9, "{geometry:?} {angle} tone={tone}: the copy stays at {at:?}");
+                let about = Affine::translate(at.to_vec2()) * Affine::rotate(turn) * Affine::translate(-at.to_vec2());
+                for p in [source.origin(), Point::new(20.0, 0.0), Point::new(0.0, 10.0)] {
+                    assert!((*a * p).distance(about * (*b * p)) < 1e-9, "{geometry:?} {angle} tone={tone}: {p:?} turns 30 degrees about {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_turn_wraps_whole_turns_and_preserves_tiny_signed_turns() {
+        let mut grid = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0));
+        grid.backdrop.tone_aspect = 1e16;
+        grid.copy_rotation = 1e-14;
+        let positive = grid.copy_turn();
+        let clockwise = grid.copy_turn_in(Affine::IDENTITY);
+        grid.copy_rotation = -1e-14;
+        let negative = grid.copy_turn();
+        let counterclockwise = grid.copy_turn_in(Affine::IDENTITY);
+        assert!(positive > 0.0 && negative < 0.0);
+        assert_eq!(positive, -negative);
+        assert_ne!(clockwise, Affine::IDENTITY);
+        assert_ne!(counterclockwise, Affine::IDENTITY);
+        let mirror = Affine::scale_non_uniform(1.0, -1.0);
+        assert_eq!(counterclockwise, mirror * clockwise * mirror);
+
+        for (degrees, radians) in
+            [(180.0, std::f64::consts::PI), (-180.0, std::f64::consts::PI), (190.0, (-170f64).to_radians()), (-190.0, 170f64.to_radians())]
+        {
+            grid.copy_rotation = degrees;
+            assert!((grid.copy_turn() - radians).abs() < 1e-15, "{degrees}");
+        }
+        for degrees in [360.0, -360.0, 0.0] {
+            grid.copy_rotation = degrees;
+            assert_eq!(grid.copy_turn(), 0.0, "{degrees}");
+            assert!(!grid.copy_turns(), "{degrees}");
+            assert_eq!(grid.copy_turn_in(Affine::IDENTITY), Affine::IDENTITY, "{degrees}");
+        }
+    }
+
+    #[test]
+    fn copy_rotation_keeps_the_copies_of_stretched_grid_axes_in_place() {
+        use crate::repeater_template::TemplateArea;
+
+        // After an uneven scale of the whole Repeater, with or without a tone turn, every layout turns each
+        // copy in the grid's axes before the stretch and keeps it where it was, and a whole turn leaves
+        // every copy exactly as it was.
+        let source = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let boundary = square(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let sources = [NamedTile { name: "Tile", bounds: source }];
+        let copies = |grid: &RepeaterGrid| {
+            measured_repeater_instances_with_sources(grid, source, &boundary, FillRule::NonZero, &sources, None)
+                .unwrap()
+                .into_iter()
+                .map(|copy| copy.transform)
+                .collect::<Vec<_>>()
+        };
+        for (geometry, angle, tone) in [
+            (RepeaterGeometry::Scattered, 0.0, false),
+            (RepeaterGeometry::Grid, 0.0, false),
+            (RepeaterGeometry::Recursion, 0.0, false),
+            (RepeaterGeometry::Template, 0.0, false),
+            (RepeaterGeometry::AlongPath, 0.0, true),
+            (RepeaterGeometry::Grid, 0.0, true),
+            (RepeaterGeometry::Recursion, 0.0, true),
+            (RepeaterGeometry::Template, 0.0, true),
+            (RepeaterGeometry::Grid, 25.0, false),
+            (RepeaterGeometry::Recursion, 25.0, false),
+            (RepeaterGeometry::Template, 25.0, false),
+        ] {
+            let mut plain = RepeaterGrid { geometry, angle, clipped: false, ..RepeaterGrid::for_source(source) };
+            plain.backdrop.tone_aspect = 4.0;
+            if tone {
+                plain.backdrop.rotate_by_tone = true;
+                plain.backdrop.tone_rotation = 90.0;
+                plain.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+            }
+            if geometry == RepeaterGeometry::Template {
+                let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+                plain.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+            }
+            // Grid and guide placements rotate the stretch axes by the grid angle. Recursion
+            // passes that rotation to the copy turn, and Template's placement frame supplies it.
+            let axes = Affine::rotate(plain.angle.to_radians());
+            // The source bounds are measured in the source frame, and the copies map document points.
+            let center = plain.source_frame().inverse() * source.center();
+            let centers = |copies: &[Affine]| copies.iter().map(|copy| *copy * center).collect::<Vec<_>>();
+            let before = copies(&plain);
+            assert!(before.len() > 1, "{geometry:?} angle={angle} tone={tone}");
+            for rotation in [30.0, 360.0, -360.0] {
+                let turned = RepeaterGrid { copy_rotation: rotation, ..plain.clone() };
+                let after = copies(&turned);
+                let (moved, kept) = (centers(&after), centers(&before));
+                assert_eq!(moved.len(), kept.len(), "{geometry:?} angle={angle} tone={tone} {rotation}");
+                assert!(
+                    moved.iter().zip(&kept).all(|(a, b)| a.distance(*b) < 1e-9),
+                    "{geometry:?} angle={angle} tone={tone} {rotation}: {moved:?} {kept:?}"
+                );
+                if rotation == 30.0 {
+                    assert_ne!(after, before, "{geometry:?} angle={angle} tone={tone} {rotation}: the copies turn");
+                    for (i, c) in kept.iter().enumerate() {
+                        let about = Affine::translate(c.to_vec2())
+                            * axes
+                            * Affine::scale_non_uniform(4.0, 1.0)
+                            * Affine::rotate(30f64.to_radians())
+                            * Affine::scale_non_uniform(0.25, 1.0)
+                            * axes.inverse()
+                            * Affine::translate(-c.to_vec2());
+                        for p in [source.origin(), Point::new(20.0, 0.0), Point::new(0.0, 10.0)] {
+                            assert!(
+                                (after[i] * p).distance(about * (before[i] * p)) < 1e-9,
+                                "{geometry:?} angle={angle} tone={tone} {rotation}: {p:?} turns about {c:?}"
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(after, before, "{geometry:?} angle={angle} tone={tone} {rotation}: a whole turn changes nothing");
+                }
+            }
+        }
+    }
+
+    fn assert_copy_rotation_preserves_tone_judgment(mut grid: RepeaterGrid, tone_rotation: f64, centers_at: impl Fn(&RepeaterGrid) -> Vec<Point>) {
+        grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        let plain = centers_at(&grid);
+        grid.backdrop.rotate_by_tone = true;
+        grid.backdrop.tone_rotation = tone_rotation;
+        let tone_only = centers_at(&grid);
+        let missing = |a: &[Point], b: &[Point]| a.iter().any(|p| b.iter().all(|q| p.distance(*q) >= 1e-9));
+        assert!(missing(&plain, &tone_only) || missing(&tone_only, &plain), "The tone turn changes which copies are kept.");
+
+        // The copy turn cancels the visible tone turn. The clipping judgment still uses the tone turn.
+        grid.copy_rotation = -tone_rotation;
+        let both = centers_at(&grid);
+        assert_eq!(both.len(), tone_only.len(), "{:?}", grid.geometry);
+        assert!(both.iter().zip(&tone_only).all(|(a, b)| a.distance(*b) < 1e-9), "{:?}: {both:?} {tone_only:?}", grid.geometry);
+    }
+
+    #[test]
+    fn copy_rotation_keeps_the_copies_a_clipped_guide_layout_accepts() {
+        let source = Rect::new(0.0, 0.0, 24.0, 4.0);
+        let triangle = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(10.0, 10.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(110.0, 10.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(10.0, 110.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        // The end copies miss the triangle's segment bounds before a 45-degree turn and reach them after it.
+        let mut plain = RepeaterGrid { geometry: RepeaterGeometry::AlongPath, angle: 45.0, ..RepeaterGrid::for_source(source) };
+        plain.path_options.shape = GuideShape::Line;
+        plain.path_options.scaled_path = false;
+        plain.path_options.spacing = 15.3;
+        let measured = plain.source_frame().transform_rect_bbox(source);
+        let center = plain.source_frame().inverse() * measured.center();
+        let at =
+            |grid: &RepeaterGrid| repeater_transforms(grid, measured, &triangle, FillRule::NonZero).iter().map(|m| *m * center).collect::<Vec<_>>();
+        let kept = at(&plain);
+        assert!(kept.len() > 1);
+        let turned = RepeaterGrid { copy_rotation: 45.0, ..plain.clone() };
+        let moved = at(&turned);
+        assert_eq!(moved.len(), kept.len());
+        assert!(moved.iter().zip(&kept).all(|(a, b)| a.distance(*b) < 1e-9), "{moved:?} {kept:?}");
+        assert_copy_rotation_preserves_tone_judgment(plain, 45.0, at);
+    }
+
+    #[test]
+    fn copy_rotation_keeps_the_copies_a_clipped_recursion_accepts() {
+        let source = Rect::new(0.0, 0.0, 24.0, 4.0);
+        let boundary = BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(100.0, 40.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(99.0, 40.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(99.0, 30.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 30.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        // The three wide bottom-row copies miss the boundary before a 90-degree turn and reach the band after it.
+        let plain = RepeaterGrid { geometry: RepeaterGeometry::Recursion, ..RepeaterGrid::for_source(source) };
+        let measured = plain.source_frame().transform_rect_bbox(source);
+        let center = plain.source_frame().inverse() * measured.center();
+        let at =
+            |grid: &RepeaterGrid| repeater_transforms(grid, measured, &boundary, FillRule::NonZero).iter().map(|m| *m * center).collect::<Vec<_>>();
+        let kept = at(&plain);
+        assert!(kept.len() > 1);
+        let turned = RepeaterGrid { copy_rotation: 90.0, ..plain.clone() };
+        let moved = at(&turned);
+        assert_eq!(moved.len(), kept.len());
+        assert!(moved.iter().zip(&kept).all(|(a, b)| a.distance(*b) < 1e-9), "{moved:?} {kept:?}");
+        assert_copy_rotation_preserves_tone_judgment(plain, 90.0, at);
+    }
+
+    #[test]
+    fn copy_rotation_keeps_the_copies_a_clipped_template_accepts() {
+        use crate::repeater_template::TemplateArea;
+
+        let source = Rect::new(0.0, 0.0, 10.0, 2.0);
+        let boundary = square(Rect::new(20.0, 20.0, 28.0, 28.0));
+        let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+        let sources = [NamedTile { name: "Tile", bounds: source }];
+        let mut plain = RepeaterGrid { geometry: RepeaterGeometry::Template, clipped: true, ..RepeaterGrid::for_source(source) };
+        plain.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+        plain.backdrop.scaling = BackdropMode::BackdropContent;
+        plain.backdrop.scale_min = 100.0;
+        plain.backdrop.scale_max = 200.0;
+        plain.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).map(Arc::new);
+
+        let copies = |grid: &RepeaterGrid| {
+            measured_repeater_instances_with_sources(grid, source, &boundary, FillRule::NonZero, &sources, None)
+                .unwrap()
+                .into_iter()
+                .map(|copy| copy.transform)
+                .collect::<Vec<_>>()
+        };
+        let before = copies(&plain);
+        let after = copies(&RepeaterGrid { copy_rotation: 90.0, ..plain.clone() });
+        let (kept, moved) = (centers(&before, source), centers(&after, source));
+        // The expanded art at (34, 24) reaches the boundary before the turn. After a 90-degree
+        // tone turn, it misses the boundary, and the copy at (24, 34) reaches instead.
+        assert!(kept.iter().any(|center| center.distance(Point::new(34.0, 24.0)) < 1e-9));
+        assert_eq!(moved.len(), kept.len());
+        assert!(moved.iter().zip(&kept).all(|(a, b)| a.distance(*b) < 1e-9), "{moved:?} {kept:?}");
+        for (unturned, turned) in before.iter().zip(&after) {
+            let unturned = unturned.transform_rect_bbox(source);
+            let turned = turned.transform_rect_bbox(source);
+            assert!(unturned.width() > unturned.height() && turned.height() > turned.width(), "{unturned:?} {turned:?}");
+        }
+        assert_copy_rotation_preserves_tone_judgment(plain, 90.0, |grid| centers(&copies(grid), source));
+    }
+
+    #[test]
+    fn copy_rotation_is_saved_only_when_set_and_must_be_within_a_turn() {
+        let g = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let saved = serde_json::to_value(&g).unwrap();
+        assert!(saved.get("copyRotation").is_none(), "a Repeater without one saves as before: {saved}");
+        assert_eq!(serde_json::from_value::<RepeaterGrid>(saved).unwrap().copy_rotation, 0.0);
+        for (rotation, valid) in [(-360.0, true), (360.0, true), (360.5, false), (-361.0, false), (f64::NAN, false)] {
+            assert_eq!(RepeaterGrid { copy_rotation: rotation, ..g.clone() }.valid(), valid, "{rotation}");
+        }
+        let turned = RepeaterGrid { copy_rotation: -45.0, ..g };
+        assert_eq!(serde_json::to_value(&turned).unwrap()["copyRotation"], -45.0);
     }
 
     #[test]

@@ -789,11 +789,19 @@ pub(crate) fn page_or_editing_data(
     }
 }
 
+/// The composite fonts in use while a file is read: none, until the guard is dropped. A file names
+/// installed fonts and its own composite fonts (lent while its type is measured), not those of the
+/// front document, which can have an installed font's name.
+pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> {
+    FontDb::global().lend_document_composite_fonts(&[])
+}
+
 /// [`load`] with `document.open` options (the PDF pages, box and password; the DXF and SVG options).
 pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded> {
     // The fonts the file is read in, read first: importers measure type as they read it, and a
     // change of the fonts after this measures the document again ([`crate::Session::poll_fonts`]).
     let fonts_generation = crate::cmd::fonts::generation();
+    let _fonts = own_fonts_only();
     let mut format = detect(name, bytes).ok_or_else(|| match super::unsupported(&super::extension(name)) {
         Some(u) => err(format!("can't open `{}`: {}", file_name(name), u.hint)),
         None => err(format!("can't open `{name}`: not a format VectorCraft reads (see document.formats)")),
@@ -1187,6 +1195,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(doc.images.values().filter_map(|b| size_note(&b.bytes)));
     // Generated art that can't be drawn again keeps its art; opening runs no plug-in.
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
+    warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     Ok(Loaded {
         doc,
@@ -1235,6 +1244,7 @@ fn import_svg_finding(
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
+    let _fonts = own_fonts_only();
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
     let scope = crate::file_access::ScopeHandle::capture();

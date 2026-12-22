@@ -314,6 +314,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridColor", "The color of the grid; the lines between major gridlines are drawn in a fainter shade of it."),
     ("gridStyle", "Draws the grid as lines, or as dots along the major gridlines at each subdivision."),
     (
+        "snapKeyboardNudgesToGrid",
+        "Moves selected artwork or anchors to the next gridline with a plain arrow key when Snap to Grid is on. Pixel-aligned artwork passes a gridline too near for it to reach.",
+    ),
+    (
         "gridlineEvery",
         "The distance between major gridlines, in every open document and in new ones; a VectorCraft document opens with the grid it was saved with.",
     ),

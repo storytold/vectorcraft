@@ -127,7 +127,7 @@ Plug-ins**; live effects under **Effect › Plug-ins** and in the Appearance pan
 parameters gets a dialog generated from its schema (numbers, whole numbers, checkboxes, dropdowns, text, lists
 of numbers and colors, labelled, explained and sorted into sections as its manifest says) with a live preview; without
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
-else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
+else with its defaults; a [script's](#object-filters-in-scripts) runs don't change them. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
 **Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
 Switching to a different document closes the dialog.
@@ -135,7 +135,8 @@ Once a filter has run they read **Apply** followed by the filter's name and the 
 ellipsis. A run counts once it succeeds: from its menu item, its dialog's OK, a shortcut, `plugin.run` or a
 `command.batch` step (each such step in the order the batch ran them, so the last one runs again), an Action Batch (`action.batch`) step once a file or data set
 ran it, and a background run once its
-result is applied. A preview, Cancel, a failed or canceled run, a plug-in's own commands and live effects don't count,
+result is applied. A preview, Cancel, a failed or canceled run, a filter that a
+[script](#object-filters-in-scripts) ran, a plug-in's own commands and live effects don't count,
 and neither does a batch step whose filter the batch installed when a later step of the batch installs or removes
 that same plug-in, or reloads plug-ins. Both items are grayed out with no document open, before any filter ran, and once the filter that
 ran last was removed, installed again (the same module too) or no longer takes those parameters as they are;
@@ -329,6 +330,24 @@ Plug-ins are installed **per process**, not per document. Documents store a live
 (`{"id": "plugin.<id>", "params": {…}}`): while the plug-in is installed it is drawn, exported and expanded; without it
 the object is drawn as if the effect weren't there, and the record is kept for when the plug-in comes back.
 
+### Object filters in scripts
+
+A script runs an installed object filter with `vc.run`, as in
+`vc.run('plugin.run', {id: 'org.vectorcraft.example.desaturate', params: {amount: 50}})`, and an action that
+`app.doScript` plays may hold a `plugin.run` step. `plugin.run` takes the parameters and returns the result that it
+does outside a script. These are VectorCraft's own rules:
+
+- The filter's changes, the edits of the commands it calls included, belong to the script run's one undo step. A run
+  of the filter that fails puts its own changes back and throws an error the script can catch. An error that ends the
+  script puts back everything the run changed in the documents.
+- The filter does what its granted permissions allow and nothing more. A script can't install, approve, turn on or
+  off, or remove a plug-in, and it can't run the other `plugin.*` commands, a plug-in's own commands
+  (`plugin.<plug-in id>.<command id>`) included.
+- [Settings and cache](#settings-and-cache) that the filter wrote stay written when the script fails or its step is
+  undone, as they do when a `plugin.run` outside a script is undone.
+- A filter that a script ran doesn't count for **Apply Last Filter** and **Last Filter…**, which keep the filter they
+  had, and the filter's own dialog doesn't open with the parameters the script gave.
+
 ### Panels
 
 A panel plug-in (`"kind": "panel"`) answers each event of its panel through `plugin.panelEvent`. With `doc.read` it is
@@ -516,7 +535,8 @@ how much there is only once the run has ended.
   changed meanwhile: then nothing changes, and the status bar says to run it again. On the web it runs in a worker of
   its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
-  its `notifications/cancelled` stops it.
+  its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
+  the script can't be stopped in it until the filter ends.
 
 ### The web build
 
@@ -1949,5 +1969,3 @@ per change of their input, parameters or paints (results are cached), not per fr
   paints itself, and placed importer files that stay linked to their source file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
-- Scripts can't run object filters (`plugin.*` commands are refused there), so a script doesn't change what Apply
-  Last Filter runs.

@@ -1,9 +1,9 @@
 //! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
-//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, Clipped Content and the four
-//! buttons that flip every other row or column. The footer runs Make (`object.repeater.make`, on
-//! the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
+//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, the four buttons that flip every
+//! other row or column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
+//! (`object.repeater.make`, on the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog) and Expand (`object.repeat.expand`): icon buttons that stay on the
 //! panel whether or not a Repeater is selected. Release, Options… and Expand act on the Repeater
 //! the panel shows. Make is dimmed when Make Repeater would refuse the selection. A Repeater that
@@ -646,6 +646,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             }
         }
+        row(ui, tl!("Copy Rotation:"), |ui, name| {
+            edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0).map(|v| json!({ "copyRotation": v })));
+        });
         let clip = Checkbox::new(Bind::given(flag("clipped"))).label(tl!("Clipped Content")).id_salt("clipped").show(ui);
         edits.extend(clip.events.committed().map(|on| json!({ "clipped": on })));
         let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
@@ -2068,6 +2071,27 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(option(&panel, "toneRotation"), json!(45.0));
         assert_eq!(option(&panel, "rotateByTone"), json!(true));
+    }
+
+    #[test]
+    fn copy_rotation_is_offered_in_every_layout() {
+        let mut panel = panel();
+        panel.frame();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.type_into("Copy Rotation", "30");
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
+        assert_eq!(option(&panel, "angle"), json!(0.0), "the grid's angle stays as it was");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+        panel.app().run("object.repeater.options", json!({"geometry": "alongPath"})).unwrap();
+        panel.frame();
+        panel.type_into("Copy Rotation", "-15");
+        assert_eq!(option(&panel, "copyRotation"), json!(-15.0));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "copyRotation"), json!(30.0));
+        panel.app().run("object.repeater.options", json!({"geometry": "recursion"})).unwrap();
+        panel.frame();
+        panel.type_into("Copy Rotation", "45");
+        assert_eq!(option(&panel, "copyRotation"), json!(45.0));
     }
 
     #[test]

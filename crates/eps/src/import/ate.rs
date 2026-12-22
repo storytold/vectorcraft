@@ -322,7 +322,7 @@ const MAX_PARA_STYLE_NAME_BYTES: usize = 256;
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
 const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
-/// Most runs of manual kerning read of one story; the characters past them keep the automatic
+/// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
 const MAX_KERN_RUNS: usize = 1 << 16;
 
@@ -647,8 +647,8 @@ pub(super) struct Story {
     /// `(characters, style)` in order.
     runs: Vec<(usize, Style)>,
     /// `(characters, manual kerning)` in order: thousandths of an em after each of those characters
-    /// (key 8 of the story's text, a run's value its key 0), `None` where the automatic kerning
-    /// applies. Empty when the story has none.
+    /// (key 8 of the story's text, a run's value its key 0), `None` where the style's own kerning
+    /// ([`Style::auto_kerning`]) applies. Empty when the story has none.
     kerns: Vec<(usize, Option<f64>)>,
     /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]); `None` where
     /// the layout keeps no glyph positions to measure it from ([`Story::space_on_path`] gives it
@@ -684,6 +684,8 @@ struct Style {
     baseline_shift: f64,
     /// Key 10, Character Rotation in degrees, counter-clockwise as [`CharStyle::rotation`].
     rotation: f64,
+    /// Key 11, the automatic kerning of characters without a manual value.
+    auto_kerning: AutoKerning,
     h_scale: f64,
     v_scale: f64,
     fill: Option<Color>,
@@ -771,6 +773,31 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
         58.0 => "ml",
         _ => return None,
     })
+}
+
+/// The automatic kerning of a character style (its key 11).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum AutoKerning {
+    /// 0: none. The characters are spaced by their widths, as with a Kerning of 0.
+    Off,
+    /// 1, no key or any other value: the font's own pairs.
+    #[default]
+    Metrics,
+    /// 2: from the shapes of the characters ([`CharStyle::optical_kerning`]).
+    Optical,
+}
+
+/// The automatic kerning key 11 of a character style (`v`) gives. The scripting reference numbers
+/// the methods 0 none, 1 automatic, 2 optical and 3 metrics for Roman type only
+/// (<https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf>,
+/// page 255). VectorCraft has no Roman-only method, so 3 is read as the font's own kerning. A key
+/// the run itself carries wins over its styles' even when it is not one of these.
+fn auto_kerning(v: Option<&Val>) -> AutoKerning {
+    match v.and_then(Val::num) {
+        Some(0.0) => AutoKerning::Off,
+        Some(2.0) => AutoKerning::Optical,
+        _ => AutoKerning::Metrics,
+    }
 }
 
 /// Insert Aki Left or Right as key `v` of a character style gives it, in 1/1000 em (the unit the
@@ -1345,6 +1372,7 @@ impl Texts {
             baseline_shift: num("9").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
             // A turn of a whole number of revolutions more is the same turn.
             rotation: num("10").filter(|v| v.is_finite()).map_or(0.0, |v| v % 360.0),
+            auto_kerning: auto_kerning(pick("11")),
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
@@ -2476,9 +2504,9 @@ impl Story {
 }
 
 /// The manual kerning of a story (`list`: key 8 of its text): each run's characters and value
-/// (thousandths of an em), `None` for a run without one (the automatic kerning) or with a value
+/// (thousandths of an em), `None` for a run without one (its style's kerning) or with a value
 /// that can't be read. Neighbouring runs of one value are one run. Empty without the key, and past
-/// [`MAX_KERN_RUNS`] runs the characters keep the automatic kerning.
+/// [`MAX_KERN_RUNS`] runs the characters keep their style's kerning.
 fn manual_kerning(list: Option<&Val>) -> Vec<(usize, Option<f64>)> {
     let mut kerns: Vec<(usize, Option<f64>)> = vec![];
     for run in list.and_then(|k| k.get("0")).map(Val::list).unwrap_or_default().iter().take(MAX_KERN_RUNS) {
@@ -2510,7 +2538,8 @@ impl<'a> Kerns<'a> {
     }
 
     /// Push the characters `from..to` of `chars` (`from` no earlier than any before) onto `out`,
-    /// in style `style`, as a text run for each manual kerning they have.
+    /// in style `style`, as a text run for each manual kerning they have. Characters without one
+    /// keep the style's own kerning.
     fn split(&mut self, chars: &[char], from: usize, to: usize, style: &CharStyle, out: &mut Vec<TextRun>) {
         let mut at = from;
         while at < to {
@@ -2526,7 +2555,7 @@ impl<'a> Kerns<'a> {
             };
             let piece: String = chars.get(at..end).unwrap_or_default().iter().collect();
             if !piece.is_empty() {
-                out.push(TextRun::new(piece, CharStyle { kerning, ..style.clone() }));
+                out.push(TextRun::new(piece, CharStyle { kerning: kerning.or(style.kerning), ..style.clone() }));
             }
             at = end;
         }
@@ -2616,6 +2645,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         // determines the leading for that line": https://helpx.adobe.com/illustrator/using/line-character-spacing.html).
         leading: s.leading.map(|l| l * scale),
         tracking: s.tracking,
+        // The story's manual kerning, when it has any here, takes this one's place ([`Kerns::split`]).
+        kerning: (s.auto_kerning == AutoKerning::Off).then_some(0.0),
+        optical_kerning: s.auto_kerning == AutoKerning::Optical,
         baseline_shift: s.baseline_shift * scale,
         rotation: s.rotation,
         h_scale: s.h_scale * 100.0,
@@ -3585,7 +3617,111 @@ mod tests {
         assert!((zero - with - 0.14 * 20.0 * 0.5).abs() < 1e-6, "{with} {zero}");
     }
 
-    /// Past [`MAX_KERN_RUNS`] runs of manual kerning the characters keep the automatic kerning, so a
+    /// Key 11 of a character style is its automatic kerning: 0 none, 1 the font's own, 2 optical,
+    /// from the run, its character style and the styles that is based on, `[Normal Character
+    /// Style]`, then the document's defaults. Any other value, or no key, is the font's own.
+    #[test]
+    fn a_run_keeps_its_automatic_kerning() {
+        let texts = |defaults: &[u8], normal: &[u8]| Texts {
+            stories: vec![],
+            fonts: vec![],
+            defaults: read(defaults).unwrap(),
+            para_defaults: Val::Dict(BTreeMap::new()),
+            char_sheets: vec![
+                read(&[&b"/0 ([Normal Character Style]) /6 << "[..], normal, b" >>"].concat()).unwrap(),
+                read(b"/0 (Base) /6 << /11 0 >>").unwrap(),
+                read(b"/0 (Based) /5 1 /6 << >>").unwrap(),
+            ],
+            para_sheets: vec![],
+            para_style_names: vec![],
+            frames: vec![],
+            paints: HashMap::new(),
+            kinsoku_sets: vec![],
+            mojikumi_sets: vec![],
+            scripts: Scripts::default(),
+        };
+        // The kerning value and Optical of the style's characters.
+        let kerning = |defaults: &[u8], normal: &[u8], run: &[u8]| {
+            let s = char_style(&texts(defaults, normal).style(Some(&read(run).unwrap())), 1.0, Affine::IDENTITY);
+            (s.kerning, s.optical_kerning)
+        };
+        let (off, metrics, optical) = ((Some(0.0), false), (None, false), (None, true));
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << /11 0 >>"), off, "the run's own");
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << /11 2 >>"), optical, "optical");
+        assert_eq!(kerning(b"/0 0", b"", b"/5 2 /6 << >>"), off, "the style its style is based on");
+        assert_eq!(kerning(b"/11 0", b"", b"/5 2 /6 << /11 1 >>"), metrics, "the run's own 1 wins");
+        assert_eq!(kerning(b"/11 0", b"/11 1", b"/6 << >>"), metrics, "Normal before the document's");
+        assert_eq!(kerning(b"/11 0", b"", b"/6 << >>"), off, "the document's");
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << >>"), metrics, "no key");
+        for bad in [&b"3"[..], b"-1", b"0.5", b"(0)", b"false", b"[ 0 ]", b"NaN"] {
+            let run = [&b"/5 2 /6 << /11 "[..], bad, b" >>"].concat();
+            assert_eq!(kerning(b"/0 0", b"", &run), metrics, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// Type whose style turns the automatic kerning off is spaced by the characters' own widths, and
+    /// a manual value on some of its characters is theirs alone.
+    #[test]
+    fn a_story_with_the_automatic_kerning_off_is_spaced_by_its_widths() {
+        // GUARDS: key 11 wasn't read, so the font's kerning drew such type tighter than its page.
+        let text = |style: &str, kerns: &str| -> TextObject {
+            let story = format!(
+                "/0 << /0 (AVAV\r) /6 << /0 [ << /0 << /0 << /6 << /1 60.0 {style} >> >> >> /1 5 >> ] >> {kerns} >> /1 << /0 [ << /0 0 >> ] >>"
+            );
+            let texts = Texts {
+                stories: vec![read(story.as_bytes()).unwrap()],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            let node = texts.story(0).unwrap().node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("type") };
+            *t
+        };
+        let db = vectorcraft_text::FontDb::global();
+        // The spaces from each letter's start to the next one's.
+        let gaps =
+            |t: &TextObject| -> Vec<f64> { vectorcraft_text::layout(db, t).glyphs.windows(2).map(|g| g[1].origin.x - g[0].origin.x).collect() };
+        let width = |c: &str| {
+            let style = CharStyle { size: 60.0, ..CharStyle::default() };
+            vectorcraft_text::layout(db, &TextObject::point(Point::ZERO, c, style)).glyphs[0].advance
+        };
+        let (a, v) = (width("A"), width("V"));
+        let near = |got: &[f64], want: [f64; 3]| got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+        let off = gaps(&text("/11 0", ""));
+        assert!(near(&off, [a, v, a]), "{off:?} for widths {a} {v}");
+        // With the font's kerning the pairs are tighter.
+        let on = gaps(&text("/11 1", ""));
+        assert!(on.len() == 3 && on.iter().zip(&off).all(|(on, off)| on < off), "{on:?} {off:?}");
+        // "A" kerned by 100, the rest without a value: only the first space changes.
+        let one = text("/11 0", "/8 << /0 [ << /0 << /0 100 >> /1 1 >> << /0 << >> /1 4 >> ] >>");
+        let runs: Vec<_> = one.runs.iter().map(|r| (r.text.as_str(), r.style.kerning)).collect();
+        assert_eq!(runs, [("A", Some(100.0)), ("VAV", Some(0.0))]);
+        let one = gaps(&one);
+        assert!(near(&one, [a + 6.0, v, a]), "{one:?} for widths {a} {v}");
+        // A manual value takes the place of the optical kerning too.
+        let optical = text("/11 2", "/8 << /0 [ << /0 << /0 100 >> /1 1 >> ] >>");
+        let runs: Vec<_> = optical.runs.iter().map(|r| (r.text.as_str(), r.style.kerning, r.style.optical_kerning)).collect();
+        assert_eq!(runs, [("A", Some(100.0), true), ("VAV", None, true)]);
+        let first = gaps(&optical).first().copied();
+        assert!(first.is_some_and(|gap| (gap - a - 6.0).abs() < 1e-6), "{first:?} for a width of {a}");
+        // A manual value that can't be read keeps the style's kerning.
+        for bad in ["(x)", "1e9", "NaN"] {
+            let kept = text("/11 0", &format!("/8 << /0 [ << /0 << /0 {bad} >> /1 1 >> << /0 << /0 100 >> /1 1 >> ] >>"));
+            let runs: Vec<_> = kept.runs.iter().map(|r| (r.text.as_str(), r.style.kerning)).collect();
+            assert_eq!(runs, [("A", Some(0.0)), ("V", Some(100.0)), ("AV", Some(0.0))], "{bad}");
+        }
+    }
+
+    /// Past [`MAX_KERN_RUNS`] runs of manual kerning the characters keep their style's kerning, so a
     /// story makes no more text runs of its kerning than that.
     #[test]
     fn manual_kerning_reads_at_most_its_limit_of_runs() {
@@ -4387,6 +4523,7 @@ mod tests {
                     tracking: 0.0,
                     baseline_shift: 0.0,
                     rotation: 0.0,
+                    auto_kerning: AutoKerning::Metrics,
                     h_scale: 1.0,
                     v_scale: 1.0,
                     fill: Some(Color::BLACK),
