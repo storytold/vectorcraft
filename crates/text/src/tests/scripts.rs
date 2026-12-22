@@ -142,6 +142,11 @@ fn a_mark_in_the_next_run_is_drawn_in_its_letters_case() {
     t.runs = vec![run("H", whole.style.clone()), run("\u{345}h\u{345}", unfilled)];
     assert_eq!(shaped_texts(&t.runs).iter().map(|(_, text)| text.as_ref()).collect::<Vec<_>>(), ["H\u{345}h\u{345}"]);
     assert_eq!(drawn_clusters(&t.runs), [(2, false), (2, true)]);
+    // Tracking that drops standard ligatures leaves the mark with its letter as well.
+    let tracked = CharStyle { tracking: LIGATURE_TRACKING_LIMITS.1 + 1.0, ..whole.style.clone() };
+    t.runs = vec![run("h", whole.style.clone()), run("\u{345}", tracked)];
+    assert_eq!(shaped_texts(&t.runs).iter().map(|(_, text)| text.as_ref()).collect::<Vec<_>>(), ["h\u{345}"]);
+    assert_eq!(drawn_clusters(&t.runs), [(2, true)]);
     let larger = CharStyle { size: 99.0, ..whole.style.clone() };
     t.runs = vec![run("h", whole.style.clone()), run("\u{345}", larger)];
     assert_eq!(shaped_texts(&t.runs).len(), 2);
