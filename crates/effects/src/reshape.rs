@@ -1065,9 +1065,10 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
 /// leaves the instance's art out. A live object that would make more objects than live evaluation
-/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. Type at the inline depth
-/// limit keeps its glyph outlines. Artwork left out by any of these limits records a dropped
-/// graphic ([`INLINES_DROPPED`]).
+/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. An instance whose art its
+/// symbol's 9-slice guides would cut into more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
+/// stays as it is. Type at the inline depth limit keeps its glyph outlines. Artwork left out by any
+/// of these limits records a dropped graphic ([`INLINES_DROPPED`]).
 fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
     // A spent frame takes nothing more, so the art is not counted for it.
@@ -1088,7 +1089,11 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
                 INLINES_DROPPED.set(true);
                 return None;
             }
-            instance_as_art(doc, m, Some(&vectorcraft_doc::symbol_overrides::instance_art(art, m)))
+            let placed = instance_as_art(doc, m, Some(&vectorcraft_doc::symbol_overrides::instance_art(art, m)));
+            if placed.is_none() {
+                INLINES_DROPPED.set(true);
+            }
+            placed
         }
         NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => match InlineFrame::enter() {
             Some(nested) => outline_text_as_drawn(symbols.document(), m, &nested),
@@ -5614,6 +5619,38 @@ mod inline_frame_tests {
             type_with_envelope(|doc| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
         n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
         complete_within_the_generation_limit(&doc, &n, "envelope");
+    }
+
+    /// An instance in an inline graphic whose symbol's 9-slice guides would cut its art into more
+    /// than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects is not placed, so the art is not complete.
+    #[test]
+    fn an_inline_instance_past_the_nine_slice_limit_is_incomplete() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        // Drawn in nine cells, each with its own copy of the mask's `side * side` squares.
+        for (side, complete) in [(1, true), (1_400, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square =
+                |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let leaf = Arc::new(square(&mut doc));
+            let row = Arc::new(Node::group(doc.alloc_id(), vec![leaf; side]));
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![row; side]), true);
+            mask.linked = false;
+            let mut sliced = square(&mut doc);
+            sliced.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0);
+            sliced.extras_mut().mask = Some(Box::new(mask));
+            doc.symbols.push(Symbol { name: "Sliced".into(), art: Arc::new(sliced), dynamic: false });
+            doc.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::scale_non_uniform(2.0, 1.5);
+            assert_eq!(doc.place_symbol_art("Sliced", &doc.symbols[0].art, xf).is_some(), complete, "side {side}");
+            let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+        }
     }
 
     /// The art of type `n` is made whatever the generation limit, and is complete only when the limit
