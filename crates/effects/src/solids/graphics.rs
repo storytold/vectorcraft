@@ -330,8 +330,9 @@ impl<'a> SymbolArt<'a> {
 
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
 /// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
-/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden objects, guides, clipping paths and images are left out, and clipping
-/// groups draw their art unclipped.
+/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
+/// objects in the art, guides, clipping paths and images are left out, and clipping groups draw
+/// their art unclipped. The root of a symbol's art counts as visible, as an instance draws it.
 ///
 /// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
 /// compound path, and for each symbol instance the objects of the symbol's art, counted before that
@@ -498,7 +499,8 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         Ok(())
     }
     let mut out = vec![];
-    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
+    let art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
+    walk(doc, &art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
     Ok(out)
 }
 
