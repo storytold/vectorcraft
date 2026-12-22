@@ -21,9 +21,9 @@ pub(crate) struct Composite<'a> {
     /// Whether this group can contain editor marks whose visibility is being probed.
     pub editor_marks: bool,
     pub opacity: f32,
-    /// Opacity mask: the coverage of each pixel (row-major) of the region `bounds` covers
-    /// ([`area`]). A masked group is drawn offscreen over that region only.
-    pub mask: Option<Vec<u8>>,
+    /// A value for each pixel (row-major) of the region `bounds` covers ([`area`]). A masked group is
+    /// drawn offscreen over that region only.
+    pub mask: Option<Mask>,
     /// The content starts from transparency instead of from the art below.
     pub isolated: bool,
     /// Blending inside reaches the group's backdrop ([`Node::blends_through`]).
@@ -36,6 +36,15 @@ impl Default for Composite<'_> {
     fn default() -> Self {
         Self { clip: None, editor_marks: false, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
     }
+}
+
+/// What a group's [`Composite::mask`] does to each pixel the group draws.
+pub(crate) enum Mask {
+    /// Opacity mask: scale the pixel by this coverage.
+    Scale(Vec<u8>),
+    /// Give the pixel this alpha where the group draws ([`with_alpha`]); `None` keeps its own. Only
+    /// for a group with a blend mode of its own ([`Renderer::group_probe`]).
+    Alpha { alpha: Vec<Option<u8>>, raise: bool },
 }
 
 /// Group content drawn into a context (called once, or twice for a non-isolated group with a blend
@@ -187,7 +196,7 @@ impl Renderer {
     }
 
     /// Recover mark coverage in an editor visibility probe, then composite the art in the
-    /// group's blend mode and the marks in Normal mode. Scale the art's coverage so their
+    /// group's blend mode and the marks in Normal mode. Set the art's coverage so their
     /// shared coverage attenuates the backdrop only once. Keeps at most [`PROBE_PIXMAPS`] pixmaps
     /// of `r` alive, except where the art also blends with the backdrop and the budget has room.
     fn group_probe(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
@@ -201,37 +210,35 @@ impl Renderer {
         if !isolated_art && probes.is_none() {
             return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
         }
-        // The coverages of the marks and the content and the mask made from them hold a byte a
-        // pixel each: less than one pixmap.
+        // The coverages of the marks and the content hold a byte a pixel each and the art's two: one
+        // pixmap in all.
         let coverage_cost = if probes.is_some() { self.begin_offscreen(ctx, r, 1) } else { 0 };
-        let art_cost = self.begin_offscreen(ctx, r, 1);
-        let extra_pass = u32::from(probes.is_some());
-        self.twice_drawn += extra_pass;
-        let mut content = self.offscreen(r, &frame_over(&art, r), None, draw);
-        self.twice_drawn -= extra_pass;
-        let mut mask = None;
-        let marks = probes.map(|(marks, alone)| {
-            let scales = marks.iter().copied().zip(alone);
-            let scale = |m: u8, a: u8, b: u8| {
-                if m == 0 || b == 0 {
-                    return 1.0;
-                }
-                let keep = 1.0 - opacity * (f32::from(m) / 255.0);
-                let remaining = f32::from(a.saturating_sub(m));
-                if keep > 0.0 { (remaining / (keep * f32::from(b))).min(1.0) } else { 0.0 }
-            };
-            if isolated_art {
-                for (p, (m, a)) in content.data_mut().iter_mut().zip(scales) {
-                    let factor = scale(m, a, p.a);
-                    let scaled = |v: u8| (f32::from(v) * factor).round() as u8;
-                    (p.r, p.g, p.b, p.a) = (scaled(p.r), scaled(p.g), scaled(p.b), scaled(p.a));
-                }
-            } else {
-                mask = Some(content.data().iter().zip(scales).map(|(p, (m, a))| (255.0 * scale(m, a, p.a)).round() as u8).collect());
-            }
-            marks
-        });
+        let (marks, alpha) = probes
+            .map(|(marks, alone)| {
+                // The marks go over the art, so the art needs this alpha for both to cover `a`. It is
+                // more than the art's own where translucent art lies over a mark. Where no mark shows,
+                // the art keeps its own: `a` can hold what a mark casts, such as a shadow.
+                let alpha = |(&m, a): (&u8, u8)| {
+                    let keep = 1.0 - opacity * (f32::from(m) / 255.0);
+                    let shared = || if keep > 0.0 { (f32::from(a.saturating_sub(m)) / keep).round() as u8 } else { 0 };
+                    (m > 0).then(shared)
+                };
+                let alpha: Vec<Option<u8>> = marks.iter().zip(alone).map(alpha).collect();
+                (marks, alpha)
+            })
+            .unzip();
+        // These modes invert the marks below the art, which cancels the group's own marks in the
+        // difference of the two drawings: more art would hide more of them.
+        let raise = !matches!(c.blend, Blend::Difference | Blend::Exclusion);
         if isolated_art {
+            let art_cost = self.begin_offscreen(ctx, r, 1);
+            let extra_pass = u32::from(marks.is_some());
+            self.twice_drawn += extra_pass;
+            let mut content = self.offscreen(r, &frame_over(&art, r), None, draw);
+            self.twice_drawn -= extra_pass;
+            if let Some(alpha) = &alpha {
+                content = with_alpha(content, alpha, raise);
+            }
             ctx.set_transform(f.view);
             if let Some((_, rule)) = clip {
                 ctx.set_fill_rule(fill_rule(rule));
@@ -241,11 +248,8 @@ impl Renderer {
             ctx.pop_layer();
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
         } else {
-            drop(content);
-            self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
-            self.set_draw_work(before);
             let isolated = !self.offscreen_fits(ctx, r, group_pixmaps(false, c.blend));
-            self.group(ctx, &art, Composite { editor_marks: false, mask, isolated, ..c }, draw);
+            self.group(ctx, &art, Composite { editor_marks: false, mask: alpha.map(|alpha| Mask::Alpha { alpha, raise }), isolated, ..c }, draw);
         }
         let Some(marks) = marks else { return };
         let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
@@ -316,7 +320,8 @@ impl Renderer {
         };
         // The mask scales what the group draws, as a layer mask does.
         let masked = |pm: Pixmap| match &mask {
-            Some(m) => apply_mask(pm, m),
+            Some(Mask::Scale(m)) => apply_mask(pm, m),
+            Some(Mask::Alpha { alpha, raise }) => with_alpha(pm, alpha, *raise),
             None => pm,
         };
         match backdrop {
@@ -687,6 +692,19 @@ fn apply_mask(mut pm: Pixmap, mask: &[u8]) -> Pixmap {
     let scale = |v: u8, m: u8| ((v as u32 * m as u32 + 127) / 255) as u8;
     for (p, &m) in pm.data_mut().iter_mut().zip(mask) {
         (p.r, p.g, p.b, p.a) = (scale(p.r, m), scale(p.g, m), scale(p.b, m), scale(p.a, m));
+    }
+    pm
+}
+
+/// `pm` (premultiplied) with the alpha of each pixel that isn't transparent set to its value in
+/// `alpha` (row-major, `pm`'s size) when it has one, in the pixel's own color. Without `raise`, a
+/// pixel keeps its own alpha when that is less.
+fn with_alpha(mut pm: Pixmap, alpha: &[Option<u8>], raise: bool) -> Pixmap {
+    for (p, alpha) in pm.data_mut().iter_mut().zip(alpha) {
+        let Some(alpha) = alpha.filter(|&alpha| p.a > 0 && (raise || alpha < p.a)) else { continue };
+        let (from, to) = (u32::from(p.a), u32::from(alpha));
+        let scale = |v: u8| ((u32::from(v) * to + from / 2) / from).min(to) as u8;
+        (p.r, p.g, p.b, p.a) = (scale(p.r), scale(p.g), scale(p.b), alpha);
     }
     pm
 }

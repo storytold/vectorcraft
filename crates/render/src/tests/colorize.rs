@@ -1776,6 +1776,52 @@ fn solo_plate_visibility_keeps_guides_under_ink_in_a_blended_group_hidden() {
     assert_eq!(shown.pixels, without.pixels, "the covered guide changes nothing");
 }
 
+/// A guide of a blended group under translucent art of that group covers the guide below it wholly,
+/// so the art over both keeps the tint it has over one: in a Multiply group, also when the art blends
+/// with its backdrop, and in a Difference group, whose white art inverts the guide below.
+#[test]
+fn solo_plate_visibility_keeps_guides_under_a_guide_and_translucent_ink_hidden() {
+    use vectorcraft_color::BlendMode as Blend;
+    let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = Some(doc.layers[0].id);
+    // The guides lie on half coordinates, so their lines cover whole pixels.
+    let guide = |id| {
+        let mut guide = Node::path(id, shapes::rectangle(Rect::new(12.5, 4.5, 28.5, 15.5)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        Arc::new(guide)
+    };
+    let mut below = Node::group(doc.alloc_id(), vec![guide(doc.alloc_id())]);
+    below.blend = Blend::Multiply;
+    let below_id = below.id;
+    doc.insert(layer, 0, below).unwrap();
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let (art_id, group_id, guide_id) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+    // The canvas shows the same gray over one gray guide as over both in the Difference group.
+    for (group_blend, art_blend, color, gray) in [
+        (Blend::Multiply, Blend::Normal, cyan, 0),
+        (Blend::Multiply, Blend::Multiply, cyan, 0),
+        (Blend::Difference, Blend::Normal, Color::WHITE, 128),
+    ] {
+        let appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let mut art = Node::path(art_id, shapes::rectangle(Rect::new(8.0, 0.0, 32.0, 20.0)), appearance);
+        (art.blend, art.opacity) = (art_blend, 0.5);
+        let mut group = Node::group(group_id, vec![guide(guide_id), Arc::new(art)]);
+        group.blend = group_blend;
+        let mut doc = doc.clone();
+        doc.insert(layer, 1, group).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([gray; 3], false), ..separations(&["Cyan"]) };
+        let draw = |opts: &RenderOptions| Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, opts).pixel(20, 4);
+        let shown = draw(&opts);
+        let without = draw(&RenderOptions { hidden: [below_id].into_iter().collect(), ..opts });
+        let name = format!("{art_blend:?} art in a {group_blend:?} group");
+        assert!(without[2] > without[0] + 40, "{name} is tinted over the group's guide: {without:?}");
+        let apart = shown.iter().zip(without).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(apart <= 4, "{name} is {shown:?} over both guides, {without:?} over one");
+    }
+}
+
 #[test]
 fn solo_plate_visibility_preserves_outline_under_white_guide_in_a_blended_group() {
     let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
