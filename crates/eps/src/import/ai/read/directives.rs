@@ -266,8 +266,8 @@ impl<'a> Reader<'a> {
             self.template = four(v).or(self.template);
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
-        } else if let Some(v) = line.strip_prefix("AI9_ColorModel:") {
-            self.color_model = Some(v.trim() == "2");
+        } else if let Some(cmyk) = super::cmyk_model(line) {
+            self.color_model = Some(cmyk);
         }
         Ok(())
     }
@@ -410,7 +410,7 @@ impl<'a> Reader<'a> {
             Legacy::Yes(def) => return self.define_legacy_pattern(&def),
         }
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -446,7 +446,7 @@ impl<'a> Reader<'a> {
     /// tile's box (`_ &`). Each layer starts from the state the definition starts with.
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -624,7 +624,7 @@ impl<'a> Reader<'a> {
             _ => return,
         };
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -861,7 +861,7 @@ impl<'a> Reader<'a> {
         let Some(Tok::Str(name) | Tok::Hex(name)) = lex.next_token().map(|t| t.tok) else { return };
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
-        sub.names = obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.subreader_depth = self.subreader_depth + 1;
