@@ -22508,9 +22508,12 @@ points on the spine. A removed key leaves its point there. A key added above or 
 end of an open spine with a straight segment. When the spine runs on past the last key there, the added key gets a
 point on that part, unless the end is less than twice as far from it as that part is. On a closed spine the added key
 gets a point on the part between the last key and the first. A key added between two keys gets a point on the part of
-the spine between them. An object that takes the place of a key takes the key's point. With Align to Path, a key takes
-its direction from the spine between it and its neighbors in the stack, relative to the key nearest the start of the
-spine, so a key at a corner can turn when its neighbors change. These are VectorCraft's own rules. Release
+the spine between them. An object that takes the place of a key takes the key's point. A path from Replace Spine gets
+points for its keys when they change, unless two or more are left and the keys are spread evenly along it both before and
+after. When a blend of two or more keys gets them, a closed path opens at its first point, so a key added above or below
+the others then goes on from its end. With Align to Path, a key takes its direction from the spine between it and its
+neighbors in the stack, relative to the key nearest the start of the spine, so a key at a corner can turn when its
+neighbors change. These are VectorCraft's own rules. Release
 (`object.blend.release`) leaves the spine of a blend that has one as a path that paints nothing (`spines` in the result):
 
 ```json

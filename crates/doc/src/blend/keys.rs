@@ -26,13 +26,14 @@ const SAME_POINT: f64 = 0.01;
 /// - Each key keeps its anchor on the spine and its start anchor. An object that took the place of
 ///   a key takes both.
 /// - A key that is gone leaves its point on the spine.
-/// - A new key above or below all the others goes on from the end of the spine with a straight
+/// - A new key above or below all the others goes on from the end of an open spine with a straight
 ///   segment. Where the spine runs on past the last key there, it gets a point on that part
-///   unless the end is less than twice as far away as the part is. One between two keys gets a point on the stretch of the spine
-///   between them.
+///   unless the end is less than twice as far away as the part is. On a closed spine it gets a
+///   point on the stretch between the last key and the first. One between two keys gets a point on
+///   the stretch of the spine between them.
 ///
-/// A spine from Replace Spine is pinned first, as [`pin_spine`] does, unless the keys are still
-/// spread evenly along it.
+/// A spine from Replace Spine is pinned first, as [`pin_spine`] does (which opens a closed one at
+/// its first point), unless two or more keys are left, still spread evenly along it.
 pub fn rekeyed_spec(old: &[Arc<Node>], old_spec: &BlendSpec, keys: &[Arc<Node>], spec: &BlendSpec) -> Option<BlendSpec> {
     let ids = |keys: &[Arc<Node>]| keys.iter().map(|k| k.id).collect::<Vec<_>>();
     let (were, are) = (ids(old), ids(keys));
@@ -100,8 +101,12 @@ fn repinned(old: &[Arc<Node>], old_spec: &BlendSpec, keys: &[Arc<Node>], from: &
     {
         return None;
     }
-    // The one key left of a blend is still on its anchor.
-    let (mut path, was) = pin_spine(old, old_spec).unwrap_or_else(|| (stored.clone(), old_spec.key_anchors.iter().map(|a| *a as usize).collect()));
+    // The one key left of a blend is still on its anchor. On a spine from Replace Spine that is the
+    // first one.
+    let (mut path, was) = pin_spine(old, old_spec).unwrap_or_else(|| {
+        let was = if old_spec.key_anchors.is_empty() { vec![0] } else { old_spec.key_anchors.iter().map(|a| *a as usize).collect() };
+        (stored.clone(), was)
+    });
     let sp = path.subpaths.first_mut()?;
     if was.len() != old.len() || was.iter().any(|a| *a >= sp.anchors.len()) {
         return None;
@@ -134,6 +139,7 @@ fn repinned(old: &[Arc<Node>], old_spec: &BlendSpec, keys: &[Arc<Node>], from: &
     }
     for (i, (c, after)) in centers.into_iter().zip(next).enumerate() {
         if on[i].is_none() {
+            trade_anchors(sp, &mut on, i, after);
             let (at, added) = add_key(sp, &on, i, after, c);
             // No anchor lies past one added at the end.
             if added && at + 1 < sp.anchors.len() {
@@ -161,21 +167,40 @@ fn outward(at: usize, inner: Option<usize>, up: bool, last: usize) -> Stretch {
     Stretch { segments: segments.collect(), end: Some(if up { last } else { 0 }) }
 }
 
+/// Does closed spine `sp` stay in one place from anchor `a` to anchor `l`? Anchors past the last one
+/// count on from the first.
+fn same_place(sp: &SubPath, a: usize, l: usize) -> bool {
+    let point = |a: usize| sp.anchors.get(a % sp.anchors.len().max(1)).map(|a| a.p);
+    point(l).is_some_and(|q| (a..l).all(|b| sp.segment_is_line(b) && point(b).is_some_and(|p| p.distance(q) <= 1e-9)))
+}
+
+/// Before new key `i` joins closed spine `sp` between two keys in the same place: when the anchor of
+/// the key below lies past that of the key above (key `next`), the two keys trade anchors. The new
+/// key's anchor then follows the first and precedes the second, and the steps to and from it take
+/// the straight segments there, not a lap round the spine.
+fn trade_anchors(sp: &SubPath, on: &mut [Option<usize>], i: usize, next: Option<usize>) {
+    let (Some(p), Some(q)) = (i.checked_sub(1), next) else { return };
+    let (Some(below), Some(above)) = (on.get(p).copied().flatten(), on.get(q).copied().flatten()) else { return };
+    // The first anchor lies past the last one.
+    let end = if above < below { below } else { below + sp.anchors.len() };
+    let alone = |a: usize| on.iter().filter(|o| **o == Some(a)).count() == 1;
+    if sp.closed && same_place(sp, above, end) && alone(below) && alone(above) {
+        on.swap(p, q);
+    }
+}
+
 /// [`stretch`] on closed spine `sp`: segments counted on past its first anchor. As
 /// [`super::Rail::new`] places keys, one whose anchor is not past the key before it sits a lap on,
 /// unless it has an anchor of its own in the same place. Above the last key and below the first,
 /// the ends of the stack meet.
 fn lap(sp: &SubPath, on: &[Option<usize>], i: usize, next: Option<usize>) -> Range<usize> {
     let n = sp.anchors.len();
-    let point = |a: usize| sp.anchors.get(a).map(|a| a.p);
-    let same_place =
-        |a: usize, l: usize| point(l).is_some_and(|q| (a..l).all(|b| sp.segment_is_line(b) && point(b).is_some_and(|p| p.distance(q) <= 1e-9)));
     let mut used = HashSet::new();
     let (mut before, mut after, mut last) = (None, None, None);
     for (k, a) in on.iter().enumerate() {
         let Some(a) = *a else { continue };
         let back = !used.insert(a);
-        let at = if last.is_some_and(|l| a <= l && (back || !same_place(a, l))) { a + n } else { a };
+        let at = if last.is_some_and(|l| a <= l && (back || !same_place(sp, a, l))) { a + n } else { a };
         last = Some(at);
         if k < i {
             before = last;
@@ -502,6 +527,38 @@ mod tests {
         assert_eq!(points(&out), [(0.0, 0.0), (100.0, 0.0), (100.0, 2.0), (100.0, 0.0), (100.0, 100.0)]);
     }
 
+    /// Two keys in the same place on both sides of a closed spine's first point: one between them
+    /// joins there, not on the rest of the spine.
+    #[test]
+    fn a_key_between_two_at_the_start_of_a_closed_spine_joins_there() {
+        let old = vec![key(1, 100.0, 0.0), key(2, 0.0, 0.0), key(3, 0.0, 0.0)];
+        let s = spec(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 0.0)], true, &[1, 0, 3]);
+        let s = BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..s };
+        let keys = [old[0].clone(), old[1].clone(), key(9, 60.0, 50.0), old[2].clone()];
+        let out = rekeyed_spec(&old, &s, &keys, &s).unwrap();
+        assert_eq!(points(&out), [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 0.0), (60.0, 50.0)]);
+        assert_eq!(out.key_anchors, [1, 3, 4, 0], "the two keys traded anchors");
+        // The steps on both sides of the new key are halfway to it.
+        let drawn = crate::blend::blend_expand(&keys, &out);
+        for n in [&drawn[3], &drawn[5]] {
+            assert!(center_of(n).distance(Point::new(30.0, 25.0)) < 1e-6, "{:?}", center_of(n));
+        }
+    }
+
+    /// A closed spine from Replace Spine opens at its first point when it is pinned, so a key above
+    /// the last goes on from its end.
+    #[test]
+    fn a_key_above_the_last_goes_on_from_a_closed_replaced_spine() {
+        let old = vec![key(1, 0.0, 0.0), key(2, 100.0, 100.0), key(3, 0.0, 0.0)];
+        let s = spec(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], true, &[]);
+        let mut keys = old.clone();
+        keys.push(key(9, 0.0, -50.0));
+        let out = rekeyed_spec(&old, &s, &keys, &s).unwrap();
+        assert_eq!(out.key_anchors, [0, 2, 4, 5]);
+        assert_eq!(points(&out), [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (0.0, -50.0)]);
+        assert!(!out.spine.unwrap().subpaths[0].closed);
+    }
+
     /// Restacked keys on a closed spine can lie back along it from the key before them. A key
     /// between two such keys gets its point on the side the steps between them follow.
     #[test]
@@ -548,6 +605,10 @@ mod tests {
         assert!(rekeyed_spec(&old, &s, &[old[0].clone(), old[2].clone()], &s).is_none(), "spread evenly without the middle one");
         let one = rekeyed_spec(&old, &s, &old[..1], &s).unwrap();
         assert_eq!(one.key_anchors, [0], "the last key left is pinned too");
+        // One that was alone when the spine was replaced keeps the start of it.
+        let below = [key(9, -50.0, 0.0), old[0].clone()];
+        let two = rekeyed_spec(&old[..1], &s, &below, &s).unwrap();
+        assert_eq!((&two.key_anchors, points(&two)), (&vec![0, 1], vec![(-50.0, 0.0), (0.0, 0.0), (200.0, 0.0)]));
         // A key moved off the spine bends it, and the bend stays when that key goes.
         let bent = vec![old[0].clone(), key(2, 100.0, 60.0), old[2].clone()];
         let out = rekeyed_spec(&bent, &s, &[bent[0].clone(), bent[2].clone()], &s).unwrap();
