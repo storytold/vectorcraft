@@ -150,14 +150,24 @@ fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -
         NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen),
         _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| node_holds_marks(f, child, seen)),
     };
-    // Brush pieces are generated after this scan. Their definitions can carry guides or
-    // other editing marks, so reserve separate reference rasters for brushed strokes.
-    own || node.appearance.painted_strokes().any(|stroke| stroke.brush.is_some())
-        || node.appearance.items.iter().filter(|i| i.visible()).any(|i| paint_holds_marks(f, i.paint(), seen))
+    // Type in perspective does not draw its type path ([`Node::type_path_shape`]).
+    let type_path = match &node.kind {
+        NodeKind::Text(t) if node.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
+    };
+    own || appearance_holds_marks(f, &node.appearance, seen)
+        || type_path.is_some_and(|appearance| appearance_holds_marks(f, appearance, seen))
         || matches!(&node.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
             paint_holds_marks(f, &r.style.fill, seen) || paint_holds_marks(f, &r.style.stroke, seen)
                 || r.inline.as_ref().is_some_and(|inline| symbol_holds_marks(f, &inline.symbol, seen))
         }))
+}
+
+/// Brush pieces are generated after this scan. Their definitions can carry guides or other editing
+/// marks, so a brushed stroke counts as holding marks.
+fn appearance_holds_marks(f: &crate::frame::Frame, appearance: &vectorcraft_doc::Appearance, seen: &mut MarkScan) -> bool {
+    appearance.painted_strokes().any(|stroke| stroke.brush.is_some())
+        || appearance.items.iter().filter(|i| i.visible()).any(|i| paint_holds_marks(f, i.paint(), seen))
 }
 
 /// Whether Proof Colors sends the colors' own numbers to the device it simulates (Preserve CMYK

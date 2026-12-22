@@ -1966,12 +1966,14 @@ fn solo_plate_marks_in_a_blended_pattern_paint_keep_their_color() {
     }
 }
 
-/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too.
+/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too,
+/// also in the fill of an area type frame in the pattern's tile.
 #[test]
 fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::text::{CharStyle, TextObject};
     let square = Rect::new(0.0, 0.0, 20.0, 20.0);
-    for name in ["Missing", "Nested 0"] {
+    for name in ["Missing", "Nested 0", "Framed"] {
         let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
         // Each pattern's tile is filled with the next pattern, and the last with white.
         for depth in 0..=crate::pattern::MAX_TILE_DEPTH {
@@ -1982,6 +1984,14 @@ fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
             pattern.tile = square;
             doc.patterns.push(pattern);
         }
+        // The tile of "Framed" holds area type without characters.
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(square) };
+        text.type_path_paint = Some(Box::new(Appearance::basic(pattern_paint("Missing"), Paint::None, 0.0)));
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut framed = PatternDef::new("Framed", vec![Arc::new(text)]);
+        framed.tile = square;
+        doc.patterns.push(framed);
         let mut appearance = Appearance::basic(pattern_paint(name), Paint::None, 0.0);
         appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
         let object = Node::path(doc.alloc_id(), shapes::rectangle(square), appearance);
