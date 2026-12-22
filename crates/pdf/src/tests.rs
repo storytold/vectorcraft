@@ -1742,19 +1742,22 @@ fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
     });
     let g = source_sans_gid(SVG_CHAR).unwrap();
     vectorcraft_text::FontDb::global().add_font(svg_font(FAMILY, &[(g, g, "<svg/>")]).unwrap());
-    for scale in [1.0, 1e-7] {
+    // At the last size the square ends half a unit below the largest coordinate a file holds, so
+    // the mask has no room for its whole margin of one unit.
+    for size in [24.0, 24e7, 999_999_999.5] {
+        let scale = 24.0 / size;
         let mut d = doc(100.0, 100.0);
         d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
-        // 24 pt on the page at either scale.
-        let st = CharStyle { font_family: FAMILY.into(), size: 24.0 / scale, ..CharStyle::default() };
+        // 24 pt on the page at every size.
+        let st = CharStyle { font_family: FAMILY.into(), size, ..CharStyle::default() };
         let mut t = TextObject::point(Point::new(710.0, 450.0), &SVG_CHAR.to_string(), st);
         t.xf *= Affine::scale(scale);
         add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
         let mut o = PdfOptions::uncompressed();
         o.settings.advanced.outline_text = true;
         let pdf = String::from_utf8_lossy(&export(&d, &o).unwrap()).replace(' ', "");
-        assert!(pdf.contains("/S/Alpha") && pdf.contains("/BM/Multiply"), "the group, through a mask (scale {scale}): {pdf}");
+        assert!(pdf.contains("/S/Alpha") && pdf.contains("/BM/Multiply"), "the group, through a mask (size {size}): {pdf}");
         // Nothing else on the page is white.
-        assert!(pdf.contains("111rg"), "the mask's fill (scale {scale}): {pdf}");
+        assert!(pdf.contains("111rg"), "the mask's fill (size {size}): {pdf}");
     }
 }

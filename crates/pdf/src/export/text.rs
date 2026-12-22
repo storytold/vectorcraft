@@ -574,7 +574,7 @@ impl Exporter<'_> {
         let Some(art) = art.visual_bounds_with(&self.symbols) else { return page };
         let part = |b: Rect| if page.is_finite() { page.intersect(b) } else { b };
         // With a little room where it fits, so that the edge of a mask does not soften the edge of
-        // the art.
+        // the art. Without it, `cover` leaves out as much of its margin as can't be written.
         let roomy = part(art.inflate(art.width() / 100.0, art.height() / 100.0));
         if fits(roomy) { roomy } else { part(art) }
     }
