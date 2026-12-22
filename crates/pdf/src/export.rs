@@ -47,7 +47,7 @@ use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
@@ -72,6 +72,9 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<String, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
+    shared_masks: nodes::SharedMasks,
     /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
     /// its image key, the image written with the mask as its alpha, which each piece draws, and that
     /// alpha.
@@ -109,12 +112,9 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer or symbol art shows transparency ([`Self::shows_transparency`], found out on
-    /// the first page that asks).
-    transparent: Option<bool>,
-    /// Whether blending on the page reaches the paper ([`Self::blends_with_paper`], found out on
-    /// the first page that asks).
-    blends: Option<bool>,
+    /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
+    /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
+    see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).

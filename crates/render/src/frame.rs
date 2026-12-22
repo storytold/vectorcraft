@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+use vectorcraft_color::{BlendMode as Blend, Paint};
 
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
@@ -75,12 +78,14 @@ pub(crate) struct StrokeEntry {
 pub(crate) type Slices = Arc<Vec<(BezPath, vectorcraft_color::Paint, Rect)>>;
 
 /// The key of cached [`Slices`]: ([`Renderer::stroke_owner`] of the stroke's object, stroke layer
-/// address, tolerance level).
-pub(crate) type SliceKey = (usize, usize, i32);
+/// address, tolerance level, hash of the stops with two spot inks printed over each other
+/// ([`Frame::spot_mixes`]) and of whether they are cut as inks, or 0 without them).
+pub(crate) type SliceKey = (usize, usize, i32, u64);
 
 /// What the [`SliceKey`] of the latest slices of an object's stroke is found under once the object
-/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level).
-pub(crate) type MovedSliceKey = (u64, usize, i32);
+/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level, the
+/// key's hash).
+pub(crate) type MovedSliceKey = (u64, usize, i32, u64);
 
 /// [`Slices`] cached for a stroke: (owning node, the node whose path and stroke the slices were
 /// made from, either the owning node or an earlier copy of it that the owning node is moved from,
@@ -442,6 +447,37 @@ impl Frame<'_> {
         // also avoids inventing ink coverage where the backdrop is transparent.
         let alpha = if self.neutral_editor_marks && neutral == Some(0) { 0 } else { rgba[3] };
         self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, alpha]))
+    }
+
+    /// This frame inside a layer composited with `blend`: editor marks take the paint that is
+    /// neutral in that mode in the reference, and are followed in the visibility probes.
+    pub(crate) fn blended(&self, blend: Blend) -> Self {
+        // An outer no-op boundary must continue omitting the mark through nested blends.
+        // Other boundaries keep the inner blend's reference for artwork inside that layer.
+        let editor_reference = if self.blending_editor_marks && self.editor_reference == 0 {
+            self.editor_reference
+        } else {
+            match blend {
+                Blend::Normal => self.editor_reference,
+                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+                _ => 255,
+            }
+        };
+        Self { editor_reference, blending_editor_marks: self.blending_editor_marks || blend != Blend::Normal, ..*self }
+    }
+
+    /// The frame that sets `paint` of a fill or stroke composited with `blend`, and the blend mode
+    /// to composite it with. Only pattern paints draw editor marks (those in their tiles, or the
+    /// placeholder of a missing pattern). As with groups, a paint that can hold marks composites
+    /// in Normal mode in the visibility probes.
+    pub(crate) fn paint_blend(&self, paint: &Paint, blend: Blend) -> (Cow<'_, Self>, Blend) {
+        let follows_marks = self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some();
+        if blend == Blend::Normal || !follows_marks || !matches!(paint, Paint::Pattern { .. }) {
+            return (Cow::Borrowed(self), blend);
+        }
+        let probed = self.editor_probe.is_some() && crate::proof::paint_can_hold_editor_marks(self, paint);
+        (Cow::Owned(self.blended(blend)), if probed { Blend::Normal } else { blend })
     }
 
     pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {
