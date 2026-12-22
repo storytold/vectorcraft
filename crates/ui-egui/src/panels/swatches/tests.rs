@@ -780,6 +780,7 @@ fn a_rename_left_open_does_not_carry_over_to_another_document() {
     panel.type_text("Y");
     panel.key(Key::Enter, Modifiers::NONE);
     let app = panel.app();
+    assert_eq!(app.session.documents().len(), 2, "both documents stay open");
     assert!(app.session.documents().iter().all(|st| st.doc.swatch("Red").is_some()), "no swatch is renamed");
 }
 
