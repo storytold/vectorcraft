@@ -408,7 +408,12 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
         let stored = settings.get(&request.key).and_then(Value::as_str);
-        request.color = if request.key == SHADING_CUSTOM { Some(parse_shading_color(stored)) } else { stored.and_then(Srgba::from_hex) };
+        request.color = if request.key == SHADING_CUSTOM {
+            targets.retain(|(_, t)| vectorcraft_effects::default_params(&t.effect).is_some_and(|takes| takes.get(SHADING_CUSTOM).is_some()));
+            Some(parse_shading_color(stored))
+        } else {
+            stored.and_then(Srgba::from_hex)
+        };
         ColorRow::Setting { targets, key: request.key.clone() }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);

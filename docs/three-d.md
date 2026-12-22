@@ -566,7 +566,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. The picker previews changes; its dot resets to white. |
+| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. Its dot resets to white. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |

@@ -1622,6 +1622,16 @@ fn the_custom_shading_color_swatch_opens_the_color_picker() {
     panel.app().run("select.set", json!({"ids": [id.0, other]})).unwrap();
     panel.frame();
     assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
+
+    let modern = panel.app().run("shape.rectangle", json!({"x": 50, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 40.0}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, modern]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"ids": [modern], "index": 0, "item": null, "params": {"depth": 80.0}})).unwrap();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, "#00ff00", true);
+    assert_eq!(setting(&panel, "shadingCustom"), (json!("#00ff00"), history + 1));
 }
 
 /// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the
