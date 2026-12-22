@@ -52,7 +52,7 @@ pub struct UnavailableFonts {
     /// ([`vectorcraft_doc::CharStyle::font_postscript`]): `Machine-Bold (Machine Bold)`.
     pub other_faces: Vec<String>,
     /// The family and style of type listed above whose font is installed as a Type 1 font
-    /// ([`super::type1`]), each with that font's PostScript name: `Machine Bold (Machine-Bold)`.
+    /// (read only for that note), each with that font's PostScript name: `Machine Bold (Machine-Bold)`.
     pub type1: Vec<String>,
 }
 
@@ -89,12 +89,14 @@ impl FontDb {
     /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
     /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
     /// Runs without text and inline graphics name none. Type in any of these lists whose font is an
-    /// installed Type 1 font ([`super::type1::type1_for`]) is also listed apart, with that font: the
+    /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font: the
     /// Type 1 fonts are looked for only then.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
         // The family, style and kept PostScript name of each listed run, once.
-        let mut listed: Vec<(&str, &str, Option<&str>)> = Vec::new();
+        // With whether only the PostScript name may find its Type 1 font: type set in an installed
+        // face of its family and style (listed by its kept name) is in no other Type 1 font.
+        let mut listed: Vec<(&str, &str, Option<&str>, bool)> = Vec::new();
         let mut listed_once = HashSet::new();
         // Each family and style's match, and the displayed version's PostScript names.
         let mut matches = HashMap::new();
@@ -142,7 +144,7 @@ impl FontDb {
                 if list.len() < MAX_NAMED && !list.contains(&name) {
                     list.push(name);
                 }
-                let key = (family, style, run.style.font_postscript.as_deref());
+                let key = (family, style, run.style.font_postscript.as_deref(), found == FontMatch::Exact);
                 if listed_once.insert(key) {
                     listed.push(key);
                 }
@@ -152,11 +154,11 @@ impl FontDb {
         if !listed.is_empty() {
             let dirs = self.type1_dirs.clone().unwrap_or_else(super::system_font_dirs);
             let fonts = installed_type1_fonts(&dirs);
-            for (family, style, postscript) in listed {
+            for (family, style, postscript, name_only) in listed {
                 if out.type1.len() >= MAX_NAMED || vectorcraft_doc::cancel::check().is_err() {
                     break;
                 }
-                let Some(font) = type1_for(&fonts, family, style, postscript) else { continue };
+                let Some(font) = type1_for(&fonts, family, style, postscript, name_only) else { continue };
                 let name = format!("{} ({})", format!("{family} {style}").trim(), font.postscript);
                 if !out.type1.contains(&name) {
                     out.type1.push(name);
@@ -386,6 +388,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // A name past the length kept, full of hyphens: the font is skipped.
+        let long_name = format!("UnavtestLong{}", "-X".repeat(64));
         let fonts = [
             ("sub/UNAVT1.PFB", "UnavtestOne-Bold", "Unavtest One", "Unavtest One Bold"),
             ("Wide.pfa", "UnavtestWide", "Unavtest Wide", "Unavtest Wide"),
@@ -399,6 +403,12 @@ mod tests {
             ("short-cn.pfb", "UnavtestShort-Cn", "", ""),
             ("plain.pfa", "UnavtestPl-Plain", "", ""),
             ("bold-italic.pfa", "UnavtestFb-Bold-Italic", "Unavtest Fb", ""),
+            ("caps-bdcn.pfb", "UnavtestCaps-BDCN", "", ""),
+            ("caps-bdit.pfb", "UnavtestCaps-BDIT", "", ""),
+            ("long.pfa", long_name.as_str(), "Unavtest Long", ""),
+            ("pr-book.pfb", "UnavtestPr-Book", "", ""),
+            ("pr-regular.pfb", "UnavtestPr-Regular", "", ""),
+            ("nh.pfa", "UnavtestNh", "", ""),
         ];
         for (file, postscript, family, full) in fonts {
             let pfb = file.to_ascii_lowercase().ends_with("pfb");
@@ -422,10 +432,22 @@ mod tests {
             ("Unavtest Pl", "Regular", "Plain face"),
             ("Unavtest Pl", "Plain", "Plain asked"),
             ("Unavtest Fb", "Italic", "Another style's tail"),
+            ("Unavtest Caps", "Bold Condensed", "All capitals"),
+            ("Unavtest Caps", "Bold Italic", "All capitals"),
+            ("Unavtest Long", "Regular", "Long name"),
+            ("Unavtest Pr", "Regular", "Regular before Book"),
+            ("Unavtest Nh", "Regular", "No hyphen, no full name"),
             ("Unavtest Nowhere", "Bold", "Nowhere"),
         ]);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
         t.runs[0].style.font_postscript = Some("unavtestone-bold".into());
+        // The long name kept by its type too, so only the length keeps the font out.
+        for node in &mut d.layers {
+            let NodeKind::Text(t) = &mut Arc::make_mut(node).kind else { panic!("text") };
+            if t.runs[0].style.font_family == "Unavtest Long" {
+                t.runs[0].style.font_postscript = Some(long_name.clone());
+            }
+        }
         let notes = db.unavailable_fonts(&d).notes();
         let _ = std::fs::remove_dir_all(&dir);
         let type1: Vec<&String> = notes.iter().filter(|n| n.starts_with(TYPE1_FONTS_NOTE)).collect();
@@ -444,10 +466,14 @@ mod tests {
             "Unavtest Short Condensed (UnavtestShort-Cn)",
             "Unavtest Pl Regular (UnavtestPl-Plain)",
             "Unavtest Pl Plain (UnavtestPl-Plain)",
+            "Unavtest Caps Bold Condensed (UnavtestCaps-BDCN)",
+            "Unavtest Caps Bold Italic (UnavtestCaps-BDIT)",
+            "Unavtest Pr Regular (UnavtestPr-Regular)",
+            "Unavtest Nh Regular (UnavtestNh)",
         ] {
             assert!(type1[0].contains(named), "{named} in {notes:?}");
         }
-        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm", "Unavtest Fb"] {
+        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm", "Unavtest Fb", "Unavtest Long", "UnavtestPr-Book"] {
             assert!(!type1[0].contains(unnamed), "{unnamed} in {notes:?}");
         }
         assert!(notes.iter().any(|n| n.starts_with(MISSING_FONTS_NOTE) && n.contains("Unavtest Nowhere")), "{notes:?}");
@@ -478,6 +504,32 @@ mod tests {
         let type1 = notes.iter().find(|n| n.starts_with(TYPE1_FONTS_NOTE)).unwrap_or_else(|| panic!("{notes:?}"));
         assert!(type1.contains("Unavtest Carry Black (UnavtestCarry-Black)"), "{notes:?}");
         assert!(!type1.contains("show"), "the carried note says what the type shows in: {notes:?}");
+    }
+
+    /// Type set in an installed face of its family and style, whose kept PostScript name is another
+    /// font's, is named in the Type 1 note only when a Type 1 font has that PostScript name, not
+    /// when a Type 1 copy of the same family and style is installed too: that type doesn't show in
+    /// another font.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn type_in_an_installed_face_names_a_type1_font_only_by_its_kept_name() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-exact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("copy.pfb"), type1_font("UnavtestSansCopy-Roman", "Unavtest Sans", "Unavtest Sans", true)).unwrap();
+        std::fs::write(dir.join("kept.pfb"), type1_font("UnavtestKept-Regular", "Unavtest Kept", "Unavtest Kept", true)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Sans", "Regular", "1.0", "UnavtestSans-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        let mut d = document(&[("Unavtest Sans", "Regular", "Other name"), ("Unavtest Sans", "Regular", "Type 1 name")]);
+        for (node, name) in d.layers.iter_mut().zip(["UnavtestSans-Elsewhere", "UnavtestKept-Regular"]) {
+            let NodeKind::Text(t) = &mut Arc::make_mut(node).kind else { panic!("text") };
+            t.runs[0].style.font_postscript = Some(name.into());
+        }
+        let fonts = db.unavailable_fonts(&d);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fonts.other_faces.len(), 2, "{fonts:?}");
+        assert_eq!(fonts.type1, ["Unavtest Sans Regular (UnavtestKept-Regular)"], "{fonts:?}");
     }
 
     #[test]

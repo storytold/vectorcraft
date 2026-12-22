@@ -46,7 +46,11 @@ impl FontDb {
     /// for tests that hold a scan until they let it go on.
     #[cfg(test)]
     pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
-        Self { type1_dirs: Some(font_dirs.clone()), ..Self::new(font_dirs_catalog(font_dirs).with_lister(lister)) }
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(font_dirs.clone()),
+            ..Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
+        }
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -59,8 +63,13 @@ impl FontDb {
     /// names, as [`FontDb::global`]'s does, with the lister complete or not; for tests.
     #[cfg(test)]
     pub(crate) fn for_platform_lister_test(env: FontEnv, lister: craft::font_catalog::Lister, complete: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let dirs = craft::font_catalog::font_dirs(&env);
-        Self { type1_dirs: Some(dirs), ..Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete)) }
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            type1_dirs: Some(dirs),
+            ..Self::new(with_platform_lister(Catalog::new(env).with_font_service(false), lister, complete))
+        }
     }
 
     fn new(catalog: Catalog) -> Self {

@@ -34,6 +34,10 @@ const MAX_ENTRIES: usize = 1 << 17;
 const MAX_FONTS: usize = 2048;
 /// The longest Type 1 file read.
 const MAX_FONT_BYTES: u64 = 4 << 20;
+/// The longest `/FontName`, `/FamilyName` or `/FullName` kept, in bytes (PostScript names are at most 63 characters, Adobe
+/// Technical Note #5088); a font with a longer one is skipped, since its name is split at each
+/// hyphen ([`Type1Names::splits`]).
+const MAX_NAME_BYTES: usize = 127;
 
 /// Whether `path` names a Type 1 font file by its extension (`.pfb`, `.pfa` or `.t1`, in any case).
 fn is_type1_file(path: &Path) -> bool {
@@ -80,24 +84,22 @@ pub(super) fn installed_type1_fonts(paths: &[PathBuf]) -> Vec<Type1Names> {
     out
 }
 
-/// The names of the Type 1 font `data` (PFB or PFA), when it can be read and has a `/FontName`.
+/// The names of the Type 1 font `data` (PFB or PFA), when it can be read and has a `/FontName` of
+/// at most [`MAX_NAME_BYTES`].
 fn type1_names(data: &[u8]) -> Option<Type1Names> {
     let font = skrifa::raw::ps::type1::Type1Font::new(data).ok()?;
-    let postscript = font.name().filter(|n| !n.is_empty())?.to_string();
+    let postscript = font.name().filter(|n| !n.is_empty() && n.len() <= MAX_NAME_BYTES)?.to_string();
+    // A longer family or full name is no name a file gives a font.
+    let within = |name: Option<&str>| name.filter(|n| n.len() <= MAX_NAME_BYTES).map(norm).unwrap_or_default();
     let splits =
         postscript.char_indices().filter(|(_, c)| *c == '-').map(|(i, _)| (norm(&postscript[..i]), style_name(&postscript[i + 1..]))).collect();
-    Some(Type1Names {
-        family: norm(font.family_name().unwrap_or_default()),
-        full: norm(font.full_name().unwrap_or_default()),
-        bare: norm(&postscript),
-        splits,
-        postscript,
-    })
+    Some(Type1Names { family: within(font.family_name()), full: within(font.full_name()), bare: norm(&postscript), splits, postscript })
 }
 
 /// The style a PostScript name's part after a hyphen, or a style name, names: its words (split at
 /// hyphens and where a capital follows a small letter) with the short names PostScript names use
-/// spelled out, in any case (`BoldIt` is Bold Italic, `Cn` Condensed), and `Plain` as Regular.
+/// spelled out, in any case (`BoldIt` is Bold Italic, `Cn` Condensed), the common all-capital
+/// pairs of them (`BDCN`, `BDIT` and a few more) too, and `Plain` as Regular.
 fn style_name(part: &str) -> String {
     let mut words = vec![String::new()];
     let mut prev_lower = false;
@@ -130,6 +132,14 @@ fn style_name(part: &str) -> String {
             "ext" | "ex" => "Extended",
             "it" | "ital" => "Italic",
             "obl" => "Oblique",
+            "bdcn" => "Bold Condensed",
+            "bdit" => "Bold Italic",
+            "bdobl" => "Bold Oblique",
+            "ltit" => "Light Italic",
+            "mdit" => "Medium Italic",
+            "sbit" => "Semibold Italic",
+            "blkit" => "Black Italic",
+            "cnit" => "Condensed Italic",
             _ => w,
         })
         .collect();
@@ -143,30 +153,37 @@ fn style_name(part: &str) -> String {
 /// style ([`answers_style`], both spelled out by [`style_name`]), or at its first hyphen when its
 /// family name is the family: `CharterBT-Roman` for Charter BT Regular, `Sans-Serif-Roman` for
 /// Sans Serif Regular, as PDF and EPS import name a font from its PostScript name; or, without a
-/// hyphen, whose PostScript name is the family, for a regular style. Names are compared without
-/// case, spaces and punctuation.
-pub(super) fn type1_for<'a>(fonts: &'a [Type1Names], family: &str, style: &str, postscript: Option<&str>) -> Option<&'a Type1Names> {
+/// hyphen, whose PostScript name is the family, for a regular style. Each way tries the exact
+/// style before another name of a regular style. Names are compared without case, spaces and
+/// punctuation. With `name_only`, only the PostScript name counts: for type set in an installed
+/// face of its family and style, whose kept PostScript name is another font's.
+pub(super) fn type1_for<'a>(fonts: &'a [Type1Names], family: &str, style: &str, postscript: Option<&str>, name_only: bool) -> Option<&'a Type1Names> {
+    let by_name = || postscript.and_then(|name| fonts.iter().find(|f| f.postscript.eq_ignore_ascii_case(name)));
+    if name_only {
+        return by_name();
+    }
     let family_key = norm(family);
     if family_key.is_empty() {
         return None;
     }
     let asked = style_name(style);
-    let regular = is_regular_style(&asked);
-    let by_name = || postscript.and_then(|name| fonts.iter().find(|f| f.postscript.eq_ignore_ascii_case(name)));
-    let by_full = || {
+    let (asked_key, regular) = (norm(&asked), is_regular_style(&asked));
+    // Each way by the exact style over every font first, then by another name of a regular style,
+    // so `Foo-Regular` wins over `Foo-Book` for Foo Regular whatever their order.
+    let by_full = |exact: bool| {
         let wanted = format!("{family_key}{}", norm(style));
-        fonts.iter().find(|f| !f.full.is_empty() && (f.full == wanted || (regular && f.full == family_key)))
+        fonts.iter().find(|f| !f.full.is_empty() && if exact { f.full == wanted } else { regular && f.full == family_key })
     };
-    let by_split = || {
+    let by_split = |exact: bool| {
         fonts.iter().find(|f| {
             if f.splits.is_empty() {
-                return regular && f.bare == family_key;
+                return !exact && regular && f.bare == family_key;
             }
-            f.splits
-                .iter()
-                .enumerate()
-                .any(|(i, (ps_family, ps_style))| (*ps_family == family_key || (i == 0 && f.family == family_key)) && answers_style(ps_style, &asked))
+            f.splits.iter().enumerate().any(|(i, (ps_family, ps_style))| {
+                (*ps_family == family_key || (i == 0 && f.family == family_key))
+                    && if exact { norm(ps_style) == asked_key } else { answers_style(ps_style, &asked) }
+            })
         })
     };
-    by_name().or_else(by_full).or_else(by_split)
+    by_name().or_else(|| by_full(true)).or_else(|| by_full(false)).or_else(|| by_split(true)).or_else(|| by_split(false))
 }
