@@ -182,17 +182,12 @@ pub(crate) fn properties_row() -> Param {
     .full_width()
 }
 
-/// The rows inside [`properties_row`]: Roughness and Metallic.
-pub(super) fn property_rows() -> [Param; 2] {
-    [
-        Param::new("roughness", tl!("Roughness"), ParamKind::range(0.0, 1.0, 1.0, SliderScale::Linear)).decimals(2).resettable(),
-        Param::new("metallic", tl!("Metallic"), ParamKind::range(0.0, 1.0, 0.0, SliderScale::Linear)).decimals(2).resettable(),
-    ]
-}
-
 fn properties(ui: &mut Ui, fields: &mut DialogFields, cx: &mut CustomContext) {
     let stored = json_of(fields, MATERIAL).unwrap_or(Value::Null);
-    let params = property_rows();
+    let params = [
+        Param::new("roughness", tl!("Roughness"), ParamKind::range(0.0, 1.0, 1.0, SliderScale::Linear)).decimals(2).resettable(),
+        Param::new("metallic", tl!("Metallic"), ParamKind::range(0.0, 1.0, 0.0, SliderScale::Linear)).decimals(2).resettable(),
+    ];
     let mut numbers = DialogFields::new();
     for (field, key, default) in MATERIAL_KEYS {
         if fields.is_mixed(field) {

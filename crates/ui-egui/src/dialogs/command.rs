@@ -563,7 +563,7 @@ fn heading_label(label: &str) -> String {
 /// `label` as a heading in `lang`. A menu item opens the dialog with its label less the "…", so
 /// the menu item's row (the label with "…") is looked up first, without its "…", and then the
 /// plain row, as the effect dialog's heading is (`effect.rs`, `heading_label`).
-fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
+pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     use crate::i18n::{has, tr};
     let dotted = format!("{label}…");
     if has(lang, &dotted) {

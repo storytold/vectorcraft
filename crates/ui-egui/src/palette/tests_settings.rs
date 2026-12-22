@@ -303,11 +303,13 @@ fn brightness_contrast_lists_its_brightness_slider() {
 fn a_3d_effect_lists_the_settings_of_every_page() {
     let built = built_for(&listing());
     let has = |id: &str| built.entries.iter().any(|e| id_of(e) == id);
-    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color", "Roughness"] {
+    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color"] {
         assert!(has(&format!("effect:threeD.extrude#{setting}")), "{setting}");
     }
     assert!(!has("effect:threeD.extrude#Bevel"), "a heading is no setting");
     assert!(has("effect:threeD.extrude#Shadow Bounds"), "shown while Shadows is on, which is off at first");
+    assert!(has("panel:threeD#Roughness") && has("panel:threeD#Metallic"), "the panel's Materials page");
+    assert!(!has("effect:threeD.extrude#Roughness"), "the dialog has no Materials page");
     assert!(has("effect:threeD.classicExtrude#Highlight Size"));
     assert!(has("effect:threeD.classicExtrude#Light behind the object"));
     assert!(!has("effect:threeD.classicExtrude#Color"));
@@ -371,6 +373,17 @@ fn a_setting_is_named_in_the_interface_language_and_found_in_english() {
     let ridges = entry(&entries, "effect:distort.zigZag#Ridges per segment");
     assert!(ridges.label().as_str().starts_with("Crêtes par segment"), "{}", ridges.label().as_str());
     assert_eq!(ridges.english().map(|l| l.as_str()), Some("Ridges per segment, in Zig Zag"), "an effect's own label, not its parameter");
+}
+
+/// Danish translates the menu item and the plain title of Area Type Options differently, and the dialog shows the
+/// menu item's words.
+#[test]
+fn a_generic_dialog_is_named_by_its_heading() {
+    let danish = Lang::from_code("da").unwrap();
+    let heading = crate::dialogs::command::heading_in(danish, "Area Type Options");
+    let entries = super::super::entries(&listing(), danish);
+    let columns = entries.iter().find(|e| id_of(e).starts_with("text.areaOptions#")).expect("a setting of the dialog");
+    assert!(columns.label().as_str().contains(&heading), "{}", columns.label().as_str());
 }
 
 #[test]

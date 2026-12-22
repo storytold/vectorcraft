@@ -171,7 +171,7 @@ const PANELS: &[(&str, &[&str])] = &[
     ("navigator", &["View Artboard Contents Only"]),
     ("preflight", &["Output:", "Minimum PPI:", "Active Artboard Only"]),
     ("separations", &["Overprint Preview (separations)", "Show Single Plates in Black"]),
-    ("threeD", &["Object type"]),
+    ("threeD", &["Object type", "Roughness", "Metallic"]),
 ];
 
 /// The settings the framework's shared editors draw in a panel or a dialog: (the window's result, (word id, English) of
@@ -590,7 +590,8 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
     }
     for (command, title, keys) in PARAMETERS {
         let names = keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key));
-        found.add(command, Some(in_both(lang, title)), DIALOG_ORDER, names);
+        let heading = (title.to_string(), crate::dialogs::command::heading_in(lang, title));
+        found.add(command, Some(heading), DIALOG_ORDER, names);
     }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {
