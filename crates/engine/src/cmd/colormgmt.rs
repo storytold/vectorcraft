@@ -1744,12 +1744,15 @@ fn sample_plate(s: &mut Session, p: &Value) -> Result<Value> {
     let x = super::f64_req(p, "x", C)?;
     let y = super::f64_req(p, "y", C)?;
     let plate = text_param(p, "plate", C)?.ok_or_else(|| bad(C, "missing plate name"))?;
-    let doc = &s.doc()?.doc;
+    let state = s.doc()?;
+    let doc = &state.doc;
     if !proof::plates(doc).iter().any(|entry| entry.name == plate) {
         return Err(bad(C, "unknown plate"));
     }
     let mut renderer = vectorcraft_render::Renderer::new();
-    let percent = proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y))
+    let percent = state
+        .plugin_effects
+        .view(|| proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y)))
         .ok_or_else(|| bad(C, "point cannot be sampled"))?;
     Ok(json!({ "plate": plate, "percent": percent }))
 }
