@@ -11186,6 +11186,75 @@ fn type_in_a_group_with_a_pathfinder_effect_stays_type() {
     check(&r.document, &r.warnings);
 }
 
+/// A layer holding `before`, then a group whose own style isn't read: its drawn look (`inner` and a
+/// square) and its contents on `%_` lines. The document it opens as, with the styles `Add`
+/// ([`pathfinder_add_style`]) and `Bent` (with an effect the reader doesn't know), and the story
+/// Bang (0).
+fn open_in_unread_group(before: &str, inner: &str) -> (Document, Vec<String>) {
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let styles =
+        pathfinder_add_style().replace("%AI9_EndArtStyles\n", "") + &whole_object_style("Made Up Effect", "").replace("%AI9_BeginArtStyles\n", "");
+    let contents = on_comment_lines(&format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(10, 10)));
+    let body = format!("{before}u\n{inner}{}\nU\n9 () XW\n{contents}1 (Bent) XW\n", square(10, 10));
+    crate::ai_alone(&private(&native_with_text(&(styles + &layer("Art", true, &body)), &doc))).unwrap()
+}
+
+/// `lines` as `%_` lines.
+fn on_comment_lines(lines: &str) -> String {
+    lines.lines().map(|l| format!("%_{l}\n")).collect()
+}
+
+/// The words of each text object in `d`, and its number of paths.
+fn words_and_paths(d: &Document) -> (Vec<String>, usize) {
+    let (mut words, mut paths) = (vec![], 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) => words.push(t.plain_text()),
+        NodeKind::Path { .. } => paths += 1,
+        _ => {}
+    });
+    (words, paths)
+}
+
+#[test]
+fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
+    // GUARDS: the type was taken for a copy on `%_` lines and removed when the drawn look of the
+    // group around it stayed, so the words were lost.
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\n";
+    let own = on_comment_lines(&text_object(0));
+    // The type in place of a look of nothing else, over what else its look draws, and in a group
+    // with its look that has the transparency.
+    for (look, state, paths) in [(copy.to_string(), "", 1), (format!("{copy}{drawing}"), "", 2), (format!("{copy}{drawing}"), "0 0.5 0 0 0 Xy\n", 2)]
+    {
+        let styled = format!("u\n{look}U\n{state}0 0 Xd\n6 () XW\n{own}1 (Bent) XW\n");
+        let (d, notes) = open_in_unread_group("", &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        // The same story written plainly too: the copy on `%_` lines still goes.
+        let (d, notes) = open_in_unread_group(&text_object(0), &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        assert!(matches!(d.layers[0].children().unwrap()[0].kind, NodeKind::Text(_)), "the plain one stays: {notes:?}");
+    }
+}
+
+#[test]
+fn a_group_with_its_style_keeps_its_contents_in_a_group_with_an_unread_style() {
+    // GUARDS: the inner group came in with its style and empty: its contents, on `%_` lines, were
+    // removed as copies with those of the group around it.
+    let contents = on_comment_lines(&format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(30, 30)));
+    let styled = format!("u\n{}\nU\n9 () XW\n{contents}1 (Add) XW\n", square(30, 30));
+    let (d, notes) = open_in_unread_group("", &styled);
+    assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], 2), "{notes:?}");
+    let mut added = vec![];
+    d.walk(|n| {
+        if n.appearance.effects.iter().any(|e| e.id == "pathfinder.add") {
+            let mut held = kinds(n);
+            held.sort_unstable();
+            added.push(held);
+        }
+    });
+    assert_eq!(added, [["path", "text"]], "{notes:?}");
+}
+
 /// An art style section with style `Bent`: a blue fill over the characters, and effect `name`, its
 /// dictionary holding `keys`, on the whole object.
 fn whole_object_style(name: &str, keys: &str) -> String {
