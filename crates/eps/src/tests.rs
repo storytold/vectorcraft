@@ -77,7 +77,7 @@ fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
         (Some(doc.layers[0].id), "Nonprinting sublayer", Rect::new(110.0, 110.0, 190.0, 190.0)),
     ] {
         let mut layer = Node::layer(doc.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
-        let NodeKind::Layer { printable, .. } = &mut layer.kind else { unreachable!() };
+        let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the {name} fixture must be a layer") };
         *printable = false;
         let layer = doc.insert(parent, usize::MAX, layer).unwrap();
         let art = path(&mut doc, shapes::rectangle(bounds), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
