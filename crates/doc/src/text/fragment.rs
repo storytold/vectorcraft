@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::object::transform_placed_paint;
 use super::{Affine, CharStyle, Paint, ParaStyle, Point, RubySpan, TextObject, TextRun, TextStyleScale};
 
 /// A copied range of type: its styled runs with the paragraph attributes and the ruby they had.
@@ -69,9 +68,11 @@ impl TypeFragment {
                     *v = near(*v);
                 }
             }
+            if paint_scale != Affine::IDENTITY {
+                st.transform_placed_paints(paint_scale);
+            }
             for paint in [&mut st.fill, &mut st.stroke] {
                 if paint_scale != Affine::IDENTITY {
-                    transform_placed_paint(paint, paint_scale);
                     map_placement(paint, near_placement);
                 }
                 if let Paint::Gradient(g) = paint

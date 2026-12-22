@@ -1,0 +1,1476 @@
+//! The palette's results for the settings inside windows: one per setting that the tables here and the row builders of
+//! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that window. The palette lists them while
+//! Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on.
+//!
+//! The results do not follow the selection, as the palette's other results do not: a window that shows a setting only
+//! for some selections, such as Repeat Options' Grid Type for a grid repeat, has a result for it at any time.
+//! So has a panel whose Hide Options leaves the setting out: Show Options in the panel's menu brings it back.
+//!
+//! The palette lists a command once, so a window takes one row of a search: its own result or the setting that matches
+//! the query best.
+
+use std::collections::{HashMap, HashSet};
+
+use craft::cms::convert::CmykConverter;
+use craft::color_ui::{CmykModel, GrayModel};
+use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
+use craft::ui::menu::HelpEntry;
+
+use super::{full_name, last_segment, without_ellipsis};
+use crate::VectorcraftApp;
+use crate::dialogs::revolve::Place;
+use crate::dialogs::three_d::setting_names;
+use crate::i18n::{Lang, fmt, in_language, tr, tr_id};
+
+/// A setting's name in English and in the interface language.
+type Name = (String, String);
+
+/// The place of these results among results that match a query equally well: after every command ([`super::tie_order`]),
+/// the settings of Preferences pages and panels first, then those of dialogs, then those of effects.
+const PANEL_ORDER: u8 = 6;
+const DIALOG_ORDER: u8 = 7;
+const EFFECT_ORDER: u8 = 8;
+
+/// The labels of each panel's settings, as the panel writes them: (panel id, labels).
+const PANELS: &[(&str, &[&str])] = &[
+    ("stroke", &["Weight", "Start arrowhead", "End arrowhead", "Scale", "Align", "Profile", "Flip Along", "Flip Across"]),
+    (
+        "gradient",
+        &[
+            "Type:",
+            "Draw:",
+            "Stroke:",
+            "Angle",
+            "Aspect Ratio",
+            "Direction",
+            "Distance",
+            "Method:",
+            "Spread:",
+            "Repeats",
+            "Dither",
+            "Opacity:",
+            "Location:",
+            "Presets:",
+        ],
+    ),
+    ("transparency", &["Blend Mode", "Opacity", "Clip", "Invert Mask", "Isolate Blending", "Knockout Group", "Opacity & Mask Define Knockout Shape"]),
+    (
+        "transform",
+        &[
+            "Rotate",
+            "Shear",
+            "Vertical Shear",
+            "Corner",
+            "Corner Radius",
+            "Scale Corners",
+            "Scale Strokes & Effects",
+            "Align to Pixel Grid",
+            "Angle",
+            "Pie Start Angle",
+            "Pie End Angle",
+            "Constrain Pie Angle",
+            "Invert Pie",
+            "Sides",
+            "Points",
+            "Ratio",
+            "Radius",
+            "Side Length",
+            "Line Length",
+            "Line Angle",
+            "Measure Type by Glyph Bounds",
+            "Align New Objects to Pixel Grid",
+            "Use Registration Point for Symbol",
+        ],
+    ),
+    ("align", &["Align To:", "Distribute Spacing:", "Use Preview Bounds", "Align to Glyph Bounds"]),
+    ("magicWand", &["Tolerance:", "Fill Color", "Stroke Color", "Stroke Weight", "Opacity", "Blending Mode"]),
+    ("attributes", &["Overprint Fill", "Overprint Stroke", "Show Center", "Reverse Path Direction", "Fill Rule", "Image Map:", "URL:", "Note:"]),
+    (
+        "patternOptions",
+        &[
+            "Tile Type:",
+            "Brick Offset:",
+            "Width:",
+            "Height:",
+            "Constrain Width and Height Proportions",
+            "Size Tile to Art",
+            "Move Tile with Art",
+            "H Spacing:",
+            "V Spacing:",
+            "Overlap:",
+            "Copies:",
+            "Dim Copies to:",
+            "Show Tile Edge",
+            "Show Swatch Bounds",
+        ],
+    ),
+    (
+        "imageTrace",
+        &[
+            "Preset",
+            "Enhanced",
+            "View",
+            "Divider",
+            "Mode:",
+            "Palette:",
+            "Library:",
+            "Colors:",
+            "Grays",
+            "Threshold",
+            "Paths",
+            "Corners",
+            "Noise",
+            "Method:",
+            "Fills",
+            "Strokes",
+            "Stroke",
+            "Snap Curves To Lines",
+            "Shapes",
+            "Auto Grouping",
+            "Gradients",
+            "Ignore Color",
+            "Preview",
+        ],
+    ),
+    ("blend", &["Spacing:", "Distance:", "Steps:", "Orientation:", "Direction:", "Type:", "Ramp:", "Shift:", "Create Spine:"]),
+    (
+        "repeater",
+        &[
+            "Mode:",
+            "Shape:",
+            "Side Shape:",
+            "Shift:",
+            "Spacing:",
+            "Gap:",
+            "Amplitude:",
+            "Frequency:",
+            "Copy Scale:",
+            "Fixed Count (0 = Auto):",
+            "Fixed Stripes (0 = Auto):",
+            "Fixed Segments (0 = Auto):",
+            "Rotate by Path",
+            "Scaled Path",
+            "Proportional Scaling",
+            "Fixed Segment Gap",
+            "Inner Radius:",
+            "Ring Shift:",
+            "Inner Turns:",
+            "Decay:",
+            "Bending:",
+            "Spinning:",
+            "Corner:",
+            "Twirl:",
+            "Stretch:",
+            "Density:",
+            "Fixed Rings (0 = Auto):",
+            "Sides:",
+            "Arms:",
+            "Insert at Center",
+            "Clockwise",
+            "Reversed",
+            "Absolute Spacing",
+            "Count:",
+            "Random Seed:",
+            "Base X:",
+            "Base Y:",
+            "Minimum Separation:",
+            "Radius (0 = Auto):",
+            "Ring Spacing:",
+            "Rings (0 = Auto):",
+            "Minimum Tile Size:",
+            "Maximum Tile Size:",
+            "Tolerance:",
+            "Sample Colors",
+            "Geometry:",
+            "Extent W:",
+            "Extent H:",
+            "Constrain Width and Height Proportions",
+            "Space X:",
+            "Space Y:",
+            "Shift X:",
+            "Shift Y:",
+            "Content:",
+            "Angle:",
+            "Fixed Tile Count",
+            "Vertical First",
+            "Rotation:",
+            "Clipped Content",
+            "Colorizer:",
+            "Scaling:",
+            "Scale Min:",
+            "Scale Max:",
+            "Rotate by Tone",
+            "Tone Rotation:",
+        ],
+    ),
+    (
+        "character",
+        &[
+            "Style",
+            "Character Alignment",
+            "Kashidas",
+            "Character Direction",
+            "Fractional Widths",
+            "No Break",
+            "Snap to Glyph",
+            "Baseline",
+            "x-height",
+            "Glyph Bounds",
+            "Proximity Guides",
+            "Angular Guides",
+            "Anchor Point",
+        ],
+    ),
+    (
+        "openType",
+        &[
+            "Figure:",
+            "Position:",
+            "Standard Ligatures",
+            "Contextual Alternates",
+            "Discretionary Ligatures",
+            "Swash",
+            "Stylistic Alternates",
+            "Titling Alternates",
+            "Small Caps",
+            "Ordinals",
+            "Fractions",
+            "Proportional Metrics",
+            "H or V Style",
+            "Roman Italics",
+        ],
+    ),
+    (
+        "paragraph",
+        &[
+            "Insert Kashidas",
+            "Mojikumi Set",
+            "Before Latin Text",
+            "After Latin Text",
+            "Kinsoku Set",
+            "Kinsoku Shori Type",
+            "Roman Hanging Punctuation",
+            "Kurikaeshi Moji Shori",
+            "Bunri-Kinshi",
+            "Korean Line Break Anywhere",
+        ],
+    ),
+    ("tabs", &["X:", "Y:", "Leader:", "Align On:"]),
+    ("assetExport", &["Scale", "Suffix", "Format:"]),
+    (
+        "colorWheel",
+        &[
+            "Hue",
+            "Saturation",
+            "Lightness",
+            "Chroma",
+            "Opacity",
+            "Hex or CSS color",
+            "Show Out-of-Gamut Colors",
+            "Show Harmony",
+            "Show Opacity",
+            "Show Hex Field",
+            "Show Contrast",
+            "Show Color Vision Preview",
+            "Show Document Colors",
+            "Harmony Rule",
+            "Box Channel",
+            "Copy Color As",
+        ],
+    ),
+    ("colorThemes", &["Color Mode:", "Rule:", "Color", "Name:"]),
+    ("cssProperties", &["Absolute Position", "Width and Height", "Unnamed Objects", "Rasterize Unsupported Art"]),
+    (
+        "flattenerPreview",
+        &[
+            "Highlight",
+            "Overprints:",
+            "Preset:",
+            "Raster/Vector Balance:",
+            "Line Art and Text Resolution:",
+            "Gradient and Mesh Resolution:",
+            "Convert All Text to Outlines",
+            "Convert All Strokes to Outlines",
+            "Clip Complex Regions",
+            "Anti-alias Rasters",
+            "Preserve Alpha Transparency",
+            "Preserve Overprints and Spot Colors",
+        ],
+    ),
+    ("libraries", &["Library", "View"]),
+    ("navigator", &["View Artboard Contents Only"]),
+    ("preflight", &["Output:", "Minimum PPI:", "Use Print Artboard Settings", "Active Artboard Only"]),
+    (
+        "properties",
+        &[
+            "Units",
+            "Snap to Point",
+            "Snap to Grid",
+            "Keyboard Increment",
+            "Scale Strokes & Effects",
+            "Scale Corners",
+            "Segment Angle",
+            "Corner",
+            "Corner Radius",
+            "Opacity",
+            "Profile",
+            "Appearance",
+            "Size",
+            "All Artboards",
+            "Range:",
+            "Include Objects On Canvas",
+            "Intensity",
+            "Twirl Rate",
+            "Complexity",
+            "Diameter",
+            "Symbol Set Density:",
+            "Preset",
+            "Pivot",
+            "Rotate",
+            "Dynamic Text",
+            "Word Gap",
+            "Line Gap",
+            "Name:",
+            "Fill:",
+        ],
+    ),
+    // The rows of Color Settings are in [`DIALOGS`] under the command that scrolls to them.
+    (
+        "separations",
+        &[
+            "Overprint Preview (separations)",
+            "Show Single Plates in Black",
+            "Assign:",
+            "Profile:",
+            "Proof Setup",
+            "Proof Colors",
+            "Simulate Paper",
+            "Overprint Preview",
+        ],
+    ),
+    ("svgInteractivity", &["Event:", "JavaScript:"]),
+    ("symbols", &["Replace:"]),
+    // The panel shows a 3D effect's own rows too; [`entries`] adds them.
+    (
+        "threeD",
+        &[
+            "Object type",
+            "Base Color",
+            "Opacity",
+            "Roughness",
+            "Metallic",
+            "Tile Horizontally",
+            "Tile Vertically",
+            "Horizontal Offset",
+            "Vertical Offset",
+            "Height Strength",
+        ],
+    ),
+];
+
+/// The fields of the shared transform editor, which the Transform and Properties panels show.
+const TRANSFORM_FIELDS: &[(&str, &str)] = &[
+    ("transform.referencePointName", "Reference point"),
+    ("transform.xName", "X position"),
+    ("transform.yName", "Y position"),
+    ("transform.wName", "Width"),
+    ("transform.hName", "Height"),
+    ("transform.link", "Maintain aspect ratio"),
+];
+
+/// The settings the framework's shared editors draw in a panel or a dialog: (the window's result, (word id, English) of
+/// each label). The catalogs name these by their word ids.
+const SHARED: &[(&str, &[(&str, &str)])] = &[
+    (
+        "panel:stroke",
+        &[
+            ("strokeEditor.caps", "Caps"),
+            ("strokeEditor.corners", "Corners"),
+            ("strokeEditor.miterLimit", "Miter limit"),
+            ("strokeEditor.alignment", "Alignment"),
+            ("strokeEditor.dashedLine", "Dashed line"),
+            ("strokeEditor.dash", "Dash"),
+            ("strokeEditor.gap", "Gap"),
+            ("strokeEditor.dashOffset", "Dash offset"),
+            ("strokeEditor.dashAlign", "Align dashes"),
+        ],
+    ),
+    (
+        "panel:character",
+        &[
+            ("character.family", "Font family"),
+            ("character.size", "Font size"),
+            ("character.leading", "Leading"),
+            ("character.kerning", "Kerning"),
+            ("character.tracking", "Tracking"),
+            ("character.verticalScale", "Vertical scale"),
+            ("character.horizontalScale", "Horizontal scale"),
+            ("character.baselineShift", "Baseline shift"),
+            ("character.rotation", "Rotation"),
+            ("character.language", "Language"),
+            ("character.antiAlias", "Anti-aliasing"),
+            ("character.fontHeight", "Set Font Height Reference"),
+            ("character.akiLeft", "Insert Aki Left"),
+            ("character.akiRight", "Insert Aki Right"),
+            ("character.tsume", "Tsume"),
+            ("character.diacriticX", "Horizontal Diacritic Position"),
+            ("character.diacriticY", "Vertical Diacritic Position"),
+        ],
+    ),
+    // The panel shows its channel sliders too; [`entries`] adds them.
+    ("panel:color", &[("colorPanel.hexColor", "Hex color"), ("colorPanel.tint", "Tint")]),
+    ("panel:navigator", &[("navigator.zoom", "Zoom")]),
+    (
+        "panel:paragraph",
+        &[
+            ("paragraph.alignment", "Alignment"),
+            ("paragraph.direction", "Direction"),
+            ("paragraph.startIndent", "Indent left margin"),
+            ("paragraph.endIndent", "Indent right margin"),
+            ("paragraph.firstLineIndent", "Indent first line"),
+            ("paragraph.spaceBefore", "Add space before paragraph"),
+            ("paragraph.spaceAfter", "Add space after paragraph"),
+            ("paragraph.hyphenate", "Hyphenate"),
+        ],
+    ),
+    ("panel:transform", TRANSFORM_FIELDS),
+    ("panel:properties", TRANSFORM_FIELDS),
+    ("file.print", &[("printDialog.preset", "Print Preset")]),
+    (
+        "edit.findReplace",
+        &[("find.replaceWith", "Replace with:"), ("find.matchCase", "Match case"), ("find.findWholeWordsOnly", "Find whole words only")],
+    ),
+    ("ui.checkSpelling", &[("checkSpelling.changeTo", "Change To:"), ("checkSpelling.allLayers", "Check All Layers")]),
+    (
+        "file.saveForWeb",
+        &[
+            ("saveForWeb.preset", "Preset"),
+            ("saveForWeb.format", "Format"),
+            ("saveForWeb.colorTable", "Color Table"),
+            ("saveForWeb.colors", "Colors"),
+            ("saveForWeb.dither", "Dither"),
+            ("saveForWeb.amount", "Amount"),
+            ("saveForWeb.transparency", "Transparency"),
+            ("saveForWeb.transparencyDither", "Transparency Dither"),
+            ("saveForWeb.transparencyAmount", "Transparency Amount"),
+            ("saveForWeb.interlaced", "Interlaced"),
+            ("saveForWeb.webSnap", "Web Snap"),
+            ("saveForWeb.lossy", "Lossy"),
+            ("saveForWeb.quality", "Quality"),
+            ("saveForWeb.progressive", "Progressive"),
+            ("saveForWeb.optimizedBox", "Optimized"),
+            ("saveForWeb.lossless", "Lossless"),
+            ("saveForWeb.embedProfile", "Embed Color Profile"),
+            ("saveForWeb.matte", "Matte"),
+            ("saveForWeb.convertSrgb", "Convert to sRGB"),
+            ("saveForWeb.metadata", "Metadata"),
+            ("saveForWeb.width", "Width"),
+            ("saveForWeb.height", "Height"),
+            ("saveForWeb.constrainProportions", "Constrain proportions"),
+            ("saveForWeb.percent", "Percent"),
+            ("saveForWeb.antiAlias", "Anti-aliasing"),
+            ("saveForWeb.clipToArtboard", "Clip to Artboard"),
+            ("saveForWeb.artboard", "Artboard"),
+            ("saveForWeb.output", "Output"),
+            ("saveForWeb.slices", "Slices"),
+            ("saveForWeb.downloadSpeed", "Download"),
+        ],
+    ),
+    (
+        "file.export.pdf",
+        &[
+            ("pdfExportDialog.preset", "Preset"),
+            ("pdfExportDialog.standard", "Standard"),
+            ("pdfExportDialog.compatibility", "Compatibility"),
+            ("pdfExportDialog.preserveEditing", "Preserve editing capabilities"),
+            ("pdfExportDialog.thumbnails", "Embed page thumbnails"),
+            ("pdfExportDialog.fastWebView", "Optimize for fast web view"),
+            ("pdfExportDialog.viewAfterSaving", "View PDF after saving"),
+            ("pdfExportDialog.createLayers", "Create PDF layers from layers and sublayers"),
+            ("pdfExportDialog.includeNonPrinting", "Include non-printing layers"),
+            ("pdfExportDialog.longPages", "Write long pages in points"),
+            ("pdfExportDialog.artboards", "Artboards"),
+            ("pdfExportDialog.range", "Range"),
+            ("pdfExportDialog.colorImages", "Color images"),
+            ("pdfExportDialog.grayImages", "Grayscale images"),
+            ("pdfExportDialog.monoImages", "Monochrome images"),
+            ("pdfExportDialog.downsampling", "Downsampling"),
+            ("pdfExportDialog.compression", "Compression"),
+            ("pdfExportDialog.quality", "Quality"),
+            ("pdfExportDialog.compressText", "Compress text and line art"),
+            ("pdfExportDialog.allMarks", "All printer's marks"),
+            ("pdfExportDialog.trimMarks", "Trim marks"),
+            ("pdfExportDialog.registrationMarks", "Registration marks"),
+            ("pdfExportDialog.colorBars", "Color bars"),
+            ("pdfExportDialog.pageInformation", "Page information"),
+            ("pdfExportDialog.markType", "Printer mark type"),
+            ("pdfExportDialog.markWeight", "Trim mark weight"),
+            ("pdfExportDialog.markOffset", "Offset"),
+            ("pdfExportDialog.bleeds", "Bleeds"),
+            ("pdfExportDialog.useDocumentBleed", "Use document bleed settings"),
+            ("pdfExportDialog.colorConversion", "Color conversion"),
+            ("pdfExportDialog.destination", "Destination"),
+            ("pdfExportDialog.profileInclusion", "Profile inclusion"),
+            ("pdfExportDialog.intentProfile", "Output intent profile"),
+            ("pdfExportDialog.outputCondition", "Output condition"),
+            ("pdfExportDialog.conditionIdentifier", "Condition identifier"),
+            ("pdfExportDialog.registryName", "Registry name"),
+            ("pdfExportDialog.trapped", "Mark as trapped"),
+            ("pdfExportDialog.subsetBelow", "Subset fonts below"),
+            ("pdfExportDialog.outlineText", "Convert text to outlines"),
+            ("pdfExportDialog.overprint", "Overprint"),
+            ("pdfExportDialog.flattenerPreset", "Flattener preset"),
+            ("pdfExportDialog.requireOpenPassword", "Require a password to open the document"),
+            ("pdfExportDialog.openPassword", "Open password"),
+            ("pdfExportDialog.restrictPermissions", "Restrict printing, editing and other tasks"),
+            ("pdfExportDialog.permissionsPassword", "Permissions password"),
+            ("pdfExportDialog.printingAllowed", "Printing allowed"),
+            ("pdfExportDialog.changesAllowed", "Changes allowed"),
+            ("pdfExportDialog.allowCopy", "Enable copying of text, images and other content"),
+            ("pdfExportDialog.allowReader", "Enable text access for screen readers"),
+            ("pdfExportDialog.plaintextMetadata", "Enable plaintext metadata"),
+        ],
+    ),
+];
+
+/// A dialog and the labels of its settings, as the dialog writes them.
+struct Dialog {
+    /// The result whose pick opens the dialog.
+    command: &'static str,
+    /// The dialog's heading, where the result's own name does not say which dialog it is ("Options…").
+    title: Option<&'static str>,
+    labels: &'static [&'static str],
+    /// The settings whose label needs the heading above it: (heading, labels). Their results show both ("Missing
+    /// Profiles: Ask When Opening").
+    groups: &'static [(&'static str, &'static [&'static str])],
+}
+
+impl Dialog {
+    const fn grouped(self, groups: &'static [(&'static str, &'static [&'static str])]) -> Dialog {
+        Dialog { groups, ..self }
+    }
+}
+
+const fn dialog(command: &'static str, labels: &'static [&'static str]) -> Dialog {
+    Dialog { command, title: None, labels, groups: &[] }
+}
+
+const fn titled(command: &'static str, title: &'static str, labels: &'static [&'static str]) -> Dialog {
+    Dialog { command, title: Some(title), labels, groups: &[] }
+}
+
+/// The dialogs that write their labels themselves. Generic parameter dialogs use [`PARAMETERS`] and the menu items' own
+/// values, and effects use their rows.
+const DIALOGS: &[Dialog] = &[
+    dialog(
+        "file.documentSetup",
+        &[
+            "Units:",
+            "Bleed:",
+            "Canvas:",
+            "Show Images in Outline Mode",
+            "Highlight Substituted Glyphs",
+            "Grid Size:",
+            "Grid Colors:",
+            "Simulate Colored Paper",
+            "Discard White Overprint in Output",
+            "Language:",
+            "Double Quotes:",
+            "Single Quotes:",
+            "Use Typographer's Quotes",
+            "Superscript Size:",
+            "Superscript Position:",
+            "Subscript Size:",
+            "Subscript Position:",
+            "Small Caps:",
+            "Export:",
+            "Preset:",
+            "Color Mode:",
+        ],
+    )
+    .grouped(&[("Bleed:", &["Top", "Bottom", "Left", "Right"]), ("Assign Profile", &["RGB:", "CMYK:"])]),
+    titled(
+        "file.newDialog",
+        tl_later!("New Document"),
+        &[
+            "Width",
+            "Height",
+            "Orientation",
+            "Artboards",
+            "Units",
+            "Bleed",
+            "Color Mode",
+            "Raster Effects",
+            "Preview Mode",
+            "Background Contents",
+            "Canvas",
+            "Artboard Layout",
+            "Spacing",
+            "Columns",
+            "Align New Objects to Pixel Grid",
+        ],
+    )
+    .grouped(&[("Bleed", &["Top", "Bottom", "Left", "Right"])]),
+    dialog(
+        "ui.newArtboard",
+        &[
+            "Name:",
+            "Width:",
+            "Height:",
+            "Reference Point:",
+            "X:",
+            "Y:",
+            "Show Center Mark",
+            "Show Cross Hairs",
+            "Show Video Safe Areas",
+            "Video Ruler Pixel Aspect Ratio:",
+            "Fade Region Outside Artboard",
+            "Update While Dragging",
+            "Background Color:",
+            "Guide Label:",
+        ],
+    ),
+    dialog(
+        "file.print",
+        &[
+            "Copies:",
+            "Collate",
+            "Reverse Order",
+            "Artboards",
+            "Range:",
+            "Skip Blank Artboards",
+            "Ignore Artboards (all the art as one page)",
+            "Send PDF directly (bypass driver)",
+            "PPD:",
+            "Size:",
+            "Width:",
+            "Height:",
+            "Auto-Rotate (turn the paper to each artboard)",
+            "Orientation:",
+            "Transverse (the page a quarter turn on the paper)",
+            "Print Layers:",
+            "Placement:",
+            "Scaling:",
+            "Scale:",
+            "Overlap:",
+            "Tile Range:",
+            "Copies per Sheet (as many as fit, in a grid)",
+            "Gutter:",
+            "Mode:",
+            "Emulsion:",
+            "Image:",
+            "Convert All Spot Colors to Process",
+            "Overprint Black",
+            "Trim Marks",
+            "Registration Marks",
+            "Color Bars",
+            "Page Information",
+            "Printer's Marks Type:",
+            "Trim Mark Weight:",
+            "Offset:",
+            "Use document bleed settings",
+            "Language level:",
+            "Data Format:",
+            "Automatic flatness",
+            "Flatness:",
+            "Download:",
+            "Printer profile:",
+            "Rendering intent:",
+            "Preserve CMYK Numbers",
+            "Unprintable margin:",
+            "Print as Bitmap",
+            "Resolution:",
+            "Overprints:",
+            "Preset:",
+        ],
+    )
+    .grouped(&[("Bleeds", &["Top:", "Bottom:", "Left:", "Right:"])]),
+    dialog(
+        "file.exportForScreens",
+        &[
+            "Scale",
+            "Suffix",
+            "Format",
+            "Prefix:",
+            "Filename Pattern",
+            "Select:",
+            "Range:",
+            "Preset:",
+            "Export to:",
+            "Include Bleed",
+            "Include Artboard Fill",
+            "Open Location after Export",
+            "Create Sub-folders",
+            "Folders:",
+            "Export PDFs As:",
+            "Export Preset:",
+            "Start at:",
+        ],
+    ),
+    dialog("document.exportForOffice", &["Resolution:", "Artboard:", "Transparent Background"]),
+    dialog(
+        "file.info",
+        &[
+            "Document Title:",
+            "Author:",
+            "Author Title:",
+            "Description:",
+            "Rating:",
+            "Keywords:",
+            "Copyright Status:",
+            "Copyright Notice:",
+            "Copyright Info URL:",
+        ],
+    ),
+    dialog(
+        "ui.cutDialog",
+        &[
+            "Machine:",
+            "Language:",
+            "Tool:",
+            "Tool Condition:",
+            "Speed (cm/s):",
+            "Speed:",
+            "Force:",
+            "Acceleration:",
+            "Blade Offset (mm):",
+            "Blade Depth:",
+            "Passes:",
+            "Overcut (mm):",
+            "Place By:",
+            "X (mm):",
+            "Y (mm):",
+            "Scale (%):",
+            "Rotation:",
+            "Mirror Horizontally",
+            "Mirror Vertically",
+            "Copies:",
+            "Copies per Row:",
+            "Spacing (mm):",
+            "Media Width (mm):",
+            "Media Length (mm):",
+            "Connection:",
+            "Cutter:",
+            "Serial Port:",
+            "Speed (bits per second):",
+            "Address:",
+            "File or Device:",
+            "Blade Offset:",
+            "Force (g):",
+            "Vector Quality:",
+            "Smoothing:",
+            "Auto Unroll:",
+        ],
+    ),
+    titled(
+        "document.rasterEffectsSettings",
+        "Document Raster Effects Settings",
+        &["Resolution:", "Color Model:", "Background:", "Anti-alias", "Create Clipping Mask", "Add Around Object", "Preserve Spot Colors"],
+    ),
+    titled(
+        "ui.proofSetupDialog",
+        "Proof Setup",
+        &["Device to Simulate:", "Preserve CMYK Numbers", "Preserve RGB Numbers", "Rendering intent:", "Simulate Paper Color", "Simulate Black Ink"],
+    ),
+    dialog(
+        "object.move",
+        &["Horizontal", "Vertical", "Distance", "Angle", "Transform Objects", "Transform Patterns", "Copy (make a transformed copy)"],
+    ),
+    dialog("object.rotate", &["Angle", "Transform Objects", "Transform Patterns", "Copy (make a transformed copy)"]),
+    dialog(
+        "object.scale",
+        &["Uniform", "Scale Corners", "Scale Strokes & Effects", "Transform Objects", "Transform Patterns", "Copy (make a transformed copy)"],
+    ),
+    dialog("object.reflect", &["Angle", "Transform Objects", "Transform Patterns", "Copy (make a transformed copy)"]),
+    dialog("object.shear", &["Axis Angle", "Transform Objects", "Transform Patterns", "Copy (make a transformed copy)"]),
+    dialog(
+        "object.transformEach",
+        &[
+            "Constrain Width and Height Proportions",
+            "Scale mode",
+            "Reference Point",
+            "Reflect X",
+            "Reflect Y",
+            "Random",
+            "Scale Corners",
+            "Scale Strokes & Effects",
+            "Transform Objects",
+            "Transform Patterns",
+        ],
+    ),
+    dialog(
+        "object.stepAndRepeat",
+        &[
+            "Rows",
+            "Columns",
+            "Horizontal Gap",
+            "Vertical Gap",
+            "Cut Path",
+            "Measure Gaps Between",
+            "Cut Layer",
+            "Cut Stroke Swatch",
+            "Fill the Artboard",
+            "Margin",
+            "Rotate 180°",
+            "Bridges",
+            "Bridge Count",
+            "Maximum Bridge Spacing",
+            "Bridge Width",
+            "Bridge Placement",
+        ],
+    ),
+    dialog("object.path.splitIntoGrid", &["Rows:", "Columns:", "Height:", "Width:", "Gutter:", "Total:", "Add Guides"]),
+    titled("object.blend.options", "Blend Options", &["Spacing:", "Steps", "Distance", "Orientation:"]),
+    titled(
+        "object.envelope.options",
+        "Envelope Options",
+        &["Anti-Alias", "Preserve Shape Using:", "Fidelity:", "Distort Appearance", "Distort Linear Gradients", "Distort Pattern Fills"],
+    ),
+    titled("object.envelope.makeWithWarp", "Warp Options", &["Style:", "Bend:", "Horizontal:", "Vertical:"]),
+    titled("object.envelope.makeWithMesh", "Envelope Mesh", &["Rows:", "Columns:"]),
+    dialog("ui.expandDialog", &["Object", "Fill", "Stroke", "Objects"]),
+    // The command scrolls the Separations Preview panel to its Color Settings section.
+    dialog("edit.colorSettings", &["RGB:", "CMYK:", "Intent:", "Use Black Point Compensation", "RGB Policy:", "CMYK Policy:"])
+        .grouped(&[("Profile Mismatches:", &["Ask When Opening", "Ask When Pasting"]), ("Missing Profiles:", &["Ask When Opening"])]),
+    titled(
+        "file.export.svg",
+        "SVG Options",
+        &[
+            "SVG Profile:",
+            "Styling:",
+            "Font:",
+            "Images:",
+            "Object IDs:",
+            "Decimal:",
+            "Encoding:",
+            "Units:",
+            "Minify",
+            "Responsive",
+            "Embed Fonts (Glyphs Used)",
+            "Fewer <tspan> Elements",
+            "Include Metadata",
+            "Include Variable Data",
+            "Use Artboards",
+            "Artboards:",
+            "Range:",
+            "Show Code",
+        ],
+    ),
+    dialog(
+        "ui.packageDialog",
+        &[
+            "Location",
+            "Folder Name",
+            "Copy Links",
+            "Collect Links in a Separate Folder",
+            "Relink Linked Files to the Document",
+            "Copy Fonts Used in the Document",
+            "Create Report",
+        ],
+    ),
+    dialog(
+        "ui.flattenTransparencyDialog",
+        &[
+            "Raster/Vector Balance:",
+            "Line Art and Text Resolution:",
+            "Gradient and Mesh Resolution:",
+            "Convert All Text to Outlines",
+            "Convert All Strokes to Outlines",
+            "Clip Complex Regions",
+            "Anti-alias Rasters",
+            "Preserve Alpha Transparency",
+            "Preserve Overprints and Spot Colors",
+        ],
+    ),
+    dialog("object.pathfinder.options", &["Precision:", "Remove Redundant Points", "Divide and Outline Will Remove Unpainted Artwork"]),
+    dialog(
+        "object.createObjectMosaic",
+        &["Constrain Width and Height Proportions", "Constrain Ratio:", "Result:", "Resize Using Percentages", "Delete Raster"],
+    )
+    .grouped(&[("New Size:", &["Width:", "Height:"]), ("Tile Spacing:", &["Width:", "Height:"]), ("Number of Tiles:", &["Width:", "Height:"])]),
+    dialog(
+        "object.vectorHalftone",
+        &[
+            "Style",
+            "Shape",
+            "Frequency",
+            "Angle",
+            "Screens",
+            "Show Cyan",
+            "Cyan Angle",
+            "Show Magenta",
+            "Magenta Angle",
+            "Show Yellow",
+            "Yellow Angle",
+            "Show Black",
+            "Black Angle",
+            "Color",
+            "Dot Color from Art",
+            "Invert",
+            "Clip to Art",
+            "Screening",
+            "Minimum Dot",
+            "Spread",
+            "Seed",
+            "Keep Original",
+        ],
+    ),
+    titled("ui.livePaintGapOptions", "Gap Options", &["Gap Detection", "Paint Stops At", "Custom", "Gap Preview Color", "Close Gaps With Paths"]),
+    dialog("artboard.rearrange", &["Layout:", "Layout Order:", "Rows:", "Columns:", "Spacing:", "Move Artwork with Artboard"]),
+    titled(
+        "graph.setType",
+        "Graph Type",
+        &[
+            "Type",
+            "Value Axis",
+            "Separate Scales",
+            "Add Drop Shadow",
+            "First Row in Front",
+            "Add Legend Across Top",
+            "First Column in Front",
+            "Legend",
+            "Column Width",
+            "Bar Width",
+            "Cluster Width",
+            "Mark Data Points",
+            "Edge-to-Edge Lines",
+            "Connect Data Points",
+            "Draw Filled Lines",
+            "Line Width",
+            "Position",
+            "Sort",
+            "Override Calculated Values",
+            "Minimum",
+            "Maximum",
+            "Divisions",
+            "Length",
+            "Tick Marks per Division",
+            "Draw Tick Marks Between Labels",
+            "Prefix",
+            "Suffix",
+        ],
+    ),
+    titled("graph.setData", "Graph Data", &["Number of Decimals:", "Column Width:"]),
+    titled("graph.column", "Graph Column", &["Column Type:", "Each Design Represents:", "For Fractions:"]),
+    dialog(
+        "ui.bulletsAndNumbering",
+        &["Level:", "Bullet Character:", "Number Style:", "Start at:", "Alignment:", "Left Indent:", "First Line Indent:"],
+    ),
+    dialog("ui.justification", &["Word Spacing", "Letter Spacing", "Glyph Scaling", "Auto Leading:", "Single Word Justification:"]),
+    dialog(
+        "ui.hyphenation",
+        &["Words Longer Than:", "After First:", "Before Last:", "Hyphen Limit:", "Hyphenation Zone:", "Hyphenate Capitalized Words"],
+    ),
+    dialog("ui.warichuSettings", &["Lines:", "Line Gap:", "Scale:", "Alignment:", "Characters Before Break:", "Characters After Break:"]),
+    dialog("ui.tateChuYokoSettings", &["Up/Down:", "Left/Right:"]),
+    dialog(
+        "type.smartPunctuation",
+        &["Smart Quotes", "Smart Spaces", "En, Em Dashes", "Ellipses", "Expert Fractions", "Replace In", "Report Results"],
+    ),
+    dialog("edit.findReplace", &["Search Backwards", "Check Hidden Layers", "Check Locked Layers"]),
+    dialog("ui.corners", &["Corner:", "Radius:"]),
+    dialog(
+        "ui.colorBalanceDialog",
+        &["Color Mode", "Convert", "Red", "Green", "Blue", "Cyan", "Magenta", "Yellow", "Black", "Tint", "Fill", "Stroke"],
+    ),
+    dialog("ui.saturateDialog", &["Intensity"]),
+    dialog("ui.indexedColorDialog", &["Reduction", "Colors", "Dither", "Amount"]),
+    dialog("ui.newColorGroup", &["Name:", "Create From:", "Convert Process to Global", "Include Swatches for Tints"]),
+    dialog(
+        "ui.recolorDialog",
+        &["Preset:", "Colors:", "Method:", "Color Mode:", "Tint", "Harmony Rules", "Limit to Library:", "Temperature", "Luminosity"],
+    )
+    .grouped(&[("Preserve:", &["White", "Black", "Grays"])]),
+    dialog("ui.spotColors", &["Lab Spot Colors:"]),
+    dialog(
+        "ui.symbolOptions",
+        &["Name:", "Export Type:", "Symbol Type:", "Registration:", "Enable Guides for 9-Slice Scaling", "Align to Pixel Grid"],
+    ),
+    titled("ui.layerOptions", "Layer Options", &["Name:", "Color:", "Template", "Show", "Preview", "Lock", "Print", "Dim Images to:"]),
+    titled("ui.layersPanelOptions", "Layers Panel Options", &["Row Size:", "Other row height", "Show Layers Only", "Locate Selected Objects"])
+        .grouped(&[("Thumbnails:", &["Layers", "Group", "Object"])]),
+    titled("ui.navigatorPanelOptions", "Navigator Panel Options", &["Color:", "Draw Dashed Lines as Solid Lines"]),
+    titled("ui.attributesPanelOptions", "Attributes Panel Options", &["Number of Recent URLs:"]),
+    dialog("ui.colorGuideOptions", &["Steps:", "Variation:"]),
+    dialog("ui.graphicStyleOptions", &["Style Name:"]),
+    dialog(
+        "ui.perspectiveGridDialog",
+        &[
+            "Preset:",
+            "Type:",
+            "Units:",
+            "Scale:",
+            "Artboard:",
+            "Real World:",
+            "Gridline every:",
+            "Viewing Angle:",
+            "Viewing Distance:",
+            "Horizon Height:",
+            "Left Grid:",
+            "Right Grid:",
+            "Horizontal Grid:",
+            "Opacity:",
+        ],
+    )
+    .grouped(&[("Third Vanishing Point:", &["X:", "Y:"])]),
+    dialog("ui.placementOptionsDialog", &["Preserve:", "Alignment:", "Clip to Bounding Box"]),
+    dialog("file.place", &["Link", "Template", "Replace", "Show Import Options"]),
+    dialog("file.exportAs", &["Format:", "Use Artboards", "Artboards", "Range:"]),
+    dialog("file.export.png", &["Resolution:", "Background Color:", "Anti-aliasing:", "Interlaced"]),
+    dialog(
+        "ui.epsOptionsDialog",
+        &[
+            "Overprints:",
+            "Preset:",
+            "Embed Fonts (for other applications)",
+            "Editable EPS",
+            "Include Linked Files",
+            "Include Document Thumbnails",
+            "Include CMYK PostScript in RGB Files",
+            "Compatible Gradient and Gradient Mesh Printing",
+            "PostScript:",
+        ],
+    )
+    .grouped(&[("Preview", &["Format:"])]),
+    dialog(
+        "ui.dxfOptionsDialog",
+        &[
+            "Preset:",
+            "Version:",
+            "Scale:",
+            "Scale Lineweights",
+            "Number of Colors:",
+            "Raster File Format:",
+            "Include Placed Images",
+            "Export Selected Art Only",
+            "Alter Paths for Appearance",
+            "Outline Text",
+            "Include Fill Hatches",
+            "Always Export Group as Block Reference",
+        ],
+    ),
+    dialog(
+        "ui.hpglOptionsDialog",
+        &["Version:", "Curve Tolerance:", "Origin:", "Pens:", "Pen color", "Draw the Nearest Path Next", "Draw Inner Paths First"],
+    ),
+    dialog("type.findFont", &["Replace With Font From", "Find In"]),
+    dialog(
+        "ui.newCharStyle",
+        &[
+            "Style Name:",
+            "Font Family:",
+            "Font Style:",
+            "Size",
+            "Leading",
+            "Kerning",
+            "Tracking",
+            "Case",
+            "Position",
+            "Underline",
+            "Strikethrough",
+            "Standard Vertical Roman Alignment",
+            "Character Alignment",
+            "Horizontal Scale",
+            "Vertical Scale",
+            "Baseline Shift",
+            "Tate-chu-yoko Up/Down",
+            "Tate-chu-yoko Left/Right",
+            "Character Rotation",
+            "Insert Aki Left",
+            "Insert Aki Right",
+            "Tsume",
+            "Adjust Horizontal Diacritic Position",
+            "Adjust Vertical Diacritic Position",
+            "Language:",
+            "Fill",
+            "Fill Tint",
+            "Stroke",
+            "Stroke Tint",
+            "Weight",
+            "Overprint Fill",
+            "Overprint Stroke",
+            "Figure:",
+            "Standard Ligatures",
+            "Contextual Alternates",
+            "Discretionary Ligatures",
+            "Swash",
+            "Stylistic Alternates",
+            "Titling Alternates",
+            "Ordinals",
+            "Fractions",
+            "H or V Style",
+            "Roman Italics",
+            "Stylistic Sets",
+        ],
+    )
+    .grouped(&[("OpenType Features", &["Position:"])]),
+    dialog(
+        "ui.newParaStyle",
+        &[
+            "Style Name:",
+            "Alignment:",
+            "Direction:",
+            "Left Indent",
+            "Right Indent",
+            "First-line Left Indent",
+            "Space Before Paragraph",
+            "Space After Paragraph",
+            "Leader:",
+            "Align On:",
+            "Composition",
+            "Roman Hanging Punctuation",
+            "Hyphenation",
+            "Words Longer Than:",
+            "After First:",
+            "Before Last:",
+            "Hyphen Limit:",
+            "Hyphenation Zone:",
+            "Hyphenate Capitalized Words",
+            "Auto Leading:",
+            "Single Word Justification:",
+            "Bunri-Kinshi",
+            "Korean Line Break Anywhere",
+        ],
+    )
+    .grouped(&[
+        ("Tabs", &["Alignment:"]),
+        ("Word Spacing:", &["Minimum", "Desired", "Maximum"]),
+        ("Letter Spacing:", &["Minimum", "Desired", "Maximum"]),
+        ("Glyph Scaling:", &["Minimum", "Desired", "Maximum"]),
+    ]),
+    dialog("ui.newLayer", &["Name:", "Color:", "Template", "Show", "Preview", "Lock", "Print", "Dim Images to:"]),
+    dialog("ui.colorGroupOptions", &["Name:"]),
+    dialog("ui.tileEdgeColor", &["Color"]),
+    dialog("ui.saveSwatchLibrary", &["Name:", "Format:", "Save To:", "Selected Swatches Only"]),
+    dialog("ui.saveGraphicStyleLibrary", &["Name:", "Save To:", "Selected Styles Only"]),
+    dialog("ui.saveSymbolLibrary", &["Name:", "Save To:", "Selected Symbols Only"]),
+    dialog("ui.saveBrushLibrary", &["Name:", "Save To:", "Selected Brushes Only"]),
+    dialog("ui.javascriptFilesDialog", &["File or URL:"]),
+    dialog("ui.svgFilterDialog", &["Code"]),
+    dialog("ui.relinkDialog", &["Replace:"]),
+    titled("ui.findLinksInFolder", "Find Linked Files", &["Copy into the document's folder"]),
+    dialog(
+        "ui.batchDialog",
+        &[
+            "Play:",
+            "Source Folder:",
+            "Include All Subdirectories",
+            "Destination:",
+            "Destination Folder:",
+            "File Name:",
+            "Override Action \"Open\" Commands",
+            "Override Action \"Save\" Commands",
+            "Override Action \"Export\" Commands",
+            "Stop on Errors",
+        ],
+    ),
+    dialog("ui.perspectivePlane", &["Location:"]),
+    dialog("window.workspace.options", &["Stroke:", "Type:"]),
+];
+
+/// Generic dialogs with values supplied when a bare command opens them, given as (command, heading, parameters).
+const PARAMETERS: &[(&str, &str, &[&str])] = &[
+    ("view.rotate", "Rotate View", &["angle"]),
+    ("view.saved.new", "New View", &["name"]),
+    ("select.save", "Save Selection", &["name"]),
+    (crate::addons::packaging::SET_FOLD_ANGLE, "Set Fold Angle", &["angle"]),
+    (
+        "text.areaOptions",
+        "Area Type Options",
+        &[
+            "width",
+            "height",
+            "rows",
+            "columns",
+            "gutter",
+            "rowGutter",
+            "inset",
+            "firstBaseline",
+            "firstBaselineMin",
+            "verticalAlign",
+            "flow",
+            "wordGap",
+            "lineGap",
+            "fit",
+            "fitMinPercent",
+        ],
+    ),
+    (crate::addons::image::COLOR_MASK, "Color Mask", &["background", "colors", "contiguous", "match", "tolerance", "softness"]),
+    ("type.pathOptions", "Type on a Path Options", &["effect", "flip", "alignToPath", "spacing"]),
+    ("object.textWrap.options", "Text Wrap Options", &["offset", "invert"]),
+    (
+        "object.repeat.options",
+        "Repeat Options",
+        &[
+            "angle",
+            "instances",
+            "radius",
+            "reverseOverlap",
+            "startAngle",
+            "endAngle",
+            "hSpacing",
+            "vSpacing",
+            "rows",
+            "cols",
+            "gridType",
+            "flipRows",
+            "flipCols",
+        ],
+    ),
+    ("object.rasterize", "Rasterize", &["ppi", "colorModel", "background", "antiAlias", "clippingMask", "addAround"]),
+];
+
+/// The fields that [`DIALOGS`] does not have because their dialogs name them by their keys.
+const KEYED: &[(&str, &[&str])] = &[
+    ("object.scale", &["sx", "sy"]),
+    ("object.reflect", &["axis"]),
+    ("object.shear", &["angle", "axis"]),
+    ("object.path.offsetPath", &["offset", "joins", "miterLimit"]),
+];
+
+/// The settings' results in `lang` for the windows `windows` open (the palette's other results): Preferences pages, then
+/// panels, dialogs and effects. A window `windows` does not list has none.
+pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEntry> {
+    let mut found = Settings::new(lang, windows);
+    for (page, english, shown) in crate::prefs_dialog::setting_names(app, lang) {
+        let target = format!("preferences:{page}");
+        let window = found.at.get(target.as_str()).map(|e| (english_of(e).to_string(), e.label().as_str().to_string()));
+        found.add(&target, window, PANEL_ORDER, [(english, shown)]);
+    }
+    for (panel, labels) in PANELS {
+        let target = format!("panel:{panel}");
+        let names = labels.iter().filter(|label| setting_shown(app, &target, label)).map(|label| in_both(lang, label));
+        found.add(&target, None, PANEL_ORDER, names);
+    }
+    for (target, words) in SHARED {
+        let names = words.iter().filter(|(_, english)| setting_shown(app, target, english)).map(|(id, english)| {
+            let override_label = match *target {
+                "panel:paragraph" => crate::panels::paragraph::control_word_overrides(lang).find_map(|(word, label)| (word == *id).then_some(label)),
+                "panel:stroke" if *id == crate::panels::stroke::MITER_LIMIT.id => crate::panels::stroke::miter_limit_override(lang),
+                _ => None,
+            };
+            (english.to_string(), override_label.unwrap_or_else(|| tr_id(lang, id, english)).to_string())
+        });
+        let order = if target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
+        found.add(target, None, order, names);
+    }
+    // The Color panel shows the sliders of one color model at a time.
+    let cmyk = CmykModel::new(CmykConverter::coated().clone());
+    let models: [&dyn ColorModel; 5] = [&RgbModel, &HsbModel, &cmyk, &GrayModel, &LabModel];
+    let channels: Vec<_> = models.iter().flat_map(|model| model.channels()).map(|channel| in_both(lang, channel.name)).collect();
+    found.add("panel:color", None, PANEL_ORDER, channels);
+    for dialog in DIALOGS {
+        let names = dialog.labels.iter().filter(|label| setting_shown(app, dialog.command, label)).map(|label| in_both(lang, label));
+        let grouped = dialog.groups.iter().flat_map(|(heading, labels)| labels.iter().map(|label| in_group(lang, heading, label)));
+        found.add(dialog.command, dialog.title.map(|title| in_both(lang, title)), DIALOG_ORDER, names.chain(grouped));
+    }
+    let sides = |lang| in_language(lang, crate::dialogs::transform_each::setting_labels);
+    found.add("object.transformEach", None, DIALOG_ORDER, sides(Lang::EN).into_iter().zip(sides(lang)));
+    for (command, keys) in KEYED {
+        found.add(command, None, DIALOG_ORDER, keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key)));
+    }
+    for (command, title, keys) in PARAMETERS {
+        let names = keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key));
+        let heading = (title.to_string(), crate::dialogs::command::heading_in(lang, title));
+        found.add(command, Some(heading), DIALOG_ORDER, names);
+    }
+    let mut effects = crate::dialogs::effect_params::RowNames::new(app);
+    for window in windows {
+        let Some(id) = window.ids().first() else { continue };
+        if let Some(effect) = id.strip_prefix("effect:") {
+            if window.command().id == "effect.dialog" {
+                let names = if vectorcraft_effects::is_three_d(effect) {
+                    // The 3D and Materials panel shows the settings of the selected object's 3D effect.
+                    found.add("panel:threeD", None, PANEL_ORDER, setting_names(app, lang, effect, Place::Panel));
+                    setting_names(app, lang, effect, Place::Dialog)
+                } else {
+                    effects.of(lang, effect)
+                };
+                found.add(id, None, EFFECT_ORDER, names);
+            }
+        } else if let Some((target, params)) = crate::shortcut_editor::menu_target(id)
+            && target == "ui.paramDialog"
+            && !has_own_dialog(id)
+            && let Some(opening) = params["params"].as_object()
+        {
+            found.add(id, None, DIALOG_ORDER, crate::dialogs::command::row_names(app, lang, id, opening));
+        }
+    }
+    found.finish()
+}
+
+/// Whether the panel or dialog opened by `target` offers `label` with the current host and preferences.
+fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
+    let prefs = &app.session.prefs;
+    match (target, label) {
+        ("panel:character", "Character Alignment" | "Insert Aki Left" | "Insert Aki Right" | "Tsume")
+        | ("panel:openType", "Proportional Metrics" | "H or V Style" | "Roman Italics")
+        | (
+            "panel:paragraph",
+            "Mojikumi Set"
+            | "Before Latin Text"
+            | "After Latin Text"
+            | "Kinsoku Set"
+            | "Kinsoku Shori Type"
+            | "Kurikaeshi Moji Shori"
+            | "Bunri-Kinshi"
+            | "Korean Line Break Anywhere",
+        ) => prefs.show_east_asian_options,
+        ("panel:character", "Kashidas" | "Character Direction" | "Horizontal Diacritic Position" | "Vertical Diacritic Position")
+        | ("panel:paragraph", "Insert Kashidas" | "Direction") => prefs.show_indic_options,
+        ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
+        ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
+        ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
+        ("file.exportForScreens", "Create Sub-folders") => !prefs.export_for_screens_extended,
+        ("file.exportForScreens", "Folders:" | "Export Preset:" | "Start at:" | "Preset:") => prefs.export_for_screens_extended,
+        ("ui.packageDialog", "Location") => !crate::io::is_web(app),
+        (
+            "ui.cutDialog",
+            "Connection:"
+            | "Serial Port:"
+            | "Speed (bits per second):"
+            | "Address:"
+            | "File or Device:"
+            | "Blade Offset:"
+            | "Force (g):"
+            | "Vector Quality:"
+            | "Smoothing:"
+            | "Auto Unroll:",
+        ) => !cfg!(target_arch = "wasm32"),
+        #[cfg(not(target_arch = "wasm32"))]
+        ("ui.cutDialog", "Cutter:") => vectorcraft_cut::device::USB,
+        #[cfg(target_arch = "wasm32")]
+        ("ui.cutDialog", "Cutter:") => false,
+        _ => true,
+    }
+}
+
+/// Does `ui.paramDialog` open a dialog of `command`'s own, not the generic one?
+fn has_own_dialog(command: &str) -> bool {
+    matches!(command, crate::dialogs::object_mosaic::COMMAND | crate::dialogs::find_replace::COMMAND)
+}
+
+/// The label `english` with its translation.
+fn in_both(lang: Lang, english: &'static str) -> Name {
+    (english.to_string(), tr(lang, english).to_string())
+}
+
+/// The label `label` after the heading `heading` of its group, with their translations.
+fn in_group(lang: Lang, heading: &'static str, label: &'static str) -> Name {
+    (format!("{heading} {label}"), format!("{} {}", tr(lang, heading), tr(lang, label)))
+}
+
+/// The English name of the result `e`.
+fn english_of(e: &HelpEntry) -> &str {
+    e.english().unwrap_or_else(|| e.label()).as_str()
+}
+
+/// A row's label without the colon or ellipsis that ends it.
+fn plain(label: &str) -> &str {
+    without_ellipsis(label.trim_end().trim_end_matches([':', '：']).trim_end())
+}
+
+/// A setting found in a window.
+struct Setting<'a> {
+    /// The result that opens the window, and its id.
+    opens: &'a HelpEntry,
+    target: &'a str,
+    id: String,
+    order: u8,
+    name: Name,
+    /// The result's label in English and in the interface language, with the window's short name.
+    english: String,
+    shown: String,
+}
+
+/// The label of a setting's result.
+const SETTING_NAME: &str = tl_later!("{setting}, in {window}");
+
+/// `template` ([`SETTING_NAME`] or its translation) for `setting` in `window`.
+fn named(template: &str, setting: &str, window: &str) -> String {
+    fmt(template, &[("setting", setting), ("window", window)])
+}
+
+/// The results found so far.
+struct Settings<'a> {
+    lang: Lang,
+    /// The result of each window by its id.
+    at: HashMap<&'a str, &'a HelpEntry>,
+    /// The ids of the settings listed: a window that shows a label twice has one result for it.
+    listed: HashSet<String>,
+    entries: Vec<Setting<'a>>,
+}
+
+impl<'a> Settings<'a> {
+    fn new(lang: Lang, windows: &'a [HelpEntry]) -> Settings<'a> {
+        let at = windows.iter().filter_map(|e| Some((e.ids().first()?.as_str(), e))).collect();
+        Settings { lang, at, listed: HashSet::new(), entries: Vec::new() }
+    }
+
+    /// Adds each of `names` as a setting of the window that the result `target` opens. The window is named `window`, or
+    /// as `target` is, without its menu path. A name that is the window's own (Free Distort's box) is left out: the
+    /// window's result has it.
+    fn add(&mut self, target: &str, window: Option<Name>, order: u8, names: impl IntoIterator<Item = Name>) {
+        let Some((&target, &opens)) = self.at.get_key_value(target) else { return };
+        let (english_window, shown_window) =
+            window.unwrap_or_else(|| (last_segment(english_of(opens)).to_string(), last_segment(opens.label().as_str()).to_string()));
+        for name in names {
+            let (english, shown) = (plain(&name.0), plain(&name.1));
+            let id = format!("{target}#{english}");
+            let windows_own = english == english_window && shown == shown_window;
+            if english.is_empty() || shown.is_empty() || windows_own || !self.listed.insert(id.clone()) {
+                continue;
+            }
+            self.entries.push(Setting {
+                opens,
+                target,
+                id,
+                order,
+                english: named(SETTING_NAME, english, &english_window),
+                shown: named(tr(self.lang, SETTING_NAME), shown, &shown_window),
+                name,
+            });
+        }
+    }
+
+    /// The results of the settings found. Where two windows would give results the same label, as Object › Rasterize and
+    /// Effect › Rasterize do, both name their window with its menu path.
+    fn finish(self) -> Vec<HelpEntry> {
+        let mut first = HashMap::new();
+        let mut collisions = HashSet::new();
+        for entry in &self.entries {
+            let target = first.entry(entry.shown.as_str()).or_insert(entry.target);
+            if *target != entry.target {
+                collisions.insert(entry.shown.clone());
+            }
+        }
+        self.entries
+            .into_iter()
+            .map(|entry| {
+                let opens = entry.opens;
+                let (english, shown) = if collisions.contains(entry.shown.as_str()) {
+                    (
+                        named(SETTING_NAME, plain(&entry.name.0), without_ellipsis(english_of(opens))),
+                        named(tr(self.lang, SETTING_NAME), plain(&entry.name.1), without_ellipsis(&full_name(opens))),
+                    )
+                } else {
+                    (entry.english, entry.shown)
+                };
+                // Sharing the window's command lets recents resolve to the window's own entry.
+                let mut result =
+                    HelpEntry::new(opens.command().clone(), shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
+                if let Some(home) = opens.home() {
+                    result = result.with_home(home.clone());
+                }
+                if let Some(icon) = opens.icon() {
+                    result = result.with_icon(icon.clone());
+                }
+                result
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[path = "tests_settings.rs"]
+mod tests;
