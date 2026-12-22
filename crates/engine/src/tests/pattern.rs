@@ -1378,8 +1378,10 @@ fn the_tiles_on_characters_move_once_with_the_type() {
     let after = character_tiles(&node(&s, id));
     assert!(!before.is_empty() && after.len() == before.len());
     for (now, was) in after.into_iter().zip(before) {
-        let (now, want) = (now.as_coeffs(), (Affine::translate((5.0, 7.0)) * was).as_coeffs());
-        assert!(now.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{now:?}, not {want:?}");
+        let want = Affine::translate((5.0, 7.0)) * was;
+        for (a, b) in now.as_coeffs().into_iter().zip(want.as_coeffs()) {
+            assert!((a - b).abs() < 1e-6, "{now:?}, not {want:?}");
+        }
     }
 }
 
@@ -1463,6 +1465,28 @@ fn pattern_transform_moves_the_tiles_in_linked_masks() {
     }
 }
 
+/// A script's `translate` with only its pattern arguments on moves the tiles in the art of a linked
+/// opacity mask of an object without a pattern of its own.
+#[test]
+fn a_script_translate_of_patterns_alone_moves_the_tiles_in_a_linked_mask() {
+    let mut s = session();
+    make_dots(&mut s);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+    let art = node(&s, tile);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [masked.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [masked.0], "none": true})).unwrap();
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
+        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        let source = "app.activeDocument.pageItems[0].translate(5, 7, false, true, false, true);";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let by = if linked { Affine::translate((5.0, -7.0)) } else { Affine::IDENTITY };
+        assert_eq!(fill_tiles(&mask_art(&node(&s, masked))), by * fill_tiles(&art), "linked: {linked}");
+    }
+}
+
 /// `pattern.transform` that moves no tiles (objects without a pattern, a pattern in an unlinked mask
 /// only, the identity matrix, type flattened to a line) records no undo step: the step to redo stays
 /// and the document stays unmodified. It still counts the objects with a pattern. One that moves tiles
@@ -1510,28 +1534,6 @@ fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
     let r = s.execute("pattern.transform", &json!({"ids": [text.0], "matrix": moved})).unwrap();
     assert_eq!(r["count"], 1);
     assert_eq!(history(&s), before, "flattened type");
-}
-
-/// A script's `translate` with only its pattern arguments on moves the tiles in the art of a linked
-/// opacity mask of an object without a pattern of its own.
-#[test]
-fn a_script_translate_of_patterns_alone_moves_the_tiles_in_a_linked_mask() {
-    let mut s = session();
-    make_dots(&mut s);
-    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
-    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
-    let art = node(&s, tile);
-    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
-    s.execute("paint.setFill", &json!({"ids": [masked.0], "color": "#ff0000"})).unwrap();
-    s.execute("paint.setStroke", &json!({"ids": [masked.0], "none": true})).unwrap();
-    for linked in [true, false] {
-        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
-        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
-        let source = "app.activeDocument.pageItems[0].translate(5, 7, false, true, false, true);";
-        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
-        let by = if linked { Affine::translate((5.0, -7.0)) } else { Affine::IDENTITY };
-        assert_eq!(fill_tiles(&mask_art(&node(&s, masked))), by * fill_tiles(&art), "linked: {linked}");
-    }
 }
 
 /// Type in the unlinked mask of a graph's copy of a design has its tiles moved with the graph's, and
