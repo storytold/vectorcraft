@@ -10901,8 +10901,9 @@ shapes keep their size and move as far as the center of the boundary's bounds mo
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
 nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Turns,
 skews and reflections transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
-`artboard.setProps {scaleArt}`, the arrange commands that resize art, and a resize to a width or height of 0 with
-`object.setBounds`. With `objects: false` no boundary resizes,
+`artboard.setProps {scaleArt}` and the arrange commands that resize art.
+An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
+With `objects: false` no boundary resizes,
 so `repeaterExtent` does not apply. The journal and Transform Again keep
 `repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
 off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
@@ -14542,8 +14543,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
   on, a stretch of a Repeater with Grid geometry and no template, along the page's axes or a turned bounding box's,
   resizes only its boundary, so its copies and its own strokes and effects keep their size and more or fewer copies
-  fit (see `object.repeater.make`). It is the default of the transforms' `repeaterExtent` param. Off, the whole
-  Repeater scales, copies included.
+  fit (see `object.repeater.make`). Off, the whole Repeater scales, copies included. This preference sets the default
+  for `repeaterExtent` on new transforms. Transform Again defaults to the recorded choice.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the

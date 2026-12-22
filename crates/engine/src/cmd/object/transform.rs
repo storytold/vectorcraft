@@ -132,7 +132,13 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 /// resizes no boundary. The object transform commands and Transform Each read it; the artboard
 /// and arrange commands that scale art scale Repeaters whole.
 pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
-    transforms_objects(p) && bool_or(p, "repeaterExtent", s.prefs.repeater_resize_changes_count && !s.replaying())
+    repeater_extent_option(p, s.prefs.repeater_resize_changes_count && !s.replaying())
+}
+
+/// The `repeaterExtent` param of `p`, else `default`; false when the command leaves the objects
+/// where they are ([`transforms_objects`]).
+pub(crate) fn repeater_extent_option(p: &Value, default: bool) -> bool {
+    transforms_objects(p) && bool_or(p, "repeaterExtent", default)
 }
 
 /// Holds the document and targets for checking the transformed layout after refresh.

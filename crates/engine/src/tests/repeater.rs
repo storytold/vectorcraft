@@ -1447,7 +1447,7 @@ fn stretching_a_turned_blend_key_only_translates_its_repeater_source_pattern() {
 
 #[test]
 fn transform_again_after_a_pattern_only_preview_matches_the_direct_command() {
-    let repeat = |preview| {
+    let repeat = |preview, command: &str, params: &Value| {
         let mut s = session();
         let tile = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
         select(&mut s, &[tile]);
@@ -1457,20 +1457,24 @@ fn transform_again_after_a_pattern_only_preview_matches_the_direct_command() {
         s.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [square.0]})).unwrap();
         let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap());
         let before = cells_and_copies(&mut s);
-        let params = json!({"matrix": [2, 0, 0, 1, 0, 0], "objects": false, "patterns": true, "repeaterExtent": true});
         if preview {
             s.begin_interaction("Transform").unwrap();
-            s.preview("object.transform", &params).unwrap();
+            s.preview(command, params).unwrap();
             s.commit_interaction().unwrap();
         } else {
-            s.execute("object.transform", &params).unwrap();
+            s.execute(command, params).unwrap();
         }
         assert_eq!(cells_and_copies(&mut s), before);
         s.execute("object.transformAgain", &json!({"objects": true})).unwrap();
-        assert_eq!(cells_and_copies(&mut s), (2.0 * before.0, before.1, before.2));
+        assert_eq!(cells_and_copies(&mut s), (2.0 * before.0, before.1, before.2), "{command}, preview: {preview}");
         s.doc().unwrap().doc.node(repeater).unwrap().clone()
     };
-    assert_eq!(repeat(true), repeat(false));
+    for (command, params) in [
+        ("object.transform", json!({"matrix": [2, 0, 0, 1, 0, 0], "objects": false, "patterns": true, "repeaterExtent": true})),
+        ("object.transformEach", json!({"scaleH": 200, "objects": false, "patterns": true, "repeaterExtent": true})),
+    ] {
+        assert_eq!(repeat(true, command, &params), repeat(false, command, &params), "{command}");
+    }
 }
 
 #[test]

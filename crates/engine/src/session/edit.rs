@@ -2138,9 +2138,7 @@ impl Session {
                     o.remove("drawBehind");
                 }
                 if options.get("repeaterExtent").is_some() {
-                    options["repeaterExtent"] = serde_json::json!(
-                        cmd::can_resize_repeater_extent(m) && cmd::transforms_objects(&options) && options["repeaterExtent"].as_bool() == Some(true)
-                    );
+                    options["repeaterExtent"] = serde_json::json!(cmd::can_resize_repeater_extent(m) && cmd::repeater_extent_option(&options, false));
                 }
                 LastTransform::Matrix(m, options)
             })
@@ -2156,8 +2154,12 @@ impl Session {
             }
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            // Transform Again repeats it as it stood when OK was pressed.
-            Some(LastTransform::Each(preview.1.clone()))
+            // The preview already noted repeaterExtent if it was enabled by default.
+            let mut params = preview.1.clone();
+            if let Some(params) = params.as_object_mut() {
+                params.insert("repeaterExtent".into(), serde_json::json!(cmd::repeater_extent_option(&preview.1, false)));
+            }
+            Some(LastTransform::Each(params))
         } else {
             None
         };
