@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushLookup};
 use vectorcraft_doc::coverage;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
@@ -1295,8 +1296,24 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and
 /// its `clip` reach a pixel further. An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
-/// Fails on cancellation or when the image can't be encoded.
+/// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
+/// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
+    if !vectorcraft_render::tracks_band_fallback_images() {
+        return draw_raster(doc, art, rect, ppi, clip, o);
+    }
+    let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+    let raster = draw_raster(doc, art, rect, ppi, clip, o)?;
+    let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+    if drawn > 0 {
+        let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+        vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), [&raster.blob.bytes]);
+    }
+    Ok(raster)
+}
+
+/// [`render_raster`] without noting its Rasterize band fallbacks.
+fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
@@ -1982,18 +1999,21 @@ pub(crate) fn mask_drops_on<'a>(
             || !effects::appearance_graphic_symbols(appearance).is_empty()
     }
 
-    fn place_unlinked_masks(n: &mut Node, xf: Affine) -> Result<()> {
+    // Moves the masks of `n`, in `outer`, that did not move with it.
+    fn place_unlinked_masks(n: &mut Node, xf: Affine, outer: MaskScope) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
+        let scope = outer.at(n);
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
-            if mask.linked {
-                place_unlinked_masks(art, xf)?;
+            if moved {
+                place_unlinked_masks(art, xf, scope.mask_art())?;
             } else {
                 vectorcraft_doc::pattern::place_art(art, xf, true);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            place_unlinked_masks(Arc::make_mut(child), xf)?;
+            place_unlinked_masks(Arc::make_mut(child), xf, scope)?;
         }
         vectorcraft_doc::cancel::check()?;
         Ok(())
@@ -2201,7 +2221,7 @@ pub(crate) fn mask_drops_on<'a>(
                 let mut art = (*def.art).clone();
                 art.transform(resolved.xf * inline.xf * doc.symbol_natural_xf(&run.symbol), true);
                 if placed_xf != Affine::IDENTITY
-                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+                    && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
                 {
                     return Break(Err(e));
                 }
@@ -2280,7 +2300,7 @@ pub(crate) fn mask_drops_on<'a>(
         let Some(mut art) = placed else { return Continue(None) };
         // Inside a placed file, the unlinked masks of the definition are drawn with the placement.
         if placed_xf != Affine::IDENTITY
-            && let Err(e) = place_unlinked_masks(&mut art, placed_xf)
+            && let Err(e) = place_unlinked_masks(&mut art, placed_xf, MaskScope::default())
         {
             return Break(Err(e));
         }
@@ -4526,6 +4546,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A Tints brush tints a color linked to a swatch in the swatch's own color model and an unlinked
+    /// one in RGB. The opacity mask on a placed document covers what the canvas shows when the placed
+    /// file defines a swatch of the same name differently.
+    #[test]
+    fn coverage_keeps_the_tints_of_a_placed_documents_own_opacity_mask() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_color::Swatch;
+        use vectorcraft_doc::OpacityMask;
+
+        use crate::tests_links::{Folder, place, session, write};
+
+        let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Folder::new("flatten-coverage-mask-tints");
+        let path = dir.file("source.vectorcraft");
+        let ink = |color| Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true };
+        let solid = |d: &mut Document, r: Rect, color| {
+            Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+        };
+        let mut source = Document::new(100.0, 50.0);
+        source.swatches.push(ink(Color::BLACK));
+        let art = solid(&mut source, Rect::new(0.0, 0.0, 100.0, 50.0), Color::BLACK);
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut host = s.doc().unwrap().doc.as_ref().clone();
+        let lab = Color::lab(50.0, 75.0, 60.0);
+        host.swatches.push(ink(lab));
+        let half = solid(&mut host, Rect::new(0.0, -25.0, 100.0, 25.0), Color::rgb(0.5, 0.5, 0.5));
+        let kind = BrushKind::Art(ArtBrush { art: half, colorization: Colorization::Tints, ..Default::default() });
+        vectorcraft_brush::store(&mut host, &[Brush { name: "Half".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::Solid { color: lab, swatch: Some("Ink".into()), tint: 1.0 }, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Half".into());
+        // The 100 by 50 page is centered on (200, 150).
+        let line = shapes::line(craft_geom::Point::new(150.0, 150.0), craft_geom::Point::new(250.0, 150.0));
+        let mask = Node::path(host.alloc_id(), line, look);
+        host.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+
+        let d = host.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let (coverage, normalize_while_rendering) = coverage_document(&d, std::slice::from_ref(&n));
+        assert!(!normalize_while_rendering, "coverage draws the placed document's prepared art");
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut alpha = |d: &Document| renderer.render_region(d, Rect::new(140.0, 110.0, 260.0, 190.0), 1.0, false).pixel(60, 40)[3];
+        let want = alpha(&isolated_doc(&d, vec![n]));
+        assert!((1..255).contains(&want), "the mask shows part of the art: {want}");
+        // The art is opaque, so its coverage is the mask's value.
+        let got = alpha(&coverage);
+        assert!(got.abs_diff(want) <= 1, "coverage {got}, drawn {want}");
     }
 
     #[test]

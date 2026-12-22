@@ -1056,6 +1056,104 @@ fn a_shortcut_on_export_selection_opens_export_for_screens() {
     assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{}", app.ui.status);
 }
 
+#[test]
+fn a_shortcut_on_dxf_or_eps_export_opens_export_as_on_that_format() {
+    for (id, format) in [("document.exportDxf", "dxf"), ("document.exportEps", "eps")] {
+        let mut app = app_with_shortcut(id, "F");
+        frame(&mut app, press_f());
+        assert_eq!(dialog_kind(&app).as_deref(), Some("exportAs"), "{id}: {}", app.ui.status);
+        assert_eq!(dialog_field(&app, "format"), Some(json!(format)), "{id}");
+    }
+}
+
+/// A key on Save Swatch Library…'s command, which saves nothing without a file, opens the Save Swatch Library dialog
+/// that Window › Swatch Libraries' item opens, and changes nothing.
+#[test]
+fn a_key_on_a_command_that_needs_values_opens_the_dialog_that_asks_for_them() {
+    let mut app = app_with_shortcut("swatch.library.save", "F");
+    let before = undo_len(&app);
+    frame(&mut app, press_f());
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::save_swatch_library::KIND), "{}", app.ui.status);
+    assert_eq!(undo_len(&app), before);
+}
+
+/// While the Home screen covers the document, a key on such a command opens nothing, though the dialog's own command
+/// runs there; the same key opens the dialog once the document shows.
+#[test]
+fn a_key_on_a_command_that_needs_values_opens_no_dialog_over_the_home_screen() {
+    let mut app = app_with_shortcut("swatch.library.save", "Cmd+Alt+Shift+F9");
+    let press = || tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT);
+    app.run("app.home", json!({})).unwrap();
+    assert!(crate::menus::home_covers_document(&app));
+    frame(&mut app, press());
+    assert_eq!(dialog_kind(&app), None, "the Home screen covers the document");
+    app.ui.home = None;
+    frame(&mut app, press());
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::save_swatch_library::KIND), "{}", app.ui.status);
+}
+
+/// A key opens no dialog that its menu item could not open now: with nothing selected, Adjust Color Balance… is dimmed,
+/// and a key on the command its OK runs says so.
+#[test]
+fn a_key_on_a_command_that_needs_values_opens_no_dialog_its_menu_item_could_not() {
+    let mut app = app_with_shortcut("edit.colors.adjustBalance", "F");
+    app.session.execute("select.none", &json!({})).unwrap();
+    frame(&mut app, press_f());
+    assert_eq!(dialog_kind(&app), None);
+    assert_eq!(app.ui.status, "command `ui.colorBalanceDialog` is not available right now");
+}
+
+/// The command a key runs in another's place gets its params: a key on Eyedropper Options opens the options of the
+/// Eyedropper tool.
+#[test]
+fn a_key_on_eyedropper_options_opens_the_tools_options() {
+    let mut app = app_with_shortcut("eyedropper.setOptions", "F");
+    let before = undo_len(&app);
+    frame(&mut app, press_f());
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::eyedropper::KIND), "{}", app.ui.status);
+    assert_eq!(undo_len(&app), before);
+}
+
+/// A key saved for such a command stays its key: Keyboard Shortcuts lists the command with it, and the key opens the
+/// command's dialog.
+#[test]
+fn a_saved_key_on_a_command_that_needs_values_stays_and_opens_its_dialog() {
+    let mut app = app_with_a_selected_rectangle();
+    let mut overrides = craft::keymap::Overrides::new();
+    assert!(overrides.insert("swatch.library.save", vec!["Cmd+Alt+Shift+F9".to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(overrides);
+    let ctx = ready(&mut app);
+    let listed = app.run("shortcuts.list", json!({"query": "swatch.library.save"})).unwrap();
+    let rows: Vec<_> = listed.as_array().expect("rows").iter().map(|r| (r["id"].clone(), r["overridden"].clone())).collect();
+    assert_eq!(rows, [(json!("swatch.library.save"), json!(true))], "Keyboard Shortcuts lists it with its key");
+    key_frame(&mut app, &ctx, tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::save_swatch_library::KIND), "{}", app.ui.status);
+}
+
+/// A key on a command that needs values no menu item asks for (Align, which needs a direction) runs nothing and says
+/// why.
+#[test]
+fn a_key_on_a_command_that_needs_values_without_a_dialog_says_why() {
+    let mut app = app_with_shortcut("object.align", "F");
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap();
+    app.session.execute("select.all", &json!({})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = undo_len(&app);
+    frame(&mut app, press_f());
+    assert_eq!(dialog_kind(&app), None);
+    assert_eq!((app.session.active().unwrap().doc == before, undo_len(&app)), (true, undo));
+    assert_eq!(app.ui.status, "command `object.align` needs values, which a shortcut does not give");
+}
+
+/// A key on New Symbol, which a Command Palette pick also runs without values, makes a symbol of the selection.
+#[test]
+fn a_key_on_new_symbol_makes_a_symbol_of_the_selection() {
+    let mut app = app_with_shortcut("symbol.new", "F");
+    let before = undo_len(&app);
+    frame(&mut app, press_f());
+    assert_eq!((dialog_kind(&app), undo_len(&app)), (None, before + 1), "F makes a symbol: {}", app.ui.status);
+}
+
 /// Commands whose menu item opens a slider or a dialog before anything changes.
 const MENU_DIALOG_COMMANDS: [&str; 12] = [
     "object.path.smooth",

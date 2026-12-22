@@ -419,6 +419,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.rotateBoundingBox",
     "object.scale",
     "object.setBounds",
+    "object.setLength",
     "object.setLiveShape",
     "object.setPixelAligned",
     "object.setProps",
@@ -793,6 +794,7 @@ pub(super) const ALLOWED: &[&str] = &[
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
+    "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",
     "addon.type.fontSheet",
     "addon.type.numbers",

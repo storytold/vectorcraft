@@ -12,6 +12,7 @@ use super::{
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use crate::interaction::TextPlace;
+use vectorcraft_doc::hit::HeldKeys;
 use vectorcraft_doc::{Node, NodeId};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -191,12 +192,14 @@ fn refresh_path_attachments(
     snapped
 }
 
-/// Refresh a resize trial's snapped and derived geometry if it reached a required Global Edit partner.
+/// Hold the turned keys and refresh a resize trial's snapped and derived geometry. Returns false
+/// if it missed all required Global Edit partners or the held art exceeds the canvas.
 pub(crate) fn finish_snap_candidate(
     st: &DocState,
     doc: &mut Arc<Document>,
     selection: &mut Selection,
     required_partners: Option<&HashSet<NodeId>>,
+    held_keys: Option<&HeldKeys>,
 ) -> Result<bool> {
     let before = &st.doc;
     let before_sel = &st.selection;
@@ -210,6 +213,7 @@ pub(crate) fn finish_snap_candidate(
     if required_partners.is_some_and(|partners| !spread.edited.iter().any(|id| partners.contains(id))) {
         return Ok(false);
     }
+    let held_ids = held_keys.map(|keys| keys.hold(current)).unwrap_or_default();
     #[cfg(test)]
     SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
     cmd::refresh_positional_masks(before, current);
@@ -223,7 +227,7 @@ pub(crate) fn finish_snap_candidate(
         refresh_connectors_after_art(doc, selection, &mut wrap)?;
     }
     cmd::symboledit::sync(before, Arc::make_mut(doc), &mut wrap)?;
-    Ok(true)
+    Ok(objects_in_range(doc, &held_ids))
 }
 
 /// Reroute connectors after rebuilt art moved their ports. Returns the document as it was before
@@ -636,6 +640,17 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, bool)> {
+        self.edit_reporting_snap_validated(label, effect, f, |_| Ok(()))
+    }
+
+    /// [`Self::edit_reporting_snap`] with the checks of [`Self::edit_validated`].
+    pub(crate) fn edit_reporting_snap_validated<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<(T, bool)> {
         self.revealing(|s| {
             s.edit_unwatched(
                 label,
@@ -643,7 +658,7 @@ impl Session {
                 None,
                 effect,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
             )
         })
         .map(|(value, _, snapped)| (value, snapped))
