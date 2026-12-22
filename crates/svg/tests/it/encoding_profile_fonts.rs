@@ -436,10 +436,20 @@ fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
     assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
 
     let plain = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |_| {});
-    let vertical = carried_doc(carried_blocks(None), &[("abab", carried)], |t| t.vertical = true);
-    for (d, outline_text) in [(plain, true), (vertical, false)] {
+    let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
+    let mut rtl = carried.clone();
+    rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |_| {});
+    let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
+    });
+    for (d, outline_text, why) in
+        [(plain, true, None), (vertical, false, None), (rtl, false, Some("bidirectional")), (bracketed, false, Some("end bracket"))]
+    {
         let o = export_full(&d, &ExportOptions { outline_text, ..Default::default() }, None);
         assert!(!o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{:?}: {}", o.warnings, o.svg);
+        assert!(why.is_none_or(|why| o.warnings.iter().any(|w| w.contains(why))), "{why:?}: {:?}", o.warnings);
     }
 }
 

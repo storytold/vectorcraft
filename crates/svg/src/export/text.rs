@@ -126,11 +126,6 @@ impl Writer<'_> {
             || contour_text
             || unwritable
             || retained_boundaries;
-        let carried = if outlined { None } else { self.carried_font_outlines(db, t, &lay) };
-        if let Some(why) = carried {
-            self.warn(why);
-        }
-        let outlined = outlined || carried.is_some();
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -346,7 +341,7 @@ impl Writer<'_> {
             self.warn("bidirectional text is outlined to preserve shaping and visual order");
             return self.text_outlines(n, t, lay);
         }
-        if let TextKind::OnPath { path, start, end } = &t.kind {
+        let on_path = if let TextKind::OnPath { path, start, end } = &t.kind {
             // A reader lays a `<textPath>`'s glyphs straight: joined glyphs bent along the path
             // keep their look as outlines.
             if lay.glyphs.iter().any(|g| g.bend.is_some()) {
@@ -410,7 +405,17 @@ impl Writer<'_> {
                 self.warn("type on a path that starts with a repeat mark drawn as the character it repeats is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
-            return self.text_on_path(n, t, lay, path, *start);
+            Some((path, *start))
+        } else {
+            None
+        };
+        // Last, so type outlined for a reason above names that reason alone.
+        if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
+            self.warn(why);
+            return self.text_outlines(n, t, lay);
+        }
+        if let Some((path, start)) = on_path {
+            return self.text_on_path(n, t, lay, path, start);
         }
         self.note_fonts(t, lay);
         let lines = text_lines(t, lay, self.opts.fewer_tspans);
