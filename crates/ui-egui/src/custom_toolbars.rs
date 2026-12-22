@@ -33,7 +33,7 @@ use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
 use craft::behavior::overlay::Side;
 use craft::ui::buttons::{Arrangement, Button, IconButton};
 use craft::ui::contract::overlay::Anchor;
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
 use craft::ui::dialog::DialogResult;
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::Row;
@@ -964,7 +964,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     let mut response = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right
     // click on the button opens it: Rename Button… and the rest work while the command is dimmed.
-    let row = Row::new()
+    let row = if look.icon.is_none() { Row::new().fill_width() } else { Row::new() };
+    let row = row
         .show(ui, |ui, _| {
             let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
             // A Show or Hide command reports no checked state, so its button reads the state its label follows.
@@ -1006,6 +1007,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             };
             // The face paints the label; the accessible name stays `said`.
             let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
+            // A text button occupies its assigned rail line, so the face elides the label within the line.
+            let button = button.sizing(Sizing::FillWidth);
             response = Some(button.tooltip(tip.clone()).show(ui).response);
         })
         .output;

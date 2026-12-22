@@ -5258,6 +5258,42 @@ fn read_only_kind_field_and_omission_refuse_without_undo() {
     assert!(e.contains("`inputs` needs `api` 2"), "{e}");
 }
 
+#[test]
+fn typed_filter_deletion_respects_explicit_scope_and_undo() {
+    let mut s = session();
+    let path = rect(&mut s, 10.0, "#ff0000");
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Hi"}))["id"].as_u64().unwrap());
+    let id = "test.engine.delete.typed";
+    let manifest = json!({
+        "id": id, "name": "Delete input", "kind": "filter",
+        "api": vectorcraft_plugins::permissions::DELETE_INPUTS_API,
+        "permissions": ["doc.read", "doc.write"], "inputs": ["type"], "deleteInputs": ["type"]
+    });
+    let output = json!({"objects": [{"id": path.0}, {"id": text.0, "delete": true}]});
+    let wat = tpl::returning(&manifest.to_string(), &output.to_string());
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(&wat).unwrap());
+    let refused = s.execute("plugin.install", &json!({"dataBase64": data, "grant": ["doc.read"]}));
+    assert!(refused.is_err());
+    let installed = run(&mut s, "plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]}));
+    assert_eq!(installed["deleteInputs"], json!(["type"]));
+
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let refused = s.execute("plugin.run", &json!({"id": id, "ids": [path.0]})).unwrap_err().to_string();
+    assert!(refused.contains("id of a typed input object"), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    let applied = run(&mut s, "plugin.run", json!({"id": id, "ids": [path.0, text.0]}));
+    assert_eq!(applied["ids"], json!([path.0]));
+    assert!(s.doc().unwrap().doc.node(text).is_none());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.node(text), before.node(text));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(text).is_none());
+}
+
 /// A filter at `api` 3 that lists type, images and symbol instances in `writes` changes a type
 /// object's characters, an image's transform and opacity and the symbol an instance shows, as one
 /// undo step that undo takes back and redo gives again, and the changes are kept when the document

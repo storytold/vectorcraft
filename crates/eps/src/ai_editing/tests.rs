@@ -14042,6 +14042,126 @@ fn a_large_canvas_path_keeps_its_stroke_weight_and_dashes_read_alone() {
     assert!((dash.offset - 3.0).abs() < 1e-6, "{dash:?}");
 }
 
+/// An ordinary mask's link flag does not change its artwork's original size.
+#[test]
+fn opacity_masks_keep_their_size_when_large_canvas_editing_data_is_read_alone() {
+    let bounds = Rect::new(12.0, 16.0, 40.0, 36.0);
+    for large in [false, true] {
+        for linked in [true, false] {
+            let mut doc = Document::new(200.0, 100.0);
+            if large {
+                doc = on_large_canvas(doc);
+            }
+            let mut owner = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 80.0), Color::BLACK);
+            let mask = rect_mask(doc.alloc_id().0, bounds, solid(Color::WHITE), true, false, linked);
+            owner.extras_mut().mask = Some(Box::new(mask));
+            put(&mut doc, owner);
+
+            let back = read_back(&doc);
+            let object = &back.layers[0].children().unwrap()[0];
+            let mask = object.extras().mask.as_deref().unwrap();
+            let got = mask.art.visual_bounds().unwrap();
+            assert_eq!(mask.linked, linked);
+            assert!(
+                [got.x0 - bounds.x0, got.y0 - bounds.y0, got.x1 - bounds.x1, got.y1 - bounds.y1].into_iter().all(|d| d.abs() < 1e-4),
+                "large canvas: {large}, linked: {linked}, mask bounds: {got:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page() {
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let origin = craft_geom::Vec2::new(40.0, 10.0);
+    doc.artboards[0].rect = doc.artboards[0].rect + origin;
+    let shape = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let ordinary = Rect::new(12.0, 16.0, 40.0, 36.0);
+    let symbol_mask = Rect::new(57.0, 16.0, 85.0, 36.0);
+    let mut owner = square(&mut doc, shape + origin, Color::BLACK);
+    owner.name = Some("Ordinary masked art".into());
+    let mask = rect_mask(doc.alloc_id().0, ordinary + origin, solid(Color::WHITE), true, false, false);
+    owner.extras_mut().mask = Some(Box::new(mask));
+    put(&mut doc, owner);
+
+    let mut member = square(&mut doc, shape, Color::BLACK);
+    let mask = rect_mask(doc.alloc_id().0, symbol_mask + origin, solid(Color::WHITE), true, false, false);
+    member.extras_mut().mask = Some(Box::new(mask));
+    doc.symbols.push(Symbol { name: "Masked symbol".into(), art: Arc::new(member), dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked symbol".into(), xf: Affine::translate(origin) });
+    put(&mut doc, instance);
+
+    let (private, _) = private_data(&doc, &opts()).unwrap();
+    let standalone = crate::ai_alone(&private.data).unwrap().0;
+    // The PDF presents the two clipped black areas at the artboard's origin.
+    let mut page = Document::new(20_000.5, 100.0);
+    for bounds in [ordinary, symbol_mask] {
+        let painted = square(&mut page, bounds, Color::BLACK);
+        put(&mut page, painted);
+    }
+    let (reconciled, notes, layered) = crate::layered_ai(&private.data, page, vec![], false, false, 1.0).unwrap();
+    assert!(layered, "{notes:?}");
+
+    // EPS printing approximates opacity masks. Explicitly request the editing copy so its
+    // placement can be checked even when it differs from the ordinary printing program.
+    let region = doc.artboards[0].rect;
+    let (editing, _) = crate::eps_editing_data(&doc, &opts(), region).unwrap();
+    let eps_options = crate::EpsOptions {
+        region,
+        origin: craft_geom::Point::new(region.x0, region.y1),
+        preview: crate::Preview::None,
+        editing: Some(editing),
+        ..crate::EpsOptions::default()
+    };
+    let eps = crate::export(&doc, &eps_options, None, None).unwrap();
+    assert!(crate::native(&eps.bytes).is_none());
+    let imported = crate::import_trusting(&eps.bytes, true, true).unwrap();
+    assert!(!imported.preview);
+
+    for (route, document) in [("editing data", standalone), ("PDF reconciliation", reconciled), ("editable EPS", imported.document)] {
+        let mut boxes = vec![];
+        document.layers[0].walk(&mut |node| {
+            assert!(!node.extras().compact_unlinked_mask);
+            if let Some(mask) = node.extras().mask.as_ref() {
+                assert!(!mask.linked);
+                assert!(!mask.art.extras().compact_unlinked_mask);
+                boxes.push(mask.art.geometric_bounds().unwrap());
+            }
+        });
+        assert_eq!(boxes.len(), 2, "{route}");
+        for (got, expected) in boxes.into_iter().zip([ordinary, symbol_mask]) {
+            assert!(
+                got.contains_rect(expected.inflate(-0.001, -0.001)) && expected.inflate(0.001, 0.001).contains_rect(got),
+                "{route}: {got:?} vs {expected:?}"
+            );
+        }
+        assert_eq!(document.symbols[0].art.extras().mask.as_ref().unwrap().art.geometric_bounds(), Some(symbol_mask + origin), "{route}");
+    }
+}
+
+/// Fallback tiles already map their masks from pattern space to layer space.
+#[test]
+fn large_canvas_fallback_pattern_masks_keep_their_relative_size() {
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let mut tile = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    tile.extras_mut().mask = Some(Box::new(rect_mask(doc.alloc_id().0, Rect::new(2.0, 2.0, 8.0, 8.0), solid(Color::WHITE), true, false, false)));
+    let mut pattern = vectorcraft_doc::PatternDef::new("Brick", vec![Arc::new(tile)]);
+    pattern.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    doc.patterns.push(pattern);
+    let mut painted = square(&mut doc, Rect::new(0.0, 0.0, 30.0, 30.0), Color::BLACK);
+    painted.appearance = Appearance::basic(Paint::Pattern { pattern: "Brick".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+    put(&mut doc, painted);
+    let back = read_back(&doc);
+    let mut widths = vec![];
+    back.layers[0].walk(&mut |n| {
+        if let Some(mask) = n.extras().mask.as_ref() {
+            widths.push(mask.art.geometric_bounds().unwrap().width());
+        }
+    });
+    assert!(!widths.is_empty());
+    assert!(widths.iter().all(|w| (*w - 6.0).abs() < 1e-4), "{widths:?}");
+}
+
 /// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
 /// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
 /// of a linked opacity mask.

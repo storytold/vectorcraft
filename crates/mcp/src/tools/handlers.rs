@@ -335,42 +335,59 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
     {
         return Err(format!("`origin` must be [x, y], not {o}"));
     }
+    let moving = a.contains_key("dx") || a.contains_key("dy");
+    let rotate = a.get("rotate").and_then(Value::as_f64);
+    let scaling = sx.is_some() || sy.is_some();
+    if !copy && !moving && rotate.is_none() && !scaling && reflect.is_none() && shear.is_none() {
+        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+    }
     select_ids(b, a)?;
-    // With `copy`, the first operation duplicates and the rest transform the copy (the new selection).
-    let copy = std::cell::Cell::new(copy);
-    let with = |mut p: Value| {
-        if let Some(o) = a.get("origin") {
+    // The first operation selects its copies and returns their IDs. Later operations use that selection.
+    let mut copy = copy;
+    let mut copied = None;
+    let mut run = |cmd: &str, mut p: Value| -> Result<(), String> {
+        if cmd != "object.move"
+            && let Some(o) = a.get("origin")
+        {
             p["origin"] = o.clone();
         }
-        p["copy"] = json!(copy.replace(false));
-        p
+        let copying = std::mem::take(&mut copy);
+        p["copy"] = json!(copying);
+        let mut result = exec(b, cmd, p)?;
+        if copying {
+            copied = Some(result["ids"].take());
+        }
+        Ok(())
     };
     let mut done = vec![];
-    if a.contains_key("dx") || a.contains_key("dy") {
+    if moving {
         let num = |k: &str| a.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        exec(b, "object.move", json!({"dx": num("dx"), "dy": num("dy"), "copy": copy.replace(false)}))?;
+        run("object.move", json!({"dx": num("dx"), "dy": num("dy")}))?;
         done.push("move");
     }
-    if let Some(r) = a.get("rotate").and_then(Value::as_f64) {
-        exec(b, "object.rotate", with(json!({"angle": r})))?;
+    if let Some(r) = rotate {
+        run("object.rotate", json!({"angle": r}))?;
         done.push("rotate");
     }
-    if sx.is_some() || sy.is_some() {
-        exec(b, "object.scale", with(json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)})))?;
+    if scaling {
+        run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)}))?;
         done.push("scale");
     }
     if let Some(axis) = reflect {
-        exec(b, "object.reflect", with(json!({"axis": axis})))?;
+        run("object.reflect", json!({"axis": axis}))?;
         done.push("reflect");
     }
     if let Some(sh) = shear {
-        exec(b, "object.shear", with(json!({"angle": sh})))?;
+        run("object.shear", json!({"angle": sh}))?;
         done.push("shear");
     }
     if done.is_empty() {
-        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+        run("object.move", json!({"dx": 0, "dy": 0}))?;
     }
-    Ok(json!({"applied": done}))
+    Ok(match copied {
+        Some(ids) => json!({"applied": done, "ids": ids}),
+        None => json!({"applied": done}),
+    })
 }
 
 /// Most fields one `answer_dialog` call may set.
