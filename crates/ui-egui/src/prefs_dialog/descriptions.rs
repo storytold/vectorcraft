@@ -513,6 +513,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "backgroundExport",
         "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
     ),
+    ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",

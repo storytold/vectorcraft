@@ -483,6 +483,8 @@ pub struct Prefs {
     // File Handling
     pub background_save: bool,
     pub background_export: bool,
+    /// File Handling › Show Raster Options in Export As. Off by default.
+    pub export_as_raster_options: bool,
     /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
@@ -1020,6 +1022,7 @@ impl Default for Prefs {
             monitor_profile_display: true,
             background_save: true,
             background_export: true,
+            export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
             autosave_recovery: true,
