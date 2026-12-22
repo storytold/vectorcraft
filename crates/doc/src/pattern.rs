@@ -408,22 +408,33 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<crate::node::Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+        self.place_tiles(paint_xf, region, scaling.into(), |_| true).unwrap_or_default()
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), true)
+        self.place_tiles(paint_xf, region, false.into(), |count| crate::live::reserve_placement_work(count))
     }
 
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: crate::node::Scaling, bounded: bool) -> Option<Vec<Node>> {
+    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
+    /// them is cloned; `None` when it refuses.
+    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.place_tiles(paint_xf, region, false.into(), |count| reserve(count()))
+    }
+
+    fn place_tiles(
+        &self,
+        paint_xf: Affine,
+        region: Rect,
+        scaling: crate::node::Scaling,
+        reserve: impl FnOnce(&dyn Fn() -> usize) -> bool,
+    ) -> Option<Vec<Node>> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        if bounded
-            && !crate::live::reserve_placement_work(|| {
-                let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-                offsets.len().saturating_mul(tile_size)
-            })
-        {
+        let count = || {
+            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
+            offsets.len().saturating_mul(tile_size)
+        };
+        if !reserve(&count) {
             return None;
         }
         let mut out = vec![];

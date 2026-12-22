@@ -234,6 +234,9 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
+    /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
+    pub pattern_tiles: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -297,6 +300,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    pattern_tiles: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
