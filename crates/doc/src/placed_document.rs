@@ -901,9 +901,21 @@ impl std::fmt::Debug for PlacedReads {
     }
 }
 
+/// The most previews of one file kept beside the latest ([`Entry::others`]).
+const OTHER_PREVIEWS: usize = 4;
+
 struct Entry {
     e: Arc<ReadDocument>,
+    /// The previews of the same file read before `e`, which other documents store, the oldest first.
+    others: Vec<Arc<ReadDocument>>,
     used: u64,
+}
+
+impl Entry {
+    /// The bytes of the reads kept.
+    fn size(&self) -> usize {
+        self.others.iter().chain([&self.e]).map(|e| e.bytes.len()).sum()
+    }
 }
 
 #[derive(Default)]
@@ -951,16 +963,31 @@ impl Cache {
         Some(e.e.clone())
     }
 
+    /// The previews kept of the file of `key`, the latest first, marked used.
+    fn previews(&mut self, key: &str) -> Vec<Arc<ReadDocument>> {
+        self.clock += 1;
+        let Some(e) = self.entries.get_mut(&(key.to_string(), true)) else { return vec![] };
+        e.used = self.clock;
+        std::iter::once(&e.e).chain(e.others.iter().rev()).cloned().collect()
+    }
+
     fn insert(&mut self, e: Arc<ReadDocument>) {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
-        self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
+        let key = (e.key.clone(), e.preview);
+        let mut others = vec![];
+        if let Some(before) = self.entries.remove(&key).filter(|_| e.preview) {
+            others = before.others;
+            others.push(before.e);
+            others.drain(..others.len().saturating_sub(OTHER_PREVIEWS));
+        }
+        self.entries.insert(key, Entry { e, others, used: self.clock });
         // The least recently used go while over both limits.
-        let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
+        let mut total: usize = self.entries.values().map(Entry::size).sum();
         while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
             let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
             if let Some(x) = self.entries.remove(&k) {
-                total = total.saturating_sub(x.e.bytes.len());
+                total = total.saturating_sub(x.size());
             }
         }
     }
@@ -1013,8 +1040,8 @@ fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
 /// The preview (`bytes`) of the placed file of `key` read as art: one image filling a box the size
 /// of `frame`.
 fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    let cached = cache().get(key, true, None);
-    if let Some(e) = cached.filter(|e| same_bytes(&e.bytes, bytes)) {
+    let cached = cache().previews(key);
+    if let Some(e) = cached.into_iter().find(|e| same_bytes(&e.bytes, bytes)) {
         return Some(e);
     }
     let (w, h) = image_size(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
@@ -1864,6 +1891,19 @@ mod tests {
         assert_eq!(shown(&other), None, "other bytes, no preview");
         assert_eq!(shown(&Document::new(100.0, 100.0)), None, "no blob");
         assert_eq!(shown(&same).as_deref(), Some("Star"), "the file's read stays cached");
+    }
+
+    /// Documents that store different previews of one file each keep the read of their own while the
+    /// other's is shown.
+    #[test]
+    fn previews_of_one_file_are_kept_side_by_side() {
+        let p = placed("previews-side-by-side");
+        let [green, red] = [[0, 200, 0, 255], [200, 0, 0, 255]].map(|color| showing(&p.key, color, None).images[&p.key].clone());
+        let first = read_saved_preview(&p, &green).unwrap();
+        let second = read_saved_preview(&p, &red).unwrap();
+        assert!(first.bytes == green.bytes && second.bytes == red.bytes);
+        assert!(Arc::ptr_eq(&first, &read_saved_preview(&p, &green).unwrap()));
+        assert!(Arc::ptr_eq(&second, &read_saved_preview(&p, &red).unwrap()));
     }
 
     /// The preview shown is the one saved in the document, not another document's of the same file.
