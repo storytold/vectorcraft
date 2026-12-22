@@ -1333,8 +1333,24 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and
 /// its `clip` reach a pixel further. An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
-/// Fails on cancellation or when the image can't be encoded.
+/// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
+/// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
+    if !vectorcraft_render::tracks_band_fallback_images() {
+        return draw_raster(doc, art, rect, ppi, clip, o);
+    }
+    let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+    let raster = draw_raster(doc, art, rect, ppi, clip, o)?;
+    let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+    if drawn > 0 {
+        let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+        vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), [&raster.blob.bytes]);
+    }
+    Ok(raster)
+}
+
+/// [`render_raster`] without noting its Rasterize band fallbacks.
+fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
@@ -3488,6 +3504,55 @@ mod tests {
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
         assert!(!symbol_art_shows_transparency(&d, &options), "an unpainted clipping path does not count");
+    }
+
+    #[test]
+    fn pattern_preflight_finds_instance_and_group_transparency_on_opaque_symbol_tiles() {
+        let region = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(region.width(), region.height());
+        let tile_art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        d.symbols.push(Symbol { name: "Opaque tile art".into(), art: Arc::new(tile_art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Opaque tile art".into(), xf: Affine::IDENTITY });
+        let mut tile = PatternDef::new("Tile", vec![Arc::new(instance.clone())]);
+        tile.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
+        d.patterns.push(tile);
+        let options = FlattenOptions::default();
+
+        Arc::make_mut(&mut d.patterns[0].art[0]).opacity = 0.5;
+        assert!(!symbol_art_shows_transparency(&d, &options), "an unused translucent instance tile counts for nothing");
+
+        let painted = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(region),
+            Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, painted).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "opacity on the tile instance needs flattening");
+        assert!(flatten_document(&d, &options).unwrap().is_some(), "the visible translucent instance changes the flattened output");
+
+        let mut blended_instance = instance.clone();
+        blended_instance.blend = BlendMode::Multiply;
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(instance.clone())], clip: false });
+        let mut translucent_group = group.clone();
+        translucent_group.opacity = 0.5;
+        let mut blended_group = group.clone();
+        blended_group.blend = BlendMode::Multiply;
+        for (case, art, expected) in [
+            ("instance blending", blended_instance, true),
+            ("opaque instance", instance, false),
+            ("group opacity", translucent_group, true),
+            ("group blending", blended_group, true),
+            ("opaque group", group, false),
+        ] {
+            d.patterns[0].art[0] = Arc::new(art);
+            assert_eq!(symbol_art_shows_transparency(&d, &options), expected, "{case}");
+            assert_eq!(flatten_document(&d, &options).unwrap().is_some(), expected, "{case}: flattening changes the drawing");
+        }
     }
 
     #[test]

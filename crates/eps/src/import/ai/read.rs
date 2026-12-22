@@ -176,6 +176,8 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
+#[cfg(test)]
+pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -295,7 +297,7 @@ pub(super) fn remember_xml_id(xml_ids: &mut HashMap<String, Option<NodeId>>, byt
 /// [`read_in`], names that aren't UTF-8 read as Windows-1252.
 #[cfg(test)]
 pub fn read(data: &[u8], large_canvas: bool) -> Result<Structure, String> {
-    read_in(data, large_canvas, NameEncoding::default())
+    read_in(data, large_canvas, NameEncoding::default()).map(|structure| *structure)
 }
 
 /// Read the structure of the editing data `data`, applying the file's `%AI24_LargeCanvasScale` only
@@ -303,38 +305,51 @@ pub fn read(data: &[u8], large_canvas: bool) -> Result<Structure, String> {
 /// keep the reduced one, which the PDF import reads as it is (#2031). Names that aren't UTF-8
 /// (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes,
 /// symbols, variables and data sets) are read in `names`, each with a warning.
-pub fn read_in(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Structure, String> {
+pub fn read_in(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     read_with(data, large_canvas, false, names)
 }
 
 /// [`read_in`] for a file whose page art replaces the objects the reader doesn't read (see
 /// [`Reader::unread_box`]): an image past the hard limits ([`raster::Limits`]) is then such an
 /// object, where [`read_in`] leaves it out with a note.
-pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Structure, String> {
+pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     read_with(data, large_canvas, true, names)
 }
 
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
-pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Structure, String> {
-    let mut r = Reader::with_names(data, names);
+pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, names);
     r.legacy_ai = true;
     r.read_as(large_canvas, page_art)
 }
 
-fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Structure, String> {
-    Reader::with_names(data, names).read_as(large_canvas, page_art)
+fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+    Reader::boxed(data, names).read_as(large_canvas, page_art)
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    /// [`Self::with_names`] on the heap. An included EPS file is read while the reader of the file
+    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    #[inline(never)]
+    fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
+        Box::new(Self::with_names(data, encoding))
+    }
+
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
     /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self, large_canvas: bool, page_art: bool) -> Result<Structure, String> {
+    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
         self.large_canvas = large_canvas.then_some(1.0);
         self.page_art = page_art;
         self.run()?;
-        self.finish()
+        self.finish_boxed()
+    }
+
+    /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
+    #[inline(never)]
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+        (*self).finish().map(Box::new)
     }
 }
 
@@ -350,9 +365,9 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
 /// aren't UTF-8.
-pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Structure, String> {
+pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
-    let mut r = Reader::with_names(data, names);
+    let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
@@ -361,7 +376,7 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     }
     r.run()?;
     r.program_header(header);
-    r.finish()
+    r.finish_boxed()
 }
 
 /// The names the gradients and patterns of the editing data `data` get in the document
@@ -607,6 +622,8 @@ struct Reader<'a> {
     symbol: Option<SymbolHead>,
     /// Depth shared by pattern and symbol readers.
     subreader_depth: usize,
+    /// The operator just read ends the placed file ([`Reader::end_place`]).
+    place_ended: bool,
     pending_unread_fill: bool,
     pending_unread_stroke: bool,
     /// The header's bounding boxes and template box.
@@ -927,6 +944,7 @@ impl<'a> Reader<'a> {
             symbols_checked: false,
             symbol: None,
             subreader_depth: 0,
+            place_ended: false,
             pending_unread_fill: false,
             pending_unread_stroke: false,
             bbox: None,
