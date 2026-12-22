@@ -360,6 +360,12 @@ fn export_held_inner(
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
+        // The art of an opacity mask that isn't linked to its object is written at its own size, a
+        // graph design copy's too: the reader doesn't scale it with the layers. The layers' symbol
+        // instances are written as the symbols' art, placed at the reduced scale.
+        for n in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+            unmark_design_copies(n);
+        }
         crate::import::scale_document(&mut d, 1.0 / scale, true);
         // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
         // are scaled here.
@@ -685,6 +691,28 @@ fn canvas_scale(doc: &Document) -> f64 {
     let all = doc.artboards.iter().map(|ab| ab.rect).filter(|r| r.is_finite()).reduce(|a, b| a.union(b));
     let room = f64::from(CANVAS_SIZE) - 2.0;
     if all.is_some_and(|r| r.width() > room || r.height() > room) { LARGE_CANVAS_SCALE } else { 1.0 }
+}
+
+/// Takes the mark of a graph design's copy ([`vectorcraft_doc::NodeExtras::graph_design_art`]) off
+/// `n` and the objects in it, opacity masks' art included: a transform of a graph in `n` then leaves
+/// the copies' unlinked opacity masks in place, as it leaves other objects'. Only the objects on the
+/// way to a marked one are copied.
+fn unmark_design_copies(n: &mut Arc<Node>) {
+    let mut holds = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= c.extras().graph_design_art);
+    if !holds {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let Some(e) = n.extras_if_any() {
+        e.graph_design_art = false;
+        if let Some(mask) = e.mask.as_mut() {
+            unmark_design_copies(&mut mask.art);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        unmark_design_copies(c);
+    }
 }
 
 /// The strokes and effects of `n` and of what it holds, `k` times as large.

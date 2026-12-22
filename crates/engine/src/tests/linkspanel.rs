@@ -269,6 +269,43 @@ fn unembed_to_a_folder_writes_each_image_and_links_it_in_one_undo_step() {
     assert_eq!(image(&s, a).link.unwrap().path, file_in(&out, "photo 5.png"));
 }
 
+/// An embedded image kept in a symbol's art unembeds by its id, to a named file and into a folder;
+/// an id of no object is refused before a file is written.
+#[test]
+fn unembed_takes_the_id_of_an_image_in_a_symbols_art() {
+    let dir = Folder::new("unembed-symbol");
+    let out = dir.file("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let red = png(60, 30, RED);
+    write(&dir.file("photo.png"), &red);
+    let mut s = session();
+    let placed = place_embedded(&mut s, &dir.file("photo.png"));
+    run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [placed.0]}));
+    let list = run(&mut s, "links.list", json!({}));
+    let row = list["links"].as_array().unwrap().iter().find(|r| r["owner"]["kind"] == "symbol").cloned().expect("the symbol's image is listed");
+    let id = row["id"].as_u64().unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none(), "the image is outside the layer tree");
+
+    let named = file_in(&out, "named.png");
+    assert_eq!(run(&mut s, "links.unembed", json!({"id": id, "path": named})), json!({"id": id, "path": named}));
+    assert_eq!(std::fs::read(&named).unwrap(), red);
+    assert_eq!(run(&mut s, "links.info", json!({"id": id}))["path"], named.as_str());
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "links.info", json!({"id": id}))["status"], "embedded");
+    let r = run(&mut s, "links.unembed", json!({"ids": [id], "folder": out}));
+    let path = r["unembedded"][0]["path"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    assert_eq!(std::fs::read(&path).unwrap(), red);
+    assert_eq!(run(&mut s, "links.info", json!({"id": id}))["path"], path.as_str());
+
+    let files = files_in(&out);
+    for p in [json!({"id": 9999, "path": file_in(&out, "x.png")}), json!({"ids": [9999], "folder": out})] {
+        let e = s.execute("links.unembed", &p).unwrap_err().to_string();
+        assert!(e.contains("no such object"), "{p}: {e}");
+    }
+    assert_eq!(files_in(&out), files, "a refused request writes nothing");
+}
+
 /// A batch that fails part way writes no file and changes nothing; requests that don't fit the
 /// command are refused before anything is written.
 #[test]

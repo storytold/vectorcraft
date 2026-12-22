@@ -905,23 +905,11 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
-/// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
-pub(crate) fn transformed(node: Node, m: Affine) -> Node {
-    transform_art(node, m, false)
-}
-
-/// `node` moved and scaled by `m` as placed art: its unlinked opacity masks go along too.
-pub(crate) fn placed(node: Node, m: Affine) -> Node {
-    transform_art(node, m, true)
-}
-
-fn transform_art(mut node: Node, m: Affine, include_unlinked_masks: bool) -> Node {
+/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
+/// opacity masks go along.
+pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
     let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() };
-    if include_unlinked_masks {
-        vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    } else {
-        node.transform(m, scaling);
-    }
+    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
     adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
     node
 }
