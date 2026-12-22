@@ -25,6 +25,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::placed_document::FileArt;
+use vectorcraft_doc::symbol_overrides::drop_instance_pathfinder;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes, TextObject,
 };
@@ -2108,7 +2109,8 @@ fn as_art_opts(
 }
 
 /// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask and
-/// remaining (raster) effects.
+/// remaining (raster) effects, without the Pathfinder effects of a symbol instance
+/// ([`drop_instance_pathfinder`]).
 pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.locked) = (n.visible, n.locked);
@@ -2119,7 +2121,9 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.knockout = vectorcraft_doc::Knockout::Off;
     art.knockout_shape = n.knockout_shape;
     art.extras_mut().mask = n.extras().mask.clone();
-    art.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
+    let mut effects = crate::raster::without_geometry(&n.appearance.effects);
+    drop_instance_pathfinder(n, &mut effects);
+    art.appearance.effects = effects;
     art
 }
 
@@ -2235,7 +2239,9 @@ fn copied_raster_art(
     if carry.skipped() {
         carry.hide_skipped(&mut ran);
     }
-    art.appearance.effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
+    let mut effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
+    drop_instance_pathfinder(n, &mut effects);
+    art.appearance.effects = effects;
     Some(art)
 }
 

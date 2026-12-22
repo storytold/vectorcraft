@@ -1287,6 +1287,28 @@ fn overprint_black_follows_a_symbol_instances_own_fill_on_separations() {
     assert!(!d.symbols.iter().any(|s| s.art.has_overprint()), "the document keeps its own settings");
 }
 
+/// The group a separation prints in place of an instance that repaints its art takes the instance's
+/// effects without its Pathfinder effect, which does nothing on an instance.
+#[test]
+fn a_repainted_instance_prints_without_its_pathfinder_effect() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let k = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let r = shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0));
+    let mut inst = Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Default::default() });
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill: Some(magenta), ..Default::default() }];
+    for id in ["pathfinder.add", "stylize.dropShadow"] {
+        inst.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+    }
+    let mut d = over_cyan(vec![inst]);
+    let black = Arc::new(Node::path(vectorcraft_doc::NodeId(0), r, Appearance::basic(k, Paint::None, 0.0)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Black".into(), art: black });
+    let printed = printed_document(&d, &settings(json!({"output": {"mode": "separations", "overprintBlack": true}})));
+    let placed = printed.layers[0].children().unwrap().last().unwrap();
+    assert!(matches!(placed.kind, NodeKind::Group { .. }), "the instance is placed as the art it prints");
+    assert_eq!(placed.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 #[test]
 fn overprint_black_follows_instance_paints_in_inline_graphics() {
     use vectorcraft_doc::symbol_overrides::SymbolOverride;

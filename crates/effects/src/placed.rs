@@ -189,7 +189,7 @@ impl LiveInstances<'_> {
             shown.pop();
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
-            art.appearance.effects = n.appearance.effects.clone();
+            art.appearance.effects = symbol_overrides::art_effects(n);
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
             *n = art;

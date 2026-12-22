@@ -1,0 +1,1 @@
+A visible Pathfinder effect on a symbol instance does nothing on the canvas, and it now also does nothing once the instance is given as its art: by Break Link and Expand, in SVG, PDF and print output, in Flatten Transparency, envelopes, compound shapes, placed documents and brush art. The art keeps the instance's other effects.
