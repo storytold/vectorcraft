@@ -7061,6 +7061,27 @@ fn mirrored_type_on_a_path_draws_as_its_page_does() {
     // Its glyphs hang below the path on the page (y down), as the page draws them.
     let glyphs = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     assert!(glyphs.y0 >= 30.0 - 1.0 && glyphs.y1 > 40.0 && glyphs.x0 >= 10.0 - 1.0, "{glyphs:?}");
+    // Each glyph is where the page's own type, read from the page alone, has it.
+    let alone = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n{page}\nshowpage\n%%EOF\n");
+    let page_only = import(alone.as_bytes()).unwrap();
+    let mut drawn = vec![];
+    page_only.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            drawn.push((**t).clone());
+        }
+    });
+    let [drawn] = &drawn[..] else { panic!("{} text objects on the page", drawn.len()) };
+    let placed = |t: &vectorcraft_doc::TextObject| -> Vec<(u32, craft_geom::Rect)> {
+        use kurbo::Shape;
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        laid.glyphs.iter().map(|g| (g.gid, (t.xf * g.outline.clone()).bounding_box())).collect()
+    };
+    let (got, want) = (placed(t), placed(drawn));
+    assert_eq!((got.len(), want.len()), (3, 3), "{got:?}, not {want:?}");
+    for ((gid, g), (page_gid, w)) in got.iter().zip(&want) {
+        let off = [g.x0 - w.x0, g.y0 - w.y0, g.x1 - w.x1, g.y1 - w.y1];
+        assert!(gid == page_gid && off.iter().all(|v| v.abs() < 0.05), "{got:?}, not {want:?}");
+    }
 }
 
 /// A blank story on a path comes in as empty type on that path.
