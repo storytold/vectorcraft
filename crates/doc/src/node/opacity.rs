@@ -24,6 +24,11 @@ impl OpacityMask {
     pub fn new(art: Node, clip: bool) -> Self {
         Self { art: Arc::new(art), clip, invert: false, disabled: false, linked: true }
     }
+
+    /// The art as an enabled mask draws it: its root object draws also when it is hidden.
+    pub fn drawn_art(&self) -> Arc<Node> {
+        if self.art.visible { Arc::clone(&self.art) } else { Arc::new(Node { visible: true, ..(*self.art).clone() }) }
+    }
 }
 
 /// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity

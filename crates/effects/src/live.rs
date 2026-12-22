@@ -369,6 +369,47 @@ mod tests {
         assert_eq!(art, expanded_live_group(Some(&doc), &one));
     }
 
+    /// An enabled opacity mask draws its root also when that is hidden, so the root's stroke and
+    /// pattern fill bend as those of a visible root, for a caller that evaluates only drawn appearance too.
+    #[test]
+    fn envelopes_bend_the_hidden_root_of_an_opacity_mask() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::WHITE), 4.0);
+        let bake = |n: &Node| bake_appearance(Some(&doc), n);
+        let bent_mask = |visible: bool| {
+            let mask = vectorcraft_doc::OpacityMask::new(Node { visible, ..square(40, look.clone()) }, true);
+            let masked = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)).with_mask(Some(Box::new(mask)));
+            let (art, _) = expanded_live_group_charged_with(Some(&doc), &enveloped(masked, options), &bake, &mut 10_000).unwrap();
+            (*art.children().unwrap()[1].extras().mask.as_ref().unwrap().art).clone()
+        };
+        let (shown, hidden) = (bent_mask(true), bent_mask(false));
+        assert_eq!(unbent_paint(&shown), (false, false));
+        assert!(shown.visible && !hidden.visible, "the root stays hidden");
+        assert_eq!(Node { visible: true, ..hidden }, shown);
+    }
+
+    /// Live art in an opacity mask that makes more objects than live evaluation takes stays as it is,
+    /// and [`crate::draw_mask_art`] tells the caller.
+    #[test]
+    fn live_art_refused_in_an_opacity_mask_is_reported() {
+        let mut doc = Document::new(100.0, 100.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square(50, black())), dynamic: false });
+        let clip = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+        for (depth, fits) in [(1, true), (6, false)] {
+            let mut envelope = nested_through_masks(&clip, depth);
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("an envelope: {envelope:?}") };
+            content.push(Arc::new(Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+            let mut masked = square(70, black()).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(envelope, false))));
+
+            let drawn = live::with_generation_budget(200, || crate::draw_mask_art(&doc, &mut masked, &mut 10_000, false));
+
+            assert_eq!(drawn, fits, "{depth} clip groups");
+            assert_eq!(live::is_live(&masked.extras().mask.as_ref().unwrap().art), !fits, "{depth} clip groups");
+        }
+    }
+
     #[test]
     fn review_refused_warp_charges_symbol_art() {
         assert_refused_warp_charges_art(false);

@@ -73,7 +73,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
 /// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
 /// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
-/// budget refuses art. → `false` then: some of the masks still hold objects this leaves as they are.
+/// budget refuses art. → `false` then, and when a live object makes more objects than live evaluation
+/// takes: some of the masks still hold objects this leaves as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too.
@@ -84,10 +85,11 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
     let symbols = doc.symbol_boxes();
     let nodes = SymbolNodes::with_left(*left);
     let available = nodes.left();
+    let refusals = vectorcraft_doc::live::generation_refusals();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
     masks_as_art(doc, n, &drawn, &nodes, (0, Some(parent_knockout)));
     *left -= available - nodes.left();
-    !nodes.spent()
+    !nodes.spent() && vectorcraft_doc::live::generation_refusals() == refusals
 }
 
 /// Whether `n` can draw. `knockout` tells whether the group around it is a knockout group, where an
@@ -126,11 +128,14 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
     let in_mask = knockout.map(|_| false);
     let inside = member_knockout(n, knockout);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
-        let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
+        let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
         crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, &[], (0, in_mask));
         masks_as_art(doc, &mut art, outline, nodes, (depth + 1, in_mask));
-        if let Some(art) = art.children_mut().and_then(Vec::pop) {
+        if let Some(mut art) = art.children_mut().and_then(Vec::pop) {
+            if !mask.art.visible {
+                Arc::make_mut(&mut art).visible = false;
+            }
             mask.art = art;
         }
     }
@@ -220,7 +225,7 @@ fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let clips = knockout.is_some() && n.clips();
     let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
     draws(n, knockout)
-        && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.art, knockout.map(|_| false)))
+        && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.drawn_art(), knockout.map(|_| false)))
             || n.children().into_iter().flatten().enumerate().any(member_changes))
 }
 
@@ -237,7 +242,7 @@ fn mask_art_changes(n: &Node, knockout: Option<bool>) -> bool {
         && (matches!(n.kind, NodeKind::SymbolInstance { .. })
             || crate::has_geometry(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| crate::has_geometry(i.effects()))
-            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.art, knockout.map(|_| false)))
+            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.drawn_art(), knockout.map(|_| false)))
             || n.children().into_iter().flatten().enumerate().any(|(i, c)| mask_art_changes(c, inside(i))))
 }
 

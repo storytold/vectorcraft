@@ -413,7 +413,7 @@ impl Scratch {
             !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || has_effects(n) || n.appearance.items.iter().any(effects::paints)
         };
         let Some(mask) = n.extras().mask.as_ref().filter(|m| !self.failed_bakes.is_empty() && !m.disabled && paints()) else { return vec![] };
-        let mut bounds = self.failed_bake_bounds(&mask.art, false);
+        let mut bounds = self.failed_bake_bounds(&mask.drawn_art(), false);
         if !bounds.is_empty() {
             let painted = vectorcraft_render::painted_bounds(&self.doc, n).unwrap_or(Rect::ZERO);
             bounds.retain_mut(|b| {
@@ -2234,7 +2234,8 @@ mod tests {
     }
 
     /// A symbol instance in an unlinked opacity mask takes the scale of the placed document, stroke
-    /// included, on an object in an envelope and in the art of a symbol in one.
+    /// included, on an object in an envelope and in the art of a symbol in one. The mask draws a hidden
+    /// instance too.
     #[test]
     fn masks_under_an_envelope_in_a_placed_document_take_the_placement() {
         use crate::tests_links::{Folder, place, session, write};
@@ -2247,12 +2248,12 @@ mod tests {
         }
 
         let dir = Folder::new("flatten-placed-envelope-masks");
-        for symbol in [false, true] {
+        for (symbol, visible) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut source = Document::new(100.0, 50.0);
             let mut frame = black_square(&mut source, Rect::new(5.0, 5.0, 15.0, 15.0));
             frame.appearance = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 10.0).into();
             source.symbols.push(vectorcraft_doc::Symbol { name: "Frame".into(), art: Arc::new(frame), dynamic: false });
-            let mut mask = vectorcraft_doc::OpacityMask::new(instance(&mut source, "Frame"), true);
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node { visible, ..instance(&mut source, "Frame") }, true);
             mask.linked = false;
             let mut art = black_square(&mut source, Rect::new(5.0, 5.0, 10.0, 10.0));
             art.extras_mut().mask = Some(Box::new(mask));
@@ -2262,7 +2263,7 @@ mod tests {
             }
             let envelope = arched(&mut source, vec![art], EnvelopeOptions::default());
             source.insert(Some(source.layers[0].id), 0, envelope).unwrap();
-            let path = dir.file(&format!("source-{symbol}.vectorcraft"));
+            let path = dir.file(&format!("source-{symbol}-{visible}.vectorcraft"));
             write(&path, &vectorcraft_format::save_file(&source));
 
             let mut s = session();
@@ -2273,7 +2274,8 @@ mod tests {
             let n = d.node(id).unwrap().clone();
             let plain = Scratch::new(d, Default::default()).plain(&n);
             let mask = mask_in(&plain).expect("the masked art keeps its mask");
-            assert!(!holds_instance(mask), "symbol {symbol}");
+            assert!(!holds_instance(mask), "symbol {symbol}, visible {visible}");
+            assert_eq!(mask.visible, visible, "symbol {symbol}");
             let mut strokes = vec![];
             mask.walk(&mut |c| {
                 if let Some(stroke) = c.appearance.stroke().filter(|s| !s.paint.is_none()) {
@@ -3024,6 +3026,15 @@ mod tests {
             let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
             assert_eq!(!sc.failed_mask_bounds(&masked).is_empty(), shows, "{knockout:?}");
+        }
+
+        // A mask draws its root also when that is hidden, but not the hidden objects in it.
+        let hidden = Node { visible: false, ..failed.clone() };
+        let group = Node::group(sc.doc.alloc_id(), vec![Arc::new(hidden.clone())]);
+        for (what, root, shows) in [("the root", hidden, true), ("in the root", group, false)] {
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(root, true)));
+            assert_eq!(!sc.failed_mask_bounds(&masked).is_empty(), shows, "hidden art: {what}");
         }
 
         // The mask of a path without paint and effects shows nothing.

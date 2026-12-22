@@ -367,7 +367,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let hooks = w.hooks.mask_art();
         // A disabled mask keeps its art, which does not show, without generating more of it.
         let hidden = w.hidden || (m.disabled && hooks.visible_appearance_only);
-        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, ..*w })?);
+        let visible = m.art.visible;
+        let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
+        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, ..*w })? });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
