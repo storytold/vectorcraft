@@ -23355,6 +23355,8 @@ envelopes, graphs, symbols), are left out.
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |
 | `emptyArtboards` | Artboards with no art (document scope only; one artboard always stays) | Deletes them |
 
+`offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw.
+
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the
 opacity of the groups they were in. From the selection, locked and hidden groups stay whole. With `ids`, it also takes

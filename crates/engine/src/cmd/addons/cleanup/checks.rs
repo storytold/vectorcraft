@@ -300,9 +300,14 @@ fn meets(a: Rect, b: Rect) -> bool {
 
 /// Does `n` lie wholly off every artboard (a document without artboards has none off them)?
 fn off_artboards(cx: &Context, n: &Node) -> bool {
-    let Some(b) = n.visual_bounds_with(&cx.symbols) else { return false };
     // As Delete Empty Artboards measures: a millionth of a point covers rounding at the edges.
-    !cx.d.artboards.is_empty() && !cx.d.artboards.iter().any(|a| meets(a.rect.inflate(1e-6, 1e-6), b))
+    let off = |b| !cx.d.artboards.iter().any(|a| meets(a.rect.inflate(1e-6, 1e-6), b));
+    !cx.d.artboards.is_empty() && n.visual_bounds_with(&cx.symbols).is_some_and(off) && drawn_box(cx, n).is_none_or(off)
+}
+
+/// The box of what `n` draws with its live effects, which can be away from its own box.
+fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
+    vectorcraft_render::drawn_bounds_with(&cx.symbols, n)
 }
 
 /// A plain group of one member or none: its member, or nothing.
@@ -351,15 +356,13 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         None if !clip.has_clip_shapes() => return Some(vec![]),
         None => clip.clip_box(Some(&cx.symbols))?,
     };
-    let art_box = art.iter().filter_map(|a| a.visual_bounds_with(&cx.symbols)).reduce(|a, b| a.union(b));
-    match art_box {
-        None => Some(vec![]),
-        Some(b) if !meets(clip_box, b) => Some(vec![]),
-        Some(b) if evaluated.is_none() && is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => {
-            Some(art.iter().map(|a| (**a).clone()).collect())
-        }
-        _ => None,
+    // Each object's own box, and that of what its live effects draw.
+    let boxes: Vec<Rect> = art.iter().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
+    if !boxes.iter().any(|b| meets(clip_box, *b)) {
+        return Some(vec![]);
     }
+    let whole = evaluated.is_none() && is_rectangle(clip) && boxes.iter().all(|b| inside(*b, clip_box.inflate(1e-6, 1e-6)));
+    whole.then(|| art.iter().map(|a| (**a).clone()).collect())
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?

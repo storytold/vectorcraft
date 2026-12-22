@@ -367,6 +367,38 @@ fn a_clip_group_is_needless_when_only_an_instance_in_its_clipping_path_meets_the
     }
 }
 
+/// Clipped art is measured where its live effects draw it: a clip group shows art that a Transform
+/// effect moves into its clipping path, and hides part of art that one moves out of it.
+#[test]
+fn a_clip_group_is_kept_when_an_effect_moves_its_art_across_the_clipping_path() {
+    // The last art is drawn past the clipping path, off its other side.
+    for (x, move_h, needless) in [(200.0, -190.0, 0), (5.0, 20.0, 0), (200.0, -400.0, 1)] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+        change(&mut s, mask, |n| *n.appearance = Appearance::default());
+        let art = rect(&mut s, x, 10.0, 10.0, 10.0);
+        let clip = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), 1, "art at {x} without an effect");
+        s.execute("effect.apply", &json!({"ids": [art.0], "effect": "distort.transform", "item": null, "params": {"moveH": move_h}})).unwrap();
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "art at {x} moved by {move_h}");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+        assert_eq!(node(&s, clip).is_some(), needless == 0, "art at {x} moved by {move_h}");
+    }
+}
+
+/// An object beside the artboard that a Transform effect draws on it is not off the artboards.
+#[test]
+fn an_object_an_effect_moves_onto_the_artboard_is_not_off_it() {
+    // Moved onto the artboard, then past it.
+    for (move_h, off) in [(-500, 0), (-800, 1)] {
+        let mut s = session();
+        let art = rect(&mut s, 600.0, 10.0, 10.0, 10.0);
+        assert_eq!(found(&mut s, "offArtboard", "document"), 1);
+        s.execute("effect.apply", &json!({"ids": [art.0], "effect": "distort.transform", "item": null, "params": {"moveH": move_h}})).unwrap();
+        assert_eq!(found(&mut s, "offArtboard", "document"), off, "moved by {move_h}");
+    }
+}
+
 /// The pixel at (100, 100) of the document drawn on white.
 fn pixel(s: &Session) -> [u8; 4] {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };

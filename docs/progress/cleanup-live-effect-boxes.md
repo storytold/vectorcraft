@@ -1,0 +1,1 @@
+Artwork Cleanup: the checks for off-artboard art and needless clipping groups also measure each object where its live effects draw it, so Fix keeps art that a Transform effect moves onto an artboard or into its clipping path.

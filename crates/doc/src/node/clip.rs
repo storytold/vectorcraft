@@ -131,10 +131,13 @@ impl Node {
     /// then hidden. For a group that clips by its members' overlap ([`Self::clips_by_overlap`]) these
     /// are the objects of every member, not their overlap.
     pub fn clip_objects(self: &Arc<Self>) -> Vec<&Arc<Node>> {
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
+            return vec![self];
+        }
         match self.clip_sources() {
-            Some(sources) if !matches!(self.kind, NodeKind::Group { clip: true, .. }) => sources,
+            Some(sources) => sources,
             None if !self.has_clip_shapes() => vec![],
-            _ => vec![self],
+            None => vec![self],
         }
     }
 
