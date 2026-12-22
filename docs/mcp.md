@@ -10821,6 +10821,9 @@ diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
 rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
+A region and the image extend up to 1 pt under the opaque regions painted over them, so viewers that antialias
+draw no light line along the edges they share. A region stops 0.25 pt inside the outer edge of those over it.
+Regions that overprint or keep alpha have nothing extended under them.
 A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
 visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
 balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
