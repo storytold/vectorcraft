@@ -317,6 +317,23 @@ pub(crate) fn selected_rows_of_app(app: &VectorcraftApp) -> Vec<u64> {
     selected_links(app)
 }
 
+/// Map selected ids to their objects in the layer tree or stored art.
+pub(crate) fn map_selected_objects<T>(
+    doc: &vectorcraft_doc::Document,
+    selected: Vec<u64>,
+    mut map: impl FnMut(u64, &vectorcraft_doc::Node) -> Option<T>,
+) -> Vec<T> {
+    let outside = selected.iter().copied().filter(|id| doc.node(NodeId(*id)).is_none()).collect::<std::collections::HashSet<_>>();
+    let nested: HashMap<_, _> = if outside.is_empty() { HashMap::new() } else { stored_objects(doc, outside).into_iter().collect() };
+    selected
+        .into_iter()
+        .filter_map(|id| {
+            let node = doc.node(NodeId(id)).or_else(|| nested.get(&id).map(Arc::as_ref))?;
+            map(id, node)
+        })
+        .collect()
+}
+
 /// The rows of `list` whose image is selected.
 fn selected_rows<'a>(list: &'a Value, selected: &[u64]) -> Vec<&'a Value> {
     list["links"].as_array().into_iter().flatten().filter(|r| r["id"].as_u64().is_some_and(|id| selected.contains(&id))).collect()
@@ -445,11 +462,14 @@ pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
 /// Write embedded image `id` to a picked file (the web downloads it) and link it there.
 pub(crate) fn unembed(app: &mut VectorcraftApp, id: u64, name: &str) {
     if app.services.download.is_some() {
-        if let Ok(v) = app.session.execute("links.unembed", &json!({ "id": id }))
-            && let (Some(name), Some(bytes)) = (v["name"].as_str(), v["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode))
-        {
-            // A download that can't start is said like any file that can't be written.
-            let _ = crate::io::write_reporting(app, name, &bytes);
+        match app.session.execute("links.unembed", &json!({ "id": id })) {
+            Ok(v) => {
+                if let (Some(name), Some(bytes)) = (v["name"].as_str(), v["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode)) {
+                    // A download that can't start is said like any file that can't be written.
+                    let _ = crate::io::write_reporting(app, name, &bytes);
+                }
+            }
+            Err(e) => app.status(e.to_string()),
         }
         return;
     }
@@ -482,6 +502,37 @@ pub(crate) fn can_unembed(app: &VectorcraftApp, embedded: usize) -> bool {
         1 => true,
         _ => app.services.download.is_some() || file_asks::can(app, PickKind::Folder),
     }
+}
+
+/// Unembed… for the selected embedded images, even while the panel is closed.
+fn unembed_selected(app: &mut VectorcraftApp) -> Result<(), String> {
+    let selected = selected_links(app);
+    unembed_images(app, selected)
+}
+
+/// Unembed the images among `selected` using their stored names and link fields.
+fn unembed_images(app: &mut VectorcraftApp, selected: Vec<u64>) -> Result<(), String> {
+    let none = "select an embedded image to unembed";
+    let doc = &app.session.active().ok_or(none)?.doc;
+    let embedded = map_selected_objects(doc, selected, |id, node| {
+        matches!(&node.kind, vectorcraft_doc::NodeKind::Image(im) if im.link.is_none()).then(|| (id, node.display_name()))
+    });
+    if embedded.is_empty() {
+        return Err(none.into());
+    }
+    if !can_unembed(app, embedded.len()) || (embedded.len() == 1 && app.services.download.is_none() && !file_asks::can(app, PickKind::Save)) {
+        return Err("No file picker is available.".into());
+    }
+    match embedded.as_slice() {
+        [(id, name)] => {
+            unembed(app, *id, name);
+        }
+        _ => {
+            let ids = embedded.into_iter().map(|(id, _)| id).collect();
+            unembed_several(app, ids);
+        }
+    }
+    Ok(())
 }
 
 /// Write embedded images `ids` to new files in a picked folder and link each one to its file, in
@@ -773,15 +824,11 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
         Act::Embed => embed_images(app, f.embeddable()),
         Act::BreakLink => break_link(app, f.embeddable()),
-        Act::Unembed => match &f.embedded()[..] {
-            [] => {}
-            [r] => {
-                if let Some(id) = r["id"].as_u64() {
-                    unembed(app, id, r["name"].as_str().unwrap_or("Image"));
-                }
+        Act::Unembed => {
+            if let Err(e) = unembed_images(app, ids(&f.rows, |r| status_is(r, "embedded"))) {
+                app.status(e);
             }
-            rows => unembed_several(app, rows.iter().filter_map(|r| r["id"].as_u64()).collect()),
-        },
+        }
         Act::Placement => crate::menus::invoke(app, "ui.placementOptionsDialog", json!({ "ids": f.all() })),
         Act::CopyInfo => crate::menus::invoke(app, "links.copyInfo", json!({ "ids": f.all() })),
     }
@@ -1261,7 +1308,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
         "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
         "ui.links.update" => acted(app, Act::Update, None),
         "ui.links.embed" => acted(app, Act::Embed, None),
-        "ui.links.unembed" => acted(app, Act::Unembed, None),
+        "ui.links.unembed" => unembed_selected(app),
         "ui.links.show" => choose(p, "show", SHOW.iter().map(|(k, _)| *k)).map(|k| app.ui.links.options.show = k),
         // Choosing the chosen sort again clears it.
         "ui.links.sort" => choose(p, "sort", SORT.iter().map(|(k, _)| *k)).map(|k| {

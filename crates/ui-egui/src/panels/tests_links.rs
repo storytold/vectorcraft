@@ -328,6 +328,17 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     super::links::go_to(&mut h.app(), row["id"].as_u64().unwrap());
     assert_eq!(h.app().ui.status, "The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
     assert!(selected(&h.app()).is_empty(), "the image in the layers is no longer selected");
+
+    let id = row["id"].as_u64().unwrap();
+    h.app().run("links.embed", json!({"ids": [id]})).unwrap();
+    h.frame();
+    h.click_with("inside.png", egui::Modifiers::NONE);
+    let picker = crate::tests::picks::scripted(&mut h.app());
+    super::links::run(&mut h.app(), "ui.links.unembed", &json!({})).unwrap().unwrap();
+    let path = dir.0.join("unembedded.png").to_string_lossy().into_owned();
+    picker.answer_saved(&path, None);
+    crate::tests::picks::poll(&mut h.app(), &crate::testing::ui_context());
+    assert_eq!(h.app().run("links.info", json!({"id": id})).unwrap()["path"], path.as_str());
 }
 
 /// The tooltip of a row outside the layer tree says where the image is stored, so two rows of the
@@ -680,6 +691,58 @@ fn placement_options_dialog_sets_the_options() {
     assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
     let r = app.run("links.placementOptions", json!({"ids": [linked]})).unwrap();
     assert_eq!(r["placement"], json!({"preserve": "fit", "align": "bottomRight", "clip": false}));
+}
+
+/// Placement Options without `ids` opens for an image in a symbol picked in the Links panel, which the canvas can't
+/// select, and OK sets that image's options.
+#[test]
+fn placement_options_dialog_opens_for_a_symbol_image_picked_in_links() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-symbol-image");
+    let (mut app, linked, _) = app(&dir);
+    app.run("symbol.new", json!({"name": "Mark", "ids": [linked]})).unwrap();
+    app.run("edit.clear", json!({"ids": selected(&app)})).unwrap();
+    let list = app.run("links.list", json!({})).unwrap();
+    let row = list["links"].as_array().unwrap().iter().find(|row| row["owner"]["kind"] == "symbol").unwrap();
+    let id = row["id"].as_u64().unwrap();
+    let mut panel = Panel::new(app, super::links::show);
+    panel.click_with("linked.png", egui::Modifiers::NONE);
+
+    let mut app = panel.app();
+    assert!(selected(&app).is_empty());
+    assert!(crate::menus::enabled(&app, "ui.placementOptionsDialog"));
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, id), json!("fit"));
+}
+
+/// Placement Options opens for the selected canvas image after a picked symbol image is deleted.
+#[test]
+fn placement_options_dialog_skips_a_deleted_symbol_image() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deleted-symbol");
+    let (mut app, linked, embedded) = app(&dir);
+    app.run("symbol.new", json!({"name": "Mark", "ids": [linked]})).unwrap();
+    app.run("edit.clear", json!({"ids": selected(&app)})).unwrap();
+    let list = app.run("links.list", json!({})).unwrap();
+    let row = list["links"].as_array().unwrap().iter().find(|row| row["owner"]["kind"] == "symbol").unwrap();
+    let id = row["id"].as_u64().unwrap();
+    let mut panel = Panel::new(app, super::links::show);
+    panel.click_with("linked.png", egui::Modifiers::NONE);
+    panel.click_with("embedded.png", egui::Modifiers::COMMAND);
+
+    let mut app = panel.app();
+    assert_eq!(selected(&app), [embedded]);
+    app.run("symbol.delete", json!({"name": "Mark"})).unwrap();
+    assert_eq!(selected(&app), [embedded]);
+    assert_eq!(super::links::selected_rows_of_app(&app), [embedded, id]);
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, embedded), json!("fit"));
 }
 
 #[test]
@@ -1137,6 +1200,69 @@ fn unembed_writes_several_images_to_one_picked_folder() {
         assert_eq!(info["path"], out.join(name).to_string_lossy().as_ref(), "{info}");
     }
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
+}
+
+/// An Unembed shortcut asks for a file or folder with the Links panel closed.
+#[test]
+fn a_key_on_unembed_asks_for_the_file_with_the_panel_closed() {
+    use crate::tests::picks::{poll, scripted};
+    use craft::host::PickKind;
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let dir = Folder::new("unembed-key");
+    let (mut app, linked, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let fired = Fired::new(craft::keymap::CommandRef::new("links.unembed"), FireSource::Key, FirePhase::Press, 0.0);
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (0, "select an embedded image to unembed"));
+    app.run("select.set", json!({"ids": [embedded]})).unwrap();
+    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+    assert_eq!(picker.requests().len(), 1, "{}", app.ui.status);
+    assert_eq!(picker.requests()[0].file_name.as_deref(), Some("embedded.png"));
+    picker.cancel();
+    poll(&mut app, &ctx);
+
+    let path = dir.file("other.png", &png(30, 10));
+    let other = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [embedded, other]})).unwrap();
+    crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+    assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save, PickKind::Folder]);
+}
+
+/// On the web, an image that can't be unembedded downloads nothing, and the status bar says why.
+#[test]
+fn unembed_reports_engine_error_without_downloading() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let downloaded = Rc::new(Cell::new(false));
+    let called = Rc::clone(&downloaded);
+    app.services.download = Some(Box::new(move |_, _| {
+        called.set(true);
+        Ok(())
+    }));
+    let id = u64::MAX;
+    let error = app.session.execute("links.unembed", &json!({"id": id})).unwrap_err();
+
+    super::links::unembed(&mut app, id, "image.png");
+
+    assert_eq!(app.ui.status, error.to_string());
+    assert!(!downloaded.get());
+}
+
+/// Unembed needs a save picker for one image and a folder picker for several.
+#[test]
+fn unembed_requires_a_picker_for_one_or_several_embedded_images() {
+    let dir = Folder::new("unembed-no-picker");
+    let (mut app, _, embedded) = app(&dir);
+    let path = dir.file("other.png", &png(30, 10));
+    let other = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
+    assert!(!super::links::can_unembed(&app, 2));
+    for ids in [vec![embedded], vec![embedded, other]] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let result = super::links::run(&mut app, "ui.links.unembed", &json!({})).unwrap();
+        assert_eq!(result.unwrap_err(), "No file picker is available.");
+    }
 }
 
 /// In the document portal, which takes only the name its save panel answered, Unembed… writes

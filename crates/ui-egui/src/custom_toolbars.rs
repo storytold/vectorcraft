@@ -298,6 +298,9 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 /// the toolbar holds its command and [`check_label`] takes it and it is not empty. The saved
 /// preferences and a workspace switched to read their toolbars back through here, and the command
 /// icon set is registered when a kept toolbar holds one of its commands ([`icons::register_for`]).
+/// A button for a command that a click can't run without values becomes the button of the command
+/// that asks for them, when a toolbar can hold that one ([`items::saved_id`]), and keeps its own
+/// label.
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -307,17 +310,19 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
-        for id in &mut b.commands {
-            let now = items::current_id(id);
-            if now != *id {
-                if let Some(label) = b.labels.remove(id) {
-                    b.labels.entry(now.clone()).or_insert(label);
-                }
-                *id = now;
-            }
-        }
+        let labels = std::mem::take(&mut b.labels);
         let mut commands = BTreeSet::new();
-        b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && commands.insert(id.clone()));
+        b.commands.retain_mut(|id| {
+            let now = items::saved_id(id);
+            if now.trim().is_empty() || now.starts_with("tool:") || !commands.insert(now.clone()) {
+                return false;
+            }
+            if let Some(label) = labels.get(id).or_else(|| labels.get(&now)) {
+                b.labels.insert(now.clone(), label.clone());
+            }
+            *id = now;
+            true
+        });
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
         b.labels.retain(|id, label| {
@@ -1745,6 +1750,46 @@ mod tests {
         sanitize(&mut many);
         assert_eq!(many.len(), MAX);
         assert_eq!(many.iter().map(|b| b.id).collect::<BTreeSet<_>>().len(), MAX, "every toolbar has an id of its own");
+    }
+
+    /// A saved button for a command that a click can't run without values becomes the button of the
+    /// command that asks for them, with its own label: Save Swatch Library… saved as
+    /// `swatch.library.save` opens the Save Swatch Library dialog. Align, which needs a direction and
+    /// has no such command, keeps its button, as does Eyedropper Options, whose command no toolbar
+    /// holds.
+    #[test]
+    fn saved_buttons_for_commands_that_need_values_hold_the_commands_that_ask_for_them() {
+        let mut bars = vec![CustomToolbar {
+            commands: ["swatch.library.save", "object.align", "eyedropper.setOptions", "object.group"].map(String::from).to_vec(),
+            ..blank(1, "Mine".into())
+        }];
+        bars[0].labels.insert("swatch.library.save".into(), "Save Swatches".into());
+        sanitize(&mut bars);
+        assert_eq!(bars[0].commands, ["ui.saveSwatchLibrary", "object.align", "eyedropper.setOptions", "object.group"]);
+        assert_eq!(bars[0].labels.get("ui.saveSwatchLibrary").map(String::as_str), Some("Save Swatches"));
+        assert!(!bars[0].labels.contains_key("swatch.library.save"));
+
+        let old = ("swatch.library.save", "Save Swatches");
+        let current = ("ui.saveSwatchLibrary", "Save Library");
+        for buttons in [[old, current], [current, old]] {
+            let mut bars = vec![CustomToolbar {
+                commands: buttons.map(|(id, _)| id.to_owned()).to_vec(),
+                labels: buttons.into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect(),
+                ..blank(1, "Mine".into())
+            }];
+            sanitize(&mut bars);
+            assert_eq!(bars[0].commands, [current.0]);
+            assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(buttons[0].1));
+        }
+
+        let mut bars = vec![CustomToolbar {
+            commands: [old.0, current.0].map(String::from).to_vec(),
+            labels: [(current.0.into(), current.1.into())].into(),
+            ..blank(1, "Mine".into())
+        }];
+        sanitize(&mut bars);
+        assert_eq!(bars[0].commands, [current.0]);
+        assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(current.1));
     }
 
     /// A hidden toolbar that `window.toolbar.dock` or `window.toolbar.float` shows brings back the
