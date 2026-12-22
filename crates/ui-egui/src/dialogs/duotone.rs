@@ -26,7 +26,7 @@ use vectorcraft_effects::addons::duotone::{MAX_TONES, tone_curve_points};
 use super::effect_adjust::{curve_body, json_value};
 // PLAN: assumed `EffectCx` is declared in `effect_params.rs` (ef.C3, effects-w4).
 use super::effect_params::EffectCx;
-use crate::panels::{c32, srgba};
+use crate::panels::srgba;
 
 /// A curve's text: linear, inverse.
 const LINEAR: &str = "0,0 100,100";
@@ -75,8 +75,9 @@ fn tones(fields: &DialogFields) -> Vec<Value> {
 /// The rows of the Duotone dialog: the tones, the curve of one of them and the option.
 pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let swatches = cx.swatches.clone();
+    let effect = cx.clone();
     vec![
-        Param::custom("tones", tl!("Tones"), move |ui, fields, cx| tones_row(ui, fields, &swatches, cx)).full_width(),
+        Param::custom("tones", tl!("Tones"), move |ui, fields, cx| tones_row(ui, fields, &swatches, cx, effect.profiles().as_deref())).full_width(),
         Param::section(tl!("Curve")),
         Param::custom(TONE, tl!("Curve"), |ui, fields, _| curve_rows(ui, fields)).companions(["tones"]).full_width(),
         Param::new("skipSpot", tl!("Skip Objects with Spot Colors"), ParamKind::bool(false)),
@@ -84,7 +85,13 @@ pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
 }
 
 /// A row of cells per tone, so each control stands under the one above it; an edit writes the tones back.
-fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color, bool)], cx: &CustomContext) -> Response {
+fn tones_row(
+    ui: &mut Ui,
+    fields: &mut DialogFields,
+    swatches: &[(String, Color, bool)],
+    cx: &CustomContext,
+    profiles: Option<&vectorcraft_color::cms::Cms>,
+) -> Response {
     let mut tones = tones(fields);
     let labels = tone_labels();
     // The first entry is a process colour, the rest are the document's swatches.
@@ -93,7 +100,7 @@ fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color,
     let mut changed = false;
     let shown = Grid::new(&TONE_COLUMNS).show(ui, |ui, _| {
         for (i, tone) in tones.iter_mut().enumerate().take(MAX_TONES) {
-            changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries, cx);
+            changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries, cx, profiles);
         }
     });
     if changed {
@@ -111,6 +118,7 @@ fn tone_row(
     swatches: &[(String, Color, bool)],
     entries: &[Entry<usize>],
     cx: &CustomContext,
+    profiles: Option<&vectorcraft_color::cms::Cms>,
 ) -> bool {
     let color = tone_color(tone);
     let active = tone.get("active").and_then(Value::as_bool).unwrap_or(true);
@@ -118,10 +126,17 @@ fn tone_row(
     let selected = swatch.and_then(|s| swatches.iter().enumerate().find(|(_, (name, _, _))| name == s));
     let picked = selected.map_or(0, |(k, _)| k + 1);
     let spot = selected.is_some_and(|(_, (_, _, spot))| *spot);
+    let shown = profiles.map_or_else(
+        || srgba(&color),
+        |profiles| {
+            let [r, g, b] = profiles.display_rgb(&color);
+            craft::theme::Srgba::rgb(r, g, b)
+        },
+    );
     let chip = if !spot && matches!(color, Color::Rgb { .. } | Color::Lab { .. }) {
-        egui::Color32::from(cx.drawn_color(srgba(&color)))
+        egui::Color32::from(cx.drawn_color(shown))
     } else {
-        c32(&color)
+        egui::Color32::from(shown)
     };
     let hex = Rgba::from_hex(&format!("#{}", color.to_hex().trim_start_matches('#'))).unwrap_or(Rgba::BLACK);
     let (mut set_active, mut set_pick, mut set_hex) = (None, None, None);
@@ -204,6 +219,7 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
 mod tests {
     use super::*;
     use crate::VectorcraftApp;
+    use crate::panels::c32;
     use crate::panels::color::printable_display;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;

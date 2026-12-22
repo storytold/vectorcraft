@@ -4903,6 +4903,10 @@ mod tests {
     fn a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print() {
         use craft::color_ui::ui::ColorPickerDialog;
 
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+
         for mode in ["cmyk", "rgb"] {
             let mut app = app(100);
             app.run("file.documentColorMode", json!({"mode": mode})).unwrap();

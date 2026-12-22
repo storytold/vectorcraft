@@ -39,7 +39,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
+use crate::panels::color::{DocumentRgb, PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
 use crate::panels::{color_json, color_key, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
@@ -858,6 +858,11 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             return None;
         }
         for (dialog, key) in h.open_dialogs().into_iter().zip(&keys) {
+            if let Some(effect) = app.effect_dialogs.effect.as_ref().filter(|open| open.id == dialog.id)
+                && let Some(state) = key.owner.and_then(find_owner).or(active)
+            {
+                effect.cx.refresh_profiles(&state.doc);
+            }
             let drawn = if !key.cmyk || screen_dialog(dialog_kind(h, &dialog)) {
                 None
             } else if let Some(uid) = key.owner.filter(|_| !key.owner_is_active) {
@@ -890,30 +895,33 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let key = request.key.clone();
         let active = app.session.active();
         let owners = dialog_owners(app, &dialogs);
-        let owner = owners
-            .iter()
-            .find(|(id, _)| *id == parent)
-            .filter(|(_, uid)| active.is_none_or(|st| st.uid != *uid))
-            .and_then(|(_, uid)| app.session.documents().iter().find(|st| st.uid == *uid));
+        let owner = owners.iter().find(|(id, _)| *id == parent).and_then(|(_, uid)| app.session.documents().iter().find(|st| st.uid == *uid));
         let cmyk = owner.or(active).is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
         let inks = owner.map(|st| super::color_context::ColorContext::new(&st.doc).profiles);
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
         // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
         let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
-            let converter = fields_cmyk(&color, cmyk, None);
-            request.color = Some(opening_srgba(&color, converter.as_ref(), None));
+            let converter = fields_cmyk(&color, cmyk, inks.as_ref());
+            request.color = Some(opening_srgba(&color, converter.as_ref(), inks.as_ref()));
             (color, converter)
         });
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
-        let background = owner.zip(inks.as_deref()).map(|(st, profiles)| (st.doc.as_ref(), profiles));
+        let background = owner
+            .filter(|owner| active.is_none_or(|front| front.uid != owner.uid))
+            .zip(inks.as_deref())
+            .map(|(st, profiles)| (st.doc.as_ref(), profiles));
         let (swatches, listed) = swatch_view_of(app, background, over_recolor);
         let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
+        let picker_inks = inks.as_ref().filter(|_| background.is_some());
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
-            .gamut(inks.as_ref().map_or_else(|| gamut(app), |inks| gamut_of(inks.clone())))
+            .gamut(picker_inks.map_or_else(|| gamut(app), |inks| gamut_of(inks.clone())))
             .working_rgb(WorkingRgb);
+        if let Some(profiles) = picker_inks {
+            child = child.working_rgb(DocumentRgb(profiles.clone()));
+        }
         child = drawn_in_print(child, &swatches, &listed, printed, inks.as_ref()).swatch_view(swatches);
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.

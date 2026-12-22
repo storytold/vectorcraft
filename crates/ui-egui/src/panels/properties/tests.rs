@@ -187,6 +187,28 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 /// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
 #[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
+#[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
     let (first, second) = (group_at(&mut app, 20.0), group_at(&mut app, 160.0));

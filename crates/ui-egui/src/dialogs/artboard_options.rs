@@ -23,7 +23,7 @@ use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
@@ -388,8 +388,15 @@ fn length_row(ui: &mut Ui, label: impl Into<Label>, salt: &str, value: f64, leng
     let label = label.into();
     let mut typed = None;
     Field::new(label.clone()).id_salt(salt).show(ui, |ui, _| {
-        typed =
-            NumberField::length(label.clone(), Bind::given(Some(value)), lengths).id_salt(salt).show(ui).edit.events.committed().copied().flatten();
+        typed = NumberField::length(label.clone(), Bind::given(Some(value)), lengths)
+            .id_salt(salt)
+            .sizing(Sizing::Content)
+            .show(ui)
+            .edit
+            .events
+            .committed()
+            .copied()
+            .flatten();
     });
     typed
 }
@@ -727,6 +734,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let mode = st.doc.color_mode;
             let cmyk = mode == ColorMode::Cmyk;
             if d.setup.drawn.is_some() != cmyk || d.setup.display_context.validate(&st.doc).is_err() {
+                let was_current = std::sync::Arc::ptr_eq(&d.setup.display_context.profiles, &d.setup.color_context.profiles);
                 d.setup.fills = fill_colors_for_mode(mode);
                 d.setup.display_context = if d.setup.color_context.validate(&st.doc).is_ok() {
                     d.setup.color_context.clone()
@@ -734,6 +742,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     super::color_context::ColorContext::new(&st.doc)
                 };
                 d.setup.drawn = background_drawn(cmyk, &d.setup.display_context);
+                if was_current && !std::sync::Arc::ptr_eq(&d.setup.display_context.profiles, &d.setup.color_context.profiles) {
+                    announce(ctx, tl!("The color settings changed. Reopen this dialog to continue."), Politeness::Polite);
+                }
                 ctx.request_repaint();
             }
         }
@@ -898,6 +909,31 @@ mod tests {
 
     fn actual_value(panel: &crate::tests::panel_harness::Panel) -> ArtboardOptionsValue {
         panel.app().dialogs().unwrap().with(|host| host.get::<ArtboardOptionsDialog>().unwrap().value.clone())
+    }
+
+    #[test]
+    fn fractional_artboard_lengths_show_their_full_unit_suffix() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        set(&panel.app(), &[("x", json!(1234.5678)), ("y", json!(567.8901))]).unwrap();
+        panel.frame();
+        panel.frame();
+        let shapes = panel.clipped_shapes();
+        for label in ["Width:", "Height:", "X:", "Y:"] {
+            let value = panel.value_role(label, Role::SPIN_BUTTON).unwrap();
+            assert!(value.ends_with("mm"), "{label}: {value}");
+            let whole = shapes.iter().any(|(clip, shape)| match shape {
+                egui::Shape::Text(text) if text.galley.text() == value.as_str() => clip.expand(0.5).contains_rect(text.visual_bounding_rect()),
+                _ => false,
+            });
+            assert!(whole, "the full {label} value {value} fits its visible field");
+        }
     }
 
     #[test]
@@ -1366,7 +1402,8 @@ mod tests {
         pump(&mut panel.app(), &crate::testing::ui_context());
         let current = expected(&panel.app());
         assert_ne!(old, current);
-        assert!(painted(&mut panel, current));
+        let disabled_alpha = panel.ctx().global_style().visuals.disabled_alpha();
+        assert!(painted(&mut panel, current.gamma_multiply(disabled_alpha)));
         assert!(ok(&mut panel.app()).is_err());
     }
 

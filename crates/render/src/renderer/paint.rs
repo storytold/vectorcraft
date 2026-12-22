@@ -32,6 +32,21 @@ impl Renderer {
         ctx.stroke_path(&screen);
     }
 
+    /// Fill effected geometry within the existing visible band when its valid device bounds
+    /// extend far beyond the view. The caller has already set paint and fill rule from the
+    /// original geometry.
+    pub(crate) fn fill_effect_path(ctx: &mut RenderContext, f: &Frame, bp: &BezPath) {
+        let control = bp.control_box();
+        if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
+            #[cfg(test)]
+            SHAPES_CUT.with(|count| count.set(count.get() + 1));
+            let clipped = guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f));
+            ctx.fill_path(&clipped);
+        } else {
+            ctx.fill_path(bp);
+        }
+    }
+
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
     /// glyph of live type ([`Self::outline_type`]). Both paths use the band without stroke reach
     /// when the shape extends far past the view.
@@ -166,7 +181,7 @@ impl Renderer {
                     if !st.visible || st.paint.is_none() || st.width <= 0.0 {
                         continue;
                     }
-                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
+                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
                     match p.bands {
@@ -242,18 +257,39 @@ impl Renderer {
         self.draw_stroke_with_geometry(ctx, f, xf, bp, rule, st, chars, bounds, None);
     }
 
-    /// Draw a stroke on geometry kept by a live effect. Its exact outline can be reused while
-    /// that immutable path stays alive.
+    /// Draw a stroke on the geometry of a live effect. Reuse an immutable path's exact outline
+    /// when available, or use the visible band when the effected path reaches far past the view.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_effect_stroke(
         &mut self,
         ctx: &mut RenderContext,
         f: &Frame,
-        geometry: &Arc<BezPath>,
+        bp: &BezPath,
         rule: FillRule,
         st: &StrokeLayer,
         bounds: Rect,
+        geometry: Option<&Arc<BezPath>>,
     ) {
-        self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, geometry, rule, st, None, bounds, Some(geometry));
+        let contour = matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some());
+        if contour || !guard::needs_cut(bp.control_box(), f.view) {
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+            return;
+        }
+        #[cfg(test)]
+        SHAPES_CUT.with(|c| c.set(c.get() + 1));
+        let tol = cut_tolerance(f);
+        let kept = self.band.replace((guard::band(f.visible, 0.0), tol));
+        if draws_cut_line(st) {
+            let width = st.width.max(min_display_width(st, f.px, Affine::IDENTITY));
+            let stroke_band = guard::band(f.visible, crop_reach(st, width * 2.0, 0.0, 0.0));
+            let cut = guard::clip_stroke(bp, stroke_band, tol);
+            let cur = self.cur.take();
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None);
+            self.cur = cur;
+        } else {
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+        }
+        self.band = kept;
     }
 
     #[allow(clippy::too_many_arguments)]

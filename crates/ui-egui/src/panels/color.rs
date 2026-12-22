@@ -137,6 +137,32 @@ impl ColorModel for WorkingRgb {
     }
 }
 
+pub(crate) struct DocumentRgb(pub Arc<cms::Cms>);
+
+impl ColorModel for DocumentRgb {
+    fn id(&self) -> &'static str {
+        WorkingRgb.id()
+    }
+    fn name(&self) -> &'static str {
+        WorkingRgb.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static RGB: RgbModel = RgbModel;
+        RGB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        let rgb = self.0.srgb_to_rgb([c.r, c.g, c.b]);
+        ModelValues::new("rgb", &rgb.map(|value| (value * 255.0).clamp(0.0, 255.0)))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        let [r, g, b] = self.0.display_rgb(&Color::rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0));
+        Srgba::rgb(r, g, b)
+    }
+    fn default_on(&self) -> DefaultOn {
+        WorkingRgb.default_on()
+    }
+}
+
 /// The colour's values in its own model (working RGB 0 to 255, CMYK %, K %, Lab L*a*b*), which the
 /// framework's rows show and edit.
 pub fn model_values(c: &Color) -> ModelValues {
