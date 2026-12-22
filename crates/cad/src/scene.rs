@@ -518,9 +518,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does the outline that the clipping path `clip` clips to reach `region`?
-fn clip_reaches(clip: &Node, region: Rect) -> bool {
-    vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+/// Does the clipping path `clip` show the art it clips, in `region` when one is given? Without an
+/// outline it clips to nothing.
+fn clip_shows(clip: &Node, region: Option<Rect>) -> bool {
+    let outline = stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
+    outline.is_some_and(|(path, _)| !path.elements().is_empty() && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
 }
 
 /// The layer flags art inherits from the layers around it.
@@ -724,11 +726,11 @@ impl<'a> Scene<'a> {
         match &n.kind {
             NodeKind::Layer { children, clip, .. } => {
                 let outer = self.open_layer(n);
-                self.children(children, *clip, off);
+                self.children(children, *clip);
                 (self.layer, self.flags) = outer;
             }
-            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip, off),
-            NodeKind::Group { children, clip } => self.children(children, *clip, off),
+            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip),
+            NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -850,10 +852,10 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
-    /// paints its fills below the others and its strokes over them. If the container's visual box is
-    /// off the region (`off`), its fills and clipped art are written only if the clipping outline
-    /// reaches the region. Otherwise its sublayers are written as empty DXF layers.
-    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
+    /// paints its fills below the others and its strokes over them. The fills and the clipped art are
+    /// written only if the clipping path has an outline, on the region when the drawing is cropped to
+    /// it. Otherwise the container's sublayers are written as empty DXF layers.
+    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
             return;
@@ -862,14 +864,14 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if !off || clip_reaches(first, self.o.region) {
+        if clip_shows(first, self.o.crop.then_some(self.o.region)) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
             let before = self.next;
             rest.iter().for_each(|c| self.node(c, false));
             // Clipped art off the region is left out, not written whole.
-            if !off || self.next > before {
+            if self.next > before {
                 self.warn(CLIPPING);
             }
         } else {
@@ -892,12 +894,12 @@ impl<'a> Scene<'a> {
     /// Group `n` as a block of its children's entities and an INSERT that places it on the current
     /// layer ([`DxfOptions::group_blocks`]). The block's base point is the drawing's origin, so its
     /// entities keep their coordinates. A group that writes no entity writes no block.
-    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
+    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
         let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
         let after = self.next;
         let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
         let owner = std::mem::replace(&mut self.owner, record);
-        self.children(children, clip, off);
+        self.children(children, clip);
         let entities = std::mem::replace(&mut self.e, outer).into_string();
         self.owner = owner;
         if entities.is_empty() {

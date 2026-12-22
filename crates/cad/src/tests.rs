@@ -1693,6 +1693,68 @@ fn crop_leaves_out_what_a_layer_clips_off_the_region() {
     }
 }
 
+/// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
+/// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
+/// it, a cropped drawing holds the stroke, without the rectangle and the note about clipping masks.
+/// It holds all of them when the path reaches the region, and so does a drawing that is not cropped.
+#[test]
+fn crop_leaves_out_what_a_path_clips_when_only_its_stroke_reaches_the_region() {
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let mut d = doc_with(|d| {
+                let clip = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue.clone(), 10.0);
+                let member = path(d, shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red.clone(), Paint::None, 0.0);
+                if layer {
+                    vec![clip, member]
+                } else {
+                    vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+                }
+            });
+            if layer {
+                let id = d.layers[0].id;
+                clip_layer(&mut d, id);
+            }
+            for (crop, group_blocks) in [(true, false), (true, true), (false, false)] {
+                let out = export(&d, &DxfOptions { crop, group_blocks, ..opts(&d) }).unwrap();
+                let case = format!("path to {right}, layer={layer}, crop={crop}, blocks={group_blocks}");
+                let written = reaches || !crop;
+                assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{case}: {:?}", out.warnings);
+                // A group written as a block has its entities there.
+                if layer || !group_blocks {
+                    let colors: Vec<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+                    assert!(colors.iter().any(|c| c == "255"), "{case}: {colors:?}");
+                    assert_eq!(colors.iter().any(|c| c == "16711680"), written, "{case}: {colors:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A clip group whose clipping path is a group of two rectangles, clipping by their overlap, holds a
+/// rectangle on the region. When the two do not overlap they clip to nothing, and the rectangle is
+/// left out without the note about clipping masks, whether the drawing is cropped or not.
+#[test]
+fn what_a_path_without_an_outline_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let d = doc_with(|d| {
+            let parts =
+                [10.0, second].map(|x| Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, Paint::None, 0.0)));
+            let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+            clip.extras_mut().clip_intersect = true;
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), overlap, "second from {second}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, overlap, "second from {second}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
 /// both alone and as a symbol's art.
 #[test]
@@ -1733,9 +1795,9 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 /// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
 /// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
 /// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
-/// brush art. As the clipping path of a clip group or layer it is written the same way, without the art it
-/// clips, which shows inside it alone, off the region. An image with that stroke, which paints no
-/// brush art on it, is left out. An object left out gives no note about its blending mode.
+/// brush art. As the clipping path of a clip group or layer it is written the same way, without the
+/// art it clips, which shows inside it alone, off the region. An image with that stroke, which paints
+/// no brush art on it, is left out. An object left out gives no note about its blending mode.
 #[test]
 fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
     let cases = [

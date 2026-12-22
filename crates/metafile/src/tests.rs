@@ -527,6 +527,80 @@ fn what_a_layer_clips_off_the_region_is_left_out() {
     }
 }
 
+/// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
+/// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
+/// it, the stroke is written without the rectangle and, in formats without clips, without the note
+/// about clipping masks. They are written when the path reaches the region.
+#[test]
+fn what_a_path_clips_is_left_out_when_only_its_stroke_reaches_the_region() {
+    for (right, reaches) in [(-3.0, false), (10.0, true)] {
+        for layer in [true, false] {
+            let clip = path(shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), Paint::None, blue(), 10.0);
+            let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+            let d = if layer {
+                let mut d = doc_with(200.0, 100.0, vec![clip, member]);
+                clip_first_layer(&mut d);
+                d
+            } else {
+                let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+                doc_with(200.0, 100.0, vec![group])
+            };
+            for clipping in [true, false] {
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+                let case = format!("path to {right}, layer={layer}, clipping={clipping}");
+                let stroked = fills(&ops).iter().any(|(_, rgb)| *rgb == [0, 0, 255])
+                    || ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { pen, .. } if pen.rgb == [0, 0, 255]));
+                assert!(stroked, "{case}: {ops:?}");
+                assert_eq!(fills(&ops).iter().any(|(_, rgb)| *rgb == [255, 0, 0]), reaches, "{case}: {ops:?}");
+                assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), reaches && !clipping, "{case}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// An unpainted clipping path on the region, with stroke lobes baked into its outline, clips a
+/// rectangle. The note about clipping masks (without clips) and the report of the lobes (in EMF) are
+/// given when the rectangle is on the region, and not when it is left of the region and left out.
+#[test]
+fn a_clipping_path_on_the_region_gives_its_notes_only_with_clipped_art() {
+    for (right, written) in [(-20.0, false), (60.0, true)] {
+        let mut clip = path(shapes::rectangle(Rect::new(-60.0, 40.0, 10.0, 60.0)), Paint::None, Paint::None, 0.0);
+        clip.extras_mut().baked_stroke_lobes = true;
+        let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, right, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let scene = || crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let ((ops, warnings), reported) = vectorcraft_effects::stroke::with_lobe_fallback(scene);
+            let case = format!("rectangle to {right}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), written && !clipping, "{case}: {warnings:?}");
+            assert_eq!(reported, written && clipping, "{case}");
+        }
+    }
+}
+
+/// A clip group whose clipping path is a group of two rectangles, clipping by their overlap, holds a
+/// rectangle on the region. When the two do not overlap they clip to nothing, and the rectangle is
+/// left out, with clips and without, as is the note about clipping masks.
+#[test]
+fn what_a_path_without_an_outline_clips_is_left_out() {
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let part = |x: f64| Arc::new(path(shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(0), vec![part(10.0), part(second)]);
+        clip.extras_mut().clip_intersect = true;
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("second from {second}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), overlap, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), overlap && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
 /// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
 /// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
 /// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
@@ -612,9 +686,9 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
 /// onto the region, is written as that brush art, with clips (EMF) and without: alone, in a group,
 /// as a compound path and as a symbol's art. Its blue fill, which is off the region, is left out. So
 /// is the whole path without its brush, and where the nib stops short of the region. As the clipping
-/// path of a clip group or layer it is written the same way, without the art it clips, which shows inside it
-/// alone, off the region. An image with that stroke, which paints no brush art on it, is left out.
-/// An object left out gives no note about its blending mode.
+/// path of a clip group or layer it is written the same way, without the art it clips, which shows
+/// inside it alone, off the region. An image with that stroke, which paints no brush art on it, is
+/// left out. An object left out gives no note about its blending mode.
 #[test]
 fn a_path_whose_brush_art_reaches_the_region_is_written() {
     let cases = [

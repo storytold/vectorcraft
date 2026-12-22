@@ -104,11 +104,6 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does the outline that the clipping path `clip` clips to reach `region`?
-fn clip_reaches(clip: &Node, region: Rect) -> bool {
-    vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
-}
-
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
@@ -274,7 +269,7 @@ impl<'a> Scene<'a> {
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip, off),
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -370,10 +365,10 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
-    /// below them, its stroke over them); without clipping they are written whole. If the container's
-    /// visual box is off the region (`off`), its fill and clipped art are written only if the
-    /// clipping outline reaches the region.
-    fn children(&mut self, children: &[Arc<Node>], clip: bool, off: bool) {
+    /// below them, its stroke over them); without clipping they are written whole. The fill and the
+    /// clipped art are written only if the clipping path has an outline, on the region unless pattern
+    /// tiles are written whole.
+    fn children(&mut self, children: &[Arc<Node>], clip: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
             return;
@@ -383,20 +378,13 @@ impl<'a> Scene<'a> {
             self.node(background, false);
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
-        let (outline, lobes) = if self.clips {
-            // Nothing to clip by hides the clipped art (as on the canvas).
-            let (outline, lobes) =
-                stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(first)));
-            let Some((path, rule)) = outline else { return };
-            (Some((path, rule)), lobes)
-        } else {
-            (None, false)
-        };
-        if !off || clip_reaches(first, self.region) {
-            let clipped = outline.is_some();
+        let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(first)));
+        // Nothing to clip by hides the clipped art (as on the canvas), and so does an outline off the region.
+        let shows = |path: &BezPath| !path.elements().is_empty() && (self.whole_tiles || overlaps(path.bounding_box(), self.region));
+        if let Some((path, rule)) = outline.filter(|(path, _)| shows(path)) {
             let start = self.ops.len();
             let outer_crop = self.crop;
-            if let Some((path, rule)) = outline {
+            if self.clips {
                 if let Some(c) = self.crop {
                     let b = path.bounding_box();
                     self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
@@ -409,14 +397,14 @@ impl<'a> Scene<'a> {
             let before = self.ops.len();
             rest.iter().for_each(|c| self.node(c, false));
             // Clipped art off the region is left out, not written whole.
-            if !clipped && (!off || self.painted_since(before)) {
+            if !self.clips && self.painted_since(before) {
                 self.warn(CLIPPING);
             }
-            if lobes && (!off || self.painted_since(start)) {
+            if self.clips && lobes && self.painted_since(start) {
                 stroke::note_lobe_fallback();
             }
             self.crop = outer_crop;
-            if clipped {
+            if self.clips {
                 self.ops.push(Op::Unclip);
             }
         }
