@@ -381,15 +381,19 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        let outline = if self.clips {
+        // The stroke lobes baked into the outline are reported once art is written inside it.
+        let (outline, lobes) = if self.clips {
             // Nothing to clip by hides the clipped art (as on the canvas).
-            let Some((path, rule)) = vectorcraft_effects::clip_outline_for_output(first) else { return };
-            Some((path, rule))
+            let (outline, lobes) =
+                stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(first)));
+            let Some((path, rule)) = outline else { return };
+            (Some((path, rule)), lobes)
         } else {
-            None
+            (None, false)
         };
         if !off || clip_reaches(first, self.region) {
             let clipped = outline.is_some();
+            let start = self.ops.len();
             let outer_crop = self.crop;
             if let Some((path, rule)) = outline {
                 if let Some(c) = self.crop {
@@ -406,6 +410,9 @@ impl<'a> Scene<'a> {
             // Clipped art off the region is left out, not written whole.
             if !clipped && (!off || self.painted_since(before)) {
                 self.warn(CLIPPING);
+            }
+            if lobes && (!off || self.painted_since(start)) {
+                stroke::note_lobe_fallback();
             }
             self.crop = outer_crop;
             if clipped {
