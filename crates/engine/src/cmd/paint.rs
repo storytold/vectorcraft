@@ -1392,6 +1392,10 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
         let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
         super::typepath::note_frame_edit(s, p, row, None);
+        if p.get("item").is_none() && p.get("aligned") == Some(&Value::Bool(true)) {
+            // An implicit row was resolved by its literal index across all frames.
+            s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
+        }
         let has_item = |n: &Node| {
             let Some(&index) = rows.get(&n.id) else { return false };
             super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some())
@@ -2611,9 +2615,15 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
 /// Saved null target keys count as omitted when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
-    if s.doc()?.doc.mask_edit.is_none() && !super::typepath::targets(s, p)?.is_empty() {
+    let recorded = super::typepath::recorded_targets(s, p, C)?.is_some();
+    if recorded && s.doc()?.doc.mask_edit.is_some() {
+        return Err(bad(C, "a recorded frame edit cannot run while editing an opacity mask"));
+    }
+    if s.doc()?.doc.mask_edit.is_none() && (recorded || !super::typepath::targets(s, p)?.is_empty()) {
         for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
-            if !matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id") {
+            if !(matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id")
+                || (recorded && key == "recordedTypePath"))
+            {
                 return Err(bad(C, format!("`{key}` is not supported on a selected type path row; give ids to edit the type object")));
             }
         }
@@ -2638,6 +2648,12 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "give opacity or blend"));
         }
         let mut row = json!({"index": index});
+        if recorded {
+            row["recordedTypePath"] = Value::Bool(true);
+        }
+        if p.get("item").is_none() {
+            s.note_journal("item", json!(index));
+        }
         for key in ["opacity", "blend"] {
             if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
                 row[key] = value.clone();

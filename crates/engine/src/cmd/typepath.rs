@@ -114,6 +114,7 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
 /// Resolve paint rows independently for aligned edits, preserving literal validation otherwise.
 pub(crate) fn row_items(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<std::collections::HashMap<NodeId, Option<usize>>> {
     if super::switch_or(p, "aligned", false, cmd)?
+        && !(s.replaying() && p.get("recordedLiteralTypePathRow") == Some(&Value::Bool(true)))
         && let Some(index) = p.get("item").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
     {
         item(s, p, ids.get(..1).unwrap_or(ids), fill, cmd)?;
