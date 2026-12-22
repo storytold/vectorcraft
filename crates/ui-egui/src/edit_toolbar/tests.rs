@@ -231,30 +231,33 @@ fn scrolling_the_tools_panel_keeps_the_drawer_open() {
     let mut app = app();
     let ctx = ctx();
     let (nodes, mut time) = open_drawer(&mut app, &ctx, size);
-    // The rail's Edit Toolbar button is the smallest node of that name; the drawer is the largest.
-    let opener = named(&nodes, EDIT).into_iter().min_by(|a, b| a.area().total_cmp(&b.area())).expect("the rail's Edit Toolbar button");
-    let at = pos2(opener.center().x, size.y / 2.0);
+    // The rail's Edit Toolbar button is the node of that name outside the drawer, whose title has the name too. Its
+    // size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
+    let rail_button = |nodes: &Nodes| {
+        let open = drawer(nodes);
+        named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
+    };
+    let at = pos2(rail_button(&nodes).center().x, size.y / 2.0);
     frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(-5000.0)]);
     for _ in 0..4 {
         time += 0.05;
         frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
     }
     assert!(app.ui.tools_drawer, "premise: scrolled to the foot, the drawer is open");
-    let nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
-    let rail_button = |nodes: &Nodes| named(nodes, EDIT).into_iter().find(|rect| rect.width() <= opener.width() + 1.0);
-    let foot = rail_button(&nodes).expect("the rail's Edit Toolbar button");
-    let mut moved = false;
+    let mut nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
+    let foot = rail_button(&nodes);
+    assert!(foot.is_positive(), "premise: scrolled to the foot, the rail shows its Edit Toolbar button: {foot:?}");
     for step in 0..30 {
         time += 0.05;
         frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(2.0)]);
         for _ in 0..3 {
             time += 0.05;
-            let nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
-            moved |= rail_button(&nodes).is_some_and(|rect| (rect.center().y - foot.center().y).abs() > 1.0);
+            nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
         }
         assert!(app.ui.tools_drawer, "a scroll up by {} points closed the drawer", 2 * (step + 1));
     }
-    assert!(moved, "the wheel moved the Tools rail’s Edit Toolbar button");
+    let gone = rail_button(&nodes);
+    assert!(!gone.is_positive(), "the scroll took the rail's Edit Toolbar button out of view: {foot:?}, then {gone:?}");
 }
 
 #[test]
