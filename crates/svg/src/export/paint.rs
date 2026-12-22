@@ -1059,8 +1059,8 @@ impl Writer<'_> {
                 // around it in the document: a square that far to each side, as it measures in
                 // user space along each axis (a miter corner reaches that far along both).
                 let symbols = self.symbol_lookup.unmeasured();
-                let mut placements = MAX_BOX_PLACEMENTS;
-                let visual = if sf.measured() { box_with_type(&symbols, &input, &mut placements) } else { input.visual_bounds_with(&symbols) };
+                let mut left = MAX_BOX_OBJECTS;
+                let visual = if sf.measured() { box_with_type(&symbols, &input, &mut left) } else { input.visual_bounds_with(&symbols) };
                 let visual = visual.unwrap_or_default();
                 let user_box = if sf.moves_only() {
                     visual - sf.origin()
@@ -1248,16 +1248,18 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
     }
 }
 
-/// The most symbol instances and live objects expanded to measure the box of one filtered object
-/// ([`box_with_type`]). These placements can multiply through nesting.
-const MAX_BOX_PLACEMENTS: usize = 4096;
+/// The most objects that the symbol instances and live objects in one filtered object may expand to
+/// while its box is measured ([`box_with_type`]). Nesting can multiply them.
+const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
 /// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
-/// clipping path counts. `placements` is how many more symbol instances and live objects may be
-/// expanded. Beyond that limit, the box grows by the conservative reach. Type itself uses no placements.
-fn box_with_type(symbols: &SymbolBoxes, n: &Node, placements: &mut usize) -> Option<Rect> {
+/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
+/// nested in them included, may expand to. The boxes of the first one that needs more and of all
+/// after it grow by the conservative reach instead. Type itself uses none of them.
+fn box_with_type(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Rect> {
+    use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
     use vectorcraft_effects::outline_art;
     let visual = n.visual_bounds_with(symbols);
     let reach = vectorcraft_effects::type_reach_within(symbols, n);
@@ -1270,24 +1272,87 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, placements: &mut usize) -> Opt
         _ => vec![],
     };
     if !members.is_empty() {
-        return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, placements)));
-    }
-    if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) {
-        let Some(left) = placements.checked_sub(1) else { return visual.map(|b| b.inflate(reach, reach)) };
-        *placements = left;
+        return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, left)));
     }
     let doc = Some(symbols.document());
-    let drawn = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => symbols.measure_art(symbol, |art| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten(),
+    let outlined = || match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols
+            .measure_art(symbol, |art| {
+                // Charged before the art is copied.
+                reserve_placement_work(|| art.count_with_masks()).then(|| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten()
+            })
+            .flatten(),
         _ => outline_art(doc, n, None),
     };
+    let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
+        let grown = visual.map(|b| b.inflate(reach, reach));
+        if *left == 0 {
+            return grown;
+        }
+        let expanded = with_placement_work(left, || {
+            let drawn = outlined();
+            let objects = drawn.as_ref().map_or(1, Node::count_with_masks);
+            (drawn, objects)
+        });
+        let Some((drawn, _)) = expanded else {
+            // Nothing after it is counted or expanded either.
+            *left = 0;
+            return grown;
+        };
+        drawn
+    } else {
+        outlined()
+    };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
-    craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, placements)))
+    craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, left)))
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
 pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id))
+}
+
+#[cfg(test)]
+mod box_with_type_tests {
+    use super::*;
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol};
+
+    /// The live objects inside a live object, and the art of a symbol instance, count toward the
+    /// objects that measuring may expand to.
+    #[test]
+    fn expanded_objects_count_toward_the_limit_wherever_they_are_nested() {
+        const LIMIT: usize = 500;
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let wedge = |id, y| {
+            let t = vectorcraft_text::test_fonts::wedge_type(Point::new(0.0, y), style.clone()).unwrap();
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![wedge(1, 0.0), wedge(2, 200.0)], spec: Box::new(spec) });
+        // 100 copies of the blend, each with two keys and three steps.
+        let mut grid = RepeatSpec::grid(vec![Arc::new(blend.clone())], 10.0, 10.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (10, 10);
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut d = Document::new(300.0, 300.0);
+        let crowd = Node::group(NodeId(5), (0..LIMIT as u64).map(|i| wedge(10 + i, i as f64)).collect());
+        d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: Arc::new(crowd) });
+        let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf: Affine::IDENTITY });
+
+        let symbols = d.symbol_boxes();
+        for (what, n, fits) in [("blend", &blend, true), ("repeat of blends", &repeat, false), ("symbol", &instance, false)] {
+            let visual = n.visual_bounds_with(&symbols).unwrap();
+            let reach = vectorcraft_effects::type_reach_within(&symbols, n);
+            let grown = visual.inflate(reach, reach);
+            let mut left = LIMIT;
+            let measured = box_with_type(&symbols, n, &mut left).unwrap();
+            assert!(if fits { (1..LIMIT).contains(&left) } else { left == 0 }, "{what}: {left} left");
+            // The spikes reach past the visual box, but not as far as the reach allows for.
+            assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
+            assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
 }
 
 #[cfg(test)]
