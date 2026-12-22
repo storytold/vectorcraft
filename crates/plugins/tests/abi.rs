@@ -715,7 +715,8 @@ fn a_sectioned_module_s_imports_and_exports_are_checked_before_it_runs() {
 /// way its manifest is read.
 #[test]
 fn a_tool_s_initial_memory_fits_the_limit_of_its_runs() {
-    let manifest = r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":7,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let manifest =
+        r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":7,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
     let most = (vectorcraft_plugins::tool::MAX_MEMORY >> 16) as u32;
     for text in [tpl::module, tpl::sectioned] {
         let load = |pages: u32| Plugin::load(&build(&text(manifest, tpl::ECHO, "", pages)), Limits::default());
