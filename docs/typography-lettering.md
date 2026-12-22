@@ -6,7 +6,7 @@
 - **Custom lettering:** convert text to vector outlines and reshape the letters for a title or logo.
 - **Reusable font files:** Create Font turns character artboards into TTF, OTF and other font formats.
 
-The lettering steps apply to editable type and outlined artwork. Current VectorCraft also supports the Create Font workflow below. Desktop builds use installed system fonts and the fonts folder beside the application. The web app uses deployment fonts and supports adding font files for the current browser session.
+The lettering steps apply to editable type and outlined artwork. Current VectorCraft also supports the Create Font workflow below. Desktop builds use installed system fonts and bundled fonts. For your own font files, use the `Fonts` folder inside the VectorCraft settings folder (for example, `~/.config/vectorcraft/Fonts` on Linux). In portable mode this is `VectorCraftData/Fonts` beside the application. The web app uses deployment fonts and supports adding font files for the current browser session.
 
 ## Getting started with the Type Tool
 
@@ -92,7 +92,7 @@ Yes. Choose **Type → Create Font…** to author and export a font from charact
 3. Preview sample text. Check the glyph outlines and coverage for the character sets you want to support.
 4. Export the font as TTF, OTF, WOFF or WOFF2. The dialog also supports SVG fonts, UFOZ archives, family collections, web font packages and printable PDF specimens.
 
-Font settings are saved with the VectorCraft document. Create Font also supports color glyph layers and palettes, variable axes, OpenType features and metadata. Variable OpenType output with CFF2 outlines remains pending in open pull request #13020. See [Type parity](type-parity.md) for the current feature scope.
+Click **Save Settings**, then save the VectorCraft document to keep the font family, metrics and other choices. Exporting uses the current settings without saving them in the document. Create Font also supports color glyph layers and palettes, variable axes, OpenType features and metadata. Variable OpenType output with CFF2 outlines remains pending in open pull request #13020. See [Type parity](type-parity.md) for the current feature scope.
 
 Character panel spacing formats the selected text in your drawing. Set font-wide glyph metrics and kerning in Create Font.
 
