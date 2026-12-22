@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use craft_geom::{ParamCurve, PathData, PathSeg};
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
@@ -13,6 +13,33 @@ fn start(p: Point) -> SubPath {
 
 fn piece(x: f64, y: f64, stroke: Stroke) -> Piece {
     Piece { to: pt(x, y), stroke, turn: DEFAULT_TURN, flip: false }
+}
+
+#[test]
+fn length_handle_hit_uses_the_nearest_handle_and_keeps_the_first_tie() {
+    let (mut doc, id) = doc_with_rect();
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("path fixture") };
+    let line = |y| SubPath::new(vec![Anchor::corner(pt(100.0, y)), Anchor::corner(pt(200.0, y))], false);
+    *path = PathData { subpaths: vec![line(100.0), line(104.0)] };
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = QuickPenTool::default();
+    let x = 200.0 + cx.tol(LENGTH_HANDLE_PX);
+    let nearest = tool.length_handle_at(&cx, pt(x, 104.0)).unwrap();
+    assert_eq!((nearest.si, nearest.at_start), (1, false));
+    let tie = tool.length_handle_at(&cx, pt(x, 102.0)).unwrap();
+    assert_eq!((tie.si, tie.at_start), (0, false));
+    assert!(tool.length_handle_at(&cx, pt(500.0, 500.0)).is_none());
+    tool.hover = Some(pt(x, 102.0));
+    let mut overlays = Vec::new();
+    assert!(tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
+    tool.hover = Some(pt(500.0, 500.0));
+    overlays.clear();
+    assert!(!tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
 }
 
 /// Every sampled point of the segments from anchor `from` on lies `r` from `center`.
@@ -486,8 +513,8 @@ fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickP
             id: Some(id),
             pieces: vec![pc],
             kept: vec![1],
-            seen: Some(seen),
-            before_press: Some(Arc::new(before)),
+            seen: Some(Seen { node: seen, place: Affine::IDENTITY }),
+            before_press: Some(Seen { node: Arc::new(before), place: Affine::IDENTITY }),
             ..Default::default()
         }),
         press: Some(Press { at: pc.to, dragged: false, begun: true, end: None }),

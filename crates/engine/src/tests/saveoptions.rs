@@ -227,7 +227,7 @@ fn native_template_saves_keep_the_document_pdf_preference() {
     assert!(vectorcraft_format::pdf_content(&bytes).is_none());
     assert_eq!(
         vectorcraft_format::load_file(&bytes).unwrap().info.version,
-        vectorcraft_format::VERSION,
+        vectorcraft_format::LIVE_STAR_SINCE,
         "unrelated format options are not carried over"
     );
     let r = s.execute("file.saveAsTemplate", &json!({"format": "template", "pdfCompatible": true})).unwrap();
@@ -484,6 +484,28 @@ fn a_remembered_artboard_the_document_no_longer_has_is_dropped() {
     assert!(r["path"].as_str().is_some_and(|p| p.ends_with("kept.ai")), "{r}");
 }
 
+/// A save with remembered options finds the artboard in the confirmed drawing during a preview reorder.
+#[test]
+fn a_remembered_svg_artboard_uses_the_confirmed_order_during_a_preview() {
+    let dir = Folder::new("remembered-preview-artboard");
+    let path = dir.file("drawing.svg");
+    let mut s = three_boards();
+    s.execute("artboard.setProps", &json!({"index": 2, "width": 150})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "artboard": 2})).unwrap();
+    let view_box = || {
+        let svg = std::fs::read_to_string(&path).unwrap();
+        svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap().to_owned()
+    };
+    let expected = view_box();
+
+    s.begin_interaction("Reorder Artboards").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("artboard.reorder", &json!({"index": 2, "to": 0})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    assert_eq!(view_box(), expected);
+}
+
 #[test]
 fn a_remembered_artboard_pick_follows_the_artboards_it_named() {
     let dir = Folder::new("remembered-pick");
@@ -656,7 +678,8 @@ fn precision_is_not_remembered_for_new_documents() {
 #[test]
 fn a_new_document_starts_at_the_current_native_version() {
     let dir = Folder::new("version-preferences");
-    let current = json!(vectorcraft_format::VERSION);
+    // The version a standard canvas is saved in.
+    let current = json!(vectorcraft_format::LIVE_STAR_SINCE);
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let path = dir.file("old.vectorcraft");

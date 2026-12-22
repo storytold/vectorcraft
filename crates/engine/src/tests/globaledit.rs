@@ -668,13 +668,20 @@ fn any_selected_member_leads_and_fills_reach_the_others_only_when_they_change() 
     assert!(close(bounds(&s, a), Rect::new(50.0, 0.0, 150.0, 100.0)), "{:?}", bounds(&s, a));
     assert!(close(bounds(&s, c), Rect::new(510.0, 0.0, 530.0, 20.0)), "{:?}", bounds(&s, c));
     assert_eq!(fill(&s, c), c_fill);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Move");
     // A new fill reaches all of them, and the stroke weight stays the model's, not scaled.
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Fill Color");
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     for id in [a, b, c] {
         assert_eq!(fill(&s, id), "#ff0000");
         assert_eq!(node(&s, id).appearance.stroke_width(), 4.0);
     }
+    s.begin_interaction("Fill Color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(fill(&s, a), "#00ff00");
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Fill Color");
     // Selection changes alone edit nothing; after Stop Global Edit an edit stays on its object.
     s.execute("select.globalEdit", &json!({})).unwrap();
     s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();

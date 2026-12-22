@@ -733,6 +733,43 @@ fn replace_missing_fonts_with_the_default_or_a_chosen_font() {
 }
 
 #[test]
+fn replace_missing_fonts_clears_a_retained_postscript_name() {
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 40, "y": 60, "text": "Imported", "font": "Source Sans 3"}));
+    let name = "MissingCleanupPS-Regular";
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    s.edit("Set Non-Text Font Names", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        let mut style = t.runs[0].style.clone();
+        style.font_postscript = Some(name.into());
+        t.runs.push(vectorcraft_doc::TextRun::new("", style.clone()));
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Mark"), style));
+        Ok(())
+    })
+    .unwrap();
+    let before = steps(&s);
+    assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
+    assert_eq!(steps(&s), before);
+
+    s.edit("Set Imported Font Name", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        t.runs[0].style.font_postscript = Some(name.into());
+        Ok(())
+    })
+    .unwrap();
+
+    let before = steps(&s);
+    let result = s.execute("addon.cleanup.replaceFonts", &json!({"font": "Source Sans 3"})).unwrap();
+    assert_eq!(result, json!({"runs": 1, "font": "Source Sans 3"}));
+    assert_eq!(obj(&s, id).runs[0].style.font_postscript, None);
+    assert_eq!(steps(&s), before + 1);
+    assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
+    assert_eq!(steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id).runs[0].style.font_postscript.as_deref(), Some(name));
+}
+
+#[test]
 fn replace_missing_fonts_reaches_the_type_in_symbols() {
     let mut s = session();
     let gone = text(&mut s, json!({"x": 40, "y": 60, "text": "Lost", "size": 20, "font": "No Such Font Family"}));

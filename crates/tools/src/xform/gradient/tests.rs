@@ -469,6 +469,34 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
     assert!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(400.0, 400.0))).is_empty());
 }
 
+/// On a blend key drawn a quarter turn from where it is stored, a click and a drag place the
+/// gradient in the key's stored coordinates, so it starts under the pointer.
+#[test]
+fn a_click_or_a_drag_on_a_turned_blend_key_starts_the_gradient_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let bar = craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 90.0, 130.0, 110.0));
+    let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let near = |v: &Value, q: Point| point(v).distance(q) < 1e-6;
+    let stored = Point::new(120.0, 100.0);
+    let at = m * stored;
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, at));
+    let (_, v) = exec(&a[0]);
+    // The default fit's 60 pt vector along the bar, as stored.
+    assert!(near(&v["start"], stored) && near(&v["end"], stored + Vec2::new(60.0, 0.0)), "{v}");
+    let to = m * Point::new(80.0, 100.0);
+    t.pointer(&cx, &ev(PointerKind::Down, at));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, to));
+    let v = preview(&a);
+    assert!(near(&v["start"], stored) && near(&v["end"], Point::new(80.0, 100.0)), "{v}");
+}
+
 /// With an object of a dynamic symbol instance selected with Direct Selection, a click on the
 /// instance sends the gradient without `ids`, which the engine refuses.
 #[test]

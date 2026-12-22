@@ -137,6 +137,8 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
 
     let mut app = app_with_doc();
+    let files = crate::tests_folder::Folder::new("home-edit-original");
+    let path = files.file("linked.png", b"linked image");
     let id = app
         .session
         .edit("Place linked image", |doc, _| {
@@ -145,7 +147,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
                 width: 1,
                 height: 1,
                 xf: craft_geom::Affine::scale(1.0),
-                link: Some(LinkInfo::new("linked.png")),
+                link: Some(LinkInfo::new(&path)),
                 placement: Default::default(),
                 pixels: None,
             };
@@ -155,6 +157,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
         })
         .unwrap();
     app.run("select.all", json!({})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 0.0);
 
     let params = json!({});
     let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
@@ -374,6 +377,69 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home.room(egui::vec2(1000.0, 2400.0));
     home.frame();
     home
+}
+
+fn home_with_a_saved_a4() -> (Panel, vectorcraft_engine::cmd::newdoc::DocSettings, vectorcraft_engine::cmd::newdoc::DocSettings) {
+    use vectorcraft_engine::cmd::newdoc;
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let builtin = newdoc::category(&app.session, "Print")
+        .and_then(|presets| presets.into_iter().find(|preset| preset.name == "A4"))
+        .expect("Print has the built-in A4 preset");
+    app.run("file.newPresets.save", json!({"name": "A4", "width": 111, "height": 73})).unwrap();
+    let saved = newdoc::find(&app.session, "A4").expect("the saved preset is addressable by name");
+    assert_eq!((saved.width, saved.height), (111.0, 73.0));
+    assert_ne!((saved.width, saved.height), (builtin.width, builtin.height));
+    (home_screen(app), builtin, saved)
+}
+
+#[test]
+fn home_builtin_template_details_survive_a_saved_name_collision() {
+    let (home, builtin, saved) = home_with_a_saved_a4();
+    let caption = format!("{}, {}", builtin.name, builtin.size_label());
+    assert!(home.shows(&caption), "Home describes the built-in A4 settings, not the saved preset");
+    assert!(home.in_view(&caption), "the built-in card is visible");
+    assert!(home.shows(&format!("{} (Saved), {}", saved.name, saved.size_label())), "the saved preset has its own card");
+}
+
+#[test]
+fn home_builtin_template_activation_survives_a_saved_name_collision() {
+    let (mut home, builtin, saved) = home_with_a_saved_a4();
+    // Activate the real card with either caption, so a wrong description does not hide a wrong action.
+    let caption = [format!("{}, {}", builtin.name, builtin.size_label()), format!("{}, {}", saved.name, saved.size_label())]
+        .into_iter()
+        .find(|caption| home.shows(caption))
+        .expect("Home shows an A4 card");
+    home.click(&caption);
+    let mut app = home.app();
+    assert_eq!(app.session.documents().len(), 1, "the card creates one document");
+    let doc = &app.session.active().expect("the created document is current").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!(
+        (page.width(), page.height(), doc.units, doc.color_mode),
+        (builtin.width, builtin.height, builtin.units, builtin.color_mode),
+        "the Home card creates the built-in A4 document"
+    );
+
+    app.run("file.new", json!({"preset": "A4"})).unwrap();
+    let doc = &app.session.active().expect("the named preset creates another document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height()), (saved.width, saved.height), "ordinary preset-name lookup still prefers the saved preset");
+}
+
+#[test]
+fn home_saved_template_activation_uses_the_saved_category() {
+    let (mut home, _, saved) = home_with_a_saved_a4();
+    let caption = format!("{} (Saved), {}", saved.name, saved.size_label());
+    home.click(&caption);
+    let app = home.app();
+    assert_eq!(app.session.documents().len(), 1);
+    let doc = &app.session.active().expect("the saved card makes a document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height(), doc.units, doc.color_mode), (saved.width, saved.height, saved.units, saved.color_mode));
+    let (_, params) = app.session.journal.iter().rev().find(|(command, _)| command == "file.new").expect("the saved card journals file.new");
+    assert_eq!(params["presetCategory"], "Saved");
+    assert_eq!(params["preset"], saved.name);
 }
 
 /// Where one frame of the whole window `size` big painted Home's title, after `events`.
@@ -685,6 +751,89 @@ fn saved_and_another(name: &str) -> (VectorcraftApp, std::path::PathBuf, String)
     (app, d, path)
 }
 
+/// Asking again for a file that is already open moves it to the top of Open Recent, as opening it
+/// did, under the spelling asked for, and lists it once.
+#[test]
+fn reopening_an_open_file_moves_it_to_the_top_of_open_recent() {
+    let (mut app, d, path) = saved_and_another("recent");
+    let elsewhere = d.join("elsewhere.svg").to_string_lossy().to_string();
+    crate::io::note_recent(&mut app, &elsewhere);
+    assert_eq!(app.ui.recent_files.first(), Some(&elsewhere));
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [path.clone(), elsewhere.clone()], "the open file comes first");
+    crate::io::note_recent(&mut app, &elsewhere);
+    let other = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    assert_eq!(app.run("file.open", json!({"path": other})).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [other, elsewhere], "listed once, as asked for");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document opened at once, by path or dropped with its bytes, goes on Open Recent with one note
+/// of its path, not one from the open and another from its caller.
+#[test]
+fn a_document_opened_at_once_is_noted_once() {
+    let d = std::env::temp_dir().join(format!("vc-noted-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("drawing.svg").to_string_lossy().to_string();
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>";
+    std::fs::write(&path, svg).unwrap();
+    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+    crate::io::RECENT_NOTES.set(0);
+    let r = crate::io::open_file(&mut app, &path, false).unwrap();
+    assert!(r["index"].is_u64(), "the document opened at once: {r}");
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "File › Open");
+    // A drop with no file reader opens the bytes it brings.
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(&mut app, vec![(crate::place::DropTarget::Open, ("drawing.svg".into(), Some(path.clone()), svg.to_vec()))]);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "a drop");
+    // A dropped file that opens as no document is noted by the drop.
+    let script = d.join("check.jsx").to_string_lossy().to_string();
+    std::fs::write(&script, "alert('hi');\n").unwrap();
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(
+        &mut app,
+        vec![(crate::place::DropTarget::Open, ("check.jsx".into(), Some(script.clone()), b"alert('hi');\n".to_vec()))],
+    );
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.first()), (1, Some(&script)), "a dropped script");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With or without background opening, a file with import options goes on Open Recent once
+/// when its options are confirmed and it opens. Canceling leaves Open Recent empty.
+#[test]
+fn a_file_asking_import_options_is_noted_once_it_opens() {
+    use crate::tests::picks::{answer_dialog, cancel_dialog, open_dialogs};
+    let d = std::env::temp_dir().join(format!("vc-noted-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("notes.txt").to_string_lossy().to_string();
+    std::fs::write(&path, "one two").unwrap();
+    for (background, confirm) in [(false, false), (false, true), (true, false), (true, true)] {
+        let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::io::RECENT_NOTES.set(0);
+        crate::io::open_file(&mut app, &path, background).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let options = open_dialogs(&app).pop().expect("Text Import Options is asked").id;
+        assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "not noted while its options are asked");
+        if confirm {
+            answer_dialog(&mut app, options, &[], true);
+            assert_eq!(app.session.documents().len(), 1);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "confirmed");
+        } else {
+            cancel_dialog(&mut app, options);
+            assert_eq!(app.session.documents().len(), 0);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "canceled");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Home shown over the document asked for gives way to it, as it does to any other tab (#5369).
 #[test]
 fn reopening_the_active_document_closes_home() {
@@ -743,6 +892,117 @@ fn reopening_while_a_dialog_is_open_waits_for_it_to_close() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Open files asked for while a dialog is open come forward in the order they were last asked
+/// for once it closes: one asked for again waits once, under the spelling asked for last, so it
+/// ends up active and at the top of Open Recent.
+#[test]
+fn a_file_asked_for_again_while_a_dialog_is_open_comes_forward_last() {
+    let (mut app, d, path) = saved_and_another("queued-recent");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    let again = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    for asked in [&path, &other, &again] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(queued, [other.as_str(), again.as_str()], "the file asked for again waits once, last");
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "the file asked for last is active");
+    assert_eq!(app.ui.recent_files, [again, other], "and tops Open Recent, listed once");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A file asked for again after a dialog closes brings the earlier files forward first, then
+/// becomes active and tops Open Recent under its latest spelling before the request returns.
+#[test]
+fn a_file_asked_for_again_after_a_dialog_closes_comes_forward_last() {
+    let (mut app, d, path) = saved_and_another("queued-after-dialog");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    for asked in [&other, &path] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    close_prompt(&mut app, &ctx);
+    let again = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    crate::io::RECENT_NOTES.set(0);
+    let result = app.run("file.open", json!({"path": again})).unwrap();
+    assert_eq!(result["activated"], true);
+    assert_eq!(result["index"], 0);
+    assert!(app.opening.activate.is_empty());
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "the file asked for last is active");
+    let recent = [again, other];
+    assert_eq!(app.ui.recent_files, recent, "the other file came forward first");
+    assert_eq!(crate::io::RECENT_NOTES.get(), 2, "each file came forward once");
+    crate::opening::poll(&mut app);
+    assert!(app.opening.activate.is_empty());
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.ui.recent_files, recent);
+    assert_eq!(crate::io::RECENT_NOTES.get(), 2);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Reopening a document during a script returns the activation error and keeps the queued request.
+#[test]
+fn reopening_while_a_script_runs_returns_busy_and_preserves_the_queue() {
+    let (mut app, d, path) = saved_and_another("queued-during-script");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &other).unwrap(), serde_json::Value::Null);
+    close_prompt(&mut app, &ctx);
+
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "queued-open.js"})).unwrap();
+    assert!(app.session.script_running());
+    assert!(crate::opening::may_switch(&mut app));
+
+    for asked in [&path, &other] {
+        assert_eq!(app.run("file.open", json!({"path": asked})).unwrap_err(), vectorcraft_engine::SCRIPT_BUSY);
+        let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(queued, [other.as_str()]);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A request replayed from the queue does not drop a newer one: a link asked for first and moved
+/// to the file asked for last before the dialog closes still leaves the file asked for last active.
+#[cfg(unix)]
+#[test]
+fn a_replayed_request_keeps_the_newer_ones() {
+    let (mut app, d, path) = saved_and_another("replay-keeps-newer");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    let last = d.join("last.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": last})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let link = d.join("link.vectorcraft");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let link = link.to_string_lossy().to_string();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    for asked in [&link, &other, &last] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    assert_eq!(app.opening.activate.len(), 3);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&last, &link).unwrap();
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(last.as_str()), "the file asked for last is active");
+    assert_eq!(app.ui.recent_files.first(), Some(&last), "the newest request's spelling tops Open Recent");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A document asked for under automation roots while a dialog is open comes to the front, or
 /// opens again, in those roots once the dialog closes, not in the scope of the frame that runs it
 /// (#5369): closed meanwhile and now a link to a file outside the roots, it is not read.
@@ -770,5 +1030,36 @@ fn a_queued_reopen_keeps_the_roots_it_was_asked_in() {
     close_prompt(&mut app, &ctx);
     crate::opening::poll(&mut app);
     assert_eq!(app.session.documents().len(), 1, "the file outside the roots is not opened");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document asked for again while a dialog is open comes to the front in the roots it was asked
+/// for in last: asked for first without roots and then confined to a folder, and closed meanwhile
+/// and swapped for a link to a file outside that folder, it is not read.
+#[cfg(unix)]
+#[test]
+fn a_queued_reopen_asked_for_again_takes_the_later_roots() {
+    use vectorcraft_engine::file_access;
+    let (mut app, d, _) = saved_and_another("requeued-roots");
+    let (inside, outside) = (d.join("inside"), d.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let path = inside.join("doc.vectorcraft").to_string_lossy().to_string();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap(), serde_json::Value::Null);
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    assert_eq!(file_access::confine(roots.as_ref(), || crate::io::open_reporting(&mut app, &path)).unwrap(), serde_json::Value::Null);
+    assert_eq!(app.opening.activate.len(), 1, "asked for once more, it waits once");
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    let away = outside.join("doc.vectorcraft");
+    std::fs::rename(&path, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &path).unwrap();
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), 1, "the later request's roots apply, so the file outside them is not opened");
     let _ = std::fs::remove_dir_all(d);
 }
