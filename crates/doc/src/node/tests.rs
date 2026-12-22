@@ -1785,13 +1785,8 @@ fn a_live_clipping_path_evaluates_only_the_live_art_it_clips_by() {
 /// of opacity masks, and clips to the same region.
 #[test]
 fn a_clipping_envelope_bends_only_the_live_art_it_clips_by() {
-    use crate::live::{expand_deep, with_placement_work};
+    use crate::live::{expand_deep, expanded_group, with_placement_work};
 
-    let spent = |run: &dyn Fn()| {
-        let mut left = 100_000;
-        assert!(with_placement_work(&mut left, || (run(), 0)).is_some());
-        100_000 - left
-    };
     let mut masked = (*clip_square(5, 0.0)).clone();
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*clip_blend(10, 0.0)).clone(), true)));
     let hidden_clip = hidden_copy(&Node::group(NodeId(13), vec![hidden_copy(&clip_blend(10, 0.0)), clip_square(5, 8.0)]));
@@ -1821,8 +1816,12 @@ fn a_clipping_envelope_bends_only_the_live_art_it_clips_by() {
         let region = clip.clip_shapes(None);
         assert!(!region.is_empty(), "{what}");
         assert_eq!(region, expand_deep(&clip, None).clip_shapes(None), "{what}");
-        let all = spent(&|| drop(expand_deep(&clip, None)));
-        let used = spent(&|| drop(clip.clip_shapes(None)));
+
+        // The region pays once for each object, so evaluating all of the art spends `all` or more.
+        let all = expanded_group(&clip, None).count_with_masks();
+        let mut left = 100_000;
+        assert_eq!(with_placement_work(&mut left, || (clip.clip_shapes(None), 0)), Some((region, 0)), "{what}");
+        let used = 100_000 - left;
         assert!(used < all, "{what}: {used} of {all}");
     }
 }
