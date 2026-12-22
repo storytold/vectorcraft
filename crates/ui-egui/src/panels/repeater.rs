@@ -9,10 +9,10 @@
 //! the panel shows. Make is dimmed when Make Repeater would refuse the selection. A Repeater that
 //! would go past the canvas range is refused after the click, with the reason in the status bar.
 //! Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's
-//! tooltip gives the reason. During an interaction the panel skips the check, so Make keeps its last
-//! result for the active document or is dimmed with "Finish the active edit first." if there
-//! is no result. With no Repeater selected the panel shows how to make one, with the
-//! Repeater tool (`object.repeater.tool`). The panel menu saves the Repeater's geometry as a
+//! tooltip gives the reason. During an interaction with something selected, the panel skips the
+//! check, so Make keeps its last result for the active document or is dimmed with
+//! "Finish the active edit first." if there is no result. With no Repeater selected the panel
+//! shows how to make one, with the Repeater tool (`object.repeater.tool`). The panel menu saves the Repeater's geometry as a
 //! style in the document or as a preset (`object.repeater.geometry.save`), applies a saved one
 //! (`object.repeater.geometry.apply`), and copies and pastes it (`object.repeater.geometry.copy`
 //! and `object.repeater.geometry.paste`).
@@ -899,8 +899,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// Opens a name dialog to save the geometry of the Repeater named by `params.id` in the active
-/// document. A missing or null ID uses the shown Repeater. An invalid target returns an error
-/// before opening a dialog. OK saves only while the original document is active (`__doc`).
+/// document. Null parameters or an object with a missing or null ID use the shown Repeater.
+/// Other parameter types and invalid targets return an error before opening a dialog.
+/// OK saves only while the original document is active (`__doc`).
 /// `None` for commands other than Save Geometry Style… and Save Geometry Preset….
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let (scope, heading, base) = match id {
@@ -909,6 +910,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         _ => return None,
     };
     let repeater = match params.get("id") {
+        None if !params.is_null() && !params.is_object() => None,
         None | Some(Value::Null) => shown_id(app),
         Some(id) => id.as_u64(),
     };
@@ -1371,8 +1373,8 @@ mod tests {
         assert_eq!(shown_id(&app), Some(repeater));
         assert!(crate::tests::picks::open_dialogs(&app).is_empty());
 
-        for id in [json!(other), json!(repeater.to_string())] {
-            assert_eq!(app.run(SAVE_STYLE, json!({"id": id})).unwrap_err(), "Select a Repeater.");
+        for params in [json!({"id": other}), json!({"id": repeater.to_string()}), json!([other])] {
+            assert_eq!(app.run(SAVE_STYLE, params).unwrap_err(), "Select a Repeater.");
             assert!(crate::tests::picks::open_dialogs(&app).is_empty());
         }
     }
