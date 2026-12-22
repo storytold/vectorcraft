@@ -8,26 +8,31 @@ use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH, drawn_box};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Rect};
 
-/// `doc` with its layers that don't print hidden, when it has any. On the heap: drawing the layers
-/// can read the files placed in them, which are drawn and compared in turn.
-#[inline(never)]
+/// `doc` with its layers that don't print hidden, when it has any ([`without_undrawn`]).
 fn as_printed(doc: &Document) -> Option<Box<Document>> {
-    fn hide(nodes: &mut [Arc<Node>]) -> bool {
+    without_undrawn(doc, false)
+}
+
+/// `doc` with the layers its page doesn't draw hidden, when it has any: the template layers, and the
+/// other layers that don't print unless the page draws those (`non_printing`). On the heap: drawing
+/// the layers can read the files placed in them, which are drawn and compared in turn.
+#[inline(never)]
+fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
+    fn hide(nodes: &mut [Arc<Node>], non_printing: bool) -> bool {
         let mut any = false;
         for n in nodes {
-            if matches!(n.kind, NodeKind::Layer { printable: false, .. }) && n.visible {
+            let NodeKind::Layer { template, printable, .. } = n.kind else { continue };
+            if n.visible && (template || !(printable || non_printing)) {
                 Arc::make_mut(n).visible = false;
                 any = true;
-            } else if matches!(n.kind, NodeKind::Layer { .. })
-                && let Some(c) = Arc::make_mut(n).children_mut()
-            {
-                any |= hide(c);
+            } else if let Some(c) = Arc::make_mut(n).children_mut() {
+                any |= hide(c, non_printing);
             }
         }
         any
     }
     let mut d = Box::new(doc.clone());
-    hide(&mut d.layers).then_some(d)
+    hide(&mut d.layers, non_printing).then_some(d)
 }
 
 /// A premultiplied pixel seen on white.
@@ -549,9 +554,9 @@ impl PageView {
         self.include_non_printing
     }
 
-    /// The layers visible in the document the page represents.
+    /// `doc` with only the layers the page was written with showing, when others show.
     fn page_layers(&self, doc: &Document) -> Option<Box<Document>> {
-        if self.include_non_printing { None } else { as_printed(doc) }
+        without_undrawn(doc, self.include_non_printing)
     }
 
     /// The areas in the layers' document that the pages are compared on: `rb` for the first page,
@@ -1435,6 +1440,33 @@ mod tests {
     fn frame_of<'a>(page: &'a Document, areas: &[Rect]) -> Frame<'a> {
         let first = areas[0];
         Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more: areas[1..].iter().map(|r| (*r, *r)).collect() }
+    }
+
+    /// Type on a template layer isn't on the page: a difference in its box is one of the art's.
+    #[test]
+    fn type_on_a_template_layer_hides_no_difference() {
+        let page = Document::new(100.0, 100.0);
+        let mut layers = Document::new(100.0, 100.0);
+        let first = layers.layers[0].id;
+        let square = Rect::new(30.0, 35.0, 40.0, 45.0);
+        filled(&mut layers, first, square, 0.5);
+        let mut template = Node::layer(layers.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template: is_template, .. } = &mut template.kind else { panic!("the fixture must be a layer") };
+        *is_template = true;
+        let template = layers.insert(None, usize::MAX, template).unwrap();
+        let style = vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 60.0), "MM", style);
+        let text = Node::new(layers.alloc_id(), NodeKind::Text(Box::new(text)));
+        let text = layers.insert(Some(template), 0, text).unwrap();
+        assert!(layers.node(text).unwrap().visual_bounds().unwrap().contains_rect(square), "the type's box holds the square");
+
+        let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for non_printing in [false, true] {
+            let frame = frame_of(&page, &[area]);
+            let mut view = PageView::new(&frame).with_non_printing(non_printing);
+            let diff = view.difference_on_every_page(&layers, area, false);
+            assert!(diff.solid > MAX_SOLID_DIFFERENCE, "the square isn't on the page: {}", diff.solid);
+        }
     }
 
     /// The layers are drawn once for all the pages of a sheet, a fraction of a pixel apart as they
