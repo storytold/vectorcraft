@@ -1802,10 +1802,9 @@ impl Families {
         // Not available: split at a comma, or before the first part that is a style
         // (`Helvetica-BoldOblique`, `Noto-Sans-Bold`, `AGaramondPro-Bold-SC700`); otherwise the
         // whole name is the family (`Noto-Sans`, `MS-PGothic`).
-        let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
         let (fam, style) = match name.split_once(',') {
             Some(split) => split,
-            None => match name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i)) {
+            None => match style_split(name) {
                 Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
                 None => (name, ""),
             },
@@ -1827,6 +1826,15 @@ fn style_of(style: &str, weight: Option<u32>, italic: bool) -> String {
         },
         s => s.to_string(),
     }
+}
+
+/// Where a PostScript font name splits into family and style: the offset of the hyphen before its
+/// first part that names a style ([`is_style`]; a trailing `PSMT`, `MT` or `PS` ignored), as a
+/// family can hold hyphens. `28-Days-Later-Regular` splits at 13, before `Regular`;
+/// `Black-Ops-One` has no such hyphen.
+pub fn style_split(name: &str) -> Option<usize> {
+    let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
+    name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i))
 }
 
 /// Whether `s` is made of style words and their usual abbreviations (`BoldOblique`, `SemiboldIt`,

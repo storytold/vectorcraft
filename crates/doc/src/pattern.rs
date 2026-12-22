@@ -25,7 +25,7 @@ use crate::node::{Node, NodeId, NodeKind};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name};
-use crate::{Document, SymbolBoxes};
+use crate::{Document, SymbolBoxes, swatches};
 
 fn half() -> f64 {
     0.5
@@ -724,22 +724,23 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
 
 /// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
 /// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
-/// space, so it takes `m` through the type's transform; one that would not be finite (the type is
-/// flattened to a line or a point) stays as it is. Other objects have nothing to change.
+/// space, so it takes `m` through the type's transform; type flattened to a line or a point has no
+/// inverse for that, and its placements stay as they are. Other objects have nothing to change.
 pub fn transform_character_patterns(n: &mut Node, m: Affine) {
     if !characters_use_pattern(n, None) {
         return;
     }
     let NodeKind::Text(t) = &mut n.kind else { return };
-    let in_type = t.xf.inverse() * m * t.xf;
+    let to_type = t.xf.inverse();
+    if !to_type.is_finite() {
+        return;
+    }
+    let in_type = to_type * m * t.xf;
     for style in t.runs.iter_mut().map(|r| &mut r.style) {
         let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
         for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
             if let Paint::Pattern { xf, .. } = p {
-                let moved = in_type * *xf;
-                if moved.is_finite() {
-                    *xf = moved;
-                }
+                *xf = in_type * *xf;
             }
         }
     }
@@ -761,6 +762,78 @@ fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m
                 s.plate_source.as_deref_mut().into_iter().for_each(transform);
             }
         }
+    }
+}
+
+/// Whether every pattern placement `n` itself stores is finite: those of its paints, of the paints
+/// kept for its print plates, of the paints a graph or a symbol instance keeps, and the one its
+/// generated art is drawn again with.
+fn placements_finite(n: &Node) -> bool {
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
+    };
+    let plates = n.appearance.items.iter().chain(type_path).filter_map(|it| match it {
+        AppearanceItem::Fill(f) => f.plate_source.as_deref(),
+        AppearanceItem::Stroke(s) => s.plate_source.as_deref(),
+    });
+    let characters = runs.iter().flat_map(|r| [r.style.fill_plate_source.as_deref(), r.style.stroke_plate_source.as_deref()]).flatten();
+    let kept = swatches::graph_paints(n).chain(swatches::override_paints(n));
+    let finite = |p: &Paint| !matches!(p, Paint::Pattern { xf, .. } if !xf.is_finite());
+    swatches::node_paints(n).chain(plates).chain(characters).chain(kept).all(finite)
+        && n.extras().generated.as_deref().is_none_or(|g| g.pattern_transform.is_finite())
+}
+
+/// The lists of objects `d` holds: its layers, and the art of its symbols, graph designs and
+/// patterns, each kind apart.
+fn art_lists(d: &Document) -> [Vec<&[Arc<Node>]>; 4] {
+    [
+        vec![&d.layers[..]],
+        d.symbols.iter().map(|s| std::slice::from_ref(&s.art)).collect(),
+        d.graph_designs.iter().map(|g| std::slice::from_ref(&g.art)).collect(),
+        d.patterns.iter().map(|p| &p.art[..]).collect(),
+    ]
+}
+
+impl Document {
+    /// Whether an object of `self`, `before` after an edit, stores a pattern placement that is not
+    /// finite, unless that object stored one in `before`. JSON has no such number, so a native file
+    /// saved with one doesn't open. Looks only at what the edit changed; run it on a document that
+    /// isn't [`too_deep`](Self::too_deep), since it recurses.
+    pub fn breaks_pattern_placement(&self, before: &Document) -> bool {
+        fn find(before: &[Arc<Node>], after: &[Arc<Node>], broken: &mut Vec<NodeId>) {
+            for (_, n, was) in crate::changed_nodes(before, after) {
+                if !placements_finite(n) {
+                    broken.push(n.id);
+                }
+                if let Some(children) = n.children() {
+                    find(was.and_then(|w| w.children()).map_or(&[][..], Vec::as_slice), children, broken);
+                }
+                if let Some(mask) = n.extras().mask.as_deref() {
+                    let was = was.and_then(|w| w.extras().mask.as_deref()).map_or(&[][..], |m| std::slice::from_ref(&m.art));
+                    find(was, std::slice::from_ref(&mask.art), broken);
+                }
+            }
+        }
+        let mut broken = vec![];
+        let was = art_lists(before);
+        for (was, now) in was.iter().zip(art_lists(self)) {
+            for (i, now) in now.into_iter().enumerate() {
+                find(was.get(i).copied().unwrap_or_default(), now, &mut broken);
+            }
+        }
+        if broken.is_empty() {
+            return false;
+        }
+        let mut already = HashSet::new();
+        for n in was.iter().flatten().copied().flatten() {
+            swatches::walk_with_masks(n, &mut |n| {
+                if !placements_finite(n) {
+                    already.insert(n.id);
+                }
+            });
+        }
+        broken.iter().any(|id| !already.contains(id))
     }
 }
 
@@ -3124,6 +3197,64 @@ mod tests {
         let mut flat = typed(Affine::scale_non_uniform(1.0, 0.0));
         transform_character_patterns(&mut flat, Affine::translate((10.0, 4.0)));
         assert_eq!(pattern(&flat), Affine::IDENTITY);
+    }
+
+    /// A placement that is not finite counts where the edit put it: in an object's paint, a plate
+    /// source of the object or of its type path, its mask's art, its generated art or a symbol's
+    /// art. An object that had one already doesn't, wherever the edit moves it, and neither does a
+    /// finite one.
+    #[test]
+    fn an_edit_breaks_a_pattern_placement_only_when_it_makes_one_not_finite() {
+        let infinite = Affine::scale(f64::INFINITY);
+        let filled = |id: u64, xf: Affine| {
+            let mut n = Node::clone(&sq(0.0, 0.0, 10.0));
+            n.id = NodeId(id);
+            n.appearance = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf }, Paint::None, 0.0).into();
+            Arc::new(n)
+        };
+        let doc = |nodes: Vec<Arc<Node>>| {
+            let mut d = Document::new(100.0, 100.0);
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = nodes;
+            d
+        };
+        let before = doc(vec![filled(101, Affine::IDENTITY), filled(102, Affine::IDENTITY)]);
+        assert!(!before.breaks_pattern_placement(&before));
+        assert!(!doc(vec![filled(101, Affine::scale(1e300)), filled(102, Affine::IDENTITY)]).breaks_pattern_placement(&before));
+        assert!(doc(vec![filled(101, infinite), filled(102, Affine::IDENTITY)]).breaks_pattern_placement(&before));
+
+        let plain = |edit: &dyn Fn(&mut Node)| {
+            let mut n = Node::clone(&filled(101, Affine::IDENTITY));
+            edit(&mut n);
+            doc(vec![Arc::new(n), filled(102, Affine::IDENTITY)])
+        };
+        let plate = || {
+            let source = Paint::Pattern { pattern: "Dots".into(), xf: infinite };
+            AppearanceItem::Stroke(crate::StrokeLayer { plate_source: Some(Box::new(source)), ..crate::StrokeLayer::new(Paint::None, 1.0) })
+        };
+        assert!(plain(&|n| n.appearance.items.push(plate())).breaks_pattern_placement(&before));
+        let type_path = plain(&|n| {
+            let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle::default());
+            t.type_path_paint = Some(Box::new(Appearance { items: vec![plate()], ..Default::default() }));
+            n.kind = NodeKind::Text(Box::new(t));
+        });
+        assert!(type_path.breaks_pattern_placement(&before));
+        let masked = plain(&|n| n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::clone(&filled(103, infinite)), true))));
+        assert!(masked.breaks_pattern_placement(&before));
+        let generated = plain(&|n| {
+            let mut g = crate::generated::GeneratedArt::new("test.gen", "Test", Default::default());
+            g.pattern_transform = infinite;
+            n.extras_mut().generated = Some(Box::new(g));
+        });
+        assert!(generated.breaks_pattern_placement(&before));
+        let mut symbol = before.clone();
+        symbol.symbols.push(crate::Symbol { name: "Star".into(), art: filled(104, infinite), dynamic: false });
+        assert!(symbol.breaks_pattern_placement(&before));
+
+        // Object 101 had one: deleting an object beside it and grouping it are not refused.
+        let had = doc(vec![filled(102, Affine::IDENTITY), filled(101, infinite)]);
+        assert!(!doc(vec![filled(101, infinite)]).breaks_pattern_placement(&had));
+        assert!(!doc(vec![Arc::new(Node::group(NodeId(105), vec![filled(101, infinite)]))]).breaks_pattern_placement(&had));
+        assert!(doc(vec![filled(102, infinite), filled(101, infinite)]).breaks_pattern_placement(&had));
     }
 
     #[test]

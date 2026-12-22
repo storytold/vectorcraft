@@ -638,8 +638,10 @@ impl TypeTool {
                 para.style_name = None;
             }
         }
-        match self.editing.and_then(|id| Self::text(cx, id)) {
-            Some(t) => t.fragment_from_document(f),
+        let (a, b) = self.sel();
+        let at = if a == b { a.saturating_sub(1) } else { a };
+        match self.current(cx) {
+            Some(t) => t.fragment_from_document_at(f, at),
             None => f,
         }
     }

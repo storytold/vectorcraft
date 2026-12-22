@@ -161,6 +161,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
+    p!("searchFindsSettings", "General", "Options", "Search Commands Also Finds Settings Inside Panels and Dialogs", bool),
     p!("showExternalScriptWarning", "General", "Options", "Show External Script Warning", bool),
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),

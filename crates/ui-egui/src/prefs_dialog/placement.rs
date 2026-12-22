@@ -96,6 +96,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "wholeInkPercents",
                     "showToolTips",
                     "showToolCards",
+                    "searchFindsSettings",
                     "showHomeScreen",
                 ],
             ),
