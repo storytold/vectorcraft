@@ -345,8 +345,7 @@ fn a_repeater_color_that_makes_symbol_art_opaque_leaves_a_cmyk_page_without_a_gr
     let art = fading_square();
     for repainted in [false, true] {
         let mut d = magenta(ColorMode::Cmyk);
-        let first = symbol(&mut d, "Art", art.clone());
-        let mut n = first.clone();
+        let mut n = symbol(&mut d, "Art", art.clone());
         n.extras_mut().repeater_color = repainted.then(|| Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0))));
         add(&mut d, n);
         assert_eq!(text(&d).contains("/CS/DeviceCMYK"), !repainted, "repainted {repainted}");
@@ -465,6 +464,658 @@ fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isol
     add(&mut d, g);
     let t = text(&d);
     assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
+}
+
+/// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
+/// "open" (non-isolated).
+fn page_group(d: &Document, artboard: usize) -> &'static str {
+    group_in(&export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap())
+}
+
+/// [`page_group`] of a written file.
+fn group_in(bytes: &[u8]) -> &'static str {
+    let t = String::from_utf8_lossy(bytes).replace(' ', "");
+    match (t.contains("/CS/DeviceCMYK"), t.contains("/S/Alpha")) {
+        (false, _) => "none",
+        (true, false) => "isolated",
+        (true, true) => "open",
+    }
+}
+
+/// Changes of a square's fill, which open no group of their own, and the page group each asks for.
+const FILLS: [(f32, BlendMode, &str); 3] =
+    [(1.0, BlendMode::Normal, "none"), (0.5, BlendMode::Normal, "isolated"), (1.0, BlendMode::Multiply, "open")];
+
+fn filled(opacity: f32, blend: BlendMode) -> Node {
+    square(|n| {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = (opacity, blend);
+    })
+}
+
+#[test]
+fn blend_steps_can_show_transparency_of_hidden_fills() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    for (hidden, expected) in [(true, "isolated"), (false, "none")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut first = square(|_| ());
+        first.id = d.alloc_id();
+        let mut second = square(|n| {
+            if hidden {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.visible, fill.opacity) = (false, 0.5);
+            }
+        });
+        second.id = d.alloc_id();
+        second.transform(Affine::translate((10.0, 0.0)), false);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec: Box::new(spec) }));
+        assert_eq!(page_group(&d, 0), expected);
+    }
+}
+
+#[test]
+fn each_page_has_the_cmyk_group_its_own_artboard_asks_for() {
+    // The second artboard is apart from the first, or touches its right edge.
+    for left in [300.0, 100.0] {
+        for (first, second) in [(0, 1), (0, 2), (1, 0), (1, 2), (2, 1)] {
+            let mut d = magenta(ColorMode::Cmyk);
+            let mut artboard = d.artboards[0].clone();
+            artboard.id += 1;
+            artboard.rect = Rect::new(left, 0.0, left + 100.0, 100.0);
+            d.artboards.push(artboard);
+            for (at, (opacity, blend, _)) in [(0.0, FILLS[first]), (left, FILLS[second])] {
+                let mut n = rect(Rect::new(at, 0.0, at + 100.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.opacity, fill.blend) = (opacity, blend);
+                add(&mut d, n);
+            }
+            let groups = [page_group(&d, 0), page_group(&d, 1)];
+            assert_eq!(groups, [FILLS[first].2, FILLS[second].2], "second artboard at {left}");
+            // In one file, each page keeps its own group.
+            let t = text(&d);
+            let count = |group: &str| groups.iter().filter(|g| **g == group).count();
+            assert_eq!((t.matches("/Itrue").count(), t.matches("/S/Alpha").count()), (count("isolated"), count("open")), "second artboard at {left}");
+        }
+    }
+}
+
+#[test]
+fn each_page_counts_only_the_symbol_or_repeat_art_drawn_on_it() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for repeated in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut artboard = d.artboards[0].clone();
+        artboard.id += 1;
+        artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+        d.artboards.push(artboard);
+        let color = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let opaque = rect(Rect::new(20.0, 20.0, 80.0, 80.0), color);
+        let mut multiply = rect(Rect::new(120.0, 20.0, 180.0, 80.0), color);
+        multiply.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        let art = Node::group(NodeId(0), vec![Arc::new(opaque), Arc::new(multiply)]);
+        let n = if repeated {
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            Node::new(NodeId(0), NodeKind::Repeat(repeat))
+        } else {
+            symbol(&mut d, "Art", art)
+        };
+        add(&mut d, n);
+        assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["none", "open"], "repeated {repeated}");
+    }
+}
+
+/// The group of a page of `d` with `copies` copies, when the export may draw `limit` symbol objects.
+fn page_group_within(d: &Document, limit: u64, copies: usize) -> &'static str {
+    let set = PdfSettings { compression: CompressionSettings { compress_text: false, ..Default::default() }, ..Default::default() };
+    let mut w = crate::export::Writer::new(d, &set, "Limit", None, d.color_mode == ColorMode::Cmyk).unwrap();
+    let mut ex = crate::export::Exporter::new(d, &set);
+    ex.symbol_limit = limit;
+    let moves: Vec<_> = (0..copies).map(|i| craft_geom::Vec2::new(100.0 * i as f64, 0.0)).collect();
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: Affine::IDENTITY,
+        window: None,
+        place: Affine::IDENTITY,
+        copies: &moves,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    w.absorb(ex);
+    group_in(&w.finish(&mut std::collections::HashSet::new(), false).unwrap().0)
+}
+
+#[test]
+fn symbol_art_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // A group of three squares, one of them multiplied: 4 objects.
+    let multiply = || filled(1.0, BlendMode::Multiply);
+    let art = Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ())), Arc::new(multiply())]);
+    let mut d = magenta(ColorMode::Cmyk);
+    let instance = symbol(&mut d, "Art", art);
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(3, 1, "none"), (4, 1, "open"), (7, 2, "none"), (8, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // Inline graphics are drawn whatever the limit.
+    let style = CharStyle { size: 40.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Art"), style)];
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    assert_eq!(page_group_within(&d, 3, 1), "open");
+
+    // The 9-slice guides cut the square into nine clip groups of a clipping path and a copy: 29
+    // objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut sliced = multiply();
+    let fill = sliced.appearance.fill_mut().unwrap();
+    fill.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
+    }
+}
+
+#[test]
+fn the_blend_mode_of_an_instance_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // An instance of a group of two opaque squares: 3 objects.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut instance = symbol(&mut d, "Art", Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ()))]));
+    instance.blend = BlendMode::Multiply;
+    // Another symbol draws it in a group: 2 objects more.
+    let mut nested = d.clone();
+    let outer = symbol(&mut nested, "Outer", Node::group(NodeId(0), vec![Arc::new(instance.clone())]));
+    add(&mut nested, outer);
+    for (limit, expected) in [(2, "none"), (5, "open")] {
+        assert_eq!(page_group_within(&nested, limit, 1), expected, "nested, within {limit} objects");
+    }
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(2, 1, "none"), (3, 1, "open"), (5, 2, "none"), (6, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // The 9-slice guides cut the square with a gradient into nine clip groups of a clipping path
+    // and a copy: 29 objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let sliced = square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    instance.blend = BlendMode::Multiply;
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
+    }
+}
+
+#[test]
+fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    for (opacity, blend, group) in FILLS {
+        for painted in ["fill", "stroke", "nested pattern", "characters", "symbol art"] {
+            let mut d = magenta(ColorMode::Cmyk);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(opacity, blend))]));
+            let tiled = |name: &str| square(|n| n.appearance.set_fill(pattern_paint(name)));
+            let n = match painted {
+                "fill" => tiled("Tile"),
+                "stroke" => square(|n| n.appearance = Appearance::basic(Paint::None, pattern_paint("Tile"), 10.0).into()),
+                "nested pattern" => {
+                    d.patterns.push(PatternDef::new("Outer", vec![Arc::new(tiled("Tile"))]));
+                    tiled("Outer")
+                }
+                "characters" => {
+                    let style = CharStyle { size: 40.0, fill: pattern_paint("Tile"), ..Default::default() };
+                    Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "A", style))))
+                }
+                _ => symbol(&mut d, "Art", tiled("Tile")),
+            };
+            add(&mut d, n);
+            assert_eq!(page_group(&d, 0), group, "{painted}, {blend:?} at {opacity}");
+        }
+    }
+}
+
+#[test]
+fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::PatternDef;
+    // A placement past the PDF number limits is written as tile instances, which a translucent
+    // paint isolates. A flat placement draws no tiles.
+    for (transform, opaque, translucent) in [
+        (Affine::IDENTITY, "open", "open"),
+        (Affine::translate((2e9, 0.0)), "open", "isolated"),
+        (Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "none", "isolated"),
+    ] {
+        let paint = |name: &str, xf: Affine| Paint::Pattern { pattern: name.into(), xf };
+        for (opacity, group) in [(1.0, opaque), (0.5, translucent)] {
+            let tiled = || {
+                square(|n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    (fill.paint, fill.opacity) = (paint("Tile", transform), opacity);
+                })
+            };
+            for painted in ["fill", "stroke", "nested pattern", "symbol art"] {
+                let mut d = magenta(ColorMode::Cmyk);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+                let n = match painted {
+                    "fill" => tiled(),
+                    "stroke" => {
+                        let mut look = Appearance::basic(Paint::None, paint("Tile", transform), 10.0);
+                        look.stroke_mut().unwrap().opacity = opacity;
+                        square(|n| n.appearance = look.into())
+                    }
+                    "nested pattern" => {
+                        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(tiled())]));
+                        square(|n| n.appearance.set_fill(paint("Outer", Affine::IDENTITY)))
+                    }
+                    _ => symbol(&mut d, "Art", tiled()),
+                };
+                add(&mut d, n);
+                assert_eq!(page_group(&d, 0), group, "{painted} at {opacity}, placed by {transform:?}");
+            }
+        }
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        let style = CharStyle { size: 40.0, fill: paint("Tile", transform), ..Default::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "A", style)))));
+        assert_eq!(page_group(&d, 0), opaque, "characters placed by {transform:?}");
+    }
+}
+
+#[test]
+fn a_pattern_written_as_its_tiles_counts_apart_from_its_tiling() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // In its tiling, the innermost paint of the first pattern is past the nesting limit, so its
+    // blending is isolated. In its tile instances, that paint is one level higher and is a tiling.
+    let placed = |xf: Affine| square(|n| n.appearance.set_fill(Paint::Pattern { pattern: "Level 1".into(), xf }));
+    let (tiling, tiles) = (placed(Affine::IDENTITY), placed(Affine::translate((2e9, 0.0))));
+    for (name, objects, group) in [
+        ("tiling", vec![&tiling], "isolated"),
+        ("tiles", vec![&tiles], "open"),
+        ("tiling, then tiles", vec![&tiling, &tiles], "open"),
+        ("tiles, then tiling", vec![&tiles, &tiling], "open"),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 5", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..5 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 4 { 0.5 } else { 1.0 });
+            });
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        for in_symbol in [false, true] {
+            let mut d = d.clone();
+            for (i, n) in objects.iter().enumerate() {
+                let n = if in_symbol { symbol(&mut d, &format!("Art {i}"), (*n).clone()) } else { (*n).clone() };
+                add(&mut d, n);
+            }
+            assert_eq!(page_group(&d, 0), group, "{name}, in symbols: {in_symbol}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_pattern_paint_in_tile_instances_keeps_its_transform_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let far = |pattern: &str| Paint::Pattern { pattern: pattern.into(), xf: Affine::translate((2e9, 0.0)) };
+    // Both patterns are written as tile instances, and the inner paint isolates its blending.
+    let mut d = magenta(ColorMode::Cmyk);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+    let inner = square(|n| {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.paint, fill.opacity) = (far("Tile"), 0.5);
+    });
+    d.patterns.push(PatternDef::new("Outer", vec![Arc::new(inner)]));
+    add(&mut d, square(|n| n.appearance.set_fill(far("Outer"))));
+    assert_eq!(page_group(&d, 0), "isolated", "two patterns placed far away");
+
+    // The outer paint draws tile instances, and the next four paints draw tilings. The innermost
+    // paint reaches the nesting limit and isolates its blending.
+    for in_symbol in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 6", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..6 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 5 { 0.5 } else { 1.0 });
+            });
+            let inner = if in_symbol && level == 1 { symbol(&mut d, "Art", inner) } else { inner };
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        add(&mut d, square(|n| n.appearance.set_fill(far("Level 1"))));
+        assert_eq!(page_group(&d, 0), "isolated", "six nested patterns, in symbol: {in_symbol}");
+    }
+}
+
+#[test]
+fn transparency_in_brush_art_puts_a_cmyk_page_in_a_group() {
+    use vectorcraft_brush::{ArtBrush, Bristle, Brush, BrushKind, Scatter, store};
+    let stroked = |kind: BrushKind, opacity: f32| {
+        let mut d = magenta(ColorMode::Cmyk);
+        store(&mut d, &[Brush { name: "Brush".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity) = (Some("Brush".into()), opacity);
+        add(&mut d, Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look));
+        d
+    };
+    for (opacity, blend, group) in FILLS {
+        let art = filled(opacity, blend);
+        let kinds = [BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }), BrushKind::Art(ArtBrush { art, ..Default::default() })];
+        for kind in kinds {
+            let name = format!("{} brush, {blend:?} at {opacity}", if matches!(kind, BrushKind::Art(_)) { "art" } else { "scatter" });
+            assert_eq!(page_group(&stroked(kind.clone(), 1.0), 0), group, "{name}");
+            // The brush art of a 50% stroke is in an isolated group.
+            assert_eq!(page_group(&stroked(kind, 0.5), 0), "isolated", "{name}, 50% stroke");
+        }
+    }
+    assert_eq!(page_group(&stroked(BrushKind::Bristle(Bristle::default()), 1.0), 0), "isolated", "bristle brush");
+}
+
+#[test]
+fn scatter_art_counts_for_the_cmyk_page_group_only_when_a_copy_fits() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut art = rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    let kind = BrushKind::Scatter(Scatter { art, spacing: (600.0, 600.0), ..Default::default() });
+    store(&mut d, &[Brush { name: "Brush".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Brush".into());
+    // At 600% spacing the first copy is 30 points along the line.
+    let short = Node::path(NodeId(0), shapes::line((1.0, 5.0).into(), (11.0, 5.0).into()), look.clone());
+    let mut tiled = d.clone();
+    tiled.patterns.push(PatternDef::new("Tile", vec![Arc::new(short.clone()), Arc::new(filled(1.0, BlendMode::Normal))]));
+    add(&mut tiled, square(|n| n.appearance.set_fill(pattern_paint("Tile"))));
+    assert_eq!(page_group(&tiled, 0), "none");
+    add(&mut d, short.clone());
+    assert_eq!(page_group(&d, 0), "none");
+    let mut enlarged = d.clone();
+    symbol(&mut enlarged, "Art", short);
+    add(&mut enlarged, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::scale(8.0) }));
+    assert_eq!(page_group(&enlarged, 0), "open");
+    add(&mut d, Node::path(NodeId(0), shapes::line((10.0, 70.0).into(), (90.0, 70.0).into()), look));
+    assert_eq!(page_group(&d, 0), "open");
+}
+
+#[test]
+fn unused_pattern_brush_corners_do_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    let mut d = magenta(ColorMode::Cmyk);
+    let side = rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut corner = side.clone();
+    corner.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner.clone()), inner_corner: Some(corner), ..Default::default() });
+    store(&mut d, &[Brush { name: "Brush".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Brush".into());
+    add(&mut d, Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look.clone()));
+    assert_eq!(page_group(&d, 0), "none");
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((10.0, 20.0));
+    path.line_to((60.0, 20.0));
+    path.line_to((60.0, 80.0));
+    add(&mut d, Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), look));
+    assert_eq!(page_group(&d, 0), "open");
+}
+
+#[test]
+fn symbols_left_out_of_brush_art_do_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    for (brushed, expected) in [(true, "none"), (false, "open")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        let mut children = vec![Arc::new(filled(1.0, BlendMode::Multiply))];
+        if brushed {
+            children.push(Arc::new(Node::path(NodeId(0), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), look.clone())));
+        }
+        let instance = symbol(&mut d, "Art", Node::group(NodeId(0), children));
+        let art = Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(instance)]);
+        store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        add(&mut d, Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look));
+        assert_eq!(page_group(&d, 0), expected, "brushed symbol art: {brushed}");
+    }
+}
+
+#[test]
+fn a_brushed_strokes_paint_counts_for_the_cmyk_page_group_where_the_brush_uses_it() {
+    use vectorcraft_brush::{ArtBrush, Bristle, Brush, BrushKind, Calligraphic, store};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // An art brush draws its own opaque art; a calligraphic brush fills its shape with the pattern.
+    let opaque = BrushKind::Art(ArtBrush { art: square(|_| ()), ..Default::default() });
+    for (kind, group, area_text) in [
+        (opaque, "none", false),
+        (BrushKind::Calligraphic(Calligraphic::default()), "open", false),
+        (BrushKind::Bristle(Bristle::default()), "isolated", false),
+        (BrushKind::Calligraphic(Calligraphic::default()), "open", true),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        store(&mut d, &[Brush { name: "Brush".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, pattern_paint("Tile"), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        if area_text {
+            let mut artboard = d.artboards[0].clone();
+            artboard.id += 1;
+            artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+            d.artboards.push(artboard);
+            let style = CharStyle { size: 20.0, ..Default::default() };
+            let mut t = TextObject::point(Point::new(0.0, 0.0), "A", style);
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)) };
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+            n.appearance = look.into();
+            add(&mut d, n);
+            assert_eq!([page_group(&d, 0), page_group(&d, 1)], [group, "none"]);
+        } else {
+            add(&mut d, Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look));
+            assert_eq!(page_group(&d, 0), group);
+        }
+    }
+}
+
+#[test]
+fn see_through_images_put_a_cmyk_page_in_a_group() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let with_image = |png: Vec<u8>| {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.images.insert("img".into(), vectorcraft_doc::ImageBlob::png(png));
+        let xf = Affine::translate((20.0, 20.0)) * Affine::scale(30.0);
+        let im = vectorcraft_doc::ImageObject { key: "img".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Image(Box::new(im))));
+        d
+    };
+    let placed = |layout: ChannelLayout, pixel: &[u8]| {
+        let image = Image::from_raw(2, 2, layout, SampleType::U8, pixel.repeat(4)).unwrap();
+        with_image(encode(&image, Format::Png, &EncodeOptions::default()).unwrap())
+    };
+    let see_through = placed(ChannelLayout::Rgba, &[0, 90, 200, 128]);
+    assert_eq!(page_group(&see_through, 0), "isolated", "see-through pixels");
+    assert_eq!(page_group(&placed(ChannelLayout::Rgba, &[0, 90, 200, 255]), 0), "none", "an opaque alpha channel");
+    assert_eq!(page_group(&placed(ChannelLayout::Rgb, &[0, 90, 200]), 0), "none", "no alpha channel");
+    // An opaque colorization keeps the source image's alpha.
+    for (alpha, group) in [(128, "isolated"), (255, "none")] {
+        let image = Image::from_raw(2, 2, ChannelLayout::GrayA, SampleType::U8, [0, alpha, 255, 255].repeat(2)).unwrap();
+        let mut d = with_image(encode(&image, Format::Png, &EncodeOptions::default()).unwrap());
+        let id = d.layers[0].children().unwrap().last().unwrap().id;
+        {
+            let mut extras = d.node_mut(id).unwrap().extras_mut();
+            extras.colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+            extras.colorize_opaque = true;
+        }
+        assert_eq!(page_group(&d, 0), group, "opaque colorization with alpha {alpha}");
+    }
+    // An alpha that is opaque at 8 bits a sample only: PDF 1.5 and later hold it at 16.
+    for (alpha, group) in [(u16::MAX - 1, "isolated"), (u16::MAX, "none")] {
+        let mut png = vec![];
+        let deep = image::ImageBuffer::from_pixel(2, 2, image::Rgba([0, 9000, 20000, alpha]));
+        image::DynamicImage::ImageRgba16(deep).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(!crate::images::is_see_through(&vectorcraft_doc::ImageBlob::png(png.clone()), false), "alpha {alpha} at 8 bits");
+        assert_eq!(page_group(&with_image(png), 0), group, "alpha {alpha}");
+    }
+    // Opaque colorization writes the source alpha at 8 bits even in a 16-bit-capable PDF.
+    let mut png = vec![];
+    let deep = image::ImageBuffer::from_pixel(2, 2, image::LumaA([9000, u16::MAX - 1]));
+    image::DynamicImage::ImageLumaA16(deep).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = with_image(png);
+    assert_eq!(page_group(&d, 0), "isolated", "uncolorized 16-bit alpha");
+    let id = d.layers[0].children().unwrap().last().unwrap().id;
+    {
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        extras.colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+        extras.colorize_opaque = true;
+    }
+    assert_eq!(page_group(&d, 0), "none", "opaque colorization of 16-bit alpha");
+    // The image counts on the pages it is on.
+    let mut d = see_through;
+    let mut artboard = d.artboards[0].clone();
+    artboard.id += 1;
+    artboard.rect = Rect::new(300.0, 0.0, 400.0, 100.0);
+    d.artboards.push(artboard);
+    assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["isolated", "none"]);
+}
+
+#[test]
+fn a_clipping_path_counts_for_the_cmyk_page_group_where_it_paints() {
+    let clipped = |clip: Node| {
+        let mut d = magenta(ColorMode::Cmyk);
+        let children = [clip, square(|_| ())].map(|mut n| {
+            n.id = d.alloc_id();
+            Arc::new(n)
+        });
+        add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: children.into(), clip: true }));
+        d
+    };
+    for (opacity, blend, group) in FILLS {
+        assert_eq!(page_group(&clipped(filled(opacity, blend)), 0), group, "painted, {blend:?} at {opacity}");
+        let unpainted = square(|n| {
+            n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            (n.opacity, n.blend) = (opacity, blend);
+        });
+        assert_eq!(page_group(&clipped(unpainted), 0), "none", "unpainted, {blend:?} at {opacity}");
+    }
+}
+
+#[test]
+fn clipped_art_counts_for_the_cmyk_page_group_where_the_clipping_path_shows_it() {
+    for (opacity, blend, group) in FILLS {
+        // The clipping path overlaps the square, touches its left edge, or has no area.
+        for (right, counts) in [(50.0, true), (20.0, false), (10.0, false)] {
+            let mut d = magenta(ColorMode::Cmyk);
+            let clip = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, right, 90.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            let children = [clip, filled(opacity, blend)].map(|mut n| {
+                n.id = d.alloc_id();
+                Arc::new(n)
+            });
+            add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: children.into(), clip: true }));
+            let expected = if counts { group } else { "none" };
+            assert_eq!(page_group(&d, 0), expected, "clip to {right}, {blend:?} at {opacity}");
+        }
+    }
+}
+
+#[test]
+fn inline_graphics_that_do_not_fit_leave_a_cmyk_page_without_a_group() {
+    for (height, group) in [(85.0, "isolated"), (45.0, "none")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        symbol(&mut d, "Art", rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        Arc::make_mut(&mut d.symbols[0].art).appearance.fill_mut().unwrap().opacity = 0.5;
+        let style = CharStyle { size: 20.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+        let mut t = TextObject::point(Point::new(10.0, 10.0), "A\nA\n", style.clone());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, height)) };
+        t.runs.push(TextRun::inline(InlineArt::new("Art"), style));
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        assert_eq!(page_group(&d, 0), group, "a frame {height} pt high");
+    }
+}
+
+#[test]
+fn text_patterns_that_do_not_fit_leave_a_cmyk_page_without_a_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    for (height, group) in [(85.0, "open"), (45.0, "none")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        let style = CharStyle { size: 20.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+        let mut t = TextObject::point(Point::new(10.0, 10.0), "A\nA\n", style.clone());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, height)) };
+        t.runs.push(TextRun::new("A", CharStyle { fill: pattern_paint("Tile"), ..style }));
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        assert_eq!(page_group(&d, 0), group, "a frame {height} pt high");
+    }
+}
+
+#[test]
+fn each_page_counts_only_the_text_paints_drawn_on_it() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut artboard = d.artboards[0].clone();
+    artboard.id += 1;
+    artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+    d.artboards.push(artboard);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+    let mut gradient = Gradient::default();
+    gradient.stops[0].opacity = 0.5;
+    for (fill, group) in [(pattern_paint("Tile"), "open"), (Paint::Gradient(Box::new(GradientPaint::new(gradient))), "isolated")] {
+        let mut d = d.clone();
+        let style = CharStyle { size: 20.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "WWWWWWW", style.clone());
+        t.runs.push(TextRun::new("A", CharStyle { fill, ..style }));
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["none", group]);
+    }
+}
+
+#[test]
+fn text_appearance_patterns_count_only_on_pages_with_letters() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut artboard = d.artboards[0].clone();
+    artboard.id += 1;
+    artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+    d.artboards.push(artboard);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "A", style);
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)) };
+    for object_blend in [false, true] {
+        let mut d = d.clone();
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t.clone())));
+        if object_blend {
+            n.blend = BlendMode::Multiply;
+        } else {
+            n.appearance.set_fill(pattern_paint("Tile"));
+        }
+        add(&mut d, n);
+        assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["open", "none"], "object blend: {object_blend}");
+    }
 }
 
 fn rgb_warning(d: &Document) -> Option<String> {

@@ -24,8 +24,7 @@
 //! a link) can still win that race. The roots keep an agent to the files it was given; they don't
 //! guard against other programs on the computer. Plug-in files and the font files that
 //! `text.findFontFiles` and `text.addFontFiles` read are also checked once open, by the real path
-//! the system gives the open file on Linux, Android, Apple platforms and Windows
-//! ([`check_read_real`]).
+//! of the open file ([`check_read_real`]).
 //!
 //! [`ScriptScope`] holds the folders a running script's own files (its includes and `$.evalFile`)
 //! are read from, and the places its `File` and `Folder` objects read and write, inside the roots.

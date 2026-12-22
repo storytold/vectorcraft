@@ -1230,7 +1230,8 @@ const CHIP_COMMANDS: [&str; 3] = ["paint.lastColor", "paint.lastGradient", "pain
 /// What the rail's Color, Gradient and None chips show: the last solid color and the last gradient.
 #[derive(MemoProps)]
 struct ColorChips<'a> {
-    /// The last solid color and the last gradient as `Debug` writes them, which differ whenever those differ.
+    /// The last solid color and the last gradient, as the document shows it, as `Debug` writes them, which differ
+    /// whenever those differ.
     paints: String,
     #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
     last_solid: vectorcraft_color::Color,
@@ -1251,12 +1252,13 @@ impl<'a> ColorChips<'a> {
     fn of(app: &VectorcraftApp, clicked: &'a mut Vec<(&'static str, bool)>) -> ColorChips<'a> {
         let cmyk = crate::panels::color::cmyk_document(app);
         let last_solid = app.session.last_solid;
+        let last_gradient = crate::panels::color::indicator_gradient(app, &app.session.last_gradient);
         ColorChips {
-            paints: format!("{cmyk}\n{last_solid:?}\n{:?}", app.session.last_gradient),
+            paints: format!("{cmyk}\n{last_solid:?}\n{last_gradient:?}"),
             // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
             // command still applies the unmodified last solid colour.
             last_solid: crate::panels::color::indicator_color(app, last_solid),
-            last_gradient: crate::panels::color::indicator_gradient(app, &app.session.last_gradient),
+            last_gradient,
             color: crate::panels::color_key(),
             enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang: crate::i18n::current(),
