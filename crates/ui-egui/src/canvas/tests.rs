@@ -9625,15 +9625,22 @@ fn a_drag_layer_and_its_frame_together_stay_within_the_bytes_kept() {
 /// pixels, and the same as a fresh render elsewhere.
 /// A frame where it shows under the rectangle of the layer above renders whole, and the frames
 /// after it draw from the layers again. The frame after the drag renders whole, as a fresh
-/// renderer draws it.
+/// renderer draws it. An infinite canvas, whose whole frames also fill tiles, does the same.
 #[test]
 fn a_drag_that_only_moves_flat_art_renders_the_canvas_once() {
     keeping_fonts_and_color_settings(a_drag_renders_once);
 }
 
 fn a_drag_renders_once() {
+    for canvas in [vectorcraft_doc::CanvasKind::Standard, vectorcraft_doc::CanvasKind::Infinite] {
+        a_drag_renders_once_on(canvas);
+    }
+}
+
+fn a_drag_renders_once_on(canvas: vectorcraft_doc::CanvasKind) {
     let (_, key) = pan_doc();
-    let (doc, [_, blue, _]) = drag_doc();
+    let (mut doc, [_, blue, _]) = drag_doc();
+    doc.canvas = canvas;
     let pan = (0.5, 0.25);
     let mut r = vectorcraft_render::Renderer::new();
     let mut kept = None;
@@ -9647,10 +9654,11 @@ fn a_drag_renders_once() {
     assert_eq!(
         shape,
         [(1, 1, true), (0, 0, true), (1, 0, false), (0, 0, true), (0, 0, true)],
-        "the first frame renders the layers, a frame under the green rectangle renders whole, the others render nothing"
+        "the first frame renders the layers, a frame under the green rectangle renders whole, the others render nothing, on the {} canvas",
+        canvas.key()
     );
     for (k, step) in steps.iter().enumerate() {
-        assert_matches_a_fresh_render(step.3, &format!("frame {}", k + 1));
+        assert_matches_a_fresh_render(step.3, &format!("frame {} on the {} canvas", k + 1, canvas.key()));
     }
     assert_eq!(steps[2].3, [0, 0], "the frame that renders whole");
     let end = pan_job(&moved_in(&doc, &[blue], (8.0, 12.0)), &CacheKey { revision: key.revision + 6, ..key.clone() }, pan);
@@ -10329,6 +10337,43 @@ fn a_first_frame_finished_within_the_wait() {
     drop(worker);
     let key = answer.join().expect("the first frame was queued on the worker");
     assert_eq!(app.canvas.key.as_ref(), Some(&key));
+}
+
+/// A document's first frame that the worker finishes as its thread ends, before the canvas waits
+/// for it, still shows in the frame that queued it, and the next pass drops the worker.
+#[test]
+fn a_first_frame_landed_as_the_worker_ends_shows_in_the_frame_that_queued_it() {
+    keeping_color_settings(a_first_frame_landed_as_the_worker_ends);
+}
+
+fn a_first_frame_landed_as_the_worker_ends() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    // The worker thread finishes the job and ends, dropping both of its ends.
+    let answer = std::thread::spawn(move || {
+        let job = jobs.recv().expect("the first frame is queued on the worker");
+        done_tx.send(finished(&job)).unwrap();
+        job.key
+    });
+    // The canvas waits only after that thread has ended.
+    let key = std::rc::Rc::new(std::cell::RefCell::new(None));
+    super::raster::TEST_BEFORE_FIRST_FRAME_WAIT.with(|hook| {
+        let key = key.clone();
+        *hook.borrow_mut() = Some(Box::new(move || *key.borrow_mut() = Some(answer.join().expect("the worker thread ends"))));
+    });
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(200.0, 150.0))), ..Default::default() };
+    ctx.run_ui(raw.clone(), |ui| show(&mut app, ui)).textures_delta.clear();
+    assert!(super::raster::TEST_BEFORE_FIRST_FRAME_WAIT.with(|hook| hook.borrow().is_none()), "the first frame was waited for");
+    assert!(app.canvas.texture.is_some(), "shown in the frame that queued it");
+    assert!(app.canvas.from_worker, "the worker's frame, not one drawn on this thread");
+    assert_eq!(app.canvas.key.as_ref(), key.borrow().as_ref());
+    assert!(app.canvas.worker.as_ref().is_some_and(crate::render_worker::Worker::disconnected));
+    ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+    assert!(app.canvas.worker.is_none(), "dropped in the next pass");
 }
 
 /// A document with a group of two squares and a third square away from it, drawn on this thread,

@@ -107,6 +107,7 @@ fn yes_to_the_confirm_turns_the_warning_off() {
         color: None,
         cmyk_document: false,
         profiles: (None, None),
+        picker_document: None,
     };
     assert_eq!(s.script_dialog(), Some(want));
     assert!(s.script_dialog_turns_warning_off());

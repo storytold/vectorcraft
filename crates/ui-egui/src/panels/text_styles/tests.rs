@@ -54,7 +54,7 @@ fn switching_documents_dismisses_text_styles_row_menus() {
 
 // PLAN: assumed type-w19 items reachable through `super::*`: `run_action(app, kind, action)`,
 // `StylesPanel { highlight: Vec<String>, .. }` and `StylesPanels { char, para, made }` at
-// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> Vec<String>`, `TextStyleAction`, and a
+// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> &[String]`, `TextStyleAction`, and a
 // style id that is the style's row in `styles` (Normal is 0).
 
 /// Runs `action` as the panel's button or menu does.
@@ -85,7 +85,7 @@ fn undo_len(app: &VectorcraftApp) -> usize {
 fn highlighted_now(app: &mut VectorcraftApp, ctx: &egui::Context, kind: Kind) -> Vec<String> {
     draw(app, ctx, kind);
     let all = styles(app, kind);
-    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>())
+    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>()).to_vec()
 }
 
 /// Highlights `names` in `kind`'s panel through a `show` pass, as a row click does.
@@ -135,6 +135,23 @@ fn overridden(app: &mut VectorcraftApp, kind: Kind, name: &str) -> bool {
     let rows = styles(app, kind);
     let attrs = &rows.iter().find(|s| s.0 == name).expect("the style is listed").1;
     has_overrides(app, kind, attrs)
+}
+
+#[test]
+fn an_empty_style_definition_has_no_overrides_of_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"kerning": 40, "composer": "singleLine"})).unwrap();
+    let empty = Map::new();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(!has_overrides(&app, kind, &empty), "an undefined attribute is not an override");
+    }
+    app.run("select.none", json!({})).unwrap();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(has_overrides(&app, kind, &empty), "the no-selection result stays distinct");
+    }
 }
 
 #[test]

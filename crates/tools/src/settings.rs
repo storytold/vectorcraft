@@ -18,6 +18,10 @@ pub const LIQUIFY: &[&str] = &["warp", "twirl", "pucker", "bloat", "scallop", "c
 pub const SYMBOLISM: &[&str] =
     &["symbolSprayer", "symbolShifter", "symbolScruncher", "symbolSizer", "symbolSpinner", "symbolStainer", "symbolScreener", "symbolStyler"];
 
+/// The store of the graphic style the Symbol Styler and the Symbol Sprayer apply. The desktop app
+/// drops it at start, when the Graphic Styles panel has no style selected.
+pub const SYMBOLISM_STYLE: &str = "symbolismStyle";
+
 const ROWS: &[Row] = &[
     (&["dimension"], None, &["mode", "style"]),
     (&[crate::quickpen::ID], None, &["action", "turn"]),
@@ -47,7 +51,7 @@ const ROWS: &[Row] = &[
     ),
     // The graphic style the Symbol Styler and the Symbol Sprayer's User Defined Style apply, set
     // from the Graphic Styles panel.
-    (&["symbolSprayer", "symbolStyler"], Some("symbolismStyle"), &["style"]),
+    (&["symbolSprayer", "symbolStyler"], Some(SYMBOLISM_STYLE), &["style"]),
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
     (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),

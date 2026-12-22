@@ -353,6 +353,9 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the draws of the raster being made asked of the symbol and band allowances
+    /// ([`fx::WorkAsked`]).
+    work_asked: fx::WorkAsked,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
     /// The current band draws into a nested Rasterize image on its fixed grid.
@@ -439,6 +442,8 @@ pub struct Renderer {
     /// image by image ([`FrameStats::stacks_deferred`]) and made in the frames after.
     stack_work: u64,
     stack_budget: u64,
+    /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
+    stack_spent: u64,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,

@@ -1914,6 +1914,93 @@ fn copy_leaves_a_size_scrub_open() {
     assert_eq!(undo_steps(&app), undo);
 }
 
+#[test]
+fn cut_during_a_font_hover_copies_the_text_it_deletes() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    let doc = &app.session.doc().unwrap().doc;
+    let before = doc.story_text(NodeId(a));
+    let end = story_frame(&app, a).plain_text().len();
+    let start = end / 2;
+    edit_range(&mut app, a, start, end);
+    font_menu::apply_style_preview(
+        &mut app,
+        egui::Id::unique("font hover"),
+        craft::behavior::Preview::Shows(json!({"font": "Source Serif 4", "size": 24})),
+    );
+    assert!(font_menu::owns_preview(&app));
+    assert!(story_frame(&app, a).plain_text().len() < end, "the hover moves selected text into the next frame");
+
+    assert_eq!(app.run("edit.cut", json!({})), Ok(Value::Null));
+    assert_eq!(app.session.clipboard.text().as_deref(), Some(&before[start..end]));
+    let after: String = [a, b, c].into_iter().map(|id| story_frame(&app, id).plain_text()).collect();
+    assert_eq!(after, before[..start].to_owned() + &before[end..]);
+}
+
+#[test]
+fn text_edits_during_a_panel_preview_refuse_a_range_that_spans_baseline_frames() {
+    let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME;
+    for hover in [true, false] {
+        let (mut app, a, end) = if hover {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+            let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+            app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap();
+            let end = story_frame(&app, a).plain_text().len();
+            edit_range(&mut app, a, 1, 1);
+            font_menu::apply_style_preview(
+                &mut app,
+                egui::Id::unique("font hover"),
+                craft::behavior::Preview::Shows(json!({"font": "Source Serif 4", "story": true, "size": 4})),
+            );
+            assert!(font_menu::owns_preview(&app));
+            (app, a, end)
+        } else {
+            let (mut app, a, _, _) = three_frame_story(60);
+            let end = story_frame(&app, a).plain_text().len();
+            edit_range(&mut app, a, 0, end);
+            let size = CharacterChange::Size;
+            begin_scrub(&mut app, size(12.0));
+            scrub_to(&mut app, size(4.0));
+            assert!(gesture_base(app.session.doc().unwrap()).is_some());
+            (app, a, end)
+        };
+        assert!(story_frame(&app, a).plain_text().len() > end);
+        app.session.set_tool_option("select", &json!({"start": 1, "end": end + 1}));
+        assert!(text_editing_for_preview(&app).is_none());
+        let shown = app.session.doc().unwrap().doc.clone();
+        let interaction = app.session.doc().unwrap().interaction.as_ref().unwrap().id;
+        let preview_count = app.session.preview_count();
+        let selection = text_editing_shown(&app);
+        app.session.clipboard = Clipboard::of_type(app.session.doc().unwrap(), NodeId(a), Some(0..1)).unwrap();
+        let clipboard = app.session.clipboard.clone();
+
+        app.status("");
+        assert_eq!(text_key_result(&mut app, ToolKey::Backspace, Mods::default()), Err(message.to_owned()));
+        assert_eq!(app.ui.status, message);
+        assert_eq!(app.session.doc().unwrap().doc, shown);
+        assert_eq!(app.session.preview_count(), preview_count);
+
+        for id in ["edit.cut", "edit.clear", "edit.paste", "edit.pasteWithoutFormatting"] {
+            app.status("");
+            assert_eq!(app.run(id, json!({})), Err(message.to_owned()), "{id}");
+            assert_eq!(app.ui.status, message, "{id}");
+            assert_eq!(app.session.doc().unwrap().interaction.as_ref().unwrap().id, interaction, "{id}");
+            assert_eq!(app.session.preview_count(), preview_count, "{id}");
+            assert_eq!(text_editing_shown(&app), selection, "{id}");
+            assert_eq!(app.session.doc().unwrap().doc, shown, "{id}");
+            assert_eq!(app.session.clipboard, clipboard, "{id}");
+        }
+        if hover {
+            app.status("");
+            font_menu::apply_font(&mut app, "Source Serif 4", None, Live::Released);
+            assert_eq!(app.ui.status, message);
+            assert!(font_menu::owns_preview(&app));
+            assert_eq!(app.session.doc().unwrap().doc, shown);
+        }
+    }
+}
+
 /// Cut at a collapsed caret leaves the size preview open and the scrub can still apply values.
 #[test]
 fn cut_at_a_caret_leaves_a_size_scrub_open() {
@@ -3414,4 +3501,253 @@ fn an_unfinished_font_size_stays_when_typing_is_kept() {
         finish_size(&mut p);
         assert_eq!(run_sizes(&p.app(), id), [("AbCd".to_string(), 4.0)], "the kept typing keeps 3+, realTimeDrawing={real_time_drawing}");
     }
+}
+
+#[test]
+fn successive_range_style_previews_style_the_same_characters_after_reflow() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let frame = NodeId(b);
+    let baseline = app.session.doc().unwrap().doc.clone();
+    let at = story_frame(&app, a).plain_text().len() + 1;
+    let mut after_cut = baseline.story_text(frame);
+    after_cut.remove(at);
+    let expected = {
+        let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(frame).unwrap().kind else { panic!("text frame") };
+        text.plain_text()[1..2].to_owned()
+    };
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    for leading in [120, 150] {
+        let (id, start, end) = text_editing_for_preview(&app).unwrap();
+        let batch = json!({"commands": [
+            {"command": "text.setRangeStyle", "params": {"id": id.0, "start": start, "end": end, "underline": true}},
+            {"command": "text.setFormat", "params": {"ids": [a, b], "autoLeading": leading}},
+        ]});
+        preview.run(&mut app, true, "Format", "command.batch", &batch).unwrap().unwrap();
+        let (shown_frame, shown_start, _) = text_editing_shown(&app).unwrap();
+        assert_eq!(shown_frame, frame);
+        assert!(shown_start > 1);
+        let NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(frame).unwrap().kind else { panic!("text frame") };
+        let styled: String = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.as_str()).collect();
+        assert_eq!(styled, expected);
+    }
+    assert!(copy_or_cut_text(&mut app, true).unwrap());
+    assert_eq!(app.session.clipboard.text().as_deref(), Some(expected.as_str()));
+    let clip = app.session.clipboard.type_range.as_ref().unwrap();
+    assert!(clip.runs.iter().all(|run| !run.style.underline));
+    assert_eq!(app.session.doc().unwrap().doc.story_text(frame), after_cut);
+}
+
+/// A panel's live run that takes a dialog's live preview over (a Color drag, or a Character field's gesture) fills the
+/// characters the Type tool's range selects without that preview, and leaves the range on them.
+#[test]
+fn a_panel_taking_over_a_dialog_preview_fills_the_base_selection() {
+    for (marked, field) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+        let baseline = story_frame(&app, b).plain_text();
+        app.session.select_tool("type", app.view_info()).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+        assert!(text_editing_shown(&app).unwrap().1 > 1);
+
+        let label = if field {
+            begin_gesture_preview(&mut app).unwrap();
+            GESTURE_LABEL
+        } else {
+            "Color"
+        };
+        for phase in [Live::Dragging, Live::Released] {
+            crate::panels::try_live_run(&mut app, label, "paint.setFill", json!({"color": "#ff0000"}), phase).unwrap();
+            let text = story_frame(&app, b);
+            assert_eq!(text.plain_text(), baseline);
+            let red = |run: &vectorcraft_doc::TextRun| run.style.fill.color().is_some_and(|color| color.to_hex() == "#ff0000");
+            assert_eq!(text.runs.iter().filter(|run| red(run)).map(|run| run.text.len()).sum::<usize>(), 1);
+            assert!(vectorcraft_text::edit::slice_runs(&text.runs, 1, 2).iter().all(red));
+            assert_eq!(text_editing_shown(&app), Some((NodeId(b), 1, 2)));
+        }
+        assert!(!app.session.in_interaction());
+    }
+}
+
+/// Underline during a dialog's live preview that moved the selected characters underlines those characters: in the text
+/// without the preview when the dialog keeps outside edits as steps of their own, else in the text on show.
+#[test]
+fn underline_targets_the_same_characters_after_a_dialog_preview_reflows_text() {
+    for marked in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+        let baseline = story_frame(&app, b).plain_text();
+        app.session.select_tool("type", app.view_info()).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+        let target = format_target_kept(&mut app).unwrap();
+
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+        let (frame, start, end) = text_editing_shown(&app).unwrap();
+        assert_eq!(frame, NodeId(b));
+        assert!(start > 1);
+        let shown = story_frame(&app, b).plain_text();
+        assert_eq!(&shown[start..end], &baseline[1..2]);
+        assert_eq!(text_editing(&app), Some((frame, start, end)));
+        if marked {
+            check_format_target(&app, &target).unwrap();
+        }
+
+        assert_eq!(toggle_underline(&mut app), Ok(json!(true)));
+        let text = story_frame(&app, b);
+        let (expected, start, end) = if marked { (&baseline, 1, 2) } else { (&shown, start, end) };
+        assert_eq!(&text.plain_text(), expected);
+        let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
+        assert_eq!(underlined_bytes, end - start);
+        let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+        assert!(!selected.is_empty(), "the selected character is still in the frame");
+        assert!(selected.iter().all(|run| run.style.underline));
+    }
+}
+
+#[test]
+fn underline_refuses_a_selection_split_by_a_dialog_preview_that_keeps_outside_edits() {
+    let (mut app, a, b, mut preview) = split_dialog_preview();
+    preview.keep_outside_edits(&mut app);
+    let shown = app.session.doc().unwrap().doc.clone();
+    let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME;
+    let (frame, start, end) = app.session.preview_text_offsets().unwrap();
+    let target = FormatTarget::Range(frame, start, end);
+
+    assert_eq!(check_format_target(&app, &target), Err(message.to_owned()));
+    assert_eq!(toggle_underline(&mut app), Err(message.to_owned()));
+    assert_eq!(app.ui.status, message);
+    assert_eq!(app.session.doc().unwrap().doc, shown);
+
+    preview.cancel(&mut app);
+    assert!(!app.session.in_interaction());
+    for id in [a, b] {
+        assert!(story_frame(&app, id).runs.iter().all(|run| !run.style.underline));
+    }
+}
+
+#[test]
+fn underline_formats_the_visible_range_when_the_dialog_preview_keeps_the_edit_inside_it() {
+    let (mut app, a, b, _preview) = split_dialog_preview();
+    let (frame, start, end) = text_editing_shown(&app).unwrap();
+    assert_eq!(frame, NodeId(a));
+    assert_eq!(toggle_underline(&mut app), Ok(json!(true)));
+    let text = story_frame(&app, a);
+    let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
+    assert_eq!(underlined_bytes, end - start);
+    let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+    assert!(!selected.is_empty(), "the selected characters are still in the frame");
+    assert!(selected.iter().all(|run| run.style.underline));
+    let other = &story_frame(&app, b).runs;
+    assert!(!other.is_empty(), "the other frame still has text");
+    assert!(other.iter().all(|run| !run.style.underline));
+}
+
+#[test]
+fn anti_alias_changes_the_edited_frame_when_a_dialog_preview_splits_the_selection() {
+    let (mut app, a, b, mut preview) = split_dialog_preview();
+    preview.keep_outside_edits(&mut app);
+
+    set_anti_alias(&mut app, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, a).anti_alias, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, b).anti_alias, TypeAntiAlias::Crisp);
+    preview.cancel(&mut app);
+    assert!(!app.session.in_interaction());
+    assert_eq!(story_frame(&app, a).anti_alias, TypeAntiAlias::Sharp);
+    assert_eq!(story_frame(&app, b).anti_alias, TypeAntiAlias::Crisp);
+}
+
+fn split_dialog_preview() -> (VectorcraftApp, u64, u64, crate::dialogs::preview::LivePreview) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20, "antiAlias": "crisp"})).unwrap();
+    let end = story_frame(&app, a).plain_text().find('B').unwrap() + 2;
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 2, "caret": end}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+    let shown = story_frame(&app, a).plain_text().len();
+    assert!(2 < shown && shown < end, "the preview splits the selection between the frames");
+    (app, a, b, preview)
+}
+
+#[test]
+fn refused_text_keys_and_pastes_show_the_status() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 2, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap().unwrap();
+    preview.keep_outside_edits(&mut app);
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 8}));
+    let shown = app.session.doc().unwrap().doc.clone();
+
+    assert_eq!(text_editing_for_preview(&app), None, "the baseline range spans two frames");
+    font_menu::apply_font(&mut app, "Source Serif 4", None, Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+    app.text_preview = true;
+    assert!(run_format(&mut app, json!({"underline": true})).is_err());
+    app.text_preview = false;
+    app.status("");
+    assert_eq!(toggle_underline(&mut app), Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned()));
+    assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+    assert_eq!(app.session.doc().unwrap().doc, shown, "the refused edit leaves the preview on show");
+
+    let view = app.view_info();
+    let status = app.session.tool_key(ToolKey::Delete, Mods::default(), view).unwrap_err().to_string();
+
+    app.status("");
+    text_key(&mut app, ToolKey::Delete, Mods::default());
+    assert_eq!(app.ui.status, status);
+    app.status("");
+    assert_eq!(text_key_result(&mut app, ToolKey::Delete, Mods::default()), Err(status.clone()));
+    assert_eq!(app.ui.status, status);
+
+    app.status("");
+    assert_eq!(text_paste(&mut app, Some("X".into()), true), Err(status.clone()));
+    assert_eq!(app.ui.status, status);
+
+    app.session.clipboard = Clipboard::of_type(app.session.doc().unwrap(), NodeId(a), Some(0..1)).unwrap();
+    let clipboard = app.session.clipboard.clone();
+    for id in ["edit.paste", "edit.clear", "edit.cut"] {
+        app.status("");
+        assert_eq!(intercept_text_command(&mut app, id), Some(Err(status.clone())), "{id}");
+        assert_eq!(app.ui.status, status);
+    }
+    assert_eq!(app.session.clipboard, clipboard);
+    assert_eq!(app.session.doc().unwrap().doc, shown);
 }
