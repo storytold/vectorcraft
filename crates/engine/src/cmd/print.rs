@@ -823,6 +823,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
 /// came from preparing the raster effects of all of `art`, and count only when the art over the
 /// printed `areas` reports one too. Later fallbacks came from drawing what prints.
 fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
+    // The export helper interprets no regions as the whole document. An empty print layout
+    // instead means that no artwork was printed.
+    if areas.is_empty() {
+        return None;
+    }
     let printed =
         vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)

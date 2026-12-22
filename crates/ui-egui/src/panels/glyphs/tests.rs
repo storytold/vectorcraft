@@ -354,6 +354,9 @@ fn alternates_are_found_once_per_revision() {
         app.canvas.glyphs_found.as_ref().map(|(k, _)| *k).expect("the alternates were found")
     };
     let first = key(&mut app);
+    let first_found = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.clone()).expect("the selected character has alternates");
+    let read = alternates_found(&mut app, first.2, first.3, first.4).expect("the cached alternates are available");
+    assert!(std::sync::Arc::ptr_eq(&first_found, &read), "readers share the cached alternates without copying them");
     assert_eq!(marked_cell(&mut app), listed(&mut app, "Alternates for Selection").first().copied(), "the default glyph is drawn");
     let face = FontDb::global().face(alternates_family(true), "Regular").expect("the test face");
     let node = NodeId(id.as_u64().unwrap());
@@ -363,6 +366,8 @@ fn alternates_are_found_once_per_revision() {
     assert_eq!(key(&mut app), first, "the same revision keeps what was found");
     app.session.active_mut().unwrap().revision += 1;
     assert_ne!(key(&mut app), first, "the next revision finds the chosen glyph");
+    let after = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.as_ref()).expect("the refreshed alternates");
+    assert!(!std::sync::Arc::ptr_eq(&first_found, after), "the next revision replaces the cached allocation");
 }
 
 /// A font whose `aalt` does not list the default glyph (here no `aalt` at all) still lists it, first, so a chosen alternate can
@@ -1362,6 +1367,8 @@ fn the_font_list_offers_the_font_menus_families() {
     assert_eq!(glyph_families(&menu, &composites, "inter"), names(&["Inter", "Source Sans 3"]));
     assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
     assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
+    assert!(matches!(glyph_families(&menu, &[], "inter"), Cow::Borrowed(families) if families == menu.as_slice()));
+    assert_eq!(glyph_families(&menu, &[], ".Hidden UI"), names(&["Zeta Mixed", "Inter", "Source Sans 3", ".Hidden UI"]));
 }
 
 /// Font warnings survive presentation-form normalization, but successful available-font insertions stay quiet.

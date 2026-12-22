@@ -2470,7 +2470,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
                 }
                 if !f.weight_masters.is_empty() {
-                    ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
+                    ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2."));
                     changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
                 }
                 ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
@@ -2912,6 +2912,9 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
 }
 
 #[cfg(test)]
+pub(crate) use tests::ReadLimits;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
@@ -3209,8 +3212,8 @@ mod tests {
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
-        studio.perform_action(&mut app, "otf");
-        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable fonts.");
+        studio.perform_action(&mut app, "svg");
+        assert_eq!(studio.error, "Use a binary font format to preserve OpenType features.");
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
 
@@ -4615,13 +4618,17 @@ mod tests {
     }
 
     /// A file service that records the read limit of each pick and leaves the answers to a [`ScriptedFiles`].
-    struct ReadLimits {
+    pub(crate) struct ReadLimits {
         files: std::sync::Arc<craft::host::ScriptedFiles>,
         limits: std::sync::Mutex<Vec<Option<usize>>>,
     }
 
     impl ReadLimits {
-        fn limits(&self) -> Vec<Option<usize>> {
+        pub(crate) fn new(files: std::sync::Arc<craft::host::ScriptedFiles>) -> Self {
+            Self { files, limits: Default::default() }
+        }
+
+        pub(crate) fn limits(&self) -> Vec<Option<usize>> {
             self.limits.lock().map(|limits| limits.clone()).unwrap_or_default()
         }
 
@@ -4680,7 +4687,7 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let picker = Arc::new(ScriptedFiles::held().in_browser());
-        let files = Arc::new(ReadLimits { files: Arc::clone(&picker), limits: Default::default() });
+        let files = Arc::new(ReadLimits::new(Arc::clone(&picker)));
         let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
         app.host.with_files(files.clone()).install(&ctx);
         app.run("type.createFont", json!({})).unwrap();
