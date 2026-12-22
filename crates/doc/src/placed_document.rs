@@ -773,7 +773,13 @@ impl PlacedSwatchLinks {
         let Some(name) = link.as_deref() else { return false };
         let target = match (self.links.get(name), &self.private) {
             (Some(target), _) => target.clone(),
-            (None, Some(private)) if name != REGISTRATION && !name.starts_with(private) => None,
+            (None, Some(private)) if name != REGISTRATION => {
+                let given = name.strip_prefix(private.as_str()).and_then(|own| self.links.get(own));
+                if given.is_some_and(|given| given.as_deref() == Some(name)) {
+                    return false;
+                }
+                None
+            }
             _ => return false,
         };
         if target.as_deref() == Some(name) {
@@ -1538,7 +1544,8 @@ mod tests {
 
     /// Art mounted in a document that keeps its swatches apart links to private names for swatches
     /// only the file defines, and drops links to the ones the document defines differently and to
-    /// undefined ones, also where only the placed object is at hand while the scope is alive.
+    /// undefined ones (one that starts as the private names do, too), also where only the placed
+    /// object is at hand while the scope is alive.
     #[test]
     fn separated_swatches_of_a_placed_file_take_private_names() {
         use vectorcraft_color::Color;
@@ -1553,7 +1560,7 @@ mod tests {
             });
             out
         }
-        let names = |names: [Option<&str>; 4]| names.map(|n| n.map(str::to_owned)).to_vec();
+        let names = |names: [Option<&str>; 6]| names.map(|n| n.map(str::to_owned)).to_vec();
         let spot = |name: &str, color: Color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
         let (white, black) = (Color::WHITE, Color::BLACK);
         let filled = |name: &str| {
@@ -1564,8 +1571,11 @@ mod tests {
         let mut file = Document::new(40.0, 20.0);
         file.swatches.extend([spot("Own", black), spot("Clash", black), spot("Same", black)]);
         file.symbols.push(Symbol { name: "Badge".into(), art: filled("Own"), dynamic: false });
+        // The file defines neither, though the second ends with the name of one of its swatches.
+        let (ghost, ghost_clash) = ("placed:separated-swatches/swatch/Ghost", "placed:separated-swatches/swatch/Clash");
+        file.symbols.push(Symbol { name: "Ghost".into(), art: filled(ghost), dynamic: false });
         let frame = file.artboards[0].rect;
-        let art = Node::group(NodeId(0), ["Own", "Clash", "Same", "Lost"].map(filled).to_vec());
+        let art = Node::group(NodeId(0), ["Own", "Clash", "Same", "Lost", ghost, ghost_clash].map(filled).to_vec());
 
         let p = placed("separated-swatches");
         let blob = ImageBlob::new("application/json", b"separated-swatches".to_vec());
@@ -1580,13 +1590,13 @@ mod tests {
         let reads = host.nest_placed_reads();
         let mounted = host.with_placed_art().into_owned();
         let own = "placed:separated-swatches/swatch/Own";
-        let relinked = names([Some(own), None, Some("Same"), None]);
+        let relinked = names([Some(own), None, Some("Same"), None, None, None]);
         for doc in [None, Some(&mounted)] {
             assert_eq!(links(&p.art_in(&n, doc)[0]), relinked, "with the document: {}", doc.is_some());
         }
         drop(reads);
         // The file's own art, drawn with the file's swatches, names them as the file does.
-        let in_file = names([Some("Own"), Some("Clash"), Some("Same"), Some("Lost")]);
+        let in_file = names([Some("Own"), Some("Clash"), Some("Same"), Some("Lost"), Some(ghost), Some(ghost_clash)]);
         assert_eq!(links(&mounted.mounted_placement(&p).unwrap().art), in_file);
         assert_eq!(links(&p.art(&n)[0]), in_file);
 
@@ -1595,6 +1605,8 @@ mod tests {
         for d in [&mounted, &again] {
             let badge = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Badge").unwrap();
             assert_eq!(links(&badge.art), [Some(own.to_owned())]);
+            let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
+            assert_eq!(links(&ghost.art), [None]);
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
             assert_eq!(private, [(own, "Own")]);
             assert_eq!(d.swatch(own), Some(&spot(own, black)));
