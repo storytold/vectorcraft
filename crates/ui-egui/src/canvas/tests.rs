@@ -213,8 +213,14 @@ fn canvas_accessibility_describes_a_turned_blend_key_as_it_is_drawn() {
     let blend = app.run("object.blend.make", json!({"ids": [first, bar], "steps": 1, "orientation": "path"})).unwrap()["id"].clone();
     app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 150, "y": 150})).unwrap();
     app.run("object.blend.spine.moveAnchor", json!({"id": blend, "anchor": 1, "x": 250, "y": 50})).unwrap();
-    for (id, time, want) in [(bar, 30.0, ["X 240", "Y 220", "width 20", "height 60"]), (blend, 60.0, ["X 40", "Y 40", "width 220", "height 240"])] {
-        app.run("select.set", json!({"ids": [id]})).unwrap();
+    let bar_bounds = ["X 240", "Y 220", "width 20", "height 60"];
+    let blend_bounds = ["X 40", "Y 40", "width 220", "height 240"];
+    for (ids, time, want) in [
+        (json!([bar]), 30.0, bar_bounds.to_vec()),
+        (json!([blend]), 60.0, blend_bounds.to_vec()),
+        (json!([blend, bar]), 90.0, [blend_bounds, bar_bounds].concat()),
+    ] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
         let raw =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), time: Some(time), ..Default::default() };
         let nodes = crate::testing::app_frame(&mut app, &ctx, raw).platform_output.accesskit_update.expect("accessibility nodes").nodes;
