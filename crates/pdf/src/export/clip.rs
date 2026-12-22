@@ -115,7 +115,7 @@ impl Exporter<'_> {
         if limited && parts.iter().any(|p| far(p.area) || p.paths.iter().any(|path| far(path.control_box()))) {
             return false;
         }
-        // Read last: it decodes the image.
+        // Read last: it can decode the image.
         if !self.is_opaque(art) {
             return false;
         }
@@ -149,15 +149,15 @@ impl Exporter<'_> {
         if plain { n.geometric_bounds() } else { None }
     }
 
-    /// Whether every pixel of the image `art` ([`Self::one_image`]) is opaque. `false` when it can't
-    /// be decoded.
+    /// Whether every pixel of the image `art` ([`Self::one_image`]) is opaque. Only an image with alpha
+    /// is decoded. `false` when it can't be read.
     fn is_opaque(&mut self, art: &[Arc<Node>]) -> bool {
         let [n] = art else { return false };
         let NodeKind::Image(im) = &n.kind else { return false };
         let shown = self.doc.shown_image(n, im);
         let Some(blob) = self.doc.image_blob(&shown) else { return false };
         let kept = self.opaque_images.entry(Arc::as_ptr(&blob.bytes).addr());
-        kept.or_insert_with(|| (blob.clone(), blob.is_opaque())).1
+        kept.or_insert_with(|| (blob.clone(), crate::images::is_alpha_free(&blob.bytes) || blob.is_opaque())).1
     }
 }
 

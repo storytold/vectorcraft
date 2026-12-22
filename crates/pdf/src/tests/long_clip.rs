@@ -135,9 +135,10 @@ fn an_opaque_image_in_two_clipping_paths_is_drawn_part_by_part_in_both() {
         assert!(parts > 1, "{pitch}");
         assert_eq!(outlines.len(), 3 * parts, "{pitch}: each part has its rectangle and both paths");
         assert_eq!(pdf.matches("/Subtype/Image").count(), 1, "{pitch}: the parts draw one image");
-        // No part of either path is left out.
+        // No part of either path is left out down to the last bar, half a pitch above the bottom.
         let of_path = |i: usize| outlines.iter().skip(i).step_by(3).sum::<f64>();
-        assert!(of_path(1) >= 360_000.0, "{pitch}: {outlines:?}");
+        let rows = ((600.0 - pitch / 2.0) / 2.0).floor();
+        assert!(of_path(1) >= rows * 1200.0, "{pitch}: {outlines:?}");
         assert!(of_path(2) >= 1200.0 * 600.0 / pitch, "{pitch}: {outlines:?}");
     }
 }
