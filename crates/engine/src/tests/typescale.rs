@@ -384,6 +384,38 @@ fn scale_text_attributes_reports_contour_refusals() {
     assert!(text(&s, plain).runs[0].style.size > 12.0);
 }
 
+/// Scaling type without its strokes keeps the character stroke's weight on the page, and Scale Text
+/// Attributes then keeps that weight and the size of the pattern tiles on the characters.
+#[test]
+fn scale_text_attributes_keeps_character_strokes_and_pattern_tiles() {
+    use vectorcraft_color::{Color, Paint};
+
+    for (sx, sy) in [(200, 200), (300, 100)] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        style.stroke = Paint::solid(Color::BLACK);
+        style.stroke_width = 2.0;
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy, "strokes": false})).unwrap();
+        let tiles = |t: &TextObject| match &t.runs[0].style.fill {
+            Paint::Pattern { xf, .. } => (t.xf * *xf).as_coeffs(),
+            p => panic!("not a pattern: {p:?}"),
+        };
+        let before = text(&s, id);
+        s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+        let after = text(&s, id);
+        near(after.runs[0].style.stroke_width, 2.0);
+        for (a, b) in tiles(&after).into_iter().zip(tiles(&before)) {
+            near(a, b);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), before);
+    }
+}
+
 /// Scale Text Attributes bakes a horizontal stretch into the Horizontal Scale: tracked type stays
 /// where the stretch drew it, as tracking is measured in the em the Horizontal Scale draws
 /// (`vectorcraft_text::spacing_scale`). It used to lose the stretch's share of the tracking.
