@@ -996,7 +996,8 @@ impl Placing {
     /// turns them with the guide. Any layout turns them by a tone turn or a copy rotation.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        let even = !turns_shear(grid);
+        // A tone or copy turn in stretched grid axes stretches the copy unevenly.
+        let even = !turns_copies(grid) || grid.backdrop.tone_aspect == 1.0;
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
             return if turns_copies(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
@@ -1228,9 +1229,9 @@ fn tone_turns(grid: &RepeaterGrid) -> bool {
 }
 
 /// Whether a Repeater can shear its copies: a tone or copy turn in stretched grid axes stretches the
-/// copy unevenly.
+/// copy unevenly. A copy rotation of a half turn does not.
 fn turns_shear(grid: &RepeaterGrid) -> bool {
-    turns_copies(grid) && grid.backdrop.tone_aspect != 1.0
+    (tone_turns(grid) && grid.backdrop.tone_aspect != 1.0) || grid.copy_stretch() > 1.0 + 1e-9
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.

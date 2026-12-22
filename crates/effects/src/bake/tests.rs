@@ -2002,6 +2002,7 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         ("the stroke of type in copies sheared by a tone turn", turned(30.0, 0.0, 4.0), true),
         ("the stroke of type in copies turned by Copy Rotation", turned(0.0, 30.0, 1.0), false),
         ("the stroke of type in copies sheared by Copy Rotation", turned(0.0, 30.0, 4.0), true),
+        ("the stroke of type in copies that Copy Rotation turns halfway round", turned(0.0, 180.0, 4.0), false),
         ("the stroke of type in copies that Copy Rotation turns all the way round", turned(0.0, 360.0, 4.0), false),
         ("the stroke of type in an instance", instance(even), false),
         ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
