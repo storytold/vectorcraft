@@ -21789,9 +21789,15 @@ version is drawn from the one loaded first, and `drawnFrom` and a note name that
 needs a font releases it; saving the document in another folder doesn't. A damaged file, or one larger than 256 MB, is
 not loaded and is named in `notes` (in `warnings` of `document.open`), 10 files at most, with a count of the rest. At
 most 1000 fonts are looked for and 1 GB is read, and a search ends after 10 seconds; a note tells when one of these
-limits was reached. Links are not followed, and folders more than 8 levels below the `Fonts` folder are skipped. Export, print, PDF and File › Package use these fonts as they use installed ones.
-Without a `Fonts` folder next to the document, as always on the web, `text.useDocumentFonts` is an error. These are
-VectorCraft's own rules.
+limits was reached. Links are not followed, and folders more than 8 levels below the `Fonts` folder are skipped.
+Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
+document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
+
+No command downloads a font. In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the
+missing fonts that the font list built into the app has under exactly the same family and style, or PostScript name, with
+their source and license, into the font store the Craft apps share. It makes no request before Download is pressed, and
+only the person using a Craft app turns font downloads on. `docs/control-protocol.md` lists the dialog's fields. These
+are VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
 frame threaded with it) is drawn in a font that isn't available as named, as `text.missingFonts` reads them, opens a
