@@ -98,25 +98,6 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     snapped
 }
 
-/// Apply `m` to the pattern tiles of `n`, of everything in it and of the art of their linked
-/// opacity masks, and leave the art where it is.
-pub(crate) fn move_tiles(n: &mut Node, m: Affine) {
-    vectorcraft_doc::pattern::transform_patterns_only(n, m);
-    linked_mask_tiles(n, m);
-}
-
-/// [`move_tiles`] for the art of the linked opacity masks of `n` and of everything in it.
-fn linked_mask_tiles(n: &mut Node, m: Affine) {
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && mask.linked
-    {
-        move_tiles(Arc::make_mut(&mut mask.art), m);
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        linked_mask_tiles(Arc::make_mut(c), m);
-    }
-}
-
 /// The move on the canvas of art that `frame` draws when its stored art moves by `m`.
 fn framed(frame: Affine, m: Affine) -> Affine {
     if frame == Affine::IDENTITY { m } else { frame * m * frame.inverse() }
@@ -128,7 +109,7 @@ fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
         n.transform(m, sc);
     } else {
         n.transform(m, Scaling { patterns: false, ..sc });
-        move_tiles(n, framed(frame, m));
+        vectorcraft_doc::pattern::transform_patterns_only(n, framed(frame, m));
     }
 }
 

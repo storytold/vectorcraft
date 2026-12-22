@@ -2402,11 +2402,19 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
 fn the_window_menu_opens_attributes_in_its_default_icon_group() {
     let mut h = Harness::new();
     h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("attributes"), "the command activates the requested tab");
     h.frames(2);
     let layout = h.layout();
     assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
     assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
     assert!(floating_window(&layout, "attributes").is_none());
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"));
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.open_panel.is_none(), "the same Window menu command still closes the flyout");
 }
 
 /// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
@@ -2700,6 +2708,10 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
             let body = rect.height() - sizes.strip;
             assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
         }
+        if group.panels.iter().any(|panel| panel == "glyphs") {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= GLYPHS_MIN_HEIGHT - 0.5, "the Glyphs group keeps {body} pt below its tabs");
+        }
     }
     // A panel outside the list groups still fits a shorter cell.
     let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
@@ -2707,6 +2719,16 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+#[test]
+fn the_glyphs_flyout_has_room_for_the_grid() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 10, "y": 40, "text": "A", "font": "Source Sans 3"})).unwrap();
+    h.app.ui.open_panel = Some("glyphs".into());
+    h.frames(8);
+    let grid = h.named("Glyphs", egui::accesskit::Role::ListBox).expect("the glyph grid is shown");
+    assert!(grid.height() >= 32.0, "the glyph grid has at least a row of space: {grid:?}");
 }
 
 thread_local! {
