@@ -10892,9 +10892,11 @@ final IDs after applying effects that make copies. Repeat Expand also keeps unco
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
 Scaling a Repeater scales its shapes, boundary, cells and spacing together, so its copies stretch and their count stays.
-With `repeaterResizeChangesCount` on (General › Repeat › Resize Repeater Grids by Changing the Copy Count), or with
-`repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
-`object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary. A
+With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
+`object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary; with
+`repeaterExtent: false` it scales the whole Repeater. Without the param, a new transform follows the preference
+`repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count), and Transform Again
+follows the choice recorded with the transform it repeats. A
 stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
@@ -14541,10 +14543,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
 - `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
-  on, a stretch of a Repeater with Grid geometry and no template, along the page's axes or a turned bounding box's,
-  resizes only its boundary, so its copies and its own strokes and effects keep their size and more or fewer copies
-  fit (see `object.repeater.make`). Off, the whole Repeater scales, copies included. This preference sets the default
-  for `repeaterExtent` on new transforms. Transform Again defaults to the recorded choice.
+  the default of the `repeaterExtent` param of new transforms. On, a stretch of a Repeater with Grid geometry and no
+  template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies and its own
+  strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the whole
+  Repeater scales, copies included. A `repeaterExtent` given to a command takes precedence either way, and Transform
+  Again defaults to the recorded choice.
 - `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
   the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
   Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the

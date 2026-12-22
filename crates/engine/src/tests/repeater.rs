@@ -1438,7 +1438,8 @@ fn stretching_a_turned_blend_key_only_translates_its_repeater_source_pattern() {
     .unwrap();
 
     let after = placement(&s);
-    assert!(after.as_coeffs()[..4].iter().zip(&before.as_coeffs()[..4]).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} changed to {after:?}");
+    let turn_change = after.as_coeffs()[..4].iter().zip(&before.as_coeffs()[..4]).map(|(a, b)| (a - b).abs()).sum::<f64>();
+    assert!(turn_change < 1e-9, "{before:?} changed to {after:?}");
     let source_move = drawn_center(&s, square) - source_before;
     let pattern_move = after.translation() - before.translation();
     assert!((source_move - craft_geom::Vec2::new(0.0, 20.0)).hypot() < 1e-9, "The source moved by {source_move:?}.");
@@ -1983,7 +1984,8 @@ fn reflected_preview_bounds_keep_the_same_fit_with_repeater_extent_on_or_off() {
 
     let (off, off_copies) = preview(false);
     let (on, on_copies) = preview(true);
-    assert!(off.into_iter().zip(on).all(|(off, on)| (off - on).abs() < 1e-6), "off {off:?}, on {on:?}");
+    let difference = off.into_iter().zip(on).map(|(off, on)| (off - on).abs()).sum::<f64>();
+    assert!(difference < 1e-6, "off {off:?}, on {on:?}");
     assert_eq!(off_copies, on_copies);
 }
 
