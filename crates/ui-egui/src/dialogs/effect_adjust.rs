@@ -72,6 +72,14 @@ const SLIDERS: [Slider; 12] = [
 /// The parameter key of the custom row that draws the adjustment slider table.
 pub(super) const SLIDERS_ROW: &str = "sliders";
 
+/// The parameter key of the curve row of Curves.
+pub(super) const CURVE_ROW: &str = "points";
+
+/// The labels of the settings [`curve_body`] draws, in the current language.
+pub(super) fn curve_labels() -> [&'static str; 2] {
+    [tl!("Curve"), tl!("Points")]
+}
+
 /// The slider definitions drawn for `effect`.
 fn sliders(effect: &str) -> impl Iterator<Item = &'static Slider> {
     SLIDERS.iter().filter(move |s| s.0 == effect)
@@ -112,8 +120,8 @@ pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
             .collect();
         rows.push(Param::new("channel", tl!("Channel"), ParamKind::choice(options, None)));
     }
-    if fields.contains("points") {
-        rows.push(curve_row(255, "points"));
+    if fields.contains(CURVE_ROW) {
+        rows.push(curve_row(255, CURVE_ROW));
     }
     if fields.contains("color") {
         rows.push(Param::new("color", tl!("Color"), ParamKind::color(None)));

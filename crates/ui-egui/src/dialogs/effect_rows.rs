@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use super::effect_params::{EffectCx, FILM_GRAIN_FIELDS, GLASS, SHADES, choices, generic, glass_textures, texturizer_textures};
 use super::transform_each::{self, ScaleLink};
-use super::{duotone, form};
+use super::{duotone, effect_adjust, form};
 
 /// A translated label; the literal stays visible to the string catalog.
 macro_rules! lbl {
@@ -314,9 +314,11 @@ fn blur_center_labels() -> [&'static str; 2] {
 }
 
 /// The labels of the settings in the custom row `key`, in the current language, where one row holds more than its own
-/// label names: the sides and angle of Transform, the fields of Radial Blur's Blur Center and the tones of Duotone.
+/// label names: the sides and angle of Transform, the fields of Radial Blur's Blur Center, the tones of Duotone and the
+/// graph and points of a curve.
 pub(super) fn labels_inside(key: &str) -> Option<Vec<String>> {
     match key {
+        effect_adjust::CURVE_ROW | duotone::TONE => Some(effect_adjust::curve_labels().map(str::to_owned).to_vec()),
         TRANSFORM_ROW => Some(transform_each::setting_labels()),
         duotone::TONES_ROW => Some(duotone::tone_labels().map(str::to_owned).to_vec()),
         BLUR_CENTER_ROW => Some(std::iter::once(tl!("Blur Center")).chain(blur_center_labels()).map(str::to_owned).collect()),

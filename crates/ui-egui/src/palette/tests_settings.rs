@@ -269,6 +269,8 @@ fn a_row_of_several_settings_lists_each() {
     }
     assert!(!built.by_id.contains_key("effect:distort.transform#Transform"));
     assert_eq!(label(&built, "effect:addon.color.duotone#Tone 2"), "Tone 2, in Duotone");
+    assert_eq!(label(&built, "effect:addon.color.duotone#Points"), "Points, in Duotone");
+    assert_eq!(label(&built, "effect:adjust.curves#Points"), "Points, in Curves");
     for setting in ["Blur Center", "Horizontal", "Vertical"] {
         assert_eq!(label(&built, &format!("effect:blur.radial#{setting}")), format!("{setting}, in Radial Blur"));
     }

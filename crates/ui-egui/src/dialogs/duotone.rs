@@ -33,7 +33,7 @@ const LINEAR: &str = "0,0 100,100";
 const INVERSE: &str = "0,100 100,0";
 
 /// The dialog-only field that holds the tone whose curve shows.
-const TONE: &str = "__tone";
+pub(super) const TONE: &str = "__tone";
 
 /// A tone row's columns: its switch, color chip, swatch and hex value, each as wide as its widest cell.
 const TONE_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
