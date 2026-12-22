@@ -2095,6 +2095,27 @@ fn change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_cha
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(c)]);
 }
 
+/// An action whose Change Case step names no type, as Insert Menu Item adds it, changes the
+/// characters the Type tool selects when it plays, also when the fonts moved them to another frame.
+#[test]
+fn an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change() {
+    use crate::panels::actions::tests_support::{action, push_set};
+
+    const FAMILY: &str = "Casefonts Action Sans";
+    if !crate::testing::in_own_process("menus::tests::an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    push_set(&mut app, "Case", vec![action("Capitals", &[("type.changeCase", json!({"case": "upper"}))])]);
+    let (at, word) = words_of(&app, frames[1]).pop().unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": at, "caret": at + word.len()}));
+    add_font_elsewhere(FAMILY);
+    app.run("ui.action.play", json!({"action": "Capitals"})).unwrap();
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+    let now = case_text(&app, frames[2]).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(frames[2]), now, now + word.len())));
+}
+
 /// Type > Change Case changes nothing, and the status bar says why, when the fonts changed and the
 /// new layout splits the selected characters between two frames or flows them into a locked one.
 #[test]
@@ -3038,6 +3059,37 @@ fn show_and_hide_rows_draw_no_check_mark() {
     menu.click("Rulers");
     assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
     assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
+}
+
+/// Changing the preference updates a kept menu immediately; clicking still toggles the same state.
+#[test]
+fn checkmark_preference_keeps_show_and_hide_labels_fixed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.grid = true;
+    let mut menu = Panel::new(app, draw);
+    menu.click("View");
+    assert!(menu.shows("Hide Grid"));
+    assert_eq!(menu.toggled("Hide Grid"), None);
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": true})).unwrap();
+    menu.frame();
+    assert!(menu.shows("Show Grid"));
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(true)));
+    menu.click("Show Grid");
+    assert!(!menu.app().ui.view.grid);
+    menu.click("View");
+    assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(false)));
+    menu.app().run("prefs.set", json!({"key": "menuToggleCheckmarks", "value": false})).unwrap();
+    menu.frame();
+    assert_eq!(menu.toggled("Show Grid"), None);
 }
 
 /// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a

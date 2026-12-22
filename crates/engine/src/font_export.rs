@@ -8,6 +8,7 @@ pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
+pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1593,6 +1594,35 @@ fn feature_source(p: &Value, cmd: &str) -> crate::Result<String> {
     };
     let source = String::from_utf8(bytes).map_err(|_| bad(cmd, "Use a UTF-8 feature file."))?;
     Ok(source.strip_prefix('\u{feff}').unwrap_or(&source).to_owned())
+}
+
+/// Recalculates the linked values in a draft; saving remains an explicit operation.
+pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.updateLinkedFontMetrics";
+    let st = session.doc()?;
+    let FontOptions { sequence, baseline, auto_space, margin, mut features, .. } = parse_font_options(p, st.doc.unknown.get(KEY), CMD, true, false)?;
+    let doc = &st.doc;
+    let update = (|| -> Result<Features, String> {
+        // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
+        for &ch in features.glyph_metric_links.keys() {
+            if !features.glyph_metrics.contains_key(&ch) {
+                let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
+                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                if outline.is_empty() {
+                    return Err("Draw the glyph before linking its metrics.".into());
+                }
+                let left_bearing = features.default_bearing(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+            }
+        }
+        let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
+        let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format)?;
+        features.glyph_metrics = features.updated_linked_metrics(&letters)?;
+        features.apply(&mut letters)?;
+        Ok(features)
+    })()
+    .map_err(|error| bad(CMD, error))?;
+    Ok(json!({"features": update}))
 }
 
 /// Returns a validated draft without saving it, as the Create Font rule editors do.

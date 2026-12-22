@@ -408,6 +408,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
         }
+        let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
 }

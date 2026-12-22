@@ -1,12 +1,13 @@
 //! Select by Path tool: drags a freehand path and selects every leaf object it touches.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::Shape;
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{PathTouchOptions, leaves_at, touched_by_path};
+use vectorcraft_doc::hit::{PathTouchOptions, drawn_object, leaves_at, touched_by_path};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -37,10 +38,30 @@ pub struct SelectByPathTool {
     ignore_fill_areas: bool,
     active_ignore_fills: bool,
     live_ids: Vec<NodeId>,
+    live_seen: Option<HashSet<NodeId>>,
     live_alt_only: bool,
     live_alt_ids: Vec<NodeId>,
     live_outlines: Arc<[BezPath]>,
     live_revision: u64,
+}
+
+/// Keep first-touch order in the vector without a growing linear membership scan on large strokes.
+/// Small strokes need no additional allocation; promote when the 33rd distinct ID arrives.
+fn remember_hit(ids: &mut Vec<NodeId>, seen: &mut Option<HashSet<NodeId>>, id: NodeId) -> bool {
+    let fresh = if let Some(seen) = seen {
+        seen.insert(id)
+    } else if ids.contains(&id) {
+        false
+    } else {
+        if ids.len() == 32 {
+            *seen = Some(ids.iter().copied().chain([id]).collect());
+        }
+        true
+    };
+    if fresh {
+        ids.push(id);
+    }
+    fresh
 }
 
 impl SelectByPathTool {
@@ -55,21 +76,21 @@ impl SelectByPathTool {
         self.last_pos = None;
         self.points.clear();
         self.live_ids.clear();
+        self.live_seen = None;
         self.live_alt_only = false;
         self.live_alt_ids.clear();
         self.live_outlines = Arc::from([]);
     }
 
     fn refresh_outlines(&mut self, cx: &ToolContext) {
-        let ids: Vec<NodeId> = if self.live_alt_only {
-            let filtered: Vec<NodeId> = self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)).collect();
-            self.live_alt_ids.clone_from(&filtered);
-            filtered
+        self.live_alt_ids.clear();
+        let ids = if self.live_alt_only {
+            self.live_alt_ids.extend(self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)));
+            &self.live_alt_ids
         } else {
-            self.live_alt_ids.clear();
-            self.live_ids.clone()
+            &self.live_ids
         };
-        self.live_outlines = build_preview_outlines(cx.doc, &ids);
+        self.live_outlines = build_preview_outlines(cx.doc, ids);
         if !self.live_outlines.is_empty() {
             self.live_revision = NEXT_PREVIEW_REVISION.fetch_add(1, Ordering::Relaxed);
         }
@@ -129,28 +150,19 @@ impl Tool for SelectByPathTool {
                 let opt = Self::touch_options(cx, self.active_ignore_fills);
                 if !was_dragged {
                     for id in touched_by_path(cx.doc, &self.points, opt) {
-                        if !self.live_ids.contains(&id) {
-                            self.live_ids.push(id);
-                            changed = true;
-                        }
+                        changed |= remember_hit(&mut self.live_ids, &mut self.live_seen, id);
                     }
                     if self.points.len() == MAX_POINTS
                         && stepped
                         && let Some(prev) = prev
                     {
                         for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
-                            if !self.live_ids.contains(&id) {
-                                self.live_ids.push(id);
-                                changed = true;
-                            }
+                            changed |= remember_hit(&mut self.live_ids, &mut self.live_seen, id);
                         }
                     }
                 } else if stepped && let Some(prev) = prev {
                     for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
-                        if !self.live_ids.contains(&id) {
-                            self.live_ids.push(id);
-                            changed = true;
-                        }
+                        changed |= remember_hit(&mut self.live_ids, &mut self.live_seen, id);
                     }
                 }
                 if changed {
@@ -164,6 +176,7 @@ impl Tool for SelectByPathTool {
                 let last_pos = self.last_pos;
                 let points = std::mem::take(&mut self.points);
                 let mut live_ids = std::mem::take(&mut self.live_ids);
+                let mut live_seen = self.live_seen.take();
                 self.clear_drag();
                 let Some(&start) = points.first() else {
                     return Vec::new();
@@ -184,9 +197,7 @@ impl Tool for SelectByPathTool {
                         && prev != ev.pos
                     {
                         for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
-                            if !live_ids.contains(&id) {
-                                live_ids.push(id);
-                            }
+                            remember_hit(&mut live_ids, &mut live_seen, id);
                         }
                     }
                     live_ids
@@ -269,7 +280,7 @@ fn build_preview_outlines(doc: &Document, ids: &[NodeId]) -> Arc<[BezPath]> {
         return Arc::from([]);
     }
     let symbols = doc.symbol_boxes();
-    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| doc.node(id).and_then(|n| node_preview_outline(doc, n, &symbols))).collect();
+    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| drawn_object(doc, id).and_then(|n| node_preview_outline(doc, &n, &symbols))).collect();
     Arc::from(outlines)
 }
 
@@ -406,6 +417,44 @@ mod tests {
             tool.pointer(&c, &ev(PointerKind::Up, 280.0, 150.0, alt_shift))
         };
         assert_eq!(actions, vec![Action::Exec("select.add".into(), json!({ "ids": [a.0, b.0] }))]);
+    }
+
+    #[test]
+    fn long_drag_keeps_first_touch_order_and_resets_membership() {
+        let mut d = Document::new(1000.0, 300.0);
+        let layer = d.layers[0].id;
+        let mut ids = Vec::new();
+        let x = |i: usize| 20.0 + 20.0 * i as f64;
+        for i in 0..40 {
+            let id = d.alloc_id();
+            let rect = Rect::new(x(i) - 4.0, 100.0, x(i) + 4.0, 140.0);
+            d.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(rect), Appearance::default_art())).unwrap();
+            ids.push(id);
+        }
+        let p = PaintDefaults::default();
+        let s = Selection::default();
+        let c = cx(&d, &s, &p);
+        let mut tool = SelectByPathTool::default();
+        let at = |kind, i| ev(kind, x(i), 120.0, Mods::default());
+        tool.pointer(&c, &ev(PointerKind::Down, 0.0, 120.0, Mods::default()));
+        for i in 0..39 {
+            tool.pointer(&c, &at(PointerKind::Drag, i));
+            assert_eq!(tool.live_seen.is_some(), i >= 32);
+        }
+        assert_eq!(tool.live_ids, ids[..39]);
+        // Cross the existing marks again, and pick up the last object on release.
+        tool.pointer(&c, &at(PointerKind::Drag, 0));
+        let actions = tool.pointer(&c, &at(PointerKind::Up, 39));
+        let ordered: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({ "ids": ordered }))]);
+        assert!(tool.live_seen.is_none() && tool.live_ids.is_empty());
+        // The next short stroke can select a previously seen ID again without allocating a set.
+        tool.pointer(&c, &ev(PointerKind::Down, 0.0, 120.0, Mods::default()));
+        tool.pointer(&c, &at(PointerKind::Drag, 0));
+        assert_eq!(tool.live_ids, [ids[0]]);
+        assert!(tool.live_seen.is_none());
+        tool.key(&c, ToolKey::Escape, Mods::default());
+        assert!(tool.live_seen.is_none() && tool.live_ids.is_empty());
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn shading_color(fields: &DialogFields) -> Srgba {
     fields.text(SHADING_CUSTOM).filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
 }
 
-/// The custom shading colour: a swatch button over the host's colour picker.
+/// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
 fn shading_custom() -> Param {
     Param::custom(SHADING_CUSTOM, tl!("Color"), |ui, fields, cx: &mut CustomContext| {
         // The picker answers with a colour; the effect keeps text.
@@ -199,7 +199,7 @@ fn shading_custom() -> Param {
             fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
         }
         let color = shading_color(fields);
-        let swatch = Swatch::new(tl!("Color"), color).show(ui);
+        let swatch = Swatch::new(tl!("Color"), color).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color(SHADING_CUSTOM, color);
         }
@@ -618,11 +618,16 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             GRAPHIC_SCALE_RANGE,
             (-360.0, 360.0),
         ];
+        let x_track = surface.width.clamp(1.0, GRAPHIC_MAX_OFFSET);
+        let y_track = surface.height.clamp(1.0, GRAPHIC_MAX_OFFSET);
+        let tracks = [(-x_track, x_track), (-y_track, y_track), (GRAPHIC_SCALE_RANGE.0, 400.0), (GRAPHIC_SCALE_RANGE.0, 400.0), bounds[4]];
         // X and Y are lengths in points; the scales are shares and the rotation an angle.
         let kinds = [None, None, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
         for i in 0..MAP_KEYS.len() {
-            let row =
-                Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear)).on_set(set_map_value);
+            let (min, max) = tracks[i];
+            let row = Param::new(MAP_KEYS[i], labels[i], ParamKind::range(min, max, values[i], SliderScale::Linear))
+                .numeric_range(bounds[i].0..=bounds[i].1)
+                .on_set(set_map_value);
             rows.push(match kinds[i] {
                 Some(kind) => row.decimals(2).unit(kind),
                 None => as_length(row, lengths),

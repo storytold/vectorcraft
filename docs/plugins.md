@@ -383,6 +383,11 @@ own.
   to both can receive both events. Manual events receive the current input as usual. Automatic answers with
   commands are refused before their state or commands are applied. No additional document input is granted.
   Older hosts refuse installation of a manifest naming an unknown event, including this new name.
+- **Theme.** A panel with `"panelEvents": ["theme"]` receives `{"type": "theme", "dark": true}`
+  (or `false` for a light theme) when the effective interface theme changes while the panel is visible.
+  Theme events share the automatic refresh interval and wait for interactions or typing to end.
+  A theme event grants no additional permissions, and its answer may update the panel but may not run commands.
+  Headless callers can exercise the same contract explicitly with `plugin.panelEvent`.
 
 The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
 the panel, with the app's own controls:
@@ -983,8 +988,10 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 | `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
+| `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
+| `document.closed` | A previously observed open document closed, including a background document. | `{"type", "document"}` |
 
-`document` is a number that names the open document for the rest of the session. No event carries a path, a file name
+`document` is the numeric document identity for the session, including after it closes. No event carries a path, a file name
 or the document's contents.
 
 - VectorCraft calls `vc_event(event, event_len)` in a fresh instance with the UTF-8 event JSON in a block from
@@ -993,6 +1000,16 @@ or the document's contents.
   leaves the document as it was (a Layer Options that sets the name it had). Installing a plug-in hands it no past
   events, also none that were waiting for the next delivery when it was installed. A change made to a document opened
   or created since the last delivery is an event at the next one, after that document's `document.opened`.
+- Lifecycle events compare settled document identities after outer commands, batches and scripts, and at frontend
+  observations. Selecting the same document again, moving tabs or shifting the active tab's index by closing a background
+  tab does not activate a document. Closing the last document gives only its close, with no null activation. Each previously
+  observed document that disappears gives one close. A document created and closed within one atomic batch or script gives
+  no lifecycle transition if the settled identities are the same. Rolled-back switches and closes give no events.
+  Installing an observer starts its lifecycle observation from the current settled state. Existing observers retain their
+  pending events. Each committed lifecycle transition queues separately, even when delivery waits for a frame.
+  Closes survive the document's disappearance, while waiting activations expire if their document closes.
+  These events use the existing generic observer permission and read-only handler rules for every plug-in kind.
+  Theme changes have no generic observer event. Panel refresh continues through its separate panel events.
 - The selection changes of one document between two deliveries are one `selection.changed` with the state they ended
   with, its content changes are one `document.changed`, and its layer changes are one `layer.changed`; each document's events are separate. Content changes waiting for delivery are dropped if their document closes. The desktop app delivers
   in each frame, after the work that finished in the background and again at the end of the frame, after the canvas,
@@ -1112,10 +1129,10 @@ or the document's contents.
   no empty part between dots. A malformed list is refused when the module is installed, and the error names the id.
 - `events` (any kind at `api` 2, and only with the `events` permission, which needs it): the
   [events](#events-api-level-2) the plug-in reacts to, any of `"selection.changed"`, `"document.opened"`,
-  `"document.saved"`, `"layer.changed"` and `"document.changed"`, each at most once. The module then exports `vc_event`. An unknown or
+  `"document.saved"`, `"layer.changed"`, `"document.changed"`, `"document.activated"` and `"document.closed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
-  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts refuse the new `document.changed` name as unknown; the API level is unchanged.
-- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
+  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts that lack `document.changed`, `document.activated` or `document.closed` refuse those names as unknown; the API level is unchanged.
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document", "theme"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
@@ -1131,25 +1148,38 @@ or the document's contents.
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
   numbers differ from the hex). Hosts from before `color` refuse a manifest that uses it. A plug-in declares up to 256
-  parameters, at most 64 of them outside groups.
+  parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
+  ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.
+  The 64 KiB manifest limit also applies.
 
-Each parameter may also say how dialogs show it. Hosts from before these keys ignore them, so a plug-in that
-declares them still installs there:
+Each parameter may also say how dialogs show it:
 
 | Key | What the dialog does with it |
 |---|---|
 | `label` | Labels the field (1–64 characters). Without one, the label is the name spaced out (`rowSpacing` → Row Spacing). |
 | `unit` | Shows the unit the value is in after it (1–16 characters, such as `mm` or `°`). Nothing is converted: the plug-in gets the number as typed. |
-| `group` | Puts the parameter in a section that folds (1–64 characters). Parameters outside any group come first, then each group in the order it first appears. |
+| `group` | Puts the parameter in a section that folds (1–64 printable characters). Within shared rows or each tab, parameters outside any group come first, then each group in the order it first appears. |
+| `tab` | Optional title of a tab (1–64 printable characters). Parameters without a tab are shared above the tab strip. Tabs follow the order in which their original titles first appear, starting on the first tab. |
+| `besideNext` | Optional boolean (default false). When true, pairs the field with the next declared field in the same original tab (or shared rows) and group (or ungrouped rows). The partner must exist and must not itself declare `besideNext: true`. |
 | `help` | Shows what the parameter does when the pointer rests on its label (1–1,000 characters; line breaks allowed). |
 | `helpUrl` | Opens this `https://` page (at most 512 bytes) from a button after the field. |
 | `visibleWhen` | `{"pattern": ["lines", "crosshatch"], "outline": [true]}` shows the parameter only while each parameter it names (a checkbox or a choice declared before it) has one of the values listed and is shown itself. |
 | `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install. |
 
-A hidden parameter still goes to the plug-in with its value: what the dialog showed never changes a run. The
-filter, live-effect and exporter dialogs use all of these keys. The Appearance panel's editor of a plug-in effect's
-parameters uses `label`, `unit`, `help`, `visibleWhen` and `widget`, and lists the parameters without sections or
-help buttons.
+Within each section, fields keep their declaration order. A pair uses at most two columns when both controls fit,
+and wraps to successive rows in a narrow dialog. If a condition hides one member, the visible member uses its own
+row and retains its original partner. Only the active tab's controls and shared controls appear at once.
+Tab changes and conditional hiding preserve values. Preview, Reset and confirmation operate on the entire parameter
+record, including inactive tabs, and automation may set fields on any tab subject to their existing visibility and
+value validation. A hidden parameter still goes to the plug-in with its value.
+
+The presentation keys `tab` and `besideNext` do not change API level 5. Older hosts ignore these parameter keys
+and display the original flat list of parameters using their existing group layout and individual rows.
+For compatibility with those hosts, keep the older aggregate limit of 64 ungrouped parameters and omit
+`translations.tabs` on hosts whose translation validator predates it.
+
+The filter, live-effect and exporter dialogs use all of these keys. The Appearance panel lists the parameters of a
+plug-in effect one per row and places ungrouped fields before the grouped sections.
 Dialogs and menus show plug-in text with control and bidirectional characters escaped (`\u{202E}`).
 
 #### Translations
@@ -1177,6 +1207,7 @@ match without regard to case.
 | `name` | The plug-in's name in Object › Plug-ins, Effect › Plug-ins, File › Open With, Edit › Keyboard Shortcuts, the command palette, the Appearance panel and dialog headings (1–64 characters). |
 | `params` | By parameter name: its `label` (also for a parameter that gives none), `help` (only where the parameter gives one; line breaks allowed) and `options`, the label of each choice by the value it passes (1–64 characters each). |
 | `groups` | By the `group` the parameters give: the section's heading. The section stays the same section in every language. |
+| `tabs` | By the original `tab` title declared by a parameter, including command parameters: the displayed tab title (1–64 printable characters). Tab identity, order and selection use the original title and survive language changes. Missing titles use the language fallback above. |
 | `commands` | By command id: its `label` and its parameters' text, as `params` gives it. |
 
 The text is only shown. Command ids, parameter names and choice values are the same in every language, the plug-in
@@ -1193,10 +1224,12 @@ names the key (such as `translations.de.params.mode.label`):
 - text longer than the field it translates allows, empty text, or text with a control character (a line break
   outside `help`), a character that changes the direction text runs in (`U+202A`–`U+202E`, `U+2066`–`U+2069`,
   `U+200E`, `U+200F`, `U+061C`) or a line or paragraph separator;
-- a parameter, choice value, group or command the manifest doesn't declare, `options` on a parameter that isn't a
+- a parameter, choice value, group, tab or command the manifest doesn't declare, `options` on a parameter that isn't a
   choice, two options of a choice with the same label, or a key not listed above.
 
-Hosts from before `translations` ignore it and show the manifest's own text.
+Hosts from before `translations` ignore it and show the manifest's own text. The optional newer-schema
+`translations.tabs` key is rejected by older hosts that validate translations but do not recognize tab titles.
+Omit that key for those hosts. They display the parameters in their existing flat-list layout.
 
 ### Input
 
@@ -1404,6 +1437,8 @@ can tell that a call changed the document. Only the sections the manifest lists 
   `"cmyk"`; `units` are the ruler units as `document.setup` names them; `width` and `height` are the active artboard's
   size in points (`null` without artboards); `bleed` is `[top, bottom, left, right]` in points; `rasterEffectsPpi` is
   the Document Raster Effects Settings resolution; `activeArtboard` is the active artboard's id.
+  When the document has an assigned color profile name, `colorProfiles` gives its `rgb` and `cmyk` names.
+  An unassigned or unavailable name is `null`. Check for the optional object before reading it.
 - `artboards`: every artboard in the Artboards panel's order, with its `id`, which stays the same when artboards are
   reordered, its `index` (its place now), `name`, `rect` (`[x0, y0, x1, y1]` in the document points `bounds` uses) and
   `active`.
@@ -1652,11 +1687,19 @@ error names the kind. An importer that lists no kinds is read as before, and the
 }
 ```
 
-- `"type": "type"` (kind `type`) is point type in the document's Normal Character Style with the face, size and fill
+- `"type": "type"` (kind `type`) uses the document's Normal Character Style with the face, size and fill
   it gives: `text` (at most 1,048,576 bytes of UTF-8, a `\n` between paragraphs, no control characters other than
   line breaks and tabs), `fontFamily`, `fontStyle` (left out: the family's regular style), `fontSize` (0.1–1296 pt),
   `fill` (a color or a gradient, in the filters' paint form; left out: black), `transform` and `name`. The first
-  baseline starts at the origin of the type's own space. A font that isn't installed keeps its name, and the open
+  baseline starts at the origin of the type's own space for point type. Supply `frame: [x, y, width, height]`
+  to create rectangular area type in that same local space. The frame must have positive dimensions and bounded
+  endpoints. The existing transform maps the frame into the document. Older hosts refuse the unknown `frame` field.
+  To create type on a path, supply `onPath: {path, start?, end?}`. The baseline uses the native path form with one
+  continuous subpath of positive length, in the type's local space. Brackets are fractions of its length. Start
+  defaults to 0, and an omitted end uses the open path's end or one turn around a closed path. On an open path the
+  start may be negative, with leading glyphs before the start of the baseline hidden. A closed path can wrap when
+  its end fraction is less than its start. Use either `frame` or `onPath` for a text object. Older hosts refuse `onPath`.
+  A font that isn't installed keeps its name, and the open
   reports it as missing. All the type of one output holds at most 16,777,216 bytes of text.
 - `"type": "image"` (kind `image`) is an image embedded in the document, stored as a PNG of its pixels: `pixelSize`
   (width and height, 1–16,384 each), `pixelsBase64` (straight RGBA, 8 bits a channel, rows from the top, exactly 4 ×
@@ -1665,9 +1708,18 @@ error names the kind. An importer that lists no kinds is read as before, and the
   sizes the images give, and the length of `pixelsBase64`, before it decodes any pixels.
 - `transform` is six finite numbers `[a, b, c, d, e, f]` within ±4,000,000 that don't flatten the object; left out,
   the identity. Type or an image that then reaches more than 4,000,000 pt from the origin is refused.
-- `layers` (kind `layer`): 1–256 top-level layers, bottom first. Each has a `name`, `visible` (default `true`),
-  `locked` (default `false`) and `objects`, the indexes of its objects in `objects` in increasing order. Every object
-  is in exactly one layer, and a layer may hold none. Without `layers`, every object goes in one layer.
+- `layers` (kind `layer`): one or more top-level layers, bottom first, with at most 256 layers total including
+  sublayers. Each layer has a `name`, `visible` (default `true`) and `locked` (default `false`). A layer may use
+  either `objects`, the indexes of its objects in increasing order, or `children`, an ordered array mixing object
+  indexes and complete layer objects. Each array is in paint order, bottom first. With `children`, indexes may
+  appear in any order, for example `{"name":"Outer","children":[2,{"name":"Inside","objects":[0]},1]}`.
+  The two fields are mutually exclusive even when null. Null `children` is invalid; omitted fields, null
+  `objects` or an empty array denote an empty layer. Every object index must be a nonnegative integer below
+  the length of the top-level `objects` array, and every object must occur exactly once across the entire
+  layer forest. The same name, flag and unknown-field checks apply to sublayers. Layers may nest at most
+  32 levels, and the assembled native tree, including compound-path members, must also fit the native
+  32-level limit. Excess depth refuses the entire output. Without `layers`, every object goes in one layer.
+  Without explicit artboards, the imported objects determine the bounds, including art in hidden layers.
 - `artboards` (kind `artboard`): 1–100 artboards, each with a `name` used once and a `rect`, `[x, y, width, height]`
   with a width and height above 0. Each computed endpoint must differ from its origin and remain within
   ±4,000,000. They replace the one artboard around the art.
@@ -1675,8 +1727,9 @@ error names the kind. An importer that lists no kinds is read as before, and the
   only spaces, without control characters or characters that change the direction of text.
 - An output whose `objects` is empty opens as a blank document when it has `layers` or `artboards`.
 - To place (`_context.mode` `"place"`), the objects of the visible layers are placed in one group with their type and
-  images, the objects of hidden layers are left out, and `artboards` are left out. Without layers, all objects are
-  placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
+  images. Visible sublayers become groups at their original positions in paint order. A hidden layer and
+  all its descendants are excluded, even when a descendant is marked visible. Native placement locking
+  behavior applies to these groups. Artboards are left out. Without layers, all objects are placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
   canvas, ±1,000,000,000 pt on an infinite canvas) is rejected before the edit, including template placement.
 - Imported paths require `path` geometry and cannot include an `id`, at every plug-in API level.
 
@@ -1742,6 +1795,24 @@ crates/plugins/example/build.sh      # cargo build --release --target wasm32-unk
 ```
 
 The script also refreshes `crates/plugins/tests/fixtures/desaturate.wasm`, the test fixture built from that source.
+
+### Check a filter in a disposable profile
+
+From the checkout root, run the bundled Desaturate fixture with a built or downloaded CLI:
+
+```sh
+python3 examples/plugin-fixture/check.py /path/to/vectorcraft-cli
+```
+
+The example runs two independent headless sessions in temporary profiles. The first
+inspects and installs the bundled filter, draws a synthetic document, and checks that
+the fill becomes gray, the geometry stays the same, and one Undo restores the object.
+The second checks that an explicit permission grant is refused by default.
+
+Use the same pattern for your filter's fixtures. Give each case fresh synthetic input,
+inspect the module with `plugin.inspect`, and use `document.node` before and after
+the run to assert the properties your filter promises. Keep refusal checks in a fresh
+session. Run examples only with modules you intend to execute.
 The crate is not a workspace member. It puts its manifest in the [manifest section](#manifest-section) with a byte
 array static marked `#[unsafe(link_section = "vc_manifest")]` (the Rust Reference's
 [`link_section`](https://doc.rust-lang.org/reference/abi.html#the-link_section-attribute)), and keeps the
@@ -1835,8 +1906,8 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make area type, type on a path, nested layers or linked images (an importer at `api` 4 makes point type,
-  embedded images, top-level layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
+  that make linked images (an importer at `api` 4 makes point type, rectangular area type, type on a path,
+  embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).

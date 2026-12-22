@@ -87,6 +87,7 @@ pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String
         style.font_family = family;
         style.font_style = face_style;
         style.font_version = None;
+        style.font_postscript = None;
         style.font_axes.clear();
     }
     style

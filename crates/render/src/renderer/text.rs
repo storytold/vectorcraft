@@ -238,7 +238,7 @@ impl Renderer {
             {
                 let bp = path.to_bezpath();
                 if crate::node_checks::device_bounds(f.view.transform_rect_bbox(bp.control_box())) {
-                    self.hairline(ctx, f, &bp, [0, 0, 0, 255]);
+                    self.outline_shape(ctx, f, &bp, FillRule::NonZero);
                 }
             }
             // Live type draws its characters filled black, edged with the hairline so small type
@@ -683,7 +683,7 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st, item) {
                         self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }
