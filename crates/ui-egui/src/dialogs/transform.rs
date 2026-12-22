@@ -20,6 +20,7 @@ use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
+use crate::panels::transform::on_canvas;
 
 /// Where Move keeps its Copy and Transform Objects boxes between runs.
 const MOVE_KEY: SaveKey = SaveKey::new("vectorcraft.move");
@@ -441,7 +442,7 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     add_object_options(app, f, &mut params);
     // Move has no reference point.
     let params = if kind == Kind::Move { params } else { origin_params(origin, params) };
-    (kind.command(), params)
+    (kind.command(), on_canvas(app, params))
 }
 
 #[cfg(test)]
@@ -689,6 +690,32 @@ mod tests {
         rig.frame();
         assert!(!rig.app.session.in_interaction());
         assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
+    }
+
+    /// Shear on a key its blend draws a quarter turn round, 20 wide and 60 high about (130, 110): the preview and OK
+    /// slant it along the horizontal as it is drawn.
+    #[test]
+    fn shear_goes_by_a_turned_blend_key_as_it_is_drawn() {
+        let mut rig = Rig::new();
+        let key = rig.app.session.active().unwrap().selection.objects[0];
+        let first = rig.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+        rig.app.run("object.arrange.sendToBack", json!({"ids": [first]})).unwrap();
+        let blend = rig.app.run("object.blend.make", json!({"ids": [first, key.0], "steps": 1, "orientation": "path"})).unwrap()["id"].clone();
+        rig.app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 80, "y": 70})).unwrap();
+        rig.app.run("object.blend.spine.moveAnchor", json!({"id": blend, "anchor": 1, "x": 130, "y": 30})).unwrap();
+        rig.app.run("select.set", json!({"ids": [key.0]})).unwrap();
+        let drawn = |rig: &Rig| {
+            let b = vectorcraft_doc::hit::drawn_object(&rig.app.session.doc().unwrap().doc, key).unwrap().geometric_bounds().unwrap();
+            (b.width().round(), b.height().round(), b.center().x.round(), b.center().y.round())
+        };
+        assert_eq!(drawn(&rig), (20.0, 60.0, 130.0, 110.0));
+        let steps = rig.undo_steps();
+        rig.open("object.shear");
+        rig.set("angle", json!(45));
+        assert_eq!(drawn(&rig), (80.0, 60.0, 130.0, 110.0), "the preview");
+        rig.confirm();
+        assert_eq!(drawn(&rig), (80.0, 60.0, 130.0, 110.0), "OK");
+        assert_eq!(rig.undo_steps(), steps + 1);
     }
 
     /// Rotate reopened after Undo ended its preview (taking back the move before it, not the preview) and a newer

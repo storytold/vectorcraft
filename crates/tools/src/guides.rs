@@ -82,7 +82,7 @@ impl RotationEdges {
             return None;
         }
         let &[id] = cx.selection.objects.as_slice() else { return None };
-        let path = cx.doc.node(id)?.path_data()?;
+        let path = crate::drawn::path(cx.doc, id)?;
         // A bounding box is not an artwork edge. Use actual straight segments and limit
         // the number of straight edges tested per drag, even for dense imported paths.
         let original: Vec<_> = path
