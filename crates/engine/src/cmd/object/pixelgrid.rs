@@ -810,6 +810,12 @@ fn nearest(v: f64, half: bool) -> f64 {
     if half { (v + EPS).floor() + 0.5 } else { (v - 0.5 - EPS).ceil() }
 }
 
+/// The coordinate where [`nearest`] changes at the given half-point index. Even indices are
+/// crossings for half-point snapping and odd indices are crossings for whole-point snapping.
+pub(super) fn snap_crossing(half: f64) -> f64 {
+    half / 2.0 + if half % 2.0 == 0.0 { -EPS } else { EPS }
+}
+
 /// Where coordinate `v` snaps to, from [`snapped_values`] (`v` itself when it is not listed). A
 /// coordinate merged into one listed is at most [`EPS`] past it.
 fn snapped(values: &[(f64, f64)], v: f64) -> f64 {
