@@ -2937,6 +2937,59 @@ fn a_library_panels_gradient_tile_overprints_a_renamed_process_plate_ink() {
     panel.app().run("swatch.new", json!({"name": "Black", "color": "#000000"})).unwrap();
     panel.frame();
     assert_eq!(duotones_overprint(&mut panel), [true], "the spot ink takes a numbered name");
+
+    // The document holds a numbered swatch and nothing named Black.
+    let copy = Swatch { name: "Black 2".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true };
+    let set_copy = |panel: &Panel, copy: Swatch| {
+        let mut app = panel.app();
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.swatches.retain(|w| !w.name.starts_with("Black"));
+        doc.swatches.push(copy);
+    };
+    set_copy(&panel, Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..copy.clone() });
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [false], "a Black 2 of another color is no copy of the library's ink");
+
+    set_copy(&panel, copy);
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [true], "the gradient links to the document's copy, Black 2");
+    panel.app().run("swatch.library.add", json!({"library": id, "names": ["Duotone"]})).unwrap();
+    let added = Arc::clone(&panel.app().session.active().unwrap().doc);
+    let Some(Paint::Gradient(g)) = added.swatch("Duotone").map(|w| &w.paint) else { panic!("the gradient is added") };
+    let links: Vec<_> = g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(links, [Some("Warm"), Some("Black 2")], "the added gradient links where its tile shows");
+}
+
+/// A library gradient between "Warm", the library's, and "Warm 2", which the library lacks, shows no overprint when the
+/// document's "Warm 2" is its copy of "Warm": added, both ends link to that one ink.
+#[test]
+fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
+    use crate::tests::panel_harness::{Panel, duotone, duotones_overprint};
+
+    let mut app = app();
+    let [warm, ink, mut ramp] = duotone("Duotone");
+    if let Paint::Gradient(g) = &mut ramp.paint {
+        g.gradient.stops[1].swatch = Some("Warm 2".into());
+    }
+    Arc::make_mut(&mut app.session.active_mut().unwrap().doc).swatches.extend([warm.clone(), ramp]);
+    let data = app.run("swatch.library.save", json!({"names": ["Warm", "Duotone"], "name": "Inks"})).unwrap()["data"].as_str().unwrap().to_owned();
+    let id = app.run("swatch.library.load", json!({"data": data, "name": "inks.vcswatches"})).unwrap()["library"].clone();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("window.swatchLibrary", json!({"library": id})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    for (paint, overprints) in [(ink.paint, true), (warm.paint.clone(), false)] {
+        {
+            let mut app = panel.app();
+            let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+            doc.swatches.retain(|w| w.name != "Warm 2");
+            doc.swatches.push(Swatch { name: "Warm 2".into(), paint, ..warm.clone() });
+        }
+        panel.frame();
+        assert_eq!(duotones_overprint(&mut panel), [overprints], "Warm 2 is another ink than the library's Warm: {overprints}");
+    }
 }
 
 /// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's
