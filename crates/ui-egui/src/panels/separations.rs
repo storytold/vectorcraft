@@ -265,11 +265,28 @@ pub(crate) fn profile_entries(kind: ProfileKind, extra: Option<&str>) -> Vec<(St
         .map(str::to_string)
         .into_iter()
         .chain(cms::profiles().into_iter().filter(|p| p.kind == kind).map(|p| p.name))
-        .map(|n| {
-            let shown = super::label_or_name(&n, extra == Some(n.as_str())).to_string();
-            (n, shown)
-        })
+        .map(|n| profile_entry(n, extra))
         .collect()
+}
+
+fn profile_entry(name: String, extra: Option<&str>) -> (String, String) {
+    let shown = super::label_or_name(&name, extra == Some(name.as_str())).to_string();
+    (name, shown)
+}
+
+/// The RGB and CMYK picker entries, listed from one ordered profile inventory. Each picker can prepend
+/// its own localized built-in choice, as [`profile_entries`] does for an individual picker.
+pub(crate) fn rgb_cmyk_profile_entries(extras: [Option<&str>; 2]) -> [Vec<(String, String)>; 2] {
+    let mut entries = extras.map(|extra| extra.into_iter().map(|name| profile_entry(name.to_owned(), extra)).collect::<Vec<_>>());
+    for profile in cms::profiles() {
+        let at = match profile.kind {
+            ProfileKind::Rgb => 0,
+            ProfileKind::Cmyk => 1,
+            ProfileKind::Gray => continue,
+        };
+        entries[at].push(profile_entry(profile.name, extras[at]));
+    }
+    entries
 }
 
 /// The Color Settings section's rows: the RGB and CMYK working spaces, intent, black point
@@ -283,8 +300,9 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The rows of [`settings_rows`].
 fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = cms::working_settings();
-    for (key, name, kind, current) in [("rgb", tl!("RGB:"), ProfileKind::Rgb, &st.rgb), ("cmyk", tl!("CMYK:"), ProfileKind::Cmyk, &st.cmyk)] {
-        if let Some(n) = pick(ui, name, true, true, current.clone(), profile_entries(kind, None)) {
+    let working = [("rgb", tl!("RGB:"), &st.rgb), ("cmyk", tl!("CMYK:"), &st.cmyk)];
+    for ((key, name, current), entries) in working.into_iter().zip(rgb_cmyk_profile_entries([None, None])) {
+        if let Some(n) = pick(ui, name, true, true, current.clone(), entries) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }

@@ -72,8 +72,10 @@ struct Open {
     /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
     /// document for a dialog that previews.
     reverts_of: Option<(u64, u64)>,
-    /// The history restore count when Repeat Options opened.
+    /// The document's history restore count when Repeat Options or a Repeater geometry save dialog opened.
     history_restores: Option<u64>,
+    /// The document's rollback count when a Repeater geometry save dialog opened.
+    rollbacks: Option<u64>,
     /// The selected repeats and their kinds when Repeat Options opened.
     repeat_targets: Option<RepeatTargets>,
     /// The edit Cancel also undoes ([`cancel_undoes`]) and its journal information.
@@ -119,8 +121,10 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
-/// whose objects the dialog edits). Repeat Options defaults to the active document, always edits the selected
-/// repeats (it refuses `__params`), and records its history restore count, targets and repeat kinds for Preview and OK.
+/// whose objects the dialog edits). Repeat Options and Repeater geometry save dialogs record the document's history
+/// restore count and default to the active document. Repeater geometry save dialogs also record the document's
+/// rollback count. Repeat Options always edits the selected repeats (it refuses `__params`) and also records its
+/// targets and repeat kinds for Preview and OK.
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
@@ -149,14 +153,16 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     // Keep the current dialog in place until the new request passes validation.
     cancel_open_preview(app);
     app.command_dialog.open = None;
-    let guard_history = repeat_targets.is_some();
+    let guard_rollbacks = command == "object.repeater.geometry.save";
+    let guard_history = repeat_targets.is_some() || guard_rollbacks;
     let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
         (uid, reverts)
     });
-    let history_restores =
-        doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid)).map(|st| st.history_restores);
+    let guarded_doc = doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid));
+    let history_restores = guarded_doc.map(|st| st.history_restores);
+    let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
     let radial_mirror = app.session.prefs.repeat_preview_radial_mirror;
     let previews = if repeat_targets.is_some() { first_selected_previews(app, radial_mirror) } else { previews(command) };
@@ -192,6 +198,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         doc,
         reverts_of,
         history_restores,
+        rollbacks,
         repeat_targets,
         undoes: None,
         token,
@@ -315,7 +322,9 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 /// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
 /// closes without applying its values once another document is the active one. That dialog, and a dialog that
 /// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
-/// Repeat Options refuses to run after a history restore or a change to the selected repeats or their kinds.
+/// Repeat Options and Repeater geometry save dialogs refuse to run after a history restore. Repeater geometry save
+/// dialogs also refuse to run after a rollback. Repeat Options also refuses to run after a change to the selected
+/// repeats or their kinds.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
     let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
@@ -440,10 +449,13 @@ fn reverted(app: &VectorcraftApp, open: &Open) -> bool {
     open.reverts_of.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|st| st.uid == uid && st.reverts != reverts))
 }
 
-/// Has an Undo, Redo or canceled edit restored history since Repeat Options opened? The same IDs may
-/// name different objects after a restore.
+/// Has an Undo, Redo or canceled edit restored history since Repeat Options or a Repeater geometry save dialog
+/// opened, or has a rollback (a canceled interaction or a failed batch, for example) put back an older document since
+/// a geometry save dialog opened? The same IDs may name different objects after either change.
 fn history_restored(app: &VectorcraftApp, open: &Open) -> bool {
-    open.history_restores.is_some_and(|count| app.session.active().is_some_and(|st| st.history_restores != count))
+    app.session.active().is_some_and(|st| {
+        open.history_restores.is_some_and(|count| st.history_restores != count) || open.rollbacks.is_some_and(|count| st.rollbacks != count)
+    })
 }
 
 fn repeat_targets_refusal() -> &'static str {

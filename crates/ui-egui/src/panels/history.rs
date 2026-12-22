@@ -216,7 +216,7 @@ struct BookmarkThumb {
 
 /// The pictures of one document's bookmarked states, drawn from the states the bookmarks mark.
 struct BookmarkThumbs {
-    /// Each bookmark's id and state.
+    /// Each bookmark's id and state, in increasing ID (creation) order.
     states: Vec<(u64, Weak<Document>)>,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
@@ -236,7 +236,7 @@ impl BookmarkThumbs {
     }
 
     fn state(&self, key: &BookmarkThumb) -> Option<&Weak<Document>> {
-        self.states.iter().find(|(id, _)| *id == key.id).map(|(_, state)| state)
+        self.states.binary_search_by_key(&key.id, |(id, _)| *id).ok().map(|at| &self.states[at].1)
     }
 }
 

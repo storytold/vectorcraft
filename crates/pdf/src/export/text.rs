@@ -16,6 +16,7 @@ impl Exporter<'_> {
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
     /// write no glyph.
+    #[inline(never)]
     pub(super) fn text(&mut self, s: &mut Surface, n: &Node, t: &TextObject, page: Rect) {
         // The type path's own fills and strokes paint behind the characters.
         if let Some(shape) = n.type_path_shape()
