@@ -13224,7 +13224,7 @@ mod tests {
         let key = |x: f64, size: f64, color: Color| smooth_key((x, 150.0), (size, size), Paint::solid(color), Paint::None, 0.0);
         let inner = |x: f64, size: f64, end: Color| blend_of(key(x, size, cyan), key(x + size * 2.0, size, end), BlendSpacing::SmoothColor);
         let separated = |mut inner: Node| {
-            let NodeKind::Blend { children, spec } = &mut inner.kind else { unreachable!() };
+            let NodeKind::Blend { children, spec } = &mut inner.kind else { panic!("expected a nested blend to separate") };
             retain_plate_sources(children, spec);
             for child in children {
                 Arc::make_mut(child).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
