@@ -10635,6 +10635,49 @@ fn a_warped_image_with_room_for_only_one_copy_is_left_out() {
     assert_eq!(back.layers[0].children().unwrap().len(), 1);
 }
 
+/// A warped copy fits at the exact size of its rasters and is left out whole one byte below it.
+#[test]
+fn a_warped_image_fits_at_its_written_size() {
+    let mut doc = photo_doc(speckled_photo);
+    let mut warped = speckled_photo(&mut doc);
+    warped.appearance = Appearance { effects: vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))], ..Appearance::default() }.into();
+    put(&mut doc, warped);
+    let square = named(square(&mut doc, Rect::new(5.0, 5.0, 15.0, 15.0), Color::gray(0.5)), "Square");
+    put(&mut doc, square);
+    let raster_bytes = |program: &[u8]| -> Vec<usize> {
+        String::from_utf8_lossy(program)
+            .lines()
+            .filter_map(|l| l.trim_start_matches("%_").strip_prefix("%%BeginData: ")?.trim().parse::<usize>().ok())
+            // BeginData counts XI too, which is not part of the payload.
+            .map(|size| size - 2)
+            .collect()
+    };
+    let full = export_ai_editing(&doc, &opts()).unwrap();
+    let sizes = raster_bytes(&full.program);
+    let total: usize = sizes.iter().sum();
+    for (limit, fits) in [(total, true), (total - 1, false)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, private) = (export_ai_editing(&doc, &opts()), private_data(&doc, &opts()));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let out = out.unwrap();
+        let (p, _) = private.unwrap();
+        let back = crate::ai_alone(&p.data).unwrap().0;
+        assert_eq!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), !fits, "{:?}", out.warnings);
+        let expected = if fits { sizes.as_slice() } else { &[SPECKLED_WHOLE - 2] };
+        assert_eq!(raster_bytes(&out.program).as_slice(), expected);
+        let art = back.layers[0].children().unwrap();
+        assert_eq!(art.len(), if fits { 3 } else { 2 });
+        assert!(matches!(art[0].kind, NodeKind::Image(_)));
+        if fits {
+            assert!(matches!(art[1].kind, NodeKind::Image(_)));
+            assert_eq!(art[1].appearance.effects.len(), 1);
+        }
+        let last = art.last().unwrap();
+        assert!(matches!(last.kind, NodeKind::Path { .. }));
+        assert_eq!(last.name.as_deref(), Some("Square"));
+    }
+}
+
 /// A linked image with a live Warp needs room for every piece's preview as well as its own preview.
 #[test]
 fn a_linked_warped_image_with_room_for_only_a_few_previews_is_left_out() {
@@ -10644,14 +10687,22 @@ fn a_linked_warped_image_with_room_for_only_a_few_previews_is_left_out() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     assert!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace\r\n").count() > 4);
-    assert_eq!(read_back(&doc).layers[0].children().unwrap().len(), 2);
+    let back = read_back(&doc);
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 2);
+    assert_eq!(art[1].appearance.effects.len(), 1);
     // Room for four 8 × 8 previews of four bytes per pixel.
     let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * 8 * 8 * 4));
-    let (out, back) = (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc));
+    let (out, private) = (export_ai_editing(&doc, &opts()), private_data(&doc, &opts()));
     writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let out = out.unwrap();
+    let (p, _) = private.unwrap();
+    let back = crate::ai_alone(&p.data).unwrap().0;
     assert!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
     assert_eq!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace\r\n").count(), 1);
-    assert_eq!(back.layers[0].children().unwrap().len(), 1);
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1);
+    assert!(art[0].appearance.effects.is_empty());
 }
 
 /// An image cut to a clipping path is written with all of its pixels when it is the first of them

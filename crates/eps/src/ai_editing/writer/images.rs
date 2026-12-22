@@ -3,14 +3,14 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
+use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
@@ -68,12 +68,12 @@ thread_local! {
 
 /// The bytes of image data copies of images may bring the data to.
 #[cfg(not(test))]
-const fn max_image_data() -> usize {
+pub(super) const fn max_image_data() -> usize {
     MAX_IMAGE_DATA
 }
 
 #[cfg(test)]
-fn max_image_data() -> usize {
+pub(super) fn max_image_data() -> usize {
     IMAGE_DATA_LIMIT.with(Cell::get)
 }
 
@@ -292,7 +292,7 @@ impl Writer<'_> {
     /// Separation space ([`Self::inked`]), with the overprint of its color.
     /// A copy of an image written already is left out where its pixels would go past the limit on
     /// image data ([`Self::image_data_fits`]), except in a styled image, which is written or left
-    /// out as a whole ([`Self::styled_image_fits`]).
+    /// out as a whole ([`Self::styled_object`]).
     /// True when the image is written as an image.
     pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
         let doc = self.doc;
@@ -579,7 +579,7 @@ impl Writer<'_> {
 
     /// Whether the image whose data is `data` is written already: whole ([`Writer::whole_images`]),
     /// or when `placed`, as a placed file ([`Writer::placed_images`]).
-    fn image_written(&self, data: Option<&Arc<Vec<u8>>>, placed: bool) -> bool {
+    pub(super) fn image_written(&self, data: Option<&Arc<Vec<u8>>>, placed: bool) -> bool {
         let written = if placed { &self.placed_images } else { &self.whole_images };
         data.is_some_and(|d| written.contains_key(&(Arc::as_ptr(d) as usize)))
     }
@@ -594,43 +594,6 @@ impl Writer<'_> {
         self.warn(IMAGE_DATA);
         self.left_out += 1;
         false
-    }
-
-    /// Whether image `im`, about to be written with its art style, may be written with the images of
-    /// its drawn `look` and the copy of its own pixels on `%_` lines ([`Self::image_data_fits`]).
-    /// The look's pieces of one image count as one whole copy when written as the parts they show.
-    /// Pieces written as placed files each count with their whole preview.
-    /// An image not written yet is written whatever its size, as the first copy of any image is.
-    pub(super) fn styled_image_fits(&mut self, im: &ImageObject, look: &Node) -> bool {
-        let doc = self.doc;
-        let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;
-        if !self.image_written(doc.image_blob(im).map(|b| &b.bytes), placed) {
-            return true;
-        }
-        let mut images = vec![];
-        look.walk(&mut |n| {
-            if let NodeKind::Image(shown) = &n.kind {
-                images.push(doc.shown_image(n, shown));
-            }
-        });
-        let mut counted = HashSet::new();
-        let mut bytes = self.image_bytes(im);
-        for shown in &images {
-            let placed = shown.link.is_some() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
-            if placed || doc.image_blob(shown).is_some_and(|b| counted.insert(Arc::as_ptr(&b.bytes) as usize)) {
-                bytes = bytes.saturating_add(self.image_bytes(shown));
-            }
-        }
-        self.image_data_fits(bytes)
-    }
-
-    /// The bytes image `im` adds to the image data, written whole here: as a placed file's preview
-    /// for a linked image on the layers, else its samples.
-    fn image_bytes(&mut self, im: &ImageObject) -> usize {
-        let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;
-        let doc = self.doc;
-        let Some(read) = doc.image_blob(im).and_then(|b| self.samples(b)) else { return 0 };
-        if placed { preview_bytes(&read.0) } else { RASTER_LEAD.len() + read.0.bytes() }
     }
 
     /// The copy `w`, written as a window, written whole in its place, with fresh samples; its

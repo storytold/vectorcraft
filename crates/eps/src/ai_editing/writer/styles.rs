@@ -899,9 +899,9 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview), its name and opacity mask; then
     /// `1 (name) XW`.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
-    /// image's pixels are checked against the limit on image data ([`Self::styled_image_fits`]):
-    /// without room for them, nothing is written, and the object counts neither as written with its
-    /// graphic style nor as written with a brush on its stroke. An image written as an image takes
+    /// image written before is checked against the limit on image data after writing:
+    /// without room for all its pixels, nothing is written, and the object counts neither as written
+    /// with its graphic style nor as written with a brush on its stroke. An image written as an image takes
     /// one of the reader's checks ([`Self::check_left`]).
     pub(super) fn styled_object(&mut self, n: &Node, orig: &Node, name: &str) {
         let own = match &orig.kind {
@@ -910,14 +910,28 @@ impl Writer<'_> {
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => 0,
         };
-        if let NodeKind::Image(im) = &orig.kind
-            && !self.styled_image_fits(&self.doc.shown_image(orig, im), n)
-        {
-            return;
-        }
+        let copied = if let NodeKind::Image(im) = &orig.kind {
+            let im = self.doc.shown_image(orig, im);
+            let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;
+            self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
+        } else {
+            false
+        };
+        let charges = self.charges();
         if !self.take_objects(1 + own) {
             return;
         }
+        let start = self.body.len();
+        let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
+        let (checks, warnings, bound, assets) = (self.checks_left, self.warnings.len(), self.bound.len(), self.asset_order.len());
+        let (placed, typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
+        let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
+        let root_entries = copied.then(|| self.root_entries.clone());
+        let instance_entries = copied.then(|| self.instance_entries.clone());
+        let blend_role = copied.then(|| self.blend_role.clone());
+        let clip = copied.then(|| self.clip.clone());
+        let windowed = if copied { self.windowed.take() } else { None };
+        let live_brushes = self.brush_set.live_written;
         let linked = orig
             .extras()
             .graphic_style
@@ -929,7 +943,7 @@ impl Writer<'_> {
         } else if brushed(orig) {
             self.brush_set.live_written += 1;
         }
-        // Its images passed the limit on image data together: none of them is left out alone.
+        // Its images are checked together after writing: none is left out alone.
         let images_fit = self.images_fit;
         self.images_fit |= matches!(orig.kind, NodeKind::Image(_));
         self.state(orig.locked, !orig.visible);
@@ -998,6 +1012,23 @@ impl Writer<'_> {
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
+        if copied && self.payload_bytes > super::images::max_image_data() {
+            let lines = self.body.split_off(start);
+            self.warnings.truncate(warnings);
+            self.give_back(charges, &lines);
+            self.bound.truncate(bound);
+            self.assets_back(assets);
+            self.brush_set.live_written = live_brushes;
+            (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
+            (self.checks_left, self.windowed, self.clip) = (checks, windowed, clip.flatten());
+            (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, typed, wrap_moved, deform);
+            (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
+            self.root_entries = root_entries.flatten();
+            self.instance_entries = instance_entries.flatten();
+            self.blend_role = blend_role.flatten();
+            self.left_out = charges.left_out + 1;
+            self.warn(super::images::IMAGE_DATA);
+        }
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill

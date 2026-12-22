@@ -283,8 +283,8 @@ pub(super) struct Writer<'a> {
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
-    /// The images being written are those of a styled image, which passed the limit on image data
-    /// as a whole ([`Self::styled_image_fits`]).
+    /// The images being written are those of a styled image, checked against the limit on image
+    /// data as a whole after writing ([`Self::styled_object`]).
     images_fit: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
