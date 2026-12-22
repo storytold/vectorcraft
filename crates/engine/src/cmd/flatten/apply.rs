@@ -2364,13 +2364,13 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
 }
 
-/// Whether the visible symbol instances in `doc` draw symbol art with transparency that `o`
+/// Whether visible symbols or pattern tiles in `doc` draw art with transparency that `o`
 /// flattens, including instances nested in that art. Each instance is checked with its appearance
 /// overrides, stain and Repeater color applied. Unmodified symbol art is checked once per symbol.
 /// The first definition of each name is found through a shared name index. A visible effect that
 /// draws a symbol already counts as transparency of the object it is on.
 pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
-    if doc.symbols.is_empty() {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
         return false;
     }
     let mut scan = SymbolScan::new(doc, o, vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -2673,7 +2673,7 @@ fn flatten_expanded_with(
         return Ok(None);
     }
     let mut d = doc.clone();
-    let changed = o.no_transparency.is_some() && normalize_layer_transparency(&mut d, o);
+    let changed = normalize_layer_transparency(&mut d, o);
     let mut roots = vec![];
     for l in d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
         let children = l.children().map_or(&[][..], Vec::as_slice);
@@ -2704,16 +2704,15 @@ fn flatten_expanded_with(
     Ok(Some(d))
 }
 
-/// Flatten and normalize container-level transparency (on layers and sublayers) into groups
-/// so that the flattener's plan includes them and leaves no container transparency behind.
+/// Move layer clipping paint or container transparency that needs flattening into groups.
 fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
-    if o.no_transparency.is_none() {
+    if o.no_transparency.is_none() && d.patterns.is_empty() {
         return false;
     }
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        changed |= normalize_node_transparency(d, Arc::make_mut(l));
+        changed |= normalize_node_transparency(d, Arc::make_mut(l), o);
     }
     d.layers = layers;
     changed
@@ -2729,7 +2728,7 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
+fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
     let clips = n.clips();
@@ -2737,21 +2736,32 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
-                changed |= normalize_node_transparency(d, Arc::make_mut(c));
+                changed |= normalize_node_transparency(d, Arc::make_mut(c), o);
             }
         }
     }
 
-    let has_transparency = !n.has_default_transparency() || n.shows_own_transparency();
+    let clips_with_pattern = clips
+        && n.visible
+        && !n.is_template()
+        && n.children().and_then(|children| children.first()).is_some_and(|clip| {
+            clip.visible
+                && clip
+                    .appearance
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, AppearanceItem::Fill(fill) if fill.visible && matches!(fill.paint, Paint::Pattern { .. })))
+        });
+    let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
 
-    if is_layer && has_transparency {
+    if is_layer && (has_transparency || clips_with_pattern) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         let (guides, art): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|c| c.is_ruler_guide());
 
         if art.is_empty() {
             clear_transparency(n);
             n.set_clips(false);
-            changed = true;
+            changed |= has_transparency;
         } else {
             let mut g = Node::group(d.alloc_id(), art);
             if clips {
@@ -2773,9 +2783,9 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node) -> bool {
             if let Some(ch) = n.children_mut() {
                 *ch = new_children;
             }
-            changed = true;
+            changed |= has_transparency;
         }
-    } else if is_layer && !n.visible {
+    } else if is_layer && !n.visible && o.no_transparency.is_some() {
         clear_transparency(n);
     }
 
@@ -3317,19 +3327,32 @@ mod tests {
         *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
         assert!(symbol_art_shows_transparency(&d, &options), "a clipping path's exposed pattern fill paints the translucent symbol");
         let options = FlattenOptions { preserve_alpha: true, ..options };
-        let flat = flatten_document(&d, &options).unwrap().expect("the painted clipping path needs flattening");
-        let mut renderer = vectorcraft_render::Renderer::new();
-        let output = Rect::new(0.0, 0.0, 20.0, 25.0);
-        let before = renderer.render_region(&d, output, 1.0, false);
-        let after = renderer.render_region(&flat, output, 1.0, false);
-        let (x, y) = (10..20)
-            .flat_map(|x| (0..20).map(move |y| (x, y)))
-            .find(|&(x, y)| (1..255).contains(&before.pixel(x, y)[3]))
-            .expect("the exposed clipping fill paints a translucent pixel");
-        assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent fill survives flattening");
-        assert_eq!(before.pixel(3, 10)[3], 255, "the child paints inside the clip");
-        assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "the visible child paint survives flattening");
-        assert_eq!(after.pixel(3, 22)[3], 0, "the clip still hides paint outside its outline");
+        let check_clip = |d: &Document| {
+            let flat = flatten_document(d, &options).unwrap().expect("the painted clipping path needs flattening");
+            assert!(!symbol_art_shows_transparency(&flat, &options), "the output no longer paints the transparent pattern");
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let output = Rect::new(0.0, 0.0, 20.0, 25.0);
+            let before = renderer.render_region(d, output, 1.0, false);
+            let after = renderer.render_region(&flat, output, 1.0, false);
+            let (x, y) = (10..20)
+                .flat_map(|x| (0..20).map(move |y| (x, y)))
+                .find(|&(x, y)| (1..255).contains(&before.pixel(x, y)[3]))
+                .expect("the exposed clipping fill paints a translucent pixel");
+            assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent fill survives flattening");
+            assert_eq!(before.pixel(3, 10)[3], 255, "the child paints inside the clip");
+            assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "the visible child paint survives flattening");
+            assert_eq!(after.pixel(3, 22)[3], 0, "the clip still hides paint outside its outline");
+        };
+        check_clip(&d);
+        let mut layer_only = d.clone();
+        let layer = Arc::make_mut(&mut layer_only.layers[0]);
+        let children = layer.children_mut().unwrap();
+        *children = children[0].children().unwrap().clone();
+        layer.set_clips(true);
+        check_clip(&layer_only);
+        layer_only.patterns[0].art = vec![layer_only.symbols[0].art.clone()];
+        layer_only.symbols.clear();
+        check_clip(&layer_only);
         let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
