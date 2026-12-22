@@ -5933,13 +5933,17 @@ fn superscript_and_subscript_come_back_at_the_documents_proportions() {
     assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
-/// The text document of program `text` (LF line ends), decoded, with its UTF-16 strings' zero
-/// bytes left out.
-fn text_document(text: &str) -> String {
-    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return String::new() };
+/// The decoded bytes of the text document in program `text` (LF line ends).
+fn text_document_bytes(text: &str) -> Vec<u8> {
+    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return Vec::new() };
     let end = text.find("%AI11_EndTextDocument").unwrap();
     let packed: String = text[start..end].lines().skip(2).filter(|l| *l != ";").map(|l| l.strip_prefix('%').unwrap_or(l)).collect();
-    String::from_utf8_lossy(&crate::ps::ascii85_decode(&packed).unwrap()).replace('\0', "")
+    crate::ps::ascii85_decode(&packed).unwrap()
+}
+
+/// The decoded text document with its UTF-16 strings' zero bytes left out.
+fn text_document(text: &str) -> String {
+    String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
@@ -6416,6 +6420,48 @@ fn type_in_a_font_beside_a_family_spelled_alike_keeps_its_font() {
     let (warnings, back) = fonts_saved(&[("Kept", "Casesave Ink", Some("Version 2.000"))]);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(back, [("Kept".to_string(), "Casesave Ink".to_string(), Some("Version 2.000".to_string()))]);
+}
+
+/// Type that keeps the PostScript name an opened file gave a font that isn't installed (its family
+/// and style another installed font's) is written under that name and read back keeping it, so
+/// nothing about its font is reported lost; type without a kept name is written under the
+/// installed face's name (#12937).
+#[test]
+fn type_that_keeps_a_postscript_name_is_written_under_it() {
+    install_copies(&[(false, ("Keptsave Ink", "Regular", "1.0", "KeptsaveInkRegular"))]);
+    let mut doc = runs_doc(&[("Kept", "Keptsave Ink", None), ("Own", "Keptsave Ink", None)]);
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptsaveInk-Regular".into());
+    let contains_font = |text: &[u8], name: &str| {
+        let mut literal = vec![b'(', 0xfe, 0xff];
+        literal.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        literal.push(b')');
+        text.windows(literal.len()).any(|window| window == literal.as_slice())
+    };
+    let written = text_document_bytes(&program(&doc));
+    assert!(contains_font(&written, "KeptsaveInk-Regular") && contains_font(&written, "KeptsaveInkRegular"), "both names are in the font set");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let back = read_back(&doc);
+    let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+    let kept: Vec<(&str, &str, Option<&str>)> =
+        t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
+    assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
+    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
+    let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
+    assert!(!lossy(&lost), "without a kept name");
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
+    assert!(lossy(&lost), "with a kept name the reader drops");
+    // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
+    // reported lost.
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_axes.insert("wght".into(), 700.0);
+    assert!(!contains_font(&text_document_bytes(&program(&doc)), "KeptsaveInk-Regular"), "the face it is drawn in");
+    assert!(lossy(&doc), "with Variable Font settings");
 }
 
 /// Type in a static font's version that the family and style don't resolve to (two installed

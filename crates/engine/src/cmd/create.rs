@@ -1389,6 +1389,7 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those [Normal Character Style] gave another face.
         style.font_version = None;
+        style.font_postscript = None;
         style.font_axes.clear();
     }
     if let Some(f) = str_param(p, "font") {

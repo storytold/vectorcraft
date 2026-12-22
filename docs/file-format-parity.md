@@ -78,6 +78,30 @@ unbalanced mask art, unknown mask operators, missing artwork and wrong page fram
 user files remain local; no SVG replacement or tracing is used. Small rendering differences
 continue to produce import warnings.
 
+### Current exchange status (2026-12-22)
+
+The reported Illustrator layer mismatch ([#951](https://github.com/storytold/vectorcraft/issues/951))
+remains an open reproduction question. The latest recorded normal import
+retained the expected 14 top-level layers. The specific reported outcome of
+109 layers was not reproduced. Other input modes and real artwork can still
+require independent comparison.
+
+Open format-related pull requests include mirrored Illustrator type
+([#13091](https://github.com/storytold/vectorcraft/pull/13091)), keeping live type
+in saved symbol definitions ([#13111](https://github.com/storytold/vectorcraft/pull/13111)),
+clipboard format and SVG precision documentation
+([#13110](https://github.com/storytold/vectorcraft/pull/13110)), and preserving
+profiles and area-text threads when pasting Craft Objects
+([#13500](https://github.com/storytold/vectorcraft/pull/13500),
+[#13501](https://github.com/storytold/vectorcraft/pull/13501)).
+The issue and PR states in this section reflect the review snapshot. See the
+[roadmap](roadmap.md#open-work-snapshot-2026-12-22-utc) for additional work in
+review.
+
+The weighted file-format estimate above remains the existing assessment. A new
+round of representative file opens, edits, saves and interoperability checks is
+required to rescore it.
+
 ## The main format: `.ai`
 
 The format that decides beta. Illustrator's `.ai` is a PDF (or, for old files, PostScript) plus Illustrator's

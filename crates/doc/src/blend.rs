@@ -3551,6 +3551,7 @@ fn char_style_weight(s: &crate::text::CharStyle) -> usize {
         s.font_family.len(),
         s.font_style.len(),
         s.font_version.as_ref().map_or(0, String::len),
+        s.font_postscript.as_ref().map_or(0, String::len),
         s.style_name.as_ref().map_or(0, String::len),
         s.language.as_ref().map_or(0, String::len),
         s.glyph_alternate.as_ref().map_or(0, |g| g.font.len().saturating_add(g.version.len())),
