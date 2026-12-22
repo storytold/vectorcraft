@@ -185,13 +185,26 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         }
         Value::String(text) => match options() {
             Some(list) => Param::new(key, label, ParamKind::choice(list, Some(text.clone()))),
-            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(super::form::color_in(default))),
+            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(default_color(default))),
             None if text.contains('\n') => Param::new(key, label, ParamKind::text(text.clone())).multiline(6),
             None => Param::new(key, label, ParamKind::text(text.clone())),
         },
-        Value::Object(_) => Param::new(key, label, ParamKind::color(super::form::color_in(default))),
+        Value::Object(_) => Param::new(key, label, ParamKind::color(default_color(default))),
         _ => return None,
     })
+}
+
+/// The color a row starts from: the RGB numbers the effect reads from `default`, so a row nobody edits writes the
+/// default back unchanged under any working RGB space.
+fn default_color(default: &Value) -> Option<[f32; 3]> {
+    let color = match default {
+        Value::String(hex) => Color::from_hex(hex)?,
+        _ => vectorcraft_plugins::manifest::color_value(default)?,
+    };
+    match color {
+        Color::Rgb { r, g, b } => Some([r, g, b]),
+        other => Some(vectorcraft_color::cms::active().srgb_to_rgb(other.to_rgb())),
+    }
 }
 
 /// The title of effect `cx.id`'s dialog.
@@ -332,6 +345,28 @@ mod tests {
     use vectorcraft_engine::Session;
 
     use crate::VectorcraftApp;
+
+    /// A default color keeps its RGB numbers under a working space other than sRGB, as hex and as an RGB object. An ink
+    /// color starts at the RGB numbers that show it.
+    #[test]
+    fn a_color_row_starts_at_the_numbers_of_its_default() {
+        use super::default_color;
+        use vectorcraft_color::{Color, cms};
+
+        let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let hex = |default: &serde_json::Value| {
+                let [r, g, b] = default_color(default).unwrap();
+                craft::theme::Srgba::rgb(r, g, b).to_hex()
+            };
+            assert_ne!(Color::from_hex("#4da6ff").unwrap().to_hex(), "#4da6ff", "the working space changes how the numbers show");
+            assert_eq!(hex(&json!("#4da6ff")), "#4da6ff");
+            assert_eq!(hex(&serde_json::to_value(Color::rgb8(77, 166, 255)).unwrap()), "#4da6ff");
+            let ink = Color::gray(0.25);
+            assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
+            assert_eq!(default_color(&json!("#zz")), None);
+        });
+    }
 
     #[test]
     fn gallery_cutout_setting_uses_its_localized_label() {

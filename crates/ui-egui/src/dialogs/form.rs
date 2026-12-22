@@ -152,7 +152,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
 
 /// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
 /// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
-pub(super) fn color_in(value: &Value) -> Option<[f32; 3]> {
+fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
         Value::String(hex) => vectorcraft_color::Color::from_hex(hex)?,
         _ => vectorcraft_plugins::manifest::color_value(value)?,
