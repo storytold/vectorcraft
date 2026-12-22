@@ -335,24 +335,29 @@ impl FontDb {
         v.into_iter().map(|t| t.2).collect()
     }
 
-    /// The style a style-less request gets for `family`: its face nearest Regular upright, by the
+    /// The style a style-less request gets for `family`: its face nearest an upright Regular of
+    /// normal width ([`super::build::StyleAsked`]), by the
     /// catalog's or the loaded faces' metadata. Unlike [`FontDb::face`] it reads no font files, so
     /// the closest styles of many families cost little.
     pub fn closest_style(&self, family: &str) -> Option<String> {
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
-        let mut best: Option<(f32, String)> = None;
-        let consider = |best: &mut Option<(f32, String)>, weight: f32, italic: bool, style: &str| {
-            let d = super::build::weight_distance(weight, italic, 400.0, false);
-            if best.as_ref().is_none_or(|(b, _)| d < *b) {
-                *best = Some((d, style.to_string()));
+        let asked = super::build::StyleAsked::new("");
+        let mut best: Option<(super::build::StyleRank, String)> = None;
+        let mut consider = |rank: super::build::StyleRank, style: &str| {
+            if best.as_ref().is_none_or(|(b, _)| super::build::rank_order(&rank, b).is_lt()) {
+                best = Some((rank, style.to_string()));
             }
         };
+        let mut loaded = std::collections::HashSet::new();
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+            consider(asked.face_rank(f), &f.style);
+            loaded.insert(super::names::norm(&f.style));
         }
-        for f in self.catalog().styles(family) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+        // A cataloged face whose style is loaded is left to the loaded face, as a lookup leaves it
+        // when it decides whether to load the family ([`FontDb::nearer_unloaded`]).
+        for f in self.catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
+            consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }
         best.map(|(_, style)| style)
     }
@@ -485,10 +490,15 @@ impl FontDb {
     fn files_written_again(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // The count moves before the record is cleared: a family recorded as read meanwhile
+            // either is cleared or sees the new count ([`FontDb::load_family_for_style`] checks it
+            // under the record's lock, taking `sys` inside it, so `sys` is released first here).
+            {
+                let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+                sys.scans = sys.scans.wrapping_add(1);
+                sys.misses.clear();
+            }
             self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
-            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.scans = sys.scans.wrapping_add(1);
-            sys.misses.clear();
         }
         self.changed();
     }

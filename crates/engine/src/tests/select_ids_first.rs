@@ -107,6 +107,7 @@ fn ids_are_selected_first() {
         ("object.move", json!({"dx": 12, "dy": -4}), &none),
         ("object.rotate", json!({"angle": 30}), &none),
         ("object.scale", json!({"sx": 150}), &none),
+        ("object.setLength", json!({"length": 150}), &none),
         ("object.reflect", json!({"axis": "vertical"}), &none),
         ("object.shear", json!({"angle": 20}), &none),
         ("object.pathfinder.unite", json!({}), &none),
