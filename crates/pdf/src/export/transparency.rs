@@ -640,7 +640,9 @@ impl<'s, 'a> Search<'s, 'a> {
             let reach = (r.style.stroke_width + r.style.stroke.contour_outset()) * r.style.stroke_miter_limit.max(std::f64::consts::SQRT_2);
             let paint =
                 |search: &mut Self, p: &Paint| (search.sought == Sought::Transparency && transparent_gradient(p)) || search.paint(p, 1.0, inside);
-            (meets(bounds) && paint(search, &r.style.fill))
+            // An outward contour gradient paints around the outline.
+            let outset = r.style.fill.contour_outset();
+            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill))
                 || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke))
         };
         if art.outlines().any(|(run, outline)| paints(self, run, outline)) {
@@ -903,6 +905,31 @@ mod tests {
         assert!(!search.node(&instance(0), None, At::default()));
         assert_eq!(search.images.len(), 1);
         assert_eq!(search.left, left - 2);
+    }
+
+    /// A character's outward contour fill paints on a page that its outline does not reach.
+    #[test]
+    fn a_characters_outward_contour_fill_counts_where_it_paints() {
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        stops[0].opacity = 0.5;
+        let fill = Paint::Gradient(Box::new(GradientPaint {
+            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        }));
+        // The letter is narrower than its size of 20, so its fill ends before x = 120.
+        let style = vectorcraft_doc::CharStyle { size: 20.0, fill, ..Default::default() };
+        let mut d = Document::new(300.0, 100.0);
+        let id = d.alloc_id();
+        let letter = Node::new(id, NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(0.0, 50.0), "A", style))));
+        d.insert(d.default_layer(), 0, letter).unwrap();
+        let set = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &set);
+        for (x, shows) in [(0.0, true), (50.0, true), (200.0, false)] {
+            let page = Rect::new(x, 0.0, x + 40.0, 100.0);
+            assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "page at {x}");
+        }
     }
 
     /// A use at the depth limit misses the Multiply square in the symbol's group. That answer
