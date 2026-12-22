@@ -14,6 +14,25 @@ pub(super) const MAX_STACK: usize = 1 << 20;
 /// Most objects read. The `.ai` editing data writer writes no more ([`crate::import::MAX_EDITING_OBJECTS`]).
 pub(crate) const MAX_NODES: usize = 4_000_000;
 
+/// The most art-style items all the style references of one import may expand into appearances
+/// (a style of many items used by many objects multiplies). Real files use thousands; past it,
+/// objects keep their drawn look instead of a live appearance.
+pub(crate) const MAX_STYLE_ITEMS: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_STYLE_ITEMS`] on this thread, lowered by a test.
+    pub(crate) static STYLE_ITEM_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_STYLE_ITEMS) };
+}
+
+/// [`MAX_STYLE_ITEMS`] (a test may lower it for its thread).
+pub(crate) fn max_style_items() -> usize {
+    #[cfg(test)]
+    return STYLE_ITEM_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_STYLE_ITEMS
+}
+
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps.
 pub(crate) const BLEND_BUDGET: usize = 50_000;

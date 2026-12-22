@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    path_glyph_box, region_boxes, same_type, word_pieces, words,
+    Content, MAX_MATCH_BYTES, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces,
+    letters, matched_box, path_glyph_box, region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -54,14 +54,35 @@ impl<'a> StoryReads<'a> {
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
 /// whose story describes them, including hidden slots.
 fn match_page_objects(infos: &[SlotInfo], lines: &[Option<Vec<(String, Point)>>], open: &[bool], shown: &[Vec<Arc<Node>>]) -> Vec<Option<usize>> {
+    match_page_objects_within(infos, lines, open, shown, MAX_MATCH_BYTES)
+}
+
+/// [`match_page_objects`] searching at most `allowance` story bytes.
+fn match_page_objects_within(
+    infos: &[SlotInfo],
+    lines: &[Option<Vec<(String, Point)>>],
+    open: &[bool],
+    shown: &[Vec<Arc<Node>>],
+    allowance: usize,
+) -> Vec<Option<usize>> {
     let mut pairs: Vec<(f64, usize, usize)> = vec![];
-    for (k, _) in infos.iter().enumerate() {
+    // The story bytes searched so far: each node of the page is searched against every line of a slot, so
+    // long lines and many nodes multiply. Past the allowance the rest stay unmatched (the page keeps its type).
+    let mut searched = 0usize;
+    'slots: for (k, _) in infos.iter().enumerate() {
         if !open.get(k).copied().unwrap_or(false) {
             continue;
         }
         let Some(l) = lines.get(k).and_then(Option::as_ref) else { continue };
+        // Normalized once for every node of the page, not for each comparison.
+        let l: Vec<(String, Point)> = l.iter().map(|(text, at)| (letters(text), *at)).collect();
+        let bytes: usize = l.iter().map(|(t, _)| t.len()).sum();
         for (j, object) in shown.iter().enumerate() {
-            if let Some(d) = object.iter().filter_map(|n| same_type(n, l)).min_by(f64::total_cmp) {
+            searched = searched.saturating_add(bytes.saturating_mul(object.len().max(1)));
+            if searched > allowance {
+                break 'slots;
+            }
+            if let Some(d) = object.iter().filter_map(|n| same_type(n, &l)).min_by(f64::total_cmp) {
                 pairs.push((d, k, j));
             }
         }
@@ -4213,6 +4234,21 @@ mod tests {
         let after = sized(13, &[("A ", 6.0), ("TWO", 12.0)], at);
         let alone = sized(14, &[("TWO", 12.0)], starts_at(&after, 2));
         assert_eq!(left_out_of_a_thread_nodes("A TWO", &[after, alone]), Some(0));
+    }
+
+    /// Matching the page's type to the slots' lines searches the lines for every node of the page,
+    /// within an allowance of bytes: past it the rest of the type stays the page's.
+    #[test]
+    fn matching_page_type_to_story_lines_stops_at_its_allowance() {
+        let at = Point::new(20.0, 50.0);
+        let shown: Vec<Vec<Arc<Node>>> = (0..4).map(|i| sized(11 + i, &[("ONE", 12.0)], at)).collect();
+        let infos = vec![slot_info(Some(0), 0)];
+        let lines = vec![Some(vec![("ONE".to_string(), at)])];
+        let open = [true];
+        let all = match_page_objects_within(&infos, &lines, &open, &shown, usize::MAX);
+        assert!(all.iter().any(Option::is_some), "the lines match without a limit: {all:?}");
+        let none = match_page_objects_within(&infos, &lines, &open, &shown, 1);
+        assert!(none.iter().all(Option::is_none), "nothing is searched past the allowance: {none:?}");
     }
 
     /// Copies of a word drawn the same way are one, also where its glyphs are drawn at two sizes: a

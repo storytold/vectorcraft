@@ -1,6 +1,8 @@
 use super::containers::close;
 use super::document::slot_of;
-use super::types::{BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, URL_TAG, line_width};
+use super::types::{
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, URL_TAG, line_width, max_style_items,
+};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
@@ -862,7 +864,14 @@ impl<'a> Reader<'a> {
                 _ => false,
             })
         };
-        let appearance = self.styles.get(&style).filter(|st| !(sampled && follows_pen(st))).and_then(|st| {
+        // Each reference builds its own appearance: charged by the style's items, so many
+        // references to a big style stop at the allowance and the objects keep their drawn look.
+        let items = self.styles.get(&style).map_or(0, |st| st.items.len().max(1));
+        let allowed = self.style_items.saturating_add(items) <= max_style_items();
+        if allowed {
+            self.style_items += items;
+        }
+        let appearance = self.styles.get(&style).filter(|st| allowed && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
                 look,

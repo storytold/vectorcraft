@@ -311,6 +311,10 @@ fn fallback_font(name: &str) -> (String, String, Option<String>, Option<String>)
     (family, style, None, None)
 }
 
+/// What a font `findfont` makes up for a name the file doesn't define holds: its 256 entry encoding
+/// array and its dictionary.
+const GENERATED_FONT_BYTES: usize = 256 * std::mem::size_of::<Obj>() + 1024;
+
 impl Interp<'_> {
     pub fn text_op(&mut self, op: Op) -> Res {
         use Op::*;
@@ -685,6 +689,9 @@ impl Interp<'_> {
         d.insert(Key::name("FontMatrix"), matrix_obj(Affine::scale(0.001)));
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
+        // Each distinct name makes a font with its own encoding array, kept in the font cache for good:
+        // counted against the memory budget, so a loop of `findfont` over many names ends with an error.
+        self.alloc(GENERATED_FONT_BYTES)?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)

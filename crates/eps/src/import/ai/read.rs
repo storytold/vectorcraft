@@ -180,6 +180,8 @@ use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, Patt
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD};
+#[cfg(test)]
+pub(crate) use types::{MAX_STYLE_ITEMS, STYLE_ITEM_LIMIT};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -707,6 +709,9 @@ struct Reader<'a> {
     palette: super::palette::Palette,
     /// See [`Structure::restyled`].
     restyled: Vec<Rect>,
+    /// The art-style items the objects styled so far were given (each reference to a style
+    /// builds its own appearance), against [`types::MAX_STYLE_ITEMS`].
+    style_items: usize,
     /// See [`Structure::placeholders`].
     placeholders: Vec<Rect>,
     /// See [`Structure::placed_elsewhere`].
@@ -967,6 +972,7 @@ impl<'a> Reader<'a> {
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
+            style_items: 0,
             placeholders: vec![],
             placed_elsewhere: vec![],
             placed_pages: vec![],

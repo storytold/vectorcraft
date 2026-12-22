@@ -51,6 +51,9 @@ pub(crate) const MAX_TEXT: usize = 16 << 20;
 /// Most pairs of a text object and a piece of the page's type compared, and of a glyph the page
 /// kept as outlines and a node of the page's type.
 pub(super) const MAX_PAIRS: usize = 4_000_000;
+/// The most story bytes the page's type is searched for when it is matched to the slots' lines
+/// (nodes times line bytes); past it the rest of the page's type stays page art.
+pub(super) const MAX_MATCH_BYTES: usize = 1 << 31;
 
 /// Most pairs of a text object whose type is made and a piece of the page's type weighed only by
 /// where each lies (a box against a box, far cheaper than matching the page's type with a text
@@ -644,7 +647,8 @@ pub(super) fn private_use(c: char) -> bool {
 
 /// Does `n` hold type that is where `story` lays one of its lines out: the line, or a piece of it
 /// (the page splits a line where its kerning or its styles change), on that line's baseline and
-/// after its start? How far from where the line starts it is, if so.
+/// after its start? How far from where the line starts it is, if so. `lines` are already
+/// [`letters`] only.
 pub(super) fn same_type(n: &Node, lines: &[(String, Point)]) -> Option<f64> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let have = letters(&t.plain_text());
@@ -658,8 +662,7 @@ pub(super) fn same_type(n: &Node, lines: &[(String, Point)]) -> Option<f64> {
     let advance = n.visual_bounds().map_or(0.0, |r| r.width().max(r.height())) / have.len() as f64;
     lines
         .iter()
-        .filter_map(|(text, at)| {
-            let line = letters(text);
+        .filter_map(|(line, at)| {
             let skipped = line.find(&have)?;
             if skipped == 0 {
                 return Some(((at.x - e).powi(2) + (at.y - f).powi(2)).sqrt()).filter(|d| *d <= SAME_PLACE);

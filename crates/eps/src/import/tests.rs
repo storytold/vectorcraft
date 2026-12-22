@@ -1866,6 +1866,16 @@ fn stored_graphics_states_use_up_the_memory_budget() {
     }
 }
 
+/// `findfont` makes up a font, with an encoding array of its own, for every name the file doesn't define,
+/// and keeps it: the fonts count against the memory budget, so a loop over many names stops.
+#[test]
+fn made_up_fonts_use_up_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill 1 1 2000000 { findfont pop } for");
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
+    let r = read_soon("0 0 10 10 rectfill 1 1 1000 { findfont pop } for");
+    assert!(!r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);
+}
+
 /// `bitshift` by the most negative integer shifts right by everything, not a negation overflow.
 #[test]
 fn bitshift_by_the_most_negative_integer_does_not_panic() {

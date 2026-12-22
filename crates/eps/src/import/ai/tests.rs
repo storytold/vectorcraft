@@ -628,6 +628,28 @@ fn an_art_style_s_line_width_of_zero_is_a_hairline() {
     assert_eq!((st.width, st.paint.color()), (0.25, Some(Color::rgb(1.0, 0.0, 0.0))));
 }
 
+/// Each object that names an art style builds its own appearance, so the items of all those
+/// references are counted: past the allowance an object keeps its drawn look instead.
+#[test]
+fn style_references_past_the_item_allowance_keep_their_drawn_look() {
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Thin) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+        /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+        /BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+        /StrokeStyle : 0 R\n0 1 1 0 1 0 0 XA\n0 J 0 j 0 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+        /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n%AI9_EndArtStyles\n";
+    let line = "20 20 m\n180 80 L\n";
+    let one = format!("u\n0 1 1 0 1 0 0 XA\n0 w\n{line}S\nU\n%_0 1 1 0 1 0 0 XA\n%_0 w\n%_{}S\n1 (Thin) XW\n", line.replace('\n', "\n%_"));
+    let styled = |limit: usize| {
+        read::STYLE_ITEM_LIMIT.set(limit);
+        let r = read_ok(&format!("{styles}{}", layer(&format!("0 Ae\n{one}{one}{one}"))));
+        read::STYLE_ITEM_LIMIT.set(read::MAX_STYLE_ITEMS);
+        art(&r.doc).iter().filter(|n| n.appearance.stroke().is_some() && matches!(n.kind, NodeKind::Path { .. })).count()
+    };
+    let all = styled(usize::MAX);
+    let few = styled(2);
+    assert!(few < all, "{few} objects styled under an allowance of 2 items, {all} without one");
+}
+
 /// `Xk` and `XK` are global process colours: a name, a tint and whether the colour is RGB, as
 /// `Xx` has them (#1025). They come in as global swatches that aren't inks, linked at their tint.
 #[test]
