@@ -1000,12 +1000,22 @@ fn profile_knots(mut points: &[(f64, f64, f64)]) -> Vec<ProfileKnot> {
             }
         }
     }
-    let mut keep = vec![false; knots.len()];
-    for candidates in [&mut steps, &mut bends] {
+    let choose = |candidates: &mut Vec<(usize, f64)>| {
         if candidates.len() > MAX_KNOTS {
             candidates.select_nth_unstable_by(MAX_KNOTS, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            candidates.truncate(MAX_KNOTS);
         }
-        for &(i, _) in candidates.iter().take(MAX_KNOTS) {
+    };
+    let mut keep = vec![false; knots.len()];
+    choose(&mut steps);
+    for &(i, _) in &steps {
+        keep[i] = true;
+    }
+    // Steps already selected need no bend slot. An unselected step may still be a large bend.
+    bends.retain(|&(i, _)| !keep[i]);
+    choose(&mut bends);
+    for candidates in [&steps, &bends] {
+        for &(i, _) in candidates {
             let first = i.saturating_sub(1);
             let last = (i + 1).min(knots.len() - 1);
             keep[first..=last].fill(true);
@@ -1923,6 +1933,21 @@ mod tests {
         let (top, _) = profile_outline(r, 1.0, Some(&noisy));
         let peak_x = r.left() + 0.48 * r.width();
         assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < r.top() + 2.0), "a small step must not hide the large bend");
+    }
+
+    #[test]
+    fn width_profile_thumbnails_keep_continuous_peaks_after_selected_steps() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(80.0, 16.0));
+        let mut profile = Vec::new();
+        for i in 0..514 {
+            let t = f64::from(i * 3 + 1) / 10000.0;
+            let (before, after) = if i % 2 == 0 { (1.0, 3.0) } else { (3.0, 1.0) };
+            profile.extend([(t - 0.0001, before, before), (t, before, before), (t, after, after), (t + 0.0001, after, after)]);
+        }
+        profile.extend([(0.474, 1.0, 1.0), (0.48, 1.8, 1.8), (0.486, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+        let (top, _) = profile_outline(r, 1.0, Some(&profile));
+        let peak_x = r.left() + 0.48 * r.width();
+        assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < top[0].y - 0.5), "selected steps must not crowd out the continuous peak");
     }
 
     #[test]
