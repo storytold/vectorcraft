@@ -213,10 +213,14 @@ impl Source<'_> {
             if args.len() < 2 || self.in_closure(code, at) || m[..at].trim_ascii_end().ends_with(b"::") || self.bound(code, &name, at) {
                 continue;
             }
+            if in_stringify(m, from, to, at) {
+                continue;
+            }
             for (inner, a, b, mut places) in self.comparisons(helper, helpers) {
                 let (Origin::Parameter(a), Origin::Parameter(b)) = (a, b) else { continue };
-                // One in a block of its own may not run on this call.
-                if enclosing_open(m, inner) != helper.body.0.checked_sub(1) {
+                // One in a block of its own or after a `return` may not run on this call.
+                let left = words(m, b"return", helper.body.0, inner).into_iter().any(|exit| !self.in_closure(helper, exit));
+                if left || enclosing_open(m, inner) != helper.body.0.checked_sub(1) {
                     continue;
                 }
                 let side = |i: usize| {
@@ -475,9 +479,10 @@ impl Source<'_> {
                     return None;
                 }
             }
-            // `s.execute`, `let made = s.execute`.
-            let call = norm(&m[statement_start(m, bound, open).max(bound)..open]);
-            let call = call.rsplit('=').next()?;
+            // `s.execute`, `let made = s.execute`, but not `skip && 0 == s.execute`, which may not run.
+            let start = statement_start(m, bound, open).max(bound);
+            let value = (start..open).find(|&p| is_assignment(m, p)).map_or(start, |equals| equals + 1);
+            let call = norm(&m[value..open]);
             let method = [".execute", ".run", ".session.execute"].iter().any(|run| call.strip_suffix(run) == Some(name));
             if method && enclosing_open(m, open) == block {
                 last = Some(command);
@@ -629,6 +634,14 @@ mod tests {
         assert_eq!(notes(&same(compare)).len(), 1);
         assert_eq!(notes(&same(&format!("step(full);\n{compare}"))).len(), 1);
         assert_eq!(notes(&same(&format!("if whole(full) {{\n{compare}\n}}"))).len(), 0, "it may not run");
+        assert_eq!(notes(&same(&format!("if skipped(step) {{\nreturn;\n}}\n{compare}"))).len(), 0, "it may return first");
+        assert_eq!(notes(&same(&format!("{compare}\nif skipped(step) {{\nreturn;\n}}\nstep(full);"))).len(), 1, "it returns after the comparison");
+        let closure = "let size = |wide: bool| {\nif wide {\nreturn 9;\n}\n4\n};\ncheck(size(true));";
+        assert_eq!(notes(&same(&format!("{closure}\n{compare}"))).len(), 1, "the closure returns, not the function");
+        let call = "same(&mut full, &mut fast, &step)";
+        let named = same(compare).replace(call, &format!("let _ = stringify!({call})"));
+        assert_ne!(named, same(compare));
+        assert!(notes(&named).is_empty(), "stringify! does not run the call");
         assert_eq!(notes(&same("assert_eq!(full.doc().unwrap().selection, fast.doc().unwrap().selection);")).len(), 0);
         let one = same(compare).replace("same(&mut full, &mut fast, ", "same(&mut full, &mut full, ");
         assert!(notes(&one).is_empty(), "one session with itself");
@@ -681,6 +694,10 @@ mod tests {
             ),
             format!("let make = || {{\nif cached() {{\nreturn kept();\n}}\nsession()\n}};\nlet a = make();\nlet b = make();\n{same}"),
             "let pairs = |a: &Session, b: &Session| assert_eq!(a.doc().unwrap().doc, b.doc().unwrap().doc);".to_owned(),
+            // The second `file.new` may not run, and without it both sides are one document.
+            "let mut s = session();\nlet before = s.doc().unwrap().doc.clone();\n\
+             let _ = again && true == s.execute(\"file.new\", &json!({})).unwrap().is_null();\nassert_eq!(before, s.doc().unwrap().doc);"
+                .to_owned(),
         ] {
             assert_eq!(in_test(&body), 0, "{body}");
         }
