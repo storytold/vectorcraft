@@ -1030,10 +1030,10 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-#[cfg(test)]
-pub(crate) use object::lengths_measured;
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
+#[cfg(test)]
+pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};

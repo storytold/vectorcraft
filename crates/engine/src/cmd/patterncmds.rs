@@ -12,15 +12,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::hit::drawn_transforms;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::frame_marker;
 use super::edit::{outermost, selected_roots};
+use super::oncanvas::stored_transform_in;
 use super::pathops::Beside;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
@@ -117,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Patterns",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints (Transform Patterns)",
+            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters included, by the matrix in document coordinates (Transform Patterns) → {count: objects with a pattern paint}",
             has_selection_or_ids,
             pattern_transform
         ),
@@ -971,18 +973,25 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = s.edit("Transform Patterns", |d, _| {
         let mut all = vec![];
+        let mut seen = HashSet::new();
         for id in &ids {
             if let Some(n) = d.node(*id) {
                 n.walk(&mut |c| {
-                    if pattern::uses_pattern(c, None) {
+                    // An object given twice, or with a group that holds it, moves its tiles once.
+                    if pattern::uses_pattern(c, None) && seen.insert(c.id) {
                         all.push(c.id);
                     }
                 });
             }
         }
+        // A blend that turns a key turns the tiles on its characters too, so those take the
+        // transform where the key is stored.
+        let typed: Vec<NodeId> = all.iter().copied().filter(|id| d.node(*id).is_some_and(|n| pattern::characters_use_pattern(n, None))).collect();
+        let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, typed).into_iter().collect();
         for id in &all {
             if let Some(n) = d.node_mut(*id) {
                 pattern::transform_pattern_paints(n, m);
+                pattern::transform_character_patterns(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), m));
             }
         }
         Ok(all.len())
