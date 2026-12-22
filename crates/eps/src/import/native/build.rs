@@ -3952,7 +3952,7 @@ mod candidate_tests {
     fn exported_art_does_not_weigh_zero_opacity_editable_text() {
         let mut doc = Document::new(100.0, 100.0);
         let layer = doc.layers[0].id;
-        let text = vectorcraft_doc::TextObject::point(Point::new(10.0, 20.0), "Fixture", vectorcraft_doc::CharStyle::default());
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 20.0), "Fixture", vectorcraft_doc::CharStyle::default());
         let mut node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         node.name = Some(format!("{MADE}Hidden by opacity"));
         node.opacity = 0.0;
