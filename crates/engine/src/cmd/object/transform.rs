@@ -161,11 +161,13 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
 }
 
 pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
-    if !objects || !sc.patterns || frame == Affine::IDENTITY {
+    if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
     n.transform(stored, Scaling { patterns: false, ..sc });
-    vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+    if sc.patterns {
+        vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+    }
     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
 }
 
