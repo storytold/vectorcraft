@@ -152,6 +152,54 @@ fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
     assert!(template.visible && template.children().is_some_and(|children| children.len() == 1), "{:?}", read.warnings);
 }
 
+#[test]
+fn editable_eps_keeps_the_print_and_dim_images_settings_of_template_layers() {
+    let settings = [(false, None), (true, None), (true, Some(30)), (false, Some(80))];
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    for (i, (print, dim)) in settings.into_iter().enumerate() {
+        let mut layer = Node::layer(doc.alloc_id(), format!("Template {i}"), vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, printable, dim_images, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+        (*template, *printable, *dim_images) = (true, print, dim);
+        let layer = doc.insert(None, usize::MAX, layer).unwrap();
+        let blue = path(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, blue).unwrap();
+    }
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let read = import_with(&eps.bytes, true).unwrap();
+    for (i, (print, dim)) in settings.into_iter().enumerate() {
+        let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some(&*format!("Template {i}"))).unwrap();
+        let NodeKind::Layer { template, printable, dim_images, children, .. } = &layer.kind else { panic!("Template {i} must be a layer") };
+        assert_eq!((*template, *printable, *dim_images, children.len()), (true, print, dim, 1), "Template {i}: {:?}", read.warnings);
+    }
+}
+
+#[test]
+fn editable_eps_keeps_covered_text_on_a_non_printing_layer() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut layer = Node::layer(doc.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+    *printable = false;
+    // Below the layer of the rectangle that covers it.
+    let layer = doc.insert(None, 0, layer).unwrap();
+    let note = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 85.0), "Note", CharStyle::default()))));
+    let id = doc.insert(Some(layer), 0, note).unwrap();
+    let covered = doc.node(id).unwrap().visual_bounds().unwrap();
+    assert!(Rect::new(50.0, 60.0, 150.0, 100.0).contains_rect(covered), "the rectangle covers the text: {covered:?}");
+
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let read = import_with(&eps.bytes, true).unwrap();
+    let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Notes")).unwrap();
+    let [text] = layer.children().unwrap().as_slice() else { panic!("the text is gone: {:?}", read.warnings) };
+    let NodeKind::Text(text) = &text.kind else { panic!("the text is not editable: {:?}", read.warnings) };
+    assert_eq!(text.plain_text(), "Note");
+}
+
 /// Editing data written before its template layers had the template flag has them as dimmed layers
 /// that don't print, which the page doesn't draw. With the mark, such a layer is an ordinary one,
 /// which the page draws.

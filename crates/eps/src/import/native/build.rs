@@ -2541,14 +2541,13 @@ const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on th
 /// How much more of the page (0 to 1) the layers may differ without a text object and still look no worse.
 const UNSEEN_MARGIN: f64 = 5e-5;
 
-/// Clear the marks in `nodes` and say which marked objects show and print, by id. With
-/// `include_non_printing` the page is one VectorCraft exported ([`Page::ExportedArt`]): it has the
-/// layers that don't print, and neither template layers nor what is at 0% opacity, itself or by an
-/// object or layer around it.
-fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, include_non_printing: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
+/// Clear the marks in `nodes` and say which marked objects show and print, by id. An `exported` page
+/// is one VectorCraft wrote ([`Page::ExportedArt`]), which has neither template layers nor what is at
+/// 0% opacity, itself or by an object or layer around it.
+fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, exported: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
     for n in nodes {
-        let shown = shown && n.visible && (!include_non_printing || !n.is_template() && n.opacity > 0.0);
-        let prints = prints && (include_non_printing || !matches!(n.kind, NodeKind::Layer { printable: false, .. }));
+        let shown = shown && n.visible && !(exported && (n.is_template() || n.opacity <= 0.0));
+        let prints = prints && !matches!(n.kind, NodeKind::Layer { printable: false, .. });
         if let Some(name) = n.name.as_deref().and_then(|m| m.strip_prefix(MADE)) {
             if shown && prints {
                 found.push((n.id, n.visual_bounds()));
@@ -2558,7 +2557,7 @@ fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, include_non_printi
         } else if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(c) = Arc::make_mut(n).children_mut()
         {
-            unmark(c, shown, prints, include_non_printing, found);
+            unmark(c, shown, prints, exported, found);
         }
     }
 }
@@ -3979,8 +3978,6 @@ mod candidate_tests {
             doc.insert(Some(parent), 0, node).unwrap()
         };
         let mut layer = Node::layer(doc.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(0));
-        let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
-        *printable = false;
         layer.opacity = 0.0;
         let layer = doc.insert(None, usize::MAX, layer).unwrap();
         let in_layer = marked(&mut doc, layer, "In a clear layer");

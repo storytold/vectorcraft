@@ -696,14 +696,16 @@ impl<'a> Writer<'a> {
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others).
         let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
+        // Without the template flag, a template layer is a dimmed layer that doesn't print.
+        let dimmed_template = *template && !self.keep_templates;
         let _ = writeln!(
             self.body,
             "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} {} {dim} {} Lb\n{} Ln",
             flag(n.visible),
             flag(*preview),
             flag(!n.locked),
-            flag(*printable && !*template),
-            flag(dim_images.is_some() || *template),
+            flag(*printable && !dimmed_template),
+            flag(dim_images.is_some() || dimmed_template),
             flag(*template && self.keep_templates),
             flag(clips),
             ps::bytes(name.as_bytes()),
