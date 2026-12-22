@@ -659,7 +659,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
     }
     let empty = BTreeSet::new();
     let keys = o.no_transparency.as_ref().unwrap_or(&empty);
-    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n))
+    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n), true)
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
