@@ -21,12 +21,14 @@ pub(super) const OPEN: &str = "ui.repeaterAdjustment";
 const KEY: &str = "repeaterAdjustment";
 const COMMAND: &str = "object.repeater.options";
 
-/// The open dialog's live preview, with the values its fields opened with and what its Extent rows last held.
+/// The open dialog's live preview, with the values its fields opened with and what its Extent, Hex Grid and Gap rows
+/// last held.
 #[derive(Clone)]
 pub(super) struct Preview {
     opened: Arc<Map<String, Value>>,
     live: Arc<Mutex<LivePreview>>,
     extents: Arc<Mutex<Extents>>,
+    hex_edits: Arc<Mutex<HexEdits>>,
 }
 
 pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, parent: DialogId) -> Result<Preview, String> {
@@ -45,7 +47,8 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
         ParamDialog::new(KEY, tl!("Repeater Adjustment"), fields.clone()).previews_on(true, canvas).values(Bind::bound(values))
     });
     let extents = Extents { seen: Extents::of(&opened), typed: [None, None] };
-    let preview = Preview { opened, live: Arc::default(), extents: Arc::new(Mutex::new(extents)) };
+    let hex_edits = HexEdits { seen: HexEdits::of(&opened), since_off: false };
+    let preview = Preview { opened, live: Arc::default(), extents: Arc::new(Mutex::new(extents)), hex_edits: Arc::new(Mutex::new(hex_edits)) };
     let (apply, close) = (preview.clone(), preview.live.clone());
     let commit = move |app: &mut VectorcraftApp, result: &ParamResult| {
         if !app.session.active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
@@ -153,6 +156,26 @@ impl Extents {
     }
 }
 
+/// The values the Hex Grid and Gap rows showed at the last pass, and whether one changed since the Repeater last had a
+/// hex grid without the preview.
+struct HexEdits {
+    seen: [Option<Value>; 2],
+    since_off: bool,
+}
+
+impl HexEdits {
+    fn of(values: &Map<String, Value>) -> [Option<Value>; 2] {
+        HEX.map(|key| values.get(key).cloned())
+    }
+
+    /// Records the rows' values in `values`, with `hex_kept` true while the Repeater has a hex grid without the preview.
+    fn update(&mut self, values: &Map<String, Value>, hex_kept: bool) {
+        let now = Self::of(values);
+        self.since_off = !hex_kept && (self.since_off || now != self.seen);
+        self.seen = now;
+    }
+}
+
 /// Whether the dialog values `values` have a hex grid on.
 fn hex_on(values: &Map<String, Value>) -> bool {
     values.get("hexGrid").is_some_and(|hex| hex != "none")
@@ -169,8 +192,9 @@ impl Preview {
     /// The params that give the Repeater `node` the dialog's values that differ from the opening ones. An option at its
     /// opening value stays out, so an edit a command makes to it while the dialog is open is kept. The values of the
     /// rows that the Hex Grid choice hides stay out too. An extent goes in as it was typed, and with a hex grid on also
-    /// at its opening value, since the preview can change the cell's size. An edit to the Hex Grid choice or the Gap
-    /// sends both when the Repeater has no hex grid without the preview (`hex_kept` is false).
+    /// at its opening value, since the preview can change the cell's size. When the Repeater has no hex grid without the
+    /// preview (`hex_kept` is false), the Hex Grid choice and the Gap both go in if either differs from its opening
+    /// value or was edited since the hex grid went off, also back to that value.
     fn params(&self, node: NodeId, fields: &DialogFields, hex_kept: bool) -> Value {
         let mut params = json_of(&[], fields);
         let hex = hex_on(&params);
@@ -190,7 +214,9 @@ impl Preview {
             params.remove(*key);
             params.extend(typed.clone().map(|typed| ((*key).to_owned(), typed)));
         }
-        let starts_hex = hex && !hex_kept && HEX.into_iter().any(|key| params.get(key) != self.opened.get(key));
+        let mut hex_edits = self.hex_edits.lock().unwrap_or_else(PoisonError::into_inner);
+        hex_edits.update(&params, hex_kept);
+        let starts_hex = hex && !hex_kept && (hex_edits.since_off || hex_edits.seen != HexEdits::of(&self.opened));
         params.retain(|key, value| {
             let key = key.as_str();
             let sent = self.opened.get(key) != Some(value) || (hex && EXTENTS.contains(&key)) || (starts_hex && HEX.contains(&key));
@@ -433,6 +459,36 @@ mod tests {
                 assert!(!is_open(&panel), "{key}, preview {preview}: OK is not refused");
                 assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), shown, "{key}, preview {preview}");
             }
+        }
+    }
+
+    /// Choosing the opening Hex Grid choice again after a command turned the hex grid off turns it back on. Going back to
+    /// it before the command leaves the command's space.
+    #[test]
+    fn a_hex_choice_set_back_to_its_opening_value_turns_the_hex_grid_on_after_a_command() {
+        let off = |panel: &mut Panel| {
+            panel.app().run("object.repeater.options", json!({ "spaceX": 12.0 })).unwrap();
+            panel.frame();
+            assert_eq!(option(panel, "hexGrid"), json!("none"), "the command");
+        };
+        for edited_after in [true, false] {
+            let mut panel = adjusting(json!({ "hexGrid": "auto", "hexGap": 2.0 }));
+            panel.click("Preview");
+            panel.frame();
+            set(&mut panel, "hexGrid", json!("hexByRow"));
+            if edited_after {
+                off(&mut panel);
+                set(&mut panel, "hexGrid", json!("auto"));
+            } else {
+                set(&mut panel, "hexGrid", json!("auto"));
+                off(&mut panel);
+            }
+            ok(&mut panel);
+            assert!(!is_open(&panel), "edited after the command: {edited_after}");
+            let shown = ["hexGrid", "hexGap", "spaceX"].map(|key| option(&panel, key));
+            let space = if edited_after { [json!("auto"), json!(2.0)] } else { [json!("none"), Value::Null] };
+            assert_eq!(shown[..2], space, "edited after the command: {edited_after}");
+            assert_eq!(shown[2] == json!(12.0), !edited_after, "{}", shown[2]);
         }
     }
 

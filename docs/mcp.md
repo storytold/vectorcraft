@@ -11032,7 +11032,8 @@ with a corner at the top, `hexByColumn` staggers every other column, for hexagon
 picks by row for a cell at least as tall as it is wide, otherwise by column. `none` is the default. `hexGap` (points,
 default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
 cell takes the size of a copy at 100 percent `content`, measured without strokes and with symbol instances measured by
-their artwork. With one of `extentW` and `extentH`
+their artwork, also where a Repeat among the shapes draws them. Shapes without a size, or too complex to measure, are
+refused. With one of `extentW` and `extentH`
 given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
 and circles pack at their diameter plus the gap. A shape longer than a regular hexagon along its corners keeps a step of
 three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by

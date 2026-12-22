@@ -954,9 +954,9 @@ fn apply_backdrop_numbers(p: &Value, backdrop: &mut RepeaterBackdrop, cmd: &str)
 const HEX_CELL_SIZE: &str = "the cell that fits the shapes is too large or too small for a hex grid";
 
 /// The bounds of `spec`'s shapes that a layout with the options `grid` fits into its cell, and that a hex grid fits its
-/// cell to. Shapes without any are an error.
+/// cell to. Shapes without any, or that take too much work to measure, are an error.
 fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<Rect> {
-    spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to"))
+    spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to, or are too complex to measure"))
 }
 
 /// Fits a hex grid to the source artwork inside its current cell and updates the spacing. A grid without a hex grid
