@@ -8,7 +8,9 @@
 //! panel whether or not a Repeater is selected. Release, Options… and Expand act on the Repeater
 //! the panel shows. Make is dimmed when Make Repeater would refuse the selection, and Release,
 //! Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip
-//! gives the reason. With no Repeater selected the panel shows how to make one, with the
+//! gives the reason. During an interaction the panel skips the check, so Make keeps its last
+//! result for the active document or is dimmed with "Finish the active edit first." if there
+//! is no result. With no Repeater selected the panel shows how to make one, with the
 //! Repeater tool (`object.repeater.tool`). The panel menu saves the Repeater's geometry as a
 //! style in the document or as a preset (`object.repeater.geometry.save`), applies a saved one
 //! (`object.repeater.geometry.apply`), and copies and pastes it (`object.repeater.geometry.copy`
@@ -1287,6 +1289,36 @@ mod tests {
         crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
         assert!(crate::tests::picks::open_dialogs(&app).is_empty(), "OK closes the dialog");
         assert!(app.session.documents().iter().all(|st| st.doc.repeater_styles.is_empty()), "no document has a saved style");
+    }
+
+    /// A save dialog saves geometry from the Repeater shown when it opened, even after the selection changes.
+    #[test]
+    fn a_save_dialog_keeps_the_repeater_shown_when_it_opened() {
+        let panel = panel();
+        let mut app = panel.app();
+        let first = shown_id(&app).unwrap();
+        let first_spacing = selected(&mut app).unwrap()["spaceX"].as_f64().unwrap();
+        app.run("edit.duplicate", json!({"dx": 200})).unwrap();
+        let second = shown_id(&app).unwrap();
+        assert_ne!(first, second, "the duplicate is a separate Repeater");
+        app.run("object.repeater.options", json!({"ids": [second], "spaceX": 30})).unwrap();
+        let second_spacing = selected(&mut app).unwrap()["spaceX"].as_f64().unwrap();
+        assert_eq!(second_spacing, 30.0);
+        assert_ne!(first_spacing, second_spacing, "the Repeaters have different spacing");
+
+        app.run("select.set", json!({"ids": [first]})).unwrap();
+        assert_eq!(shown_id(&app), Some(first));
+        assert_eq!(selected(&mut app).unwrap()["spaceX"].as_f64(), Some(first_spacing));
+        assert!(app.session.active().unwrap().doc.repeater_styles.is_empty());
+        run_row(&mut app, "Save Geometry Style…");
+        let dialog = crate::tests::picks::open_dialogs(&app).first().map(|d| d.id).expect("the name dialog");
+        app.run("select.set", json!({"ids": [second]})).unwrap();
+        assert_eq!(shown_id(&app), Some(second));
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("name", json!("Saved spacing"))], true);
+
+        assert!(crate::tests::picks::open_dialogs(&app).is_empty(), "OK closes the dialog");
+        let styles = &app.session.active().unwrap().doc.repeater_styles;
+        assert_eq!(styles.get("Saved spacing").unwrap().space_x, first_spacing);
     }
 
     /// A save dialog's OK saves nothing after Undo took its Repeater away and a new Repeater took the same id: the

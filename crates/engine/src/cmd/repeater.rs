@@ -1087,8 +1087,9 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
 }
 
 /// Whether Make Repeater (`object.repeater.make`) can make a Repeater from the selection with its default options,
-/// else the reason it refuses. It runs the command's checks (`make_plan`), then its wrap (`wrap_repeater`) and the
-/// nesting limit ([`crate::TOO_DEEP`]) on a copy of the document, so the document itself does not change.
+/// else the reason it refuses. It runs the command's checks (`make_plan`), then wraps the selection and writes back
+/// any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]). These edits
+/// run on a copy of the document.
 pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let (roots, boundary, grid) = make_plan(s, &json!({})).map_err(|err| match err {
         crate::EngineError::BadParams { msg, .. } => msg,
@@ -1098,6 +1099,12 @@ pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let mut staged = (*st.doc).clone();
     let id = staged.alloc_id();
     wrap_repeater(&mut staged, id, &roots, boundary, grid).map_err(|err| err.to_string())?;
+    if staged.symbol_edit.is_some() {
+        super::symboledit::sync(&st.doc, &mut staged, &mut super::textwrap::WrapRefreshBudget::new()).map_err(|err| err.to_string())?;
+    }
+    if staged.mask_edit.is_some() {
+        super::maskedit::sync(&mut staged);
+    }
     if staged.too_deep(Some(&st.doc)) {
         return Err(crate::TOO_DEEP.into());
     }
