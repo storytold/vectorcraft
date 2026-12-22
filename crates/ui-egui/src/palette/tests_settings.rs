@@ -115,6 +115,9 @@ fn a_dialogs_settings_name_the_dialog_they_are_in() {
     assert_eq!(label(&built, "object.repeat.options#Grid Type"), "Grid Type, in Repeat Options");
     assert_eq!(label(&built, "text.areaOptions#Text Flow"), "Text Flow, in Area Type Options");
     assert_eq!(label(&built, "object.path.cleanUp#Stray Points"), "Stray Points, in Clean Up");
+    assert_eq!(label(&built, "file.export.pdf#Downsampling"), "Downsampling, in Save as PDF");
+    assert_eq!(label(&built, "file.export.svg#Minify"), "Minify, in SVG Options");
+    assert_eq!(label(&built, "ui.packageDialog#Copy Links"), "Copy Links, in Package");
     assert_eq!(label(&built, "ui.newArtboard#Show Center Mark"), "Show Center Mark, in New Artboard Options", "not the active artboard's");
 }
 
