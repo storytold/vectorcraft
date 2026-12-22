@@ -3,8 +3,7 @@
 //! linked and embedded images, repeat objects), for the whole document or the selection only. The flyout picks one category (or all)
 //! and saves the text report (`docInfo.save`, the report File → Package writes too).
 
-use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::keymap::CommandRef;
 use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
@@ -29,6 +28,56 @@ pub struct DocInfoView {
     pub selection_only: bool,
     /// The id of the one category shown; empty for all of them.
     pub category: String,
+    localized: Option<LocalizedRows>,
+}
+
+/// Translated values for the displayed categories, in report section and row order. Raw values
+/// can stay in the report. Keep one set per panel so hidden categories need no formatting.
+type LocalizedValues = Vec<Vec<Option<String>>>;
+
+#[derive(Clone, Debug)]
+struct LocalizedRows {
+    report: Weak<Value>,
+    language: crate::i18n::Lang,
+    category: String,
+    values: Arc<LocalizedValues>,
+}
+
+impl DocInfoView {
+    fn localized_values(&mut self, report: &Arc<Value>) -> Arc<LocalizedValues> {
+        let language = crate::i18n::current();
+        if let Some(held) = &self.localized
+            && held.report.as_ptr() == Arc::as_ptr(report)
+            && held.language == language
+            && held.category == self.category
+        {
+            return Arc::clone(&held.values);
+        }
+        let values = Arc::new(
+            report["sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| self.category.is_empty() || s["id"] == self.category.as_str())
+                .map(|s| {
+                    let id = s["id"].as_str().unwrap_or_default();
+                    let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
+                    let named = named_rows(id, rows);
+                    let images = image_rows(report, id);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(k, r)| {
+                            let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
+                            if value.is_empty() { None } else { shown_value(report, id, k, (label, value), named.contains(&k), &images) }
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
+        self.localized =
+            Some(LocalizedRows { report: Arc::downgrade(report), language, category: self.category.clone(), values: Arc::clone(&values) });
+        values
+    }
 }
 
 /// A `label: value` row. `label` is shown as given: translate an interface label first, a name
@@ -160,10 +209,12 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(i) = info(app) else {
+        app.ui.doc_info.localized = None;
         Text::new(tl!("No document").to_string()).shade(Shade::Muted).show(ui);
         return;
     };
-    let DocInfoView { selection_only: sel_only, category } = app.ui.doc_info.clone();
+    let localized = app.ui.doc_info.localized_values(&i);
+    let DocInfoView { selection_only: sel_only, category, .. } = app.ui.doc_info.clone();
     let mut copy = None;
     // The sections fill the panel's width, so each row's value stands at its end, and a section gap sets the
     // dividers apart from the sections around them.
@@ -197,7 +248,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 let id = s["id"].as_str().unwrap_or_default();
                 let named = named_rows(id, rows);
-                let images = image_rows(&i, id);
                 for (k, r) in rows.iter().enumerate() {
                     let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
                     if value.is_empty() {
@@ -209,9 +259,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                             Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
                         }
                     } else {
-                        let shown = shown_value(&i, id, k, (label, value), named.contains(&k), &images).map_or(Cow::Borrowed(value), Cow::Owned);
-                        if row(ui, super::label_or_name(label, !named.contains(&k)), &shown) {
-                            copy = Some(shown.into_owned());
+                        let shown = localized.get(n).and_then(|rows| rows.get(k)).and_then(Option::as_deref).unwrap_or(value);
+                        if row(ui, super::label_or_name(label, !named.contains(&k)), shown) {
+                            copy = Some(shown.to_owned());
                         }
                     }
                 }

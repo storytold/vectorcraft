@@ -32,6 +32,12 @@ struct Grip {
     hit: AnchorHit,
     /// The subpath as it was.
     sp: SubPath,
+    tangent_stops: Option<TangentStops>,
+}
+
+struct TangentStops {
+    angle_bits: u64,
+    stops: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -63,10 +69,18 @@ fn hit_at<'a>(cx: &'a ToolContext, p: Point) -> Option<(AnchorHit, &'a SubPath)>
 
 /// How far along a drag to `p` takes `g`: with Shift, to the nearest place where the tangent is at
 /// a multiple of 45° from the constrain angle.
-fn slide_to(cx: &ToolContext, g: &Grip, p: Point, mods: Mods) -> f64 {
+fn slide_to(cx: &ToolContext, g: &mut Grip, p: Point, mods: Mods) -> f64 {
     let t = slide_t_at(&g.sp, g.hit.anchor, p).unwrap_or(0.0);
-    let stops = if mods.shift { slide_stops(&g.sp, g.hit.anchor, cx.constrain_angle) } else { vec![] };
-    stops.into_iter().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
+    if !mods.shift {
+        return t;
+    }
+    let angle_bits = cx.constrain_angle.to_bits();
+    let measure = || TangentStops { angle_bits, stops: slide_stops(&g.sp, g.hit.anchor, cx.constrain_angle) };
+    let stops = g.tangent_stops.get_or_insert_with(measure);
+    if stops.angle_bits != angle_bits {
+        *stops = measure();
+    }
+    stops.stops.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).unwrap_or(t)
 }
 
 impl Tool for SlideAnchorTool {
@@ -87,12 +101,12 @@ impl Tool for SlideAnchorTool {
             PointerKind::Down => {
                 let Some((hit, sp)) = hit_at(cx, ev.pos) else { return vec![] };
                 self.hover = None;
-                self.drag = Some((Grip { hit, sp: sp.clone() }, 0.0));
+                self.drag = Some((Grip { hit, sp: sp.clone(), tangent_stops: None }, 0.0));
                 vec![Action::Begin(LABEL.into())]
             }
             PointerKind::Drag | PointerKind::Up => {
-                let Some((g, _)) = self.drag.take() else { return vec![] };
-                let t = slide_to(cx, &g, ev.pos, ev.mods);
+                let Some((mut g, _)) = self.drag.take() else { return vec![] };
+                let t = slide_to(cx, &mut g, ev.pos, ev.mods);
                 let params = json!({ "id": g.hit.id.0, "subpath": g.hit.subpath, "anchor": g.hit.anchor, "t": t });
                 let preview = Action::Preview("addon.pathtools.slideAnchor".into(), params);
                 if ev.kind == PointerKind::Drag {
@@ -224,7 +238,7 @@ mod tests {
         );
         d.insert(Some(l), 0, Node::path(id, PathData::single(sp.clone()), Appearance::default_art())).unwrap();
         let (sel, p) = (Selection::default(), paint());
-        let cx = cx(&d, &sel, &p);
+        let mut cx = cx(&d, &sel, &p);
         let mut t = SlideAnchorTool::default();
         t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
         let mut shifted = ev(PointerKind::Drag, 140.0, 105.0);
@@ -233,5 +247,14 @@ mod tests {
         let Some(Action::Preview(_, params)) = drag.first() else { panic!("{drag:?}") };
         let at = params["t"].as_f64().unwrap();
         assert!((at - 0.5).abs() < 1e-6, "half way round a symmetric quarter turn: {at}");
+        assert_eq!(t.pointer(&cx, &shifted), drag, "repeated Shift drag uses the same stops");
+        cx.constrain_angle = 22.5;
+        let raw = slide_t_at(&sp, 1, shifted.pos).unwrap();
+        let expected = slide_stops(&sp, 1, cx.constrain_angle).into_iter().min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs())).unwrap_or(raw);
+        let changed = t.pointer(&cx, &shifted);
+        assert!(matches!(changed.as_slice(), [Action::Preview(_, p)] if p["t"].as_f64() == Some(expected)));
+        shifted.mods.shift = false;
+        let plain = t.pointer(&cx, &shifted);
+        assert!(matches!(plain.as_slice(), [Action::Preview(_, p)] if p["t"].as_f64() == Some(raw)));
     }
 }
