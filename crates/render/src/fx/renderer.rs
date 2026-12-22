@@ -224,7 +224,7 @@ impl Renderer {
                 let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
-                let (decoded, decode_room) = (crate::paint::decode_failures(), crate::paint::decode_room());
+                let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
@@ -248,7 +248,7 @@ impl Renderer {
                 let mut pm = vello_cpu::Pixmap::new(w, h);
                 off.render(&mut pm, &mut self.resources);
                 drop(off);
-                let failed = failed.in_room(decode_room);
+                let failed = failed.in_raster(raster_room);
                 // What the raster is made from, for its object once it moves (`move_shadow`).
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
@@ -444,7 +444,7 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
-        let (fallbacks, decoded, room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::paint::decode_room());
+        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         // The frame charges the silhouette, and counts the images that failed to decode in it,
@@ -458,7 +458,7 @@ impl Renderer {
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
         drop(off);
-        let failed = failed.in_room(room);
+        let failed = failed.in_raster(raster_room);
         if self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
             return;
         }

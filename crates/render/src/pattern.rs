@@ -632,7 +632,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
-            let (before, room) = (crate::paint::decode_failures(), crate::paint::decode_room());
+            let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
@@ -657,7 +657,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             };
             keep_marks(editor_marks);
             *contour_fallbacks += fallbacks;
-            let failed = crate::paint::DecodeFailures::since(before).in_room(room);
+            let failed = crate::paint::DecodeFailures::since(before).in_raster(raster_room);
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
             }

@@ -234,8 +234,16 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
         }
     };
     let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
-    let pinned = crate::images::store().pinned_bytes() as u64;
-    if let Err(why) = room_for(rgba, pinned) {
+    let room = {
+        let store = crate::images::store();
+        let pinned = store.pinned_bytes() as u64;
+        room_for(rgba, pinned).inspect_err(|why| {
+            if *why == Undecoded::NoRoom {
+                store.note_refused(pinned, room_beside);
+            }
+        })
+    };
+    if let Err(why) = room {
         return Err((DecodeError::Limit(format!("{w} × {h} pixels take {rgba} bytes as RGBA")), why));
     }
     // Within the allowance as RGBA and as decoded, a limit the decoder meets is a file that can't
@@ -267,10 +275,14 @@ fn fits_beside(bytes: u64, pinned: u64) -> bool {
     DECODE_ROOM.with(std::cell::Cell::get).map_or(bytes.saturating_add(pinned) <= 2 * MAX_DECODE_ALLOC, |room| bytes <= room)
 }
 
-/// How many bytes of decoded pixels there is room for now, beside the images paints hold
-/// ([`fits_beside`]).
-pub(crate) fn decode_room() -> u64 {
-    DECODE_ROOM.with(std::cell::Cell::get).unwrap_or_else(|| (2 * MAX_DECODE_ALLOC).saturating_sub(crate::images::store().pinned_bytes() as u64))
+/// How many bytes of decoded pixels there is room for beside `pinned` bytes ([`fits_beside`]).
+fn room_beside(pinned: u64) -> u64 {
+    DECODE_ROOM.with(std::cell::Cell::get).unwrap_or_else(|| (2 * MAX_DECODE_ALLOC).saturating_sub(pinned))
+}
+
+/// How many bytes of decoded pixels there is room for now, beside the images paints hold.
+fn decode_room() -> u64 {
+    room_beside(crate::images::store().pinned_bytes() as u64)
 }
 
 /// Runs `f` with room for `bytes` of decoded pixels on this thread, in place of what the images
@@ -294,9 +306,16 @@ pub(crate) fn within_allowance(w: u32, h: u32) -> bool {
 }
 
 /// Whether `bytes` of decoded pixels fit beside the images paints hold, which can't be evicted from
-/// the cache: a new image is decoded only while those and it fit twice [`MAX_DECODE_ALLOC`].
+/// the cache: a new image is decoded only while those and it fit twice [`MAX_DECODE_ALLOC`]. When
+/// they don't, the rasters being drawn note the room there was ([`crate::images::RasterRoom`]).
 fn fits_beside_pinned(bytes: u64) -> bool {
-    fits_beside(bytes, crate::images::store().pinned_bytes() as u64)
+    let store = crate::images::store();
+    let pinned = store.pinned_bytes() as u64;
+    let fits = fits_beside(bytes, pinned);
+    if !fits {
+        store.note_refused(pinned, room_beside);
+    }
+    fits
 }
 
 /// The size at which [`decode_pixmap_or_why`] decodes encoded image `bytes` that take more than
@@ -795,8 +814,8 @@ pub struct DecodeFailures {
     count: u64,
     /// The content keys of the images there was no room for.
     no_room: Vec<Arc<str>>,
-    /// For a raster kept in a cache without an image there was no room for, the room its draw had
-    /// ([`Self::in_room`]).
+    /// For a raster kept in a cache without an image there was no room for, the room there was when
+    /// the image was refused ([`Self::in_raster`]).
     room: Option<u64>,
 }
 
@@ -811,17 +830,16 @@ impl DecodeFailures {
         Self { count, no_room, room: None }
     }
 
-    /// These failures, of a raster whose draw started with `room` ([`decode_room`]) and is done, its
-    /// context dropped. The room kept is the lesser of that and the room now, so images that another
-    /// thread began to paint during the draw, and still paints, count as leaving less.
-    pub(crate) fn in_room(self, room: u64) -> Self {
-        let room = self.any_no_room().then(|| room.min(decode_room()));
+    /// These failures, of a raster drawn under `raster` whose render context is dropped, with the
+    /// room there was for the images it left out.
+    pub(crate) fn in_raster(self, raster: crate::images::RasterRoom) -> Self {
+        let room = self.any_no_room().then(|| raster.least()).flatten();
         Self { room, ..self }
     }
 
     /// Whether a kept raster made with these failures has to be drawn again: there was no room for
-    /// an image in it, and there is more room now than its draw had. With the same room or less the
-    /// raster is kept, so one whose images never fit together is not drawn each frame.
+    /// an image in it, and there is more room now than when it was refused. With the same room or
+    /// less the raster is kept, so one whose images never fit together is not drawn each frame.
     pub(crate) fn has_more_room(&self) -> bool {
         self.any_no_room() && self.room.is_some_and(|room| decode_room() > room)
     }
@@ -857,11 +875,16 @@ impl DecodeFailures {
         true
     }
 
-    /// Count these failures again, for a draw of a raster that was made with them.
+    /// Count these failures again, for a draw of a raster that was made with them. A raster being
+    /// drawn with it leaves the same images out, and notes the room there is for them now.
     pub(crate) fn count_again(&self) {
         add_decode_failures(self.count);
         if !self.no_room.is_empty() {
             name_no_room(&self.no_room);
+            if crate::images::drawing_raster() {
+                let store = crate::images::store();
+                store.note_refused(store.pinned_bytes() as u64, room_beside);
+            }
         }
     }
 }
@@ -976,6 +999,24 @@ mod tests {
         assert_eq!(room_for(MAX_DECODE_ALLOC + 1, 2 * MAX_DECODE_ALLOC), Err(Undecoded::Unreadable));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC + 1), Err(Undecoded::NoRoom));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC), Ok(()));
+    }
+
+    /// An image is refused during the draw of a raster, and there is room again before the draw is
+    /// done: the raster is drawn again when there is more room than the image was refused with.
+    #[test]
+    fn a_raster_keeps_the_room_an_image_was_refused_with() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(9, 8, image::Rgba([143, 201, 58, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let failed = with_decode_room(1_000, || {
+            let (raster, before) = (crate::images::RasterRoom::start(), decode_failures());
+            assert!(with_decode_room(10, || crate::blobs::blob_pixmap(&blob, false)).is_none());
+            DecodeFailures::since(before).in_raster(raster)
+        });
+        assert!(failed.no_room_for(&blob));
+        assert_eq!([10, 11].map(|room| with_decode_room(room, || failed.has_more_room())), [false, true]);
     }
 
     /// A PNG read only a row at a time whose reader's buffers fit the allowance is still read when

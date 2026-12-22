@@ -474,6 +474,25 @@ fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
     assert_eq!(colors, [paper, paper, paper, paper, image, image]);
 }
 
+/// A tile of a pattern without images, drawn again at each new zoom, doesn't add up the bytes of
+/// the shared store's images.
+#[test]
+fn tiles_without_images_do_not_read_the_image_store() {
+    use crate::images::PINNED_SCANS;
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (scans, tiles) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        let (scans, tiles) = (PINNED_SCANS.get(), tiles_rasterized());
+        for zoom in [1.0, 2.0, 3.0] {
+            frame(&mut r, &d, zoom);
+        }
+        (PINNED_SCANS.get() - scans, tiles_rasterized() - tiles)
+    });
+    assert!(tiles >= 3, "each zoom draws the tile again");
+    assert_eq!(scans, 0);
+}
+
 /// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
 #[test]
 fn kept_tiles_report_a_stroke_lobe_fallback() {

@@ -2601,6 +2601,65 @@ fn rasters_that_left_out_an_image_are_made_again_when_there_is_more_room() {
     }
 }
 
+/// A square with a drop shadow and a blur, whose rasters are made at each new zoom: a redraw doesn't
+/// add up the bytes of the shared store's images. With an image in it, decoding the image does.
+#[test]
+fn effect_rasters_without_images_do_not_read_the_image_store() {
+    use crate::images::PINNED_SCANS;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let mut run = 0;
+    let mut draw = |with_image: bool| {
+        with_fonts_unchanged(|| {
+            let mut d = Document::new(100.0, 100.0);
+            let square = shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+            let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+            let mut art = vec![Arc::new(square)];
+            if with_image {
+                // Each run has an image that nothing has decoded.
+                run += 1;
+                let mut png = vec![];
+                image::RgbaImage::from_pixel(20, 20, image::Rgba([77, 143, run, 255]))
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .unwrap();
+                d.images.insert("moss".into(), ImageBlob::new("image/png", png));
+                let im = ImageObject {
+                    key: "moss".into(),
+                    width: 20,
+                    height: 20,
+                    xf: Affine::translate((50.0, 50.0)),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))));
+            }
+            let mut n = Node::group(d.alloc_id(), art);
+            n.appearance.effects = [
+                ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 6, "y": 6, "blur": 1, "color": "#0000ff"})),
+                ("blur.gaussian", json!({"radius": 4.0})),
+            ]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let mut r = Renderer::new();
+            let (scans, silhouettes) = (PINNED_SCANS.get(), super::renderer::silhouettes());
+            for zoom in [1.0, 2.0, 3.0] {
+                r.render(&d, 300, 300, Affine::scale(zoom), &opts);
+            }
+            assert!(!r.shadows.is_empty() && !r.pixel_fx.is_empty(), "the rasters are kept");
+            (PINNED_SCANS.get() - scans, super::renderer::silhouettes() - silhouettes)
+        })
+    };
+    let (scans, silhouettes) = draw(false);
+    assert!(silhouettes >= 3, "each zoom makes the shadow again");
+    assert_eq!(scans, 0);
+    let (scans, _) = draw(true);
+    assert!(scans > 0, "decoding the image reads the store");
+}
+
 /// A group with a drop shadow, a blur or both, holding a square and an image that there is no room
 /// to decode. Given another image there is no room for, it draws the same pixels, so while
 /// interacting its rasters are moved: a frame that draws them names the new image only
