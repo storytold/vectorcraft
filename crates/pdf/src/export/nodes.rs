@@ -122,13 +122,16 @@ impl Exporter<'_> {
             cover(&mut ms, page, if m.clip { 0 } else { 255 }, 1.0);
         }
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // and has no inks to overprint (its characters do not darken either).
+        // and has no inks to overprint (its characters do not darken either). A reader doesn't read
+        // its characters.
+        let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
         let brush_plate = self.brush_plate.take();
         self.node(&mut ms, &m.art, page, true);
+        self.tagging = tagging;
         self.brush_plate = brush_plate;
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
@@ -358,9 +361,11 @@ impl Exporter<'_> {
             let mut als = Surface::stream(ab.surface());
             als.push_transform(&transform);
             let overprint = std::mem::take(&mut self.overprint);
+            let tagging = std::mem::take(&mut self.tagging);
             for (shape, measured) in shapes {
                 self.measured_node(&mut als, shape, page, false, *measured);
             }
+            self.tagging = tagging;
             self.overprint = overprint;
             als.pop();
             als.finish();
@@ -420,7 +425,9 @@ impl Exporter<'_> {
                 let mut als = Surface::stream(ab.surface());
                 als.push_transform(&transform);
                 let overprint = std::mem::take(&mut self.overprint);
+                let tagging = std::mem::take(&mut self.tagging);
                 self.measured_node(&mut als, &shape, page, false, Some(measured));
+                self.tagging = tagging;
                 self.overprint = overprint;
                 als.pop();
                 als.finish();
@@ -1047,9 +1054,11 @@ impl Exporter<'_> {
         let doc = self.doc;
         if let Some(def) = doc.pattern(name) {
             self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+            let tagging = std::mem::take(&mut self.tagging);
             for inst in def.instances_in(at, area) {
                 self.node(s, &inst, area, true);
             }
+            self.tagging = tagging;
         }
         for _ in 0..pushes {
             s.pop();
@@ -1324,9 +1333,11 @@ impl Exporter<'_> {
                 }
                 pushes += 1;
             }
+            let tagging = std::mem::take(&mut ex.tagging);
             for piece in &art {
                 ex.node(s, piece, page, false);
             }
+            ex.tagging = tagging;
             for _ in 0..pushes {
                 s.pop();
             }

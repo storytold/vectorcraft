@@ -205,6 +205,8 @@ impl Writer {
             // information is drawn as glyph shapes, like the other marks, not as text.
             let convert = std::mem::replace(&mut ex.convert, false);
             let outline = std::mem::replace(&mut ex.outline_text, true);
+            // Nor is it in the structure tree: printer's marks are artifacts.
+            let tagging = std::mem::take(&mut ex.tagging);
             for m in moves {
                 let moved = *m != Vec2::ZERO;
                 if moved {
@@ -215,7 +217,7 @@ impl Writer {
                     s.pop();
                 }
             }
-            (ex.knockout, ex.convert, ex.outline_text) = (knockout, convert, outline);
+            (ex.knockout, ex.convert, ex.outline_text, ex.tagging) = (knockout, convert, outline, tagging);
         }
         if window.is_some() {
             s.pop();

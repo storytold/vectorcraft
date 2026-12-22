@@ -1,0 +1,1 @@
+PDF export takes `tagged: true`, which writes a tagged PDF: a structure tree with one paragraph for each type object in reading order, and everything else marked as an artifact. It is off by default. The Save PDF dialog has no control for it yet (#3643).

@@ -89,6 +89,8 @@ impl<'a> Exporter<'a> {
             discard_white: None,
             overprinted: false,
             invisible: false,
+            tagging: crate::tags::Tagging::Off,
+            tags: vec![],
             inline_depth: 0,
             pattern_depth: 0,
             left_out: HashSet::new(),
