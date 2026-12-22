@@ -473,11 +473,12 @@ fn a_masked_opaque_element_keeps_the_art_below_along_its_edge() {
 /// Under an element that blends with or overprints what is below it, the masks hide all that its
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
 /// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
-/// in opacity-mask art, or overprinting inside an element below full opacity, which is written as an
-/// isolated group.
+/// in opacity-mask art or of a fill without a paint, or overprinting inside an element below full
+/// opacity, which is written as an isolated group.
 #[test]
 fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
-    let (hidden, shown) = (["blend", "member", "fill", "overprint", "brushed mask"], ["plain", "isolated", "mask art", "translucent overprint"]);
+    let hidden = ["blend", "member", "fill", "overprint", "brushed mask"];
+    let shown = ["plain", "isolated", "mask art", "translucent overprint", "fill without a paint"];
     for (case, dodges) in hidden.map(|c| (c, false)).into_iter().chain(shown.map(|c| (c, true))) {
         let mut d = Document::new(20.0, 20.0);
         let mut over = half_opaque_group(&mut d, [0, 0, 200], 0.5);
@@ -494,6 +495,12 @@ fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
                 over.isolate = case == "isolated";
             }
             "fill" => fill(&mut over, &|f| f.blend = BlendMode::Multiply),
+            "fill without a paint" => {
+                let member = std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]);
+                let mut unpainted = vectorcraft_doc::FillLayer::new(Paint::None);
+                unpainted.blend = BlendMode::Multiply;
+                member.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(unpainted));
+            }
             "overprint" => {
                 (over.opacity, std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]).opacity) = (1.0, 1.0);
                 fill(&mut over, &|f| (f.overprint, f.opacity) = (true, 0.5));

@@ -349,6 +349,7 @@ impl Exporter<'_> {
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
         let before = *self.mask_counter();
+        let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, drawn)| drawn.is_none()).map(|(id, _)| *id).collect();
         let mut masks = Vec::with_capacity(above.len());
         for above in above {
             let shapes: Vec<_> = above.into_iter().filter_map(|j| held[j]).collect();
@@ -357,8 +358,10 @@ impl Exporter<'_> {
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
         if left_out {
             *self.mask_counter() = before;
-            // The masks may hold a shared opacity mask drawn without all of its art.
-            self.shared_masks.values_mut().for_each(|drawn| *drawn = None);
+            // A shared opacity mask first drawn for these masks may lack part of its art.
+            for (_, drawn) in self.shared_masks.iter_mut().filter(|(id, _)| undrawn.contains(id)) {
+                *drawn = None;
+            }
             self.warn(KNOCKOUT_SHAPES);
             return None;
         }
@@ -1691,13 +1694,16 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         let depth = depth + 1;
         self.mixes |= n.blend != BlendMode::Normal;
         let mixes = self.mixes;
-        let characters = |r: &vectorcraft_doc::TextRun| r.style.overprint_fill || r.style.overprint_stroke;
+        let characters = |r: &vectorcraft_doc::TextRun| {
+            (r.style.overprint_fill && !r.style.fill.is_none()) || (r.style.overprint_stroke && r.style.has_stroke())
+        };
         self.mixes |= self.overprints && (n.colorize_overprints() || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(characters)));
-        // A fill is drawn when it is visible, and a stroke when it also paints and has a width
-        // (as `Exporter::shape` draws them).
+        // A fill is drawn when it is visible and paints, and a stroke when it also has a width (as
+        // `Exporter::shape` draws them).
         let frame = n.type_path_shape();
         for item in n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
             let paint = match item {
+                AppearanceItem::Fill(f) if f.paint.is_none() => continue,
                 AppearanceItem::Fill(f) => &f.paint,
                 AppearanceItem::Stroke(st) if st.paint.is_none() || st.width <= 0.0 => continue,
                 AppearanceItem::Stroke(st) => {
@@ -1925,21 +1931,54 @@ mod tests {
     /// PDF knockout group written instead.
     #[test]
     fn a_shared_opacity_mask_left_incomplete_by_a_knockout_mask_is_drawn_again() {
-        use vectorcraft_color::Color;
+        let piece = masked_piece(false, white_symbol_mask());
+        let (pixels, masks) = draw_clip_pieces(vec![piece.clone(), piece]);
+        vectorcraft_testkit::raster::assert_rgb(&pixels, 10, 10, [128, 128, 255], 4);
+        assert_eq!(masks, 2, "in the knockout mask and for the page");
+    }
 
+    /// The mask that a clipping path's fill and stroke share stays drawn once when the knockout
+    /// masks of the stroke pieces run out of symbol objects in another mask.
+    #[test]
+    fn a_shared_opacity_mask_drawn_before_the_knockout_masks_run_out_is_kept() {
+        let shared = white_symbol_mask();
+        let pieces = vec![masked_piece(false, shared.clone()), masked_piece(true, shared), masked_piece(true, white_symbol_mask())];
+        assert_eq!(draw_clip_pieces(pieces).1, 3, "the shared mask once, and the other in the knockout mask and for the page");
+    }
+
+    /// An opacity mask that shows everything: an instance of the symbol "White".
+    fn white_symbol_mask() -> OpacityMask {
+        OpacityMask::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY }), true)
+    }
+
+    /// A 20 × 20 square with one blue fill, or one blue stroke, at 50% through `mask`.
+    fn masked_piece(stroke: bool, mask: OpacityMask) -> Node {
+        let blue = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.items = vec![if stroke {
+            AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..StrokeLayer::new(blue, 4.0) })
+        } else {
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer { opacity: 0.5, ..vectorcraft_doc::FillLayer::new(blue) })
+        }];
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look).with_mask(Some(Box::new(mask)))
+    }
+
+    /// Writes a knockout clip group whose clipping path is `pieces` on a 20 × 20 page, with no
+    /// symbol objects left for its knockout masks. Returns the page drawn from the file, and the
+    /// number of opacity masks the export drew.
+    fn draw_clip_pieces(pieces: Vec<Node>) -> (vectorcraft_testkit::raster::Image, usize) {
         let mut doc = Document::new(20.0, 20.0);
         let page = Rect::new(0.0, 0.0, 20.0, 20.0);
-        let square = |color| Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
-        doc.symbols.push(Symbol { name: "White".into(), art: Arc::new(square(Color::WHITE)), dynamic: false });
-        let mask = OpacityMask::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY }), true);
-        let mut piece = square(Color::rgb(0.0, 0.0, 1.0)).with_mask(Some(Box::new(mask)));
-        piece.appearance.fill_mut().unwrap().opacity = 0.5;
-        let mut pieces = Node::group(NodeId(0), vec![Arc::new(piece.clone()), Arc::new(piece)]);
+        let white = Appearance::basic(Paint::solid(vectorcraft_color::Color::WHITE), Paint::None, 0.0);
+        let art = Node::path(NodeId(0), shapes::rectangle(page), white);
+        doc.symbols.push(Symbol { name: "White".into(), art: Arc::new(art), dynamic: false });
+        let mut pieces = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
         pieces.extras_mut().clip_pieces = true;
         let mut clip = Node::group(NodeId(0), vec![Arc::new(pieces)]);
         clip.set_clips(true);
         clip.knockout = vectorcraft_doc::Knockout::On;
 
+        MASKS_DRAWN.set(0);
         let settings = crate::PdfSettings::default();
         let mut exporter = Exporter::new(&doc, &settings);
         exporter.mask_symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
@@ -1952,7 +1991,7 @@ mod tests {
 
         assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
         let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
-        vectorcraft_testkit::raster::assert_rgb(&pixels, 10, 10, [128, 128, 255], 4);
+        (pixels, MASKS_DRAWN.get())
     }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same
