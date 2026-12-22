@@ -380,6 +380,8 @@ mod tests {
         for text in ["A\u{3000}B", "A\nB", "A\u{AD}B", "A\u{200B}B"] {
             assert_eq!(db.unavailable_fonts(&document(&[("Unavtest Few", "Regular", text)])).lacking, Vec::<String>::new(), "{text:?}");
         }
+        // A combining mark shows, though it has no width.
+        assert_eq!(db.unavailable_fonts(&document(&[("Unavtest Few", "Regular", "A\u{301}")])).lacking, few);
         // Capitals stand for the letters All Caps and Small Caps set.
         let mut d = document(&[("Unavtest Few", "Regular", "ab")]);
         assert_eq!(db.unavailable_fonts(&d).lacking, few);

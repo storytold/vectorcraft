@@ -2,7 +2,9 @@
 //! carries (see `native`). The files here are small ones written by hand for the tests, with the
 //! operators seen in files their users own.
 
-use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, Unit};
+use std::sync::Arc;
+
+use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 
@@ -4361,6 +4363,21 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     let [.., e, f] = b.xf.as_coeffs();
     assert!((e - 50.0).abs() < 1e-6 && (f - 50.0).abs() < 1e-6, "{:?}", b.xf);
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
+}
+
+/// Text of an older format version that was never updated opens as type from the art that stands
+/// for it, with the paths beside it, and each text object has its own story.
+#[test]
+fn text_that_was_never_updated_opens_as_type() {
+    // GUARDS: the layers opened with neither the type nor the square, and no note.
+    let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Mid\r", 0, (8191.5, 8191.5), (0.0, 0.0), 0.0)]);
+    let object = |art: &str| format!("/ArtLegacyText :\n1 /Version ,\n/Data ,\n%,u@!!/MSk8~>\nX=\n{art}X+\n /AI11TextFrameGroup ,\n;\n");
+    let body = object(&format!("0 A\nu\n{}{}\nU\n", text_object(1), square(50, 50))) + &object(&text_object(0));
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &body), &doc))).unwrap();
+    assert_eq!(kinds(&d.layers[0]), ["group[2]", "text"], "{notes:?}");
+    let group = &d.layers[0].children().unwrap()[0];
+    assert_eq!(kinds(group), ["text", "path"], "{notes:?}");
+    assert_eq!((text_of(group)[0].plain_text(), text_of(&d.layers[0])[0].plain_text()), ("Mid".into(), "Hi there".into()));
 }
 
 #[test]
@@ -11191,6 +11208,89 @@ fn type_in_a_group_with_a_pathfinder_effect_stays_type() {
     check(&r.document, &r.warnings);
 }
 
+/// A layer holding `before`, then a group whose own style isn't read: its drawn look (`inner` and a
+/// square) and its contents on `%_` lines. The document it opens as, with the styles `Add`
+/// ([`pathfinder_add_style`]) and `Bent` (with an effect the reader doesn't know), and the story
+/// Bang (0).
+fn open_in_unread_group(before: &str, inner: &str) -> (Document, Vec<String>) {
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let styles =
+        pathfinder_add_style().replace("%AI9_EndArtStyles\n", "") + &whole_object_style("Made Up Effect", "").replace("%AI9_BeginArtStyles\n", "");
+    let contents = on_comment_lines(&format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(10, 10)));
+    let body = format!("{before}u\n{inner}{}\nU\n9 () XW\n{contents}1 (Bent) XW\n", square(10, 10));
+    crate::ai_alone(&private(&native_with_text(&(styles + &layer("Art", true, &body)), &doc))).unwrap()
+}
+
+/// `lines` as `%_` lines.
+fn on_comment_lines(lines: &str) -> String {
+    lines.lines().map(|l| format!("%_{l}\n")).collect()
+}
+
+/// The words of each text object in `d`, and its number of paths.
+fn words_and_paths(d: &Document) -> (Vec<String>, usize) {
+    let (mut words, mut paths) = (vec![], 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) => words.push(t.plain_text()),
+        NodeKind::Path { .. } => paths += 1,
+        _ => {}
+    });
+    (words, paths)
+}
+
+/// The words of the text objects directly in `n`.
+fn words_in(n: &Node) -> Vec<String> {
+    text_of(n).iter().map(|t| t.plain_text()).collect()
+}
+
+#[test]
+fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
+    // GUARDS: the type was taken for a copy on `%_` lines and removed when the drawn look of the
+    // group around it stayed, so the words were lost.
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\n";
+    let own = on_comment_lines(&text_object(0));
+    // The type in place of a look of nothing else, over what else its look draws, and in a group
+    // with its look that has the transparency.
+    for (look, state, paths) in [(copy.to_string(), "", 1), (format!("{copy}{drawing}"), "", 2), (format!("{copy}{drawing}"), "0 0.5 0 0 0 Xy\n", 2)]
+    {
+        let styled = format!("u\n{look}U\n{state}0 0 Xd\n6 () XW\n{own}1 (Bent) XW\n");
+        let (d, notes) = open_in_unread_group("", &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        let mut half = 0;
+        d.walk(|n| half += usize::from((n.opacity - 0.5).abs() < 1e-6 && words_in(n) == ["Bang"]));
+        assert_eq!(half, usize::from(!state.is_empty()), "the group of the look and the type has the transparency: {notes:?}");
+        // The same story written plainly too: the copy on `%_` lines still goes.
+        let (d, notes) = open_in_unread_group(&text_object(0), &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        assert!(matches!(d.layers[0].children().unwrap()[0].kind, NodeKind::Text(_)), "the plain one stays: {notes:?}");
+    }
+}
+
+#[test]
+fn a_group_with_its_style_keeps_its_contents_in_a_group_with_an_unread_style() {
+    // GUARDS: the inner group came in with its style and empty: its contents, on `%_` lines, were
+    // removed as copies with those of the group around it.
+    // Its type plain, and type with a look and a style of its own that isn't read, all on `%_` lines.
+    let plain = text_object(0);
+    let unread =
+        format!("u\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{}\nU\n0 0 Xd\n6 () XW\n{plain}1 (Bent) XW\n", square(50, 50));
+    for (own, paths, want) in [(plain, 2, vec!["path", "text"]), (unread, 3, vec!["group[1]", "path", "text"])] {
+        let contents = on_comment_lines(&format!("0 Ae\nu\n{own}{}\nU\n", square(30, 30)));
+        let styled = format!("u\n{}\nU\n9 () XW\n{contents}1 (Add) XW\n", square(30, 30));
+        let (d, notes) = open_in_unread_group("", &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{own} {notes:?}");
+        let mut added = vec![];
+        d.walk(|n| {
+            if n.appearance.effects.iter().any(|e| e.id == "pathfinder.add") {
+                let mut held = kinds(n);
+                held.sort_unstable();
+                added.push(held);
+            }
+        });
+        assert_eq!(added, [want], "{own} {notes:?}");
+    }
+}
+
 /// An art style section with style `Bent`: a blue fill over the characters, and effect `name`, its
 /// dictionary holding `keys`, on the whole object.
 fn whole_object_style(name: &str, keys: &str) -> String {
@@ -11548,16 +11648,27 @@ fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
 }
 
-/// A pattern's included EPS keeps its bytes without waiting for image variable binding.
+/// What the tile of `def` cuts: its art is one group clipped to the tile, and this is what the group
+/// holds besides its clipping path.
+pub(super) fn cut_art(def: &PatternDef) -> &[Arc<Node>] {
+    let [group] = def.art.as_slice() else { panic!("one group: {:#?}", def.art) };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("a clipping group: {group:#?}") };
+    let Some((clip, art)) = children.split_first() else { panic!("an empty group") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:#?}");
+    assert_eq!(clip.geometric_bounds(), Some(def.tile));
+    art
+}
+
+/// A pattern's included EPS keeps its bytes without waiting for image variable binding. The file
+/// lies partly outside the tile, which cuts it.
 #[test]
 fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
     let place = placed_eps_with_preview(eps);
     let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{place}E\n%AI3_EndPattern\n");
     let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
-    let art = &d.pattern("Pic").unwrap().art;
-    assert_eq!(art.len(), 1, "{art:?} {notes:?}");
-    let NodeKind::PlacedDocument(p) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+    let [placed] = cut_art(d.pattern("Pic").unwrap()) else { panic!("{notes:?}") };
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{placed:?} {notes:?}") };
     assert_eq!(&*d.images[&p.key].bytes, eps.as_bytes());
     assert_eq!(d.images[&p.key].mime, "application/postscript");
     assert!(d.images[&p.key].proxy.is_none());
@@ -11567,8 +11678,8 @@ fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let broken = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n";
     let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{}E\n%AI3_EndPattern\n", placed_eps_with_preview(broken));
     let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
-    let art = &d.pattern("Pic").unwrap().art;
-    assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
+    let art = cut_art(d.pattern("Pic").unwrap());
+    assert!(matches!(art, [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
 }
 
@@ -11586,7 +11697,7 @@ fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
     let vectorcraft_color::Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
     assert_eq!(xf * craft_geom::Point::ZERO, craft_geom::Point::new(-30.0, 180.0 - 40.0));
     let tile = document.pattern(&pattern).expect("the style's tile comes along");
-    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let [node] = cut_art(tile) else { panic!("expected the placed EPS in the tile") };
     let NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*document.images[&p.key].bytes, placed.as_bytes());
 }
