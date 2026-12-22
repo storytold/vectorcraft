@@ -898,6 +898,70 @@ fn text_appearance_patterns_count_only_on_pages_with_letters() {
     }
 }
 
+/// The groups of two pages that type in the font `family` runs across: only its last letter, the
+/// color glyph `E`, is on the second page.
+fn color_glyph_page_groups(family: &str) -> [&'static str; 2] {
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut artboard = d.artboards[0].clone();
+    artboard.id += 1;
+    artboard.rect = Rect::new(100.0, 0.0, 200.0, 100.0);
+    d.artboards.push(artboard);
+    let fill = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let style = CharStyle { font_family: family.into(), size: 20.0, fill, ..Default::default() };
+    let t = TextObject::point(Point::new(20.0, 60.0), "WWWWWWWE", style);
+    // The second page has the glyph's art, and the first has letters alone.
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let (glyph, letters) = layout.glyphs.split_last().unwrap();
+    assert!(glyph.image.is_some() || glyph.colour.is_some(), "{family}: a color glyph");
+    assert!((t.xf * glyph.xf).translation().x > 101.0, "{family}: on the second page");
+    assert!(letters.iter().all(|g| g.image.is_none() && g.colour.is_none()), "{family}: plain letters");
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    [page_group(&d, 0), page_group(&d, 1)]
+}
+
+#[test]
+fn see_through_color_layers_of_glyphs_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_text::test_fonts::{colr_alpha_font, colr_family, colr_font};
+    let fonts = vectorcraft_text::FontDb::global();
+    for (family, alpha, group) in [("Pdfgroup Clear Layer", 0.5, "isolated"), ("Pdfgroup Solid Layer", 1.0, "none")] {
+        fonts.add_font(colr_alpha_font(family, alpha).unwrap());
+        assert_eq!(color_glyph_page_groups(family), ["none", group], "a layer at {alpha}");
+    }
+    // Blending between the layers of a glyph stays in the glyph.
+    fonts.add_font(colr_font(true).unwrap());
+    assert_eq!(color_glyph_page_groups(colr_family(true))[1], "isolated", "blended layers");
+}
+
+#[test]
+fn see_through_bitmap_glyphs_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_text::test_fonts::{COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+    for sbix in [true, false] {
+        for (alpha, group) in [(128, "isolated"), (255, "none")] {
+            let family = format!("Pdfgroup Bitmap {sbix} {alpha}");
+            let png = solid_png(COLOUR_PPEM.into(), [255, 0, 0, alpha]);
+            vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(&family, sbix, &png).unwrap());
+            assert_eq!(color_glyph_page_groups(&family), ["none", group], "sbix {sbix}, alpha {alpha}");
+        }
+    }
+}
+
+#[test]
+fn svg_glyph_art_counts_for_the_cmyk_page_group() {
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    /// Stands in for the SVG importer: the square of [`FILLS`] that the document gives the index of.
+    fn reader(document: &[u8], _: u32, _: f64, _: Color, _: Option<Color>) -> Option<(Node, bool)> {
+        let (opacity, blend, _) = *FILLS.get(std::str::from_utf8(document).ok()?.parse::<usize>().ok()?)?;
+        Some((filled(opacity, blend), false))
+    }
+    vectorcraft_text::set_svg_glyph_reader(reader);
+    let gid = source_sans_gid(SVG_CHAR).unwrap();
+    for (index, (opacity, blend, group)) in FILLS.into_iter().enumerate() {
+        let family = format!("Pdfgroup Vector {index}");
+        vectorcraft_text::FontDb::global().add_font(svg_font(&family, &[(gid, gid, &index.to_string())]).unwrap());
+        assert_eq!(color_glyph_page_groups(&family), ["none", group], "{blend:?} at {opacity}");
+    }
+}
+
 fn rgb_warning(d: &Document) -> Option<String> {
     export_with_report(d, &PdfOptions::uncompressed()).unwrap().warnings.into_iter().find(|w| w.contains("RGB"))
 }

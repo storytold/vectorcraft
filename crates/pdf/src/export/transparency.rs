@@ -1,12 +1,12 @@
 //! What a page's transparency group is written for: transparency and blending of the objects on the
 //! page and of the art they draw, including live objects, symbols, pattern tiles, brushes, placed
-//! files and images.
+//! files, images and color glyphs.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::Vec2;
+use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain};
@@ -69,22 +69,22 @@ fn isolates(n: &Node) -> bool {
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,
-/// art by name, or an image.
-fn draws_art(n: &Node, sought: Sought) -> bool {
+/// art by name, or an image. Only the layout of type says whether it draws color glyphs.
+fn draws_art(n: &Node) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
-    let by_kind = match &n.kind {
+    let by_kind = matches!(
+        n.kind,
         NodeKind::Layer { .. }
-        | NodeKind::Group { .. }
-        | NodeKind::Blend { .. }
-        | NodeKind::Envelope { .. }
-        | NodeKind::Repeat(_)
-        | NodeKind::Intertwine { .. }
-        | NodeKind::SymbolInstance { .. }
-        | NodeKind::PlacedDocument(_)
-        | NodeKind::Image(_) => true,
-        NodeKind::Text(t) => t.type_path_paint.is_some() || t.runs.iter().any(|r| run_draws_art(r, sought)),
-        _ => false,
-    };
+            | NodeKind::Group { .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Repeat(_)
+            | NodeKind::Intertwine { .. }
+            | NodeKind::SymbolInstance { .. }
+            | NodeKind::PlacedDocument(_)
+            | NodeKind::Image(_)
+            | NodeKind::Text(_)
+    );
     by_kind || n.appearance.items.iter().any(|i| pattern(i.paint()) || matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()))
 }
 
@@ -246,7 +246,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     _ => true,
                 };
         }
-        if (self.sought == Sought::Blending && isolates(n)) || !draws_art(n, self.sought) {
+        if (self.sought == Sought::Blending && isolates(n)) || !draws_art(n) {
             return false;
         }
         let inside = at.inside();
@@ -563,23 +563,19 @@ impl<'s, 'a> Search<'s, 'a> {
         self.named(std::ptr::from_ref(sym).addr(), at, |search| !search.charge(&sym.art) || search.root(&sym.art, None, at))
     }
 
-    /// Whether appearance rows, laid-out character paints or inline graphic art show what is sought
-    /// on the page. Brush expansion leaves inline graphics in place.
+    /// Whether appearance rows, color glyphs, laid-out character paints or inline graphic art show
+    /// what is sought on the page. Brush expansion leaves inline graphics in place.
     fn text_art(&mut self, n: &Node, t: &TextObject, page: Option<Rect>, at: At) -> bool {
-        let runs = t.runs.iter().any(|r| run_draws_art(r, self.sought));
         let rows = n.appearance.items.iter().filter(|i| i.visible()).any(|i| match i {
             AppearanceItem::Fill(fl) => matches!(fl.paint, Paint::Pattern { .. }),
             AppearanceItem::Stroke(st) => st.width > 0.0 && (matches!(st.paint, Paint::Pattern { .. }) || st.brush.is_some()),
         });
-        if !runs && !rows {
-            return false;
-        }
         let art = TextArt::new(self.ex.doc, t);
         let inside = at.inside();
-        if rows && self.rows(n, page, inside, Some(&art)) {
+        if (rows && self.rows(n, page, inside, Some(&art))) || self.color_glyphs(&art, page, At { in_brush: false, ..inside }) {
             return true;
         }
-        if !runs {
+        if !t.runs.iter().any(|r| run_draws_art(r, self.sought)) {
             return false;
         }
         let TextArt { text, layout, .. } = &art;
@@ -624,6 +620,36 @@ impl<'s, 'a> Search<'s, 'a> {
                 vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, origin);
             }
             self.root(&art, Some(page), at)
+        })
+    }
+
+    /// Whether the color glyphs of `text` on the page (bitmaps, COLR layers and SVG art, which
+    /// paint themselves whatever the character paints) show what is sought. Glyphs that share their
+    /// art have it searched once before it is placed.
+    fn color_glyphs(&mut self, text: &TextArt<'_>, page: Option<Rect>, at: At) -> bool {
+        let xf = text.text.xf;
+        let meets = |to_doc: Affine, bounds: Rect| page.is_none_or(|page| super::exporter::rects_overlap(to_doc.transform_rect_bbox(bounds), page));
+        // Whether each art may show what is sought, and its painted box in font units.
+        let mut arts: HashMap<*const Node, (bool, Option<Rect>)> = HashMap::new();
+        text.layout.glyphs.iter().any(|g| {
+            if let Some((image, to_text)) = g.placed_image()
+                && meets(xf * to_text, image.rect())
+                && self.pixels(&image.blob, self.ex.sixteen_bit)
+            {
+                return true;
+            }
+            let Some(art) = &g.colour else { return false };
+            let (shows, bounds) = *arts.entry(Arc::as_ptr(art)).or_insert_with(|| {
+                let source = |search: &mut Self| !search.charge(art) || search.root(art, None, at);
+                // Without a page, the images in the art are kept for the search it is part of.
+                let shows = if page.is_some() { self.may_show(source) } else { source(self) };
+                (shows, self.ex.painted_box(art))
+            });
+            if !shows || page.is_none() {
+                return shows;
+            }
+            bounds.is_none_or(|bounds| meets(xf * g.xf, bounds))
+                && g.placed_colour(xf).is_some_and(|art| !self.charge(&art) || self.root(&art, page, at))
         })
     }
 
@@ -736,17 +762,23 @@ impl<'s, 'a> Search<'s, 'a> {
         })
     }
 
-    /// Whether image `im` of `n` is known to have see-through pixels, which are written as a soft
-    /// mask. An image not looked at yet is added to [`Self::images`].
+    /// [`Self::pixels`] of image `im` of `n`, as it is shown.
     fn image(&mut self, n: &Node, im: &ImageObject) -> bool {
-        if self.sought == Sought::Blending {
-            return false;
-        }
         let shown = self.ex.doc.shown_image(n, im);
         let Some(blob) = self.ex.doc.image_blob(&shown) else { return false };
         // Opaque colorization writes the image's own alpha at 8 bits.
         let colorized = n.colorize_opaque() && matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && blob.takes_colorize();
-        let key = (Arc::as_ptr(&blob.bytes).addr(), self.ex.sixteen_bit && !colorized);
+        self.pixels(blob, self.ex.sixteen_bit && !colorized)
+    }
+
+    /// Whether the image in `blob`, written at 16 bits when `sixteen_bit`, is known to have
+    /// see-through pixels, which are written as a soft mask. An image not looked at yet is added to
+    /// [`Self::images`].
+    fn pixels(&mut self, blob: &ImageBlob, sixteen_bit: bool) -> bool {
+        if self.sought == Sought::Blending {
+            return false;
+        }
+        let key = (Arc::as_ptr(&blob.bytes).addr(), sixteen_bit);
         if let Some((_, shows)) = self.ex.see_through.get(&key) {
             return *shows;
         }
