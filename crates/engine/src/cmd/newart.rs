@@ -9,10 +9,11 @@
 //! and a change of selection loads only the proxies. `paint.default` resets it, and
 //! `appearance.setNewArt` sets its fill, stroke and stroke options whatever is selected.
 //!
-//! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
-//! redefined it) gives the reset that style's fills, strokes and effects instead, and `file.new`
-//! resets new art when it opens such a document. A pristine shipped template follows the new
-//! document's color mode; user-chosen paints carry over.
+//! `file.new` always resets new art to the newly created document's Default Graphic Style: white
+//! fill and a 1 pt black stroke in the document's color mode (no graphic style link, no effects,
+//! full opacity, Normal blend mode, `inherited: false`), or that profile style's fills, strokes
+//! and effects when the profile redefined it. Switching between already-open documents
+//! (`set_active`) continues to carry user-chosen paints over.
 //!
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
