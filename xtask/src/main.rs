@@ -297,8 +297,13 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// never linked).
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let check = |set: &[(String, String)], mut c: Command| {
+    let check = |set: &[(String, String)], standalone: bool| {
+        let mut c = cargo();
         c.args(WASM_CHECK);
+        if standalone {
+            // Keep both --config options after "check". Cargo can drop one if they straddle it.
+            custom_random_backend(&mut c, |key| std::env::var_os(key));
+        }
         for (_, id) in set {
             c.args(["-p", id]);
         }
@@ -310,10 +315,8 @@ fn cmd_wasm() -> Result<(), String> {
     if clockless.is_empty() {
         return Err("vectorcraft-plugins is not in the wasm set".to_owned());
     }
-    let shared = check(&set, cargo());
-    let mut standalone = cargo();
-    custom_random_backend(&mut standalone, |key| std::env::var_os(key));
-    shared.and(check(&clockless, standalone))
+    let shared = check(&set, false);
+    shared.and(check(&clockless, true))
 }
 
 /// Cargo uses the first flags source it finds. Append to the winning environment variable
