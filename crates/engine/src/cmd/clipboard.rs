@@ -591,10 +591,11 @@ impl Clipboard {
         // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+        let d = &*d.without_template_sublayers();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(&d);
+        let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(&d),
+            flat.as_ref().unwrap_or(d),
             &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
         ))
     }
