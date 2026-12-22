@@ -75,7 +75,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror", "repeaterReleaseSelectsShapes"]),
+            section(
+                "Repeat",
+                &[
+                    "radialRepeatCenterHandle",
+                    "repeatOptionsOnMake",
+                    "repeaterLastSettings",
+                    "repeatPreviewRadialMirror",
+                    "repeaterReleaseSelectsShapes",
+                ],
+            ),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -231,6 +240,8 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "snappingTolerance",
                     "snapTangent",
                     "snapPerpendicular",
+                    "snapActiveArtboardOnly",
+                    "snapIsolatedGroupOnly",
                     "openPixelSnapOptions",
                     "openGlyphSnapOptions",
                 ],
@@ -242,7 +253,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
@@ -287,6 +298,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 &[
                     "backgroundSave",
                     "backgroundExport",
+                    "exportAsRasterOptions",
                     "exportForScreensExtended",
                     "exportSelectionPerObject",
                     "useCompression",
@@ -325,6 +337,8 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("snapTangent", "snap"),
     ("snapPerpendicular", "snap"),
     ("forceSnapToGrid", "snap"),
+    ("snapActiveArtboardOnly", "snap snapping"),
+    ("snapIsolatedGroupOnly", "snap snapping"),
     ("__snapToGrid", "snapping"),
     ("autosaveRecovery", "autosave crash"),
     ("autosaveInterval", "autosave"),

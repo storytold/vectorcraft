@@ -62,6 +62,9 @@ use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
 use crate::text::TextObject;
 
 mod contours;
+mod keys;
+
+pub use keys::rekeyed_spec;
 
 // =====================================================================================
 // Colour / paint interpolation
@@ -5547,6 +5550,19 @@ impl Spine {
         }
         Some(Self { pts, cum, anchors, closed: sp.closed, subpath: sp.clone() })
     }
+    /// Whether [`Spine::new`] builds a spine from `path`, flattening its first subpath only as far
+    /// as the first segment that gives it a length.
+    pub fn has_length(path: &PathData) -> bool {
+        let Some(sp) = path.subpaths.first() else { return false };
+        let mut lengths = SpreadLengths { pts: Vec::new(), flat: Vec::new(), marks: Vec::new() };
+        let mut measured = Measured::START;
+        (0..sp.segment_count()).any(|i| {
+            lengths.pts.clear();
+            lengths.flatten(sp, i);
+            measured = measured.then(&lengths.pts);
+            measured.kept >= 2
+        })
+    }
     /// The spine's flattened length in arc length.
     pub fn length(&self) -> f64 {
         *self.cum.last().unwrap_or(&0.0)
@@ -6112,12 +6128,16 @@ impl Rail {
         let stops = match anchors {
             Some(ka) => {
                 let mut v: Vec<f64> = Vec::with_capacity(k);
+                let mut used = HashSet::new();
                 for a in ka {
                     let mut s = spine.anchor_length(a).unwrap_or(0.0);
-                    // On a closed spine the key back at the start sits at its far end.
+                    let back = !used.insert(a);
+                    // On a closed spine the key back at the start sits at its far end. One on an
+                    // anchor of its own in the same place sits there with the key before it.
                     if spine.closed
                         && let Some(prev) = v.last()
                         && s <= *prev + 1e-9
+                        && (back || s < *prev - 1e-9)
                     {
                         s += total;
                     }
@@ -11325,6 +11345,34 @@ mod tests {
             for s in lengths {
                 assert_eq!(sp.at_length(s), walked_at_length(&sp, s), "s = {s} on {:?}", sp.anchors);
             }
+        }
+    }
+
+    /// A path has a length for a spine exactly when [`Spine::new`] builds one from it: its first
+    /// subpath needs two points apart, and the other subpaths do not count.
+    #[test]
+    fn a_path_has_a_spine_length_when_a_spine_can_be_built_from_it() {
+        let (p, q) = (Point::new(100.0, 300.0), Point::new(200.0, 300.0));
+        let line = |pts: &[Point]| SubPath::polyline(pts, false);
+        // One closed curve that leaves its two anchors, which are on the same point.
+        let mut ring = SubPath::polyline(&[p, p], true);
+        ring.anchors[0].h_out = Point::new(150.0, 250.0);
+        ring.anchors[1].h_in = Point::new(50.0, 250.0);
+        let cases = [
+            ("no subpath", PathData::default(), false),
+            ("one anchor", PathData::single(line(&[p])), false),
+            ("one closed anchor", PathData::single(SubPath::polyline(&[p], true)), false),
+            ("anchors on one point", PathData::single(line(&[p, p, p])), false),
+            ("anchors too close to tell apart", PathData::single(line(&[p, Point::new(100.0 + 1e-10, 300.0)])), false),
+            ("anchors a millionth of a point apart", PathData::single(line(&[p, Point::new(100.0 + 1e-6, 300.0)])), true),
+            ("one anchor, then a line", PathData { subpaths: vec![line(&[p]), line(&[p, q])] }, false),
+            ("a line, then one anchor", PathData { subpaths: vec![line(&[p, q]), line(&[p])] }, true),
+            ("a line whose length is in its last segment", PathData::single(line(&[p, p, q])), true),
+            ("a curve back to its start", PathData::single(ring), true),
+        ];
+        for (name, path, expected) in cases {
+            assert_eq!(Spine::has_length(&path), expected, "{name}");
+            assert_eq!(Spine::new(&path).is_some(), expected, "{name}");
         }
     }
 

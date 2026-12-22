@@ -99,7 +99,7 @@ impl Renderer {
                 }) && crate::node_checks::device_bounds(f.view.transform_rect_bbox(clipped.control_box()))
                 {
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, self) {
                         self.fold_alpha(ctx, f.ink, &fill.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(&clipped);
@@ -143,15 +143,14 @@ impl Renderer {
 
     /// Paint the fills and strokes of `n` over the paths of `p`.
     fn draw_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, rule: FillRule, p: ShapePaths<'_>) {
-        // Bounds only matter to gradients and patterns (their geometry is relative to the whole
-        // object, also when it was cut).
-        let solid = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None);
-        let needs_bounds = n.appearance.items.iter().any(|i| match i {
-            AppearanceItem::Fill(fl) => !solid(&fl.paint),
-            AppearanceItem::Stroke(st) => !solid(&st.paint),
-        });
+        // Gradients and patterns use the whole path even when it was cut. Measure it once,
+        // when a painted row first needs it; solid rows and skipped rows need no bounds.
         let bp = p.whole;
-        let bounds = if needs_bounds { bp.bounding_box() } else { Rect::ZERO };
+        let bounds = OnceCell::new();
+        let paint_bounds = |paint: &vectorcraft_color::Paint| match paint {
+            vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None => Rect::ZERO,
+            _ => *bounds.get_or_init(|| bp.bounding_box()),
+        };
         for item in &n.appearance.items {
             match coverage_item(f, item).as_ref() {
                 AppearanceItem::Fill(fl) => {
@@ -168,7 +167,7 @@ impl Renderer {
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, bp, rule, true);
-                    } else if self.set_shape_fill_paint(ctx, f, &fl.paint, bounds, p.bands.is_none()) {
+                    } else if self.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(p.fill());
                     }
@@ -183,6 +182,7 @@ impl Renderer {
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
+                    let bounds = paint_bounds(&st.paint);
                     match p.bands {
                         None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
                         // The cut line changes as the view pans, so no stroke cache keeps its outline.
@@ -239,7 +239,7 @@ impl Renderer {
             ctx.set_paint(f.ink.color(color, self.alpha));
             return true;
         }
-        if paint::set_fill_paint(ctx, fill, bounds, f, &mut self.stats.contour_fallbacks) {
+        if paint::set_fill_paint(ctx, fill, bounds, f, self) {
             self.fold_alpha(ctx, f.ink, fill);
             true
         } else {
@@ -382,7 +382,7 @@ impl Renderer {
                     .map(|o| o.bounding_box())
                     .fold(paint_bounds, |r, b| r.union(b))
             };
-            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, &mut self.stats.contour_fallbacks) {
+            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, self) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
                 ctx.set_fill_rule(peniko::Fill::NonZero);
                 ctx.fill_path(&self.banded(&line));
@@ -584,10 +584,10 @@ impl Renderer {
                     continue;
                 }
                 if by == kurbo::Vec2::ZERO {
-                    if paint::set_paint(ctx, paint, b, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_paint(ctx, paint, b, f, self) {
                         ctx.fill_path(&self.banded(shape));
                     }
-                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, &mut self.stats.contour_fallbacks) {
+                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, self) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
                     ctx.fill_path(&self.banded(&shape));
