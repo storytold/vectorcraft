@@ -165,6 +165,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
                     if !rest.path.is_empty() {
                         kept.push(remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero)));
                     }
+                    if !rest.fallback_open.is_empty() {
+                        kept.push(remnant(d, leaf, rest.fallback_open.clone(), None));
+                    }
                 } else if !pieces.is_empty() {
                     // The regions are unchanged, but some open pieces were removed.
                     if let Some(input) = inputs.get(i) {

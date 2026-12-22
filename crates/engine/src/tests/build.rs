@@ -135,6 +135,44 @@ fn shape_builder_keeps_mixed_open_pieces_outside_the_merge() {
 }
 
 #[test]
+fn a_capped_shape_builder_merge_preserves_the_open_contours_fill_rule() {
+    use craft_geom::{SubPath, shapes};
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    set_fill(&mut s, id, Color::rgb(1.0, 0.0, 0.0));
+    let loop_points = [Point::new(150.0, 0.0), Point::new(250.0, 0.0), Point::new(250.0, 100.0), Point::new(150.0, 100.0)];
+    let double_loop = SubPath::polyline(&[loop_points, loop_points].concat(), false);
+    s.edit("Set mixed contours", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, rule, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        *rule = FillRule::EvenOdd;
+        path.subpaths.extend(shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)).subpaths);
+        path.subpaths.push(double_loop.clone());
+        let cap = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let points: Vec<_> = (0..=cap).map(|i| Point::new(i as f64, 200.0)).collect();
+        path.subpaths.push(SubPath::polyline(&points, false));
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[50, 50]], "openFilledAsClosed": false})).unwrap();
+    let merged = NodeId(result["merged"].as_u64().unwrap());
+    let remnants: Vec<_> = ids(&result).into_iter().filter(|&id| id != merged).map(|id| outline(&node(&s, id))).collect();
+    assert_eq!(remnants.len(), 2, "the united faces and open contours keep separate fill rules");
+    let (open, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().any(|sp| !sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::EvenOdd);
+    assert_eq!(open.subpaths[0], double_loop);
+    let mut filled = PathData::single(double_loop);
+    filled.subpaths[0].closed = true;
+    let center = Point::new(200.0, 50.0);
+    assert!(!vectorcraft_tools::builder::path_contains(&filled, *rule, center));
+    assert!(vectorcraft_tools::builder::path_contains(&filled, FillRule::NonZero, center));
+    let (closed, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().all(|sp| sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::NonZero);
+    assert!(vectorcraft_tools::builder::path_contains(closed, *rule, Point::new(350.0, 50.0)));
+}
+
+#[test]
 fn erasing_a_separate_line_keeps_a_filled_contours_drawn_open_outline() {
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
