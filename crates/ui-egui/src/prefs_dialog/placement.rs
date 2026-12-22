@@ -183,6 +183,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "__snapToGrid",
                     "forceSnapToGrid",
                     "preferSnapTargetsOverGrid",
+                    "snapKeyboardNudgesToGrid",
                     "gridColor",
                     "gridStyle",
                     "gridlineEvery",

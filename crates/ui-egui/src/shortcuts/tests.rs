@@ -1553,6 +1553,54 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     }
 }
 
+#[test]
+fn optional_grid_nudge_uses_the_moving_axis_and_transform_reference() {
+    let mut app = new_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 12, "y": 23, "width": 12, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 50, "gridSubdivisions": 5}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(bounds(&app).x1, 25.0, "off by default");
+    app.run("prefs.set", json!({"key": "snapKeyboardNudgesToGrid", "value": true})).unwrap();
+    for (key, expected) in [(Key::ArrowRight, 30.0), (Key::ArrowRight, 40.0), (Key::ArrowLeft, 30.0)] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert_eq!((bounds(&app).x1, bounds(&app).y0), (expected, 23.0));
+    }
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::SHIFT));
+    assert_eq!(bounds(&app).x1, 40.0, "Shift keeps the keyboard increment");
+    app.run("prefs.set", json!({"key": "allowSnapping", "value": false})).unwrap();
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(bounds(&app).x1, 41.0, "Allow Snapping also gates the keyboard preference");
+}
+
+#[test]
+fn optional_grid_nudge_moves_a_direct_selected_anchor_without_its_neighbors() {
+    let mut app = new_app();
+    let id = app.session.execute("path.create", &json!({"d": "M13 23 L27 35 L41 28"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 50, "gridSubdivisions": 5, "snapKeyboardNudgesToGrid": true}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    let ctx = ready(&mut app);
+    let anchors = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("path expected");
+        };
+        path.subpaths[0].anchors.iter().map(|anchor| (anchor.p.x, anchor.p.y)).collect::<Vec<_>>()
+    };
+    key_frame(&mut app, &ctx, tap(Key::ArrowLeft, Modifiers::NONE));
+    assert_eq!(anchors(&app), [(10.0, 23.0), (27.0, 35.0), (41.0, 28.0)]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(anchors(&app)[0], (10.0, 30.0));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(anchors(&app)[0], (10.0, 23.0));
+}
+
 /// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one
 /// increment, one undo step each.
 #[test]

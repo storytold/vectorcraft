@@ -407,10 +407,57 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
+        } else if !mods.cmd
+            && !mods.alt
+            && !mods.shift
+            && let Some(delta) = keyboard_grid_delta(app, direction)
+        {
+            params["gridDelta"] = json!([delta.x, delta.y]);
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
+}
+
+/// The directional displacement from the selected anchors or the Transform panel's reference
+/// point. Special nudge modes keep their existing keyboard increment and coordinate behavior.
+fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Option<craft_geom::Vec2> {
+    let prefs = &app.session.prefs;
+    if !prefs.snap_keyboard_nudges_to_grid || !prefs.allow_snapping || !app.ui.view.snap_to_grid || prefs.constrain_angle != 0.0 {
+        return None;
+    }
+    let st = app.session.active()?;
+    let selection = &st.selection;
+    if !selection.guides.is_empty() || !selection.segments.is_empty() || selection.objects.is_empty() {
+        return None;
+    }
+    let step = st.doc.grid.spacing / f64::from(st.doc.grid.subdivisions.max(1));
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    let point = if !selection.anchors.is_empty() {
+        selection.drawn_anchors_box(&st.doc)?.center()
+    } else {
+        let bounds = app.selection_page_box()?;
+        crate::panels::transform::panel_reference(app, &bounds).point
+    };
+    let offset = |value: f64, sign: f32| {
+        let grid = value / step;
+        let line = grid.round();
+        let on_line = (grid - line).abs() <= 1e-9;
+        let target = if sign == 0.0 {
+            return 0.0;
+        } else if on_line {
+            line + f64::from(sign.signum())
+        } else if sign > 0.0 {
+            grid.ceil()
+        } else {
+            grid.floor()
+        };
+        target * step - value
+    };
+    let delta = craft_geom::Vec2::new(offset(point.x, direction.x), offset(point.y, direction.y));
+    (delta.x.is_finite() && delta.y.is_finite()).then_some(delta)
 }
 
 /// Whether the selection is only type, and then whether all of it is vertical.
