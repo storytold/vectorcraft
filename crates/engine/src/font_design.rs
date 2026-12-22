@@ -452,6 +452,22 @@ fn add_variation_cmap(
     cmap.encoding_records.insert(index, EncodingRecord::new(PlatformId::Unicode, 5, CmapSubtable::Format14(table)));
     Ok(())
 }
+
+fn post_table(letters: &Letters, cff: bool) -> Post {
+    let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
+        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
+        let names =
+            [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
+        Post::new_v2(names)
+    } else {
+        Post { version: Version16Dot16::VERSION_3_0, ..Default::default() }
+    };
+    post.italic_angle = Fixed::from_i32(i32::from(letters.plan.italic_angle));
+    post.underline_position = (-100).into();
+    post.underline_thickness = 50.into();
+    post
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -653,17 +669,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ul_unicode_range_4: ranges[3],
         ..Default::default()
     };
-    let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
-        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
-        let names =
-            [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
-        Post::new_v2(names)
-    } else {
-        Post { version: Version16Dot16::VERSION_3_0, ..Default::default() }
-    };
-    post.italic_angle = Fixed::from_i32(i32::from(angle));
-    post.underline_position = (-100).into();
-    post.underline_thickness = 50.into();
+    let post = post_table(letters, cff);
     let maxp = Maxp {
         num_glyphs: count,
         max_points: Some(points as u16),
