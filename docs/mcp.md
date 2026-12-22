@@ -13369,9 +13369,9 @@ the object's center, as measured before the warp. This covers the objects inside
 group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle, except
 in a graph's copies of its marker and column designs, whose unlinked masks are warped with the graph. A warp
 that mirrors the object keeps the angle nearer the old one, and an object whose x axis the warp collapses keeps its
-angle. `object.resetBoundingBox` squares the boxes to the page again, except those in the art of an unlinked mask, a
-design copy's included. Corners that equal the corners of the box being warped (`from`, or the selection's bounds)
-change nothing and add no undo step. This angle rule is VectorCraft's own.
+angle. `object.resetBoundingBox` squares the boxes the warp turned to the page again. Corners that equal the corners of
+the box being warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is
+VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
@@ -19060,10 +19060,12 @@ compound path selected on its own turns or squares only its own box. A box alrea
 The angles are those of the canvas: a key that a blend turns, and an object inside it, gets the box angle that the
 canvas shows at the angle asked for. `object.resetBoundingBox` squares the box again without moving the art. It also squares every
 object inside the selected ones: the children of groups, compound paths, clip groups, blends, envelopes, repeats and
-intertwines, and the art of linked opacity masks (an unlinked mask's art keeps its angle). Ungroup, Release Clipping
-Mask, Release Compound Path, Blend Expand, Release Envelope, Release Repeat, Release Intertwine and Release Opacity Mask
-then bring back boxes square to the page. `symbol.breakLink` and `object.expand` give a symbol instance's art the
-instance's own box: after a reset the art stands square to the page, and an object turned inside the symbol keeps its
+intertwines, and the art of linked opacity masks. An unlinked mask's art keeps its angle under both commands, except in
+a graph's copies of its marker and column designs: when the graph or an object around it is selected, the boxes of
+their unlinked masks turn and are squared with the copies. A copy selected on its own leaves its unlinked mask's box as
+it is. This rule is VectorCraft's own. After a reset, Ungroup, Release Clipping Mask, Release Compound Path, Blend
+Expand, Release Envelope, Release Repeat, Release Intertwine and Release Opacity Mask bring back boxes square to the
+page. `symbol.breakLink` and `object.expand` give a symbol instance's art the instance's own box: after a reset the art stands square to the page, and an object turned inside the symbol keeps its
 angle relative to the instance's box.
 
 ```json
