@@ -4889,6 +4889,36 @@ fn type_from_the_text_document_keeps_its_case_setting() {
 }
 
 #[test]
+fn type_from_the_text_document_keeps_its_character_rotation() {
+    // GUARDS: key 10 of a character style, Character Rotation in degrees, wasn't read, so rotated
+    // characters came in upright with no note. The second story takes it from its character style
+    // alone; the third has none.
+    let doc = text_document(&[
+        ("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0),
+        ("Pow\r", 0, (8200.0, 8170.0), (0.0, 0.0), 0.0),
+        ("Flat\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0),
+    ])
+    .replacen("/1 14.0 /53", "/1 14.0 /10 30.0 /53", 1)
+    .replacen("/5 0 /6 << /0 0 /1 14.0 /53", "/5 1 /6 << /0 0 /53", 1)
+    .replacen(
+        "/8 << /0 [",
+        "/5 << /0 [ << /0 << /0 (Normal) /6 << >> >> >> << /0 << /0 (Turned) /5 0 /6 << /10 -12.5 >> >> >> ] >> /8 << /0 [",
+        1,
+    );
+    let art = native_with_text(&layer("Art", true, &(0..3).map(text_object).collect::<String>()), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let mut found = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found.push((t.plain_text(), t.runs.iter().map(|r| r.style.rotation).collect::<Vec<_>>()));
+        }
+    });
+    let expected = [("Bang", 30.0), ("Pow", -12.5), ("Flat", 0.0)].map(|(text, turn)| (text.to_string(), vec![turn]));
+    assert_eq!(found, expected, "{notes:?}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
 fn type_from_the_text_document_keeps_its_position_at_the_documents_proportions() {
     use vectorcraft_doc::{CharPosition, ScriptMetrics};
     // Key 13 of a character style is its position: 1 Superscript, 2 Subscript. The text settings'
