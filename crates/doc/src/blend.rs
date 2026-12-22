@@ -3433,7 +3433,8 @@ impl PathPair {
     /// ([`Self::start_as_drawn`]), and at an exact key with no other key's stroke, give contours
     /// that gained splits their original anchors. `base` is the nearer key, which supplies the
     /// fill `rule`. Under the nonzero rule, a fill covers what the contours' directions say, so
-    /// with the other key's stroke a filled step runs them as `base` does.
+    /// with the other key's stroke a filled step runs them as `base` does. So does every step of a
+    /// pair that steps as rings (`ringed`), whose inside stroke is clipped to that area.
     #[allow(clippy::too_many_arguments)]
     fn place_contours(
         &self,
@@ -3444,15 +3445,30 @@ impl PathPair {
         rule: FillRule,
         appearance: &Appearance,
         keep_seam: bool,
+        ringed: bool,
     ) {
         let near = if t < 0.5 { Side::A } else { Side::B };
         let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && !fill_source(f).is_none());
-        let keep_winding = source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
+        let others_stroke = source.is_some_and(|side| side != near) && appearance.items.iter().any(filled);
+        let exact = t == 0.0 || t == 1.0;
+        // The direction of a lone contour does not change the area it covers.
+        let ring = ringed && rule == FillRule::NonZero && path.subpaths.len() > 1;
+        let keep_winding = (rule == FillRule::NonZero && others_stroke) || (ring && exact);
         if let Some(side) = source {
-            self.start_as_drawn(path, side, !keep_winding);
+            self.start_as_drawn(path, side, !(keep_winding || ring));
+        }
+        if ring {
+            // Turn back the contours that matching turned: the net area of a step's contour can
+            // change sign without its direction changing.
+            let key = usize::from(near == Side::B);
+            for (sp, own) in path.subpaths.iter_mut().zip(&self.own_starts) {
+                if sp.closed && own[key].is_some_and(|own| own.reversed) {
+                    reverse_closed(sp);
+                }
+            }
         }
         // With the other key's stroke, an exact key keeps that key's starts.
-        if (t == 0.0 || t == 1.0)
+        if exact
             && source.is_none_or(|side| side == near)
             && !self.split_endpoints.is_empty()
             && let Some((key, ..)) = node_path(base)
@@ -5059,7 +5075,7 @@ impl Lerp {
                 // arrowheads if they have any.
                 let source = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke).map(|side| self.heads_from.unwrap_or(side));
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
-                pair.place_contours(&mut path, source, base, t, rule, &appearance, keep_seam);
+                pair.place_contours(&mut path, source, base, t, rule, &appearance, keep_seam, self.rings.is_some());
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
                 let heads = (sources.start.is_some(), sources.end.is_some());
                 let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
@@ -8510,6 +8526,43 @@ mod tests {
             let expanded = blend_expand(&keys, &spec);
             let stroke = expanded[steps as usize / 2].appearance.stroke().expect("the step has a ring");
             assert!((stroke.width - want).abs() < 0.25, "ring weight with {steps} steps: {} against {want}", stroke.width);
+        }
+    }
+
+    /// Under the nonzero rule, a ring step covers the area of the nearer key: solid next to a key
+    /// whose two squares run the same way, and with a hole next to one whose inner square runs the
+    /// other way, whichever of them has the fill and whichever is in front.
+    #[test]
+    fn ring_steps_run_their_contours_as_the_nearer_key_does() {
+        let key = |x: f64, hole: bool, appearance: Appearance| {
+            let mut path = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+            let mut inner = shapes::rectangle(Rect::new(x + 30.0, 30.0, x + 70.0, 70.0)).subpaths.remove(0);
+            if hole {
+                reverse_closed(&mut inner);
+            }
+            path.subpaths.push(inner);
+            let mut n = Node::path(NodeId(1), path, appearance);
+            if let NodeKind::Path { rule, .. } = &mut n.kind {
+                *rule = FillRule::NonZero;
+            }
+            n
+        };
+        let has_hole = |n: &Node| {
+            let (path, rule, _) = node_path(n).expect("the step is a path");
+            assert_eq!((path.subpaths.len(), rule), (2, FillRule::NonZero));
+            path.subpaths[0].area() * path.subpaths[1].area() < 0.0
+        };
+        for fill_has_hole in [false, true] {
+            let filled = key(0.0, fill_has_hole, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let stroked = key(300.0, !fill_has_hole, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+            for (a, b, a_has_hole) in [(&filled, &stroked, fill_has_hole), (&stroked, &filled, !fill_has_hole)] {
+                let pair = Lerp::new(a, b, (None, None)).with_rings(true);
+                for (t, want) in [(0.25, a_has_hole), (0.75, !a_has_hole)] {
+                    let step = pair.at(t);
+                    assert_eq!(step.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside), "the step at {t} is a ring");
+                    assert_eq!(has_hole(&step), want, "hole at {t}, fill key with a hole: {fill_has_hole}");
+                }
+            }
         }
     }
 
