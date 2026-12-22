@@ -2152,6 +2152,22 @@ fn a_dropped_dimension_press_keeps_the_style_the_preference_gave_during_it() {
     assert_eq!(text(&s, id), "25 mm");
 }
 
+#[test]
+fn dimension_measurement_can_return_to_its_initial_units_during_a_panel_interaction() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let set = |s: &mut Session, units| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":0,"scale":"1:1"}}})).unwrap();
+    };
+    set(&mut s, "pt");
+    s.begin_interaction("Panel").unwrap();
+    set(&mut s, "mm");
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "mm");
+    set(&mut s, "pt");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "pt");
+}
+
 /// Measurement defaults saved while a Dimension drag is open stay with the document after
 /// Escape cancels the drag.
 #[test]

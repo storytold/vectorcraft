@@ -2265,9 +2265,11 @@ impl Session {
         {
             let options = vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
             let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(&options);
-            // The document a cancel of the open interaction goes back to, or the one on show.
+            // Match the document outside_interaction will edit for this command.
+            let can_detach = !crate::cmd::typing_in_progress(self);
+            let detaches_tool = self.tool.id() != vectorcraft_tools::quickpen::ID;
             let changed = self.active().is_some_and(|st| {
-                let base = st.interaction.as_ref().map_or(&st.doc, |it| &it.doc);
+                let base = st.interaction.as_ref().filter(|it| can_detach && (it.dialog || (it.tool && detaches_tool))).map_or(&st.doc, |it| &it.doc);
                 base.dimension_measurement.as_ref() != Some(&measurement)
             });
             // An open tool gesture's cancel restores its snapshot, so the save stays out of it.
