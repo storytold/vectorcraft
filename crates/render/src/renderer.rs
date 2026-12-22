@@ -175,6 +175,9 @@ impl Renderer {
             band_extra_stack_work: 0,
             banded_pixels: 0,
             twice_drawn: 0,
+            symbols_held: false,
+            symbols_verified: false,
+            placed_expanded: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
@@ -601,6 +604,7 @@ impl Renderer {
         self.twice_drawn = 0;
         self.knockout_passes = 0;
         self.placed_frame = None;
+        self.placed_expanded = 0;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
         self.sweep_blends();

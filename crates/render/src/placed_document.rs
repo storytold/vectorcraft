@@ -51,14 +51,21 @@ const BUDGET: usize = 512 << 20;
 const MAX_BYTES: usize = 4 * BUDGET;
 /// The smallest zoom step (device pixels per point).
 const MIN_STEP: f64 = 1.0 / 64.0;
+/// The most placed documents a frame draws inside others: past it they draw as their saved previews.
+/// Each placement of a document that places several documents draws all of them again, so
+/// placements nested [`vectorcraft_doc::placed_document::MAX_DEPTH`] deep draw their branching to
+/// that power; no real page comes near this many.
+pub(crate) const MAX_PLACED_EXPANSIONS: u32 = 4096;
 
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
 /// drawn: whether images whose pixels can't be decoded are marked
 /// ([`crate::RenderOptions::mark_undecoded_images`]), whether images are smoothed
 /// ([`crate::RenderOptions::smooth_images`]) and whether black-and-white colorized images keep
 /// hard pixels ([`crate::RenderOptions::hard_image_masks`]), plus the color settings and profile generation and
-/// the stroke trimming setting in effect.
-type BitmapKey = (String, u64, Images, u64, bool);
+/// the stroke trimming setting in effect, and the file-access scope of the caller that asked
+/// ([`set_scope_id`]): a bitmap drawn from a file only that scope could read is never shown to
+/// another.
+type BitmapKey = (String, u64, Images, u64, bool, u64);
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed, image masks kept hard).
 type Images = (bool, bool, bool);
@@ -702,7 +709,7 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, true, true), crate::color_settings_key(&cms), trims_inner_lobes());
+    let key = (object.key.clone(), step.to_bits(), (false, true, true), crate::color_settings_key(&cms), trims_inner_lobes(), scope_id());
     lock(&PENDING).insert(key.clone());
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
 }
@@ -861,7 +868,7 @@ impl Renderer {
         let e = if let Some(read) = mounted {
             read.clone()
         } else {
-            match placed_art(p, blob, depth(), read_again) {
+            match placed_art(p, blob, if spent { MAX_DEPTH } else { depth() }, read_again) {
                 Some(ExactPlacedArt::Document { read, .. }) => read,
                 Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
                 None => return,
@@ -959,7 +966,7 @@ impl Renderer {
         let cms = vectorcraft_color::cms::active();
         let colors = crate::color_settings_key(&cms);
         let trim = trims_inner_lobes();
-        let key = (p.key.clone(), step.to_bits(), images, colors, trim);
+        let key = (p.key.clone(), step.to_bits(), images, colors, trim, scope_id());
         // Not kept past [`MAX_BYTES`]: drawn exactly.
         if lock(&UNKEPT).contains(&key) {
             return false;

@@ -904,3 +904,20 @@ fn slices_past_4_gb_are_an_error_before_they_are_written() {
     assert!(room(max, 0).is_err());
     assert!(room(0, usize::MAX).is_err());
 }
+
+#[test]
+fn the_parts_of_an_export_compare_the_symbol_table_once() {
+    let mut doc = doc();
+    let layers = doc.layers.len();
+    assert!(layers >= 2);
+    for k in 0..50 {
+        let art = Arc::new(doc.layers[0].children().unwrap()[0].as_ref().clone());
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("symbol {k}"), art });
+    }
+    crate::SYMBOL_COMPARES.with(|n| n.set(0));
+    let file = export(&doc, &opts(PsdOptions::default()));
+    let compares = crate::SYMBOL_COMPARES.with(|n| n.get());
+    assert!(!parse(&file).records.is_empty(), "the layers are written");
+    // The merged image, then the first part; not one for each of the parts.
+    assert!(compares <= 3 && compares < 2 + layers + 1, "{compares} comparisons for {layers} layers");
+}

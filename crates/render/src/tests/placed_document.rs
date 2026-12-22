@@ -166,6 +166,13 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
         children.push(Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(me)))));
     }
+    if bytes.starts_with(b"fan") {
+        d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
+        for i in 0..4u64 {
+            let me = PlacedDocument { xf: Affine::translate((5.0 * i as f64, 5.0)) * Affine::scale(0.5), ..p.clone() };
+            children.push(Arc::new(Node::new(NodeId(20 + i), NodeKind::PlacedDocument(Box::new(me)))));
+        }
+    }
     if bytes.ends_with(b"clipped") {
         let mut c = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
         if let NodeKind::Path { clipping, .. } = &mut c.kind {
@@ -2241,4 +2248,17 @@ fn exhausted_nested_placements_keep_prepared_read_keys() {
         let last_paint = moved.transform_rect_bbox(precise);
         assert!(bounds.union(last_paint) == bounds, "the last placement's distinct paint survives the exhausted shared budget");
     }
+}
+
+#[test]
+fn a_document_that_places_itself_several_times_draws_a_bounded_number_of_placements() {
+    let _serial = serial();
+    // Four placements of the file in itself, eight levels deep, are tens of thousands of draws.
+    let d = doc_with("fan-1", b"fan");
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let r = render(&d, false);
+    let drawn = placed_document::EXPANDED.with(|n| n.get());
+    assert!(drawn > 100, "the placements are drawn from their file: {drawn}");
+    assert!(drawn <= u64::from(placed_document::MAX_PLACED_EXPANSIONS), "drawn {drawn} times");
+    assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255]);
 }
