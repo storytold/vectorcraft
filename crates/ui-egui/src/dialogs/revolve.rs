@@ -750,13 +750,16 @@ fn light_color_row() -> Param {
 /// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
 /// lights with the rings on the artboard) and the selected light's six settings.
 pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
-    let intensity = if classic { 100.0 } else { vectorcraft_three_d::Light::default().intensity * 100.0 };
     let settings = [
         light_color_row(),
-        Param::new("lightIntensity", tl!("Intensity"), ParamKind::range(0.0, 100.0, intensity, SliderScale::Linear))
-            .decimals(1)
-            .unit(UnitKind::Percent)
-            .resettable(),
+        Param::new(
+            "lightIntensity",
+            tl!("Intensity"),
+            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { vectorcraft_three_d::Light::default().intensity * 100.0 }, SliderScale::Linear),
+        )
+        .decimals(1)
+        .unit(UnitKind::Percent)
+        .resettable(),
         Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, 0.0, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
