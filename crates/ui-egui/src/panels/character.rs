@@ -1869,6 +1869,12 @@ pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
     !has_text(app) && !app.ui.snap_to_glyph_options
 }
 
+/// Whether the Ruby section is shown: on with the East Asian options under Show East Asian Options
+/// and off under Hide Options, as the East Asian rows are.
+fn ruby_visible(app: &VectorcraftApp) -> bool {
+    !app.ui.character_hide_options && app.session.prefs.show_east_asian_options
+}
+
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1882,7 +1888,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             focus::request(ui.ctx(), FocusTarget::Doc(field.key()));
         }
         // Ruby (ふりがな): the reading over the selected characters, its placement and options.
-        ruby_section(app, ui);
+        if ruby_visible(app) {
+            ruby_section(app, ui);
+        }
     }
     if app.ui.snap_to_glyph_options {
         snap_to_glyph(app, ui);
@@ -2700,26 +2708,80 @@ impl RubyFields {
 }
 
 /// The text the Ruby section acts on: the Type tool's selected characters when it edits a range,
-/// else the first selected text object's whole text.
+/// else the selected type's whole text. None when the selection is not exactly one text object
+/// ([`ruby_blocked`] tells the section why: several type objects, or type on a path), so a Ruby
+/// action never runs on only the first of several objects. The command itself refuses type on a
+/// path, where ruby is not drawn.
 fn ruby_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
     if let Some((id, a, b)) = text_editing(app) {
         return (b > a).then_some((id, a, b));
     }
     let st = app.session.active()?;
+    let mut texts: Vec<&vectorcraft_doc::Node> = Vec::new();
     for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
-        let mut target: Option<(NodeId, usize)> = None;
         node.walk(&mut |n| {
-            if target.is_none()
-                && let NodeKind::Text(t) = &n.kind
-            {
-                target = Some((n.id, t.plain_text().len()));
+            if matches!(n.kind, NodeKind::Text(_)) {
+                texts.push(n);
             }
         });
-        if let Some((id, len)) = target {
-            return (len > 0).then_some((id, 0, len));
+        if !texts.is_empty() {
+            // The first selected object holds type: its type nodes are the selection's.
+            break;
         }
     }
-    None
+    if texts.len() != 1 {
+        return None;
+    }
+    let n = texts[0];
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let len = t.plain_text().len();
+    (len > 0).then_some((n.id, 0, len))
+}
+
+/// Why the Ruby section cannot act on the current selection: more than one type object is
+/// selected, or the type is on a path (ruby is drawn only for point and area type). None when
+/// [`ruby_target`] names one text object, or when there is no type at all.
+fn ruby_blocked(app: &VectorcraftApp) -> Option<RubyBlocked> {
+    if text_editing(app).is_some_and(|(_, a, b)| b > a) {
+        return None;
+    }
+    let st = app.session.active()?;
+    // The selected top-level ids' type nodes, in selection order: the same set [`ruby_target`]
+    // reads (a selection is either one object or several at the top level).
+    let nodes: Vec<&vectorcraft_doc::Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
+    let mut texts: Vec<&vectorcraft_doc::Node> = Vec::new();
+    for node in &nodes {
+        if matches!(node.kind, NodeKind::Text(_)) {
+            texts.push(node);
+        }
+    }
+    if texts.is_empty() {
+        // A group holding type counts its type objects below it.
+        for node in &nodes {
+            node.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Text(_)) {
+                    texts.push(n);
+                }
+            });
+            if !texts.is_empty() {
+                break;
+            }
+        }
+    }
+    if texts.len() > 1 {
+        return Some(RubyBlocked::Many);
+    }
+    let on_path = texts.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
+    (texts.len() == 1 && on_path).then_some(RubyBlocked::OnPath)
+}
+
+/// Why the Ruby section cannot act on the current selection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RubyBlocked {
+    /// More than one type object is selected (with the Type tool, only one text is edited).
+    Many,
+    /// Type on a path: the ruby is not drawn there.
+    OnPath,
 }
 
 /// The ruby over `a..b` of `t`: the first span touching the range.
@@ -2754,10 +2816,13 @@ enum RubyOption {
     Overhang(bool),
 }
 
-/// The selection and ruby the section's fields were built from.
-fn ruby_sync_key(id: NodeId, a: usize, b: usize, span: Option<&RubySpan>) -> String {
+/// The selection and ruby the section's fields were built from, for the document `uid` at revert
+/// count `reverts`. Node ids are only unique within a document (and a reverted document restarts
+/// its ids), so two documents or two versions of one can share id, range and ruby: the key names
+/// the document and its revert count too, so a draft reading never moves to another one.
+fn ruby_sync_key(uid: u64, reverts: u64, id: NodeId, a: usize, b: usize, span: Option<&RubySpan>) -> String {
     let ruby = span.map_or_else(String::new, |r| format!("{}|{:?}|{:?}|{}|{}", r.text, r.position, r.align, r.size_percent, r.overhang));
-    format!("{}:{a}:{b}:{ruby}", id.0)
+    format!("{uid}:{reverts}:{}:{a}:{b}:{ruby}", id.0)
 }
 
 /// The `type.ruby` params of the section: set the reading over `a..b`, or `remove` it.
@@ -2820,9 +2885,23 @@ struct RubyButtons {
 /// and overhang, with Apply and Remove. Every action goes through `type.ruby` in one undo step; the
 /// fields follow the selection and the first ruby under it. An option edit sets that option on
 /// every reading under the selection, each keeping its reading and its range (`optionsOnly`); Apply
-/// replaces the ruby over the selection with the reading and options shown.
+/// replaces the ruby over the selection with the reading and options shown. With more than one
+/// type object selected (`ruby_blocked`) the section only says so, since an action would reach the
+/// first object alone.
 fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if ruby_blocked(app) == Some(RubyBlocked::Many) {
+        ui.add_space(4.0);
+        Divider::horizontal().show(ui);
+        Stack::new().show(ui, |ui, _| {
+            Text::new(tl!("Ruby")).role(TypeRole::BodyStrong).show(ui);
+            dim_label(ui, tl!("Select a single text object to edit its ruby."));
+        });
+        return;
+    }
     let Some((id, a, b)) = ruby_target(app) else { return };
+    // Type on a path draws no ruby, so only Remove stays available: it takes off a reading the
+    // file may carry there.
+    let blocked = ruby_blocked(app);
     // The readings the selection touches, as they are before this frame's edit: their first one
     // fills the fields, and an option edit goes to every one of them. Cloned, since the commands
     // below take the app mutably.
@@ -2831,26 +2910,41 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         _ => Vec::new(),
     });
     let span = under.first().cloned();
-    let key = ruby_sync_key(id, a, b, span.as_ref());
+    // The document's identity, so a draft reading does not follow a same-numbered node in another
+    // document or after a Revert.
+    let (uid, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));
+    let key = ruby_sync_key(uid, reverts, id, a, b, span.as_ref());
     let mut f = pstate::<RubyFields>(ui.ctx(), "ruby-fields");
     if f.synced != key {
         f = RubyFields::from_span(span.as_ref());
         f.synced.clone_from(&key);
     }
-    let mut buttons =
-        RubyButtons { reading: !f.reading.trim().is_empty(), remove: span.is_some(), option: None, apply: false, remove_fired: false, taken: false };
+    let blocked_action = blocked.is_some();
+    let mut buttons = RubyButtons {
+        reading: !f.reading.trim().is_empty() && !blocked_action,
+        remove: span.is_some() && blocked != Some(RubyBlocked::Many),
+        option: None,
+        apply: false,
+        remove_fired: false,
+        taken: false,
+    };
     ui.add_space(4.0);
     Divider::horizontal().show(ui);
     Stack::new().show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Ruby")).role(TypeRole::BodyStrong).show(ui);
-            if span.is_some() {
+            if span.is_some() && blocked != Some(RubyBlocked::OnPath) {
                 dim_label(ui, tl!("applied"));
             }
         });
+        if blocked == Some(RubyBlocked::OnPath) {
+            dim_label(ui, tl!("Ruby is not drawn on type on a path."));
+        }
         ruby_row(ui, tl!("Reading"), |ui, name| {
             TextField::new(name.to_owned(), Bind::bound(&mut f.reading)).placeholder(tl!("Reading")).show(ui);
         });
+        // Options and reading are edited normally; below, a blocked section sends nothing but Remove.
+
         ruby_row(ui, tl!("Position"), |ui, name| {
             let options = [Entry::new(tl!("Above").to_string(), tl!("Above")), Entry::new(tl!("Below").to_string(), tl!("Below"))];
             let text = if f.position == "below" { tl!("Below") } else { tl!("Above") }.to_string();
@@ -2937,6 +3031,8 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(ruby_params(id, a, b, &f, true))
     } else if buttons.apply {
         Some(ruby_params(id, a, b, &f, false))
+    } else if blocked_action {
+        None
     } else {
         buttons.option.map(|option| ruby_option_params(id, a, b, option))
     };
@@ -2947,11 +3043,12 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         // An option edit changes no reading and no range, so the fields need no reload: the values
         // they show are the ruby's now, and a reading typed but not applied yet stays in its field.
         if buttons.option.is_some() && !buttons.apply && !buttons.remove_fired {
+            let (uid, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));
             let first = app.session.active().and_then(|st| st.doc.node(id)).and_then(|n| match &n.kind {
                 NodeKind::Text(t) => ruby_in(t, a, b).cloned(),
                 _ => None,
             });
-            f.synced = ruby_sync_key(id, a, b, first.as_ref());
+            f.synced = ruby_sync_key(uid, reverts, id, a, b, first.as_ref());
         }
     }
     set_pstate(ui.ctx(), "ruby-fields", f);

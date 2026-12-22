@@ -2381,7 +2381,7 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             .filter_map(|(_, node)| node.bounds())
             .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
             // The flyout's grip is on its tab row; the icon column's own grips sit above its icon groups, close by.
-            .rfind(|grip| grip.y_range().contains(tab.center().y) && grip.left() > tab.left())
+            .find(|grip| grip.y_range().contains(tab.center().y) && grip.left() > tab.left())
             .expect("the flyout's grip");
         h.drag(grip.center(), h.canvas().center());
         h.frames(2);

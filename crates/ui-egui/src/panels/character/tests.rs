@@ -1522,8 +1522,12 @@ fn ruby_fields_load_the_ruby_under_the_selection() {
     assert!(ruby_in(&t, 9, 12).is_none());
     assert_eq!(RubyFields::from_span(None), RubyFields::default());
     // The fields reload when the selection or its ruby changes.
-    assert_ne!(ruby_sync_key(NodeId(1), 0, 6, Some(found)), ruby_sync_key(NodeId(1), 0, 3, Some(found)));
-    assert_ne!(ruby_sync_key(NodeId(1), 0, 6, Some(found)), ruby_sync_key(NodeId(1), 0, 6, None));
+    assert_ne!(ruby_sync_key(1, 0, NodeId(1), 0, 6, Some(found)), ruby_sync_key(1, 0, NodeId(1), 0, 3, Some(found)));
+    assert_ne!(ruby_sync_key(1, 0, NodeId(1), 0, 6, Some(found)), ruby_sync_key(1, 0, NodeId(1), 0, 6, None));
+    // Another document, or the same document after a Revert, does not share the key even with the
+    // same id, range and ruby.
+    assert_ne!(ruby_sync_key(1, 0, NodeId(1), 0, 6, Some(found)), ruby_sync_key(2, 0, NodeId(1), 0, 6, Some(found)));
+    assert_ne!(ruby_sync_key(1, 0, NodeId(1), 0, 6, Some(found)), ruby_sync_key(1, 1, NodeId(1), 0, 6, Some(found)));
     // A partial selection still finds the reading, and two readings under the selection are both
     // there: an option edit goes to each of them rather than replacing them with one.
     assert!(ruby_in(&t, 0, 3).is_some(), "the selection is only part of the span");
@@ -1537,6 +1541,7 @@ fn ruby_fields_load_the_ruby_under_the_selection() {
 fn ruby_panel_applies_and_removes_the_reading() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].as_u64().unwrap());
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
@@ -1573,6 +1578,7 @@ fn ruby_panel_applies_and_removes_the_reading() {
 fn ruby_panel_acts_on_the_type_tools_selection() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     app.session.select_tool("type", Default::default()).unwrap();
     let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].as_u64().unwrap());
@@ -1593,6 +1599,7 @@ fn ruby_panel_acts_on_the_type_tools_selection() {
 fn ruby_panel_typing_a_size_sets_it_on_the_reading() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
@@ -1615,6 +1622,7 @@ fn ruby_panel_option_edits_do_not_merge_overlapping_readings() {
     use egui::Modifiers;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
     let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     app.run("type.ruby", json!({"start": 0, "end": 3, "text": "かん"})).unwrap();
@@ -1662,6 +1670,7 @@ fn ruby_panel_option_edits_keep_overlapping_readings_apart() {
     use egui::Modifiers;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
     let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     // A reading over the first character and another over the first two, as a file can carry them.
@@ -3968,4 +3977,186 @@ fn refused_text_keys_and_pastes_show_the_status() {
     }
     assert_eq!(app.session.clipboard, clipboard);
     assert_eq!(app.session.doc().unwrap().doc, shown);
+}
+
+/// The Ruby section follows Hide Options and Show East Asian Options, as the East Asian rows do:
+/// shown only with both on (Hide Options off, Show East Asian Options on).
+#[test]
+fn ruby_section_follows_the_east_asian_options() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字です", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    for (hide, east_asian, shown) in [(false, false, false), (false, true, true), (true, false, false), (true, true, false)] {
+        panel.app().ui.character_hide_options = hide;
+        panel.app().session.prefs.show_east_asian_options = east_asian;
+        panel.frame();
+        assert_eq!(panel.shows("Ruby"), shown, "Hide Options {hide}, Show East Asian Options {east_asian}");
+        assert_eq!(panel.shows("Reading:"), shown, "Hide Options {hide}, Show East Asian Options {east_asian}");
+    }
+}
+
+/// A draft reading typed for one document's text does not follow a same-numbered node into another
+/// document: switching documents reloads the fields, so Apply there writes nothing from the first.
+#[test]
+fn ruby_draft_does_not_follow_into_another_document() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let other = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(id, other, "both documents' first text get the same node id");
+    // Back in the first document, with its text selected (a selection belongs to a document, so
+    // selecting after the switch).
+    app.session.set_active(0);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    // Typed, not applied yet: a draft in the first document's fields.
+    panel.type_into("Reading:", "かんじ");
+    assert_eq!(panel.value("Reading:").as_deref(), Some("かんじ"), "the draft is in the field");
+    // The second document has the same node id, range and no ruby: its fields are its own.
+    panel.app().session.set_active(1);
+    panel.app().run("select.set", json!({"ids": [other.0]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Reading:").as_deref(), Some(""), "the draft does not move to the other document");
+    assert!(!panel.enabled("Apply"), "nothing to apply in the other document");
+    // Back in the first, Apply with the draft writes it only there.
+    // Back in the first document, its fields are reloaded with its own ruby (none) and the draft is
+    // gone: a click on Apply there writes nothing from the first document's typing.
+    panel.app().session.set_active(0);
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Reading:").as_deref(), Some(""), "the first document's fields show its own (empty) reading");
+    assert!(!panel.enabled("Apply"), "nothing typed is left to apply");
+    // A fresh reading typed in the first document applies to it, and only to it.
+    panel.type_into("Reading:", "かんじ");
+    panel.click("Apply");
+    let ruby = |index: usize| {
+        let app = panel.app();
+        let doc = &app.session.documents()[index].doc;
+        match &doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => t.ruby.clone(),
+            _ => panic!("text"),
+        }
+    };
+    assert_eq!(ruby(0).len(), 1, "the first document gets its reading");
+    assert!(ruby(1).is_empty(), "the second document's same-numbered text stays without ruby");
+}
+
+/// A Revert of the document (same open document, content replaced) also reloads the fields: the
+/// reverted document's same-numbered node does not carry the draft.
+#[test]
+fn ruby_draft_does_not_follow_a_revert() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.type_into("Reading:", "かんじ");
+    assert_eq!(panel.value("Reading:").as_deref(), Some("かんじ"));
+    let (uid, reverts) = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    // As File › Revert replaces the content: the same open document, one revert more.
+    panel.app().session.replace_document(0, Document::new(300.0, 200.0));
+    {
+        let mut app = panel.app();
+        let st = app.session.doc_mut().unwrap();
+        assert_eq!((st.uid, st.reverts), (uid, reverts + 1), "same uid, one more revert");
+    }
+    // The reverted document has no text: the section is gone and the draft with it.
+    panel.frame();
+    assert!(!panel.shows("Ruby"), "no text in the reverted document");
+}
+
+/// Type on a path: Apply is disabled with a short note, Remove stays available for a reading the
+/// file may carry, and the section sends nothing to `type.ruby` for the path type.
+#[test]
+fn ruby_section_disables_apply_but_keeps_remove_on_type_on_a_path() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_doc::NodeKind as K;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
+    let line = {
+        use craft_geom::Shape as _;
+        craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).into_path(0.1)
+    };
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "漢字", CharStyle::default());
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    let id = NodeId(9001);
+    let node = vectorcraft_doc::Node::new(id, K::Text(Box::new(t)));
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ruby"), "the section is drawn for type on a path");
+    assert!(panel.shows("Ruby is not drawn on type on a path."), "the note is shown");
+    assert!(!panel.shows("applied"), "not shown as applied");
+    panel.type_into("Reading:", "かんじ");
+    assert!(!panel.enabled("Apply"), "Apply is disabled for type on a path");
+    assert!(!panel.enabled("Remove"), "Remove has nothing to take off");
+    // A reading the file carries there can still be removed; Remove stays enabled.
+    {
+        let mut app = panel.app();
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        if let Some(K::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.ruby = vec![RubySpan::new(0, 6, "かんじ")];
+        }
+    }
+    panel.frame();
+    assert!(panel.enabled("Remove"), "Remove is available when a reading is there");
+    panel.click("Remove");
+    let ruby = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.ruby.clone(),
+        _ => panic!("text"),
+    };
+    assert!(ruby(&panel.app()).is_empty(), "Remove took the reading off");
+    // Undo puts it back, showing the reading there is one to remove again.
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(ruby(&panel.app()).len(), 1);
+    assert!(panel.enabled("Remove"));
+}
+
+/// With several type objects selected the section says so and sends no action: it never edits
+/// only the first of them.
+#[test]
+fn ruby_section_is_disabled_for_several_selected_type_objects() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
+    let a = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(app.run("text.create", json!({"x": 20, "y": 90, "text": "かな", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ruby"), "the section is drawn");
+    assert!(panel.shows("Select a single text object to edit its ruby."), "the note is shown");
+    for name in ["Apply", "Remove", "Reading:", "Position:"] {
+        assert!(!panel.shows(name), "`{name}` is not drawn for several type objects");
+    }
+    // Selecting one type object again brings the section back, editing only that one.
+    panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Reading:"), "the section acts on the one selected type");
+    panel.type_into("Reading:", "かな");
+    panel.click("Apply");
+    let ruby = |id: NodeId, app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.ruby.clone(),
+        _ => panic!("text"),
+    };
+    assert!(ruby(a, &panel.app()).is_empty(), "the unselected type is left alone");
+    assert_eq!(ruby(b, &panel.app()).len(), 1, "the selected type gets the reading");
 }
