@@ -1,5 +1,7 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
+use std::collections::HashSet;
+
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, Selection};
@@ -30,11 +32,12 @@ pub(crate) struct ShownPicks {
     selection: Selection,
 }
 
-/// Whether `action` changes the selection: `Some(true)` when it keeps the rest of it, as a Shift-click does.
+/// Whether `action` changes the selection: `Some(true)` when it keeps the rest of it, as a Shift-click or a click that
+/// picks the key does.
 fn changes_selection(action: &Action) -> Option<bool> {
     let Action::Exec(cmd, args) = action else { return None };
     match cmd.as_str() {
-        "select.toggle" | "select.add" | "select.remove" => Some(true),
+        "select.toggle" | "select.add" | "select.remove" | "select.key" => Some(true),
         "guide.select" => Some(args["toggle"] == true),
         cmd if cmd.starts_with("select.") => Some(matches!(args["mode"].as_str(), Some("toggle" | "add" | "subtract"))),
         _ => None,
@@ -1016,24 +1019,31 @@ impl Session {
     }
 
     /// Picks the points and segments of the art the held press was made on again, on every path that the edit the
-    /// press entered left selected as a whole, before the first of `acts` that adds to the selection or takes from it.
+    /// press entered left selected as a whole, before the first of `acts` that adds to the selection, takes from it or
+    /// picks its key. One command puts them all back, and one more the key anchor.
     fn put_back_shown_picks(&mut self, acts: &mut Vec<Action>) {
         let Some((at, keeps)) = acts.iter().enumerate().find_map(|(at, action)| Some((at, changes_selection(action)?))) else { return };
         let Some(picks) = self.shown_picks.take() else { return };
         let Some(st) = self.active().filter(|st| keeps && picks.state == Some((st.uid, st.revision))) else { return };
         let now = &st.selection;
-        let lost = |id: &NodeId| now.contains(*id) && now.partial(*id).is_none();
-        let anchors: Vec<Value> =
-            picks.selection.anchors.iter().filter(|(id, _)| lost(id)).map(|(id, anchors)| json!({ "id": id.0, "anchors": anchors })).collect();
-        if anchors.is_empty() {
+        let shown = &picks.selection;
+        let selected: HashSet<NodeId> = now.objects.iter().copied().collect();
+        let items: Vec<Value> = shown
+            .anchors
+            .iter()
+            .filter(|(id, _)| selected.contains(id) && now.partial(**id).is_none())
+            .map(|(id, anchors)| match shown.segments.get(id) {
+                Some(segments) => json!({ "id": id.0, "anchors": anchors, "segments": segments }),
+                None => json!({ "id": id.0, "anchors": anchors }),
+            })
+            .collect();
+        if items.is_empty() {
             return;
         }
-        let segments = picks.selection.segments.iter().filter(|(id, _)| lost(id));
-        let segments =
-            segments.map(|(id, segments)| Action::Exec("select.segments".into(), json!({ "id": id.0, "segments": segments, "mode": "add" })));
-        let anchors = Action::Exec("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" }));
-        let back: Vec<Action> = std::iter::once(anchors).chain(segments).collect();
-        acts.splice(at..at, back);
+        let key = shown.key_anchor.filter(|(id, _)| !now.has_key() && selected.contains(id));
+        let key = key.map(|(id, (subpath, anchor))| Action::Exec("select.key".into(), json!({ "id": id.0, "anchor": [subpath, anchor] })));
+        let picks = Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": "replace" }));
+        acts.splice(at..at, std::iter::once(picks).chain(key));
     }
 
     /// Tell the active tool when the history moved, or another document became active, since it

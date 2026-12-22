@@ -7,6 +7,7 @@ use vectorcraft_doc::{LiveShape, NodeKind};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::lengths_measured;
+use crate::cmd::select::OBJECTS_WALKS;
 use crate::*;
 
 fn session() -> Session {
@@ -745,6 +746,118 @@ fn a_shift_click_as_a_length_is_entered_keeps_the_picks_on_the_other_paths() {
     ] {
         assert_eq!(picks(false, tool, at, to), want, "{tool} at {at:?} with no length to enter");
         assert_eq!(picks(true, tool, at, to), want, "{tool} at {at:?} as a length is entered");
+    }
+}
+
+/// Putting the shown picks back takes one selection change and the same walks over the selected objects for 2 paths and
+/// for 40, each with all its points and segments picked. A selection change for each path's segments needs more for 40.
+#[test]
+fn the_shown_picks_come_back_in_one_selection_change_however_many_paths_have_them() {
+    let work = |paths: usize| {
+        let mut s = session();
+        let third = rect(&mut s, 700.0, 500.0, 20.0, 20.0);
+        let picked: Vec<NodeId> =
+            (0..paths).map(|i| rect(&mut s, 100.0 + (i % 10) as f64 * 40.0, 100.0 + (i / 10) as f64 * 40.0, 20.0, 20.0)).collect();
+        s.select(|_, sel| {
+            sel.set(picked.iter().copied());
+            for id in &picked {
+                sel.anchors.insert(*id, (0..4).map(|anchor| (0, anchor)).collect());
+                sel.segments.insert(*id, (0..4).map(|segment| (0, segment)).collect());
+            }
+        })
+        .unwrap();
+        s.select_tool("directSelection", no_snapping()).unwrap();
+        let shown = s.shown_document();
+        let length = s.selection_path_length().unwrap() * 1.5;
+        s.execute("object.setLength", &json!({"length": length, "origin": [100, 100]})).unwrap();
+        s.set_press_shown(shown);
+        let before = (s.doc().unwrap().selections, OBJECTS_WALKS.get());
+        let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+        s.pointer(&PointerEvent::new(PointerKind::Down, 700.0, 500.0).with_mods(mods), no_snapping()).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!(selection.partial(third).map(|anchors| anchors.len()), Some(1), "{paths} paths: the anchor clicked");
+        assert_eq!(selection.segments.len(), paths);
+        assert_eq!(selection.segments.values().map(|segments| segments.len()).sum::<usize>(), paths * 4);
+        (s.doc().unwrap().selections - before.0, OBJECTS_WALKS.get() - before.1)
+    };
+    assert_eq!(work(40), work(2), "selection changes and walks over the selected objects");
+}
+
+/// A click without modifiers on one of several picked anchors makes it the key anchor, or cancels the key when it is
+/// that already, and a Shift-click elsewhere keeps the key anchor. The other picks stay, as without a length to enter.
+#[test]
+fn a_click_on_a_picked_anchor_as_a_length_is_entered_keeps_the_picks_and_sets_the_key_anchor() {
+    let after = |entering: bool, key: Option<(usize, usize)>, at: (f64, f64), shift: bool| {
+        let mut s = session();
+        rect(&mut s, 400.0, 400.0, 20.0, 20.0);
+        let (first, second) = (rect(&mut s, 100.0, 100.0, 100.0, 100.0), rect(&mut s, 300.0, 100.0, 100.0, 100.0));
+        s.select(|_, sel| {
+            sel.set([first, second]);
+            for id in [first, second] {
+                sel.anchors.insert(id, (0..4).map(|anchor| (0, anchor)).collect());
+            }
+            sel.key_anchor = key.map(|anchor| (first, anchor));
+        })
+        .unwrap();
+        s.select_tool("directSelection", no_snapping()).unwrap();
+        let mods = vectorcraft_tools::Mods { shift, ..Default::default() };
+        if entering {
+            scale_and_press_with(&mut s, Point::new(at.0, at.1), mods);
+        } else {
+            s.pointer(&PointerEvent::new(PointerKind::Down, at.0, at.1).with_mods(mods), no_snapping()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.0, at.1).with_mods(mods), no_snapping()).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        let count = |id: NodeId| selection.partial(id).map(|anchors| anchors.len());
+        assert_eq!((count(first), count(second)), (Some(4), Some(4)), "entering {entering}, key {key:?}, {at:?}");
+        selection.key_anchor.map(|(id, anchor)| (id == first, anchor))
+    };
+    let corner = (200.0, 200.0);
+    let Some((true, clicked)) = after(false, None, corner, false) else { panic!("the anchor clicked is the key without a length to enter") };
+    assert_eq!(after(true, None, corner, false), Some((true, clicked)), "the anchor clicked is the key");
+    let other = (0, (clicked.1 + 1) % 4);
+    assert_eq!(after(true, Some(other), corner, false), Some((true, clicked)), "the key moves to the anchor clicked");
+    assert_eq!(after(false, Some(clicked), corner, false), None);
+    assert_eq!(after(true, Some(clicked), corner, false), None, "a click on the key anchor cancels the key");
+    let elsewhere = (400.0, 400.0);
+    assert_eq!(after(false, Some(clicked), elsewhere, true), Some((true, clicked)));
+    assert_eq!(after(true, Some(clicked), elsewhere, true), Some((true, clicked)), "a Shift-click elsewhere keeps the key anchor");
+}
+
+/// Magic Wand with Shift on an object of another color, or with Alt, keeps the points and segments picked on the paths
+/// that stay selected, as it does without a length to enter.
+#[test]
+fn magic_wand_as_a_length_is_entered_keeps_the_picks_on_the_paths_that_stay_selected() {
+    let picks = |entering: bool, mods: vectorcraft_tools::Mods| {
+        let mut s = session();
+        let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        let red = rect(&mut s, 400.0, 400.0, 20.0, 20.0);
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let selected = if mods.alt { vec![square, red] } else { vec![square] };
+        s.select(|_, sel| {
+            sel.set(selected);
+            sel.anchors.insert(square, (0..4).map(|anchor| (0, anchor)).collect());
+            sel.segments.insert(square, (0..4).map(|segment| (0, segment)).collect());
+        })
+        .unwrap();
+        s.select_tool("magicWand", no_snapping()).unwrap();
+        if entering {
+            scale_and_press_with(&mut s, Point::new(410.0, 410.0), mods);
+        } else {
+            s.pointer(&PointerEvent::new(PointerKind::Down, 410.0, 410.0).with_mods(mods), no_snapping()).unwrap();
+        }
+        let selection = &s.doc().unwrap().selection;
+        let count = |picked: Option<usize>| picked.unwrap_or(0);
+        let anchors = count(selection.partial(square).map(|anchors| anchors.len()));
+        let segments = count(selection.segments.get(&square).map(|segments| segments.len()));
+        (selection.contains(square), anchors, segments, selection.contains(red))
+    };
+    for (mods, red) in
+        [(vectorcraft_tools::Mods { shift: true, ..Default::default() }, true), (vectorcraft_tools::Mods { alt: true, ..Default::default() }, false)]
+    {
+        assert_eq!(picks(false, mods), (true, 4, 4, red), "{mods:?} with no length to enter");
+        assert_eq!(picks(true, mods), (true, 4, 4, red), "{mods:?} as a length is entered");
     }
 }
 

@@ -7090,7 +7090,11 @@ selected group or compound path the same way, so the anchors given leave the sel
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
 With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
-It deselects a listed path if none of its listed anchors exist and leaves unselected paths alone.
+It deselects a listed path if none of its listed anchors exist and leaves unselected paths alone. An item may also give
+`segments`, `[[subpath, segment]…]`: they are selected with their endpoints. A segment the path does not have, or
+`segments` with another mode, is an error that changes nothing. With mode `add` or `subtract`, `select.magicWand` keeps
+the picked points and segments of the selected paths that do not match, and selects the matching objects it adds as whole
+objects.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -14477,9 +14481,13 @@ edges aligned to the pixel grid only take other lengths or a connector is joined
 
 Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
 Transform panel's reference point. A press on the canvas commits a typed value first. The selection tools, Free
-Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize. A refused
-value is reported in the status bar. The field is disabled, with the reason under it, while the selection has no length
-to set. The panel and the command are VectorCraft's own.
+Transform, Magic Wand and Eyedropper then act on what the canvas showed under the pointer before the resize.
+`object.setLength` leaves a path whose points are all picked selected as a whole object. A press that adds to the
+selection or takes from it (a Shift-click, a Shift-marquee, Magic Wand with Shift or Alt) first picks the points and
+segments again on the paths that lost them, and so does a click that sets or cancels the key object or key anchor. After
+any other press, those paths are selected as whole objects or as the press selects them. A refused value is reported in
+the status bar. The field is disabled, with the reason under it, while the selection has no length to set. The panel
+and the command are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}
