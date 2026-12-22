@@ -1243,7 +1243,7 @@ fn answer_light_color(h: &mut ThreeD, picker: craft::ui::dialog::DialogId, hex: 
 }
 
 /// The picker colors the light it opened for even after the selected light and page change. It refuses OK when the
-/// single light's color or the list changes. The parent dialog stores the lights in one undo step.
+/// single light's settings or the list changes. The parent dialog stores the lights in one undo step.
 #[test]
 fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     let mut h = drawn(SQUARE, REVOLVE);
@@ -1266,6 +1266,10 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     h.set("lightColor", json!("#abcdef"));
     refuses(&mut h, picker);
     assert_eq!(h.json("lightColor"), json!("#abcdef"));
+    let picker = press_light_color(&mut h);
+    h.set("lightIntensity", json!(35.0));
+    refuses(&mut h, picker);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"), "a change to another setting of the light refuses OK too");
 
     h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
     h.set("__light", json!(1));

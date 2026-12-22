@@ -248,7 +248,12 @@ pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids
         return Err(tl!("Finish the active edit first.").to_owned());
     }
     let steps = settings_steps(&plan_of(app, ids), &changed);
-    match steps.as_slice() {
+    run_steps(app, &steps)
+}
+
+/// Runs the `effect.setParams` commands `steps` as one undo step; nothing without any.
+fn run_steps(app: &mut VectorcraftApp, steps: &[Value]) -> Result<(), String> {
+    match steps {
         [] => Ok(()),
         [step] => app.run("effect.setParams", step["params"].clone()).map(|_| ()),
         _ => app.run("command.batch", json!({"label": LABEL, "commands": steps})).map(|_| ()),
@@ -294,7 +299,7 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
 pub(crate) enum ColorRow {
     /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
     Setting { targets: Vec<(u64, Target)>, key: String },
-    /// Light `index` of the light list the selected objects' 3D effects share with the first.
+    /// Light `index` of the light lists of the selected objects' 3D effects that [`share_light_color`] with the first.
     Light { targets: Vec<(u64, Target)>, index: usize },
     /// The base color of a document material.
     Material(Box<MaterialPreset>),
@@ -324,6 +329,56 @@ fn light_list(params: &Value) -> &[Value] {
     params.get("lights").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
+/// Whether a color picked for light `index` of the 3D effect `first` also goes to `other`: both have a single light, or
+/// lists of lights that differ in nothing but colors, and `other` takes a light color, which the classic effects don't.
+/// A setting a light leaves out counts as its default. A color of another light that is not `#rrggbb` counts as a
+/// difference, since `effect.setParams` refuses a list with one.
+fn share_light_color(first: &Target, other: &Target, index: usize) -> bool {
+    let Some(defaults) = vectorcraft_effects::default_params(&other.effect).filter(|defaults| defaults.get(LIGHT_COLOR).is_some()) else {
+        return false;
+    };
+    let is_color = |v: &Value| {
+        let digits = v.as_str().and_then(|hex| hex.strip_prefix('#'));
+        digits.is_some_and(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let colorless = |t: &Target| -> Vec<Value> {
+        let mut lights = light_list(&t.params).to_vec();
+        for (i, light) in lights.iter_mut().enumerate() {
+            let Some(light) = light.as_object_mut() else { continue };
+            if i == index || light.get("color").is_some_and(is_color) {
+                light.remove("color");
+            }
+            for (key, field) in revolve::LIGHT_KEYS {
+                if key != "color"
+                    && !light.contains_key(key)
+                    && let Some(default) = defaults.get(field)
+                {
+                    light.insert(key.into(), default.clone());
+                }
+            }
+            // 20 and 20.0 are the same setting.
+            for value in light.values_mut() {
+                if let Some(number) = value.as_f64() {
+                    *value = json!(number);
+                }
+            }
+        }
+        lights
+    };
+    colorless(first) == colorless(other)
+}
+
+/// The color that light `index` of `t` is drawn in: white when it has none of its own or one that can't be read.
+fn light_color(t: &Target, index: usize) -> Srgba {
+    let lights = light_list(&t.params);
+    let stored = if lights.is_empty() {
+        vectorcraft_effects::merged_params(&t.effect, &t.params).get(LIGHT_COLOR).cloned()
+    } else {
+        lights.get(index).and_then(|light| light.get("color")).cloned()
+    };
+    stored.as_ref().and_then(Value::as_str).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0))
+}
+
 /// Opens the Color Picker on the first selected 3D effect's color for this row.
 /// OK gives every target the color shown in the picker, even when confirmed without a color edit.
 fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
@@ -331,28 +386,20 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     finish(app);
     let Some(st) = app.session.active() else { return };
     let mut targets: Vec<(u64, Target)> = st.selection.objects.iter().filter_map(|id| Some((id.0, st.doc.node(*id).and_then(find)?))).collect();
-    let Some((_, first)) = targets.first() else { return };
-    let light = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key);
-    let lights = light_list(&first.params).to_vec();
-    if light.is_some() {
+    let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
+    let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {
         request.key = LIGHT_COLOR.into();
-    }
-    request.color = match light {
-        Some(index) if !lights.is_empty() => {
-            let color = lights.get(index).and_then(|light| light.get("color")).and_then(Value::as_str).and_then(Srgba::from_hex);
-            Some(color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)))
+        request.color = Some(light_color(&first, index));
+        targets.retain(|(_, t)| share_light_color(&first, t, index));
+        if light_list(&first.params).is_empty() {
+            ColorRow::Setting { targets, key: request.key.clone() }
+        } else {
+            ColorRow::Light { targets, index }
         }
-        _ => vectorcraft_effects::merged_params(&first.effect, &first.params).get(&request.key).and_then(Value::as_str).and_then(Srgba::from_hex),
-    };
-    if light.is_some() {
-        targets.retain(|(_, t)| {
-            light_list(&t.params) == lights.as_slice()
-                && vectorcraft_effects::default_params(&t.effect).is_some_and(|defaults| defaults.get(LIGHT_COLOR).is_some())
-        });
-    }
-    let row = match light {
-        Some(index) if !lights.is_empty() => ColorRow::Light { targets, index },
-        _ => ColorRow::Setting { targets, key: request.key.clone() },
+    } else {
+        let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
+        request.color = settings.get(&request.key).and_then(Value::as_str).and_then(Srgba::from_hex);
+        ColorRow::Setting { targets, key: request.key.clone() }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);
 }
@@ -365,7 +412,6 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
     }
     let hex = color.with_alpha(1.0).to_hex();
     let same = |stored: &str| stored.eq_ignore_ascii_case(&hex);
-    let ids = |targets: &[(u64, Target)]| targets.iter().map(|(id, _)| *id).collect::<Vec<u64>>();
     match row {
         ColorRow::Setting { targets, key } => {
             // Objects with different colors all take the picked one, also when the first already has it.
@@ -374,19 +420,26 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
             if targets.iter().all(|(_, t)| has(t)) {
                 return Ok(());
             }
-            send_to(app, Map::from_iter([(key.clone(), json!(hex))]), &ids(targets))
+            let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
+            send_to(app, Map::from_iter([(key.clone(), json!(hex))]), &ids)
         }
         ColorRow::Light { targets, index } => {
-            let mut lights = targets.first().map(|(_, t)| light_list(&t.params).to_vec()).unwrap_or_default();
-            let Some(light) = lights.get_mut(*index).and_then(Value::as_object_mut) else {
-                return Err(tl!("This light can't take a color.").to_owned());
-            };
-            // A light with no color of its own is white.
-            if same(light.get("color").and_then(Value::as_str).unwrap_or("#ffffff")) {
-                return Ok(());
+            // Each object keeps its own list, with the picked color in this light.
+            let mut steps = Vec::new();
+            for (id, t) in targets {
+                let mut lights = light_list(&t.params).to_vec();
+                let Some(light) = lights.get_mut(*index).and_then(Value::as_object_mut) else {
+                    return Err(tl!("This light can't take a color.").to_owned());
+                };
+                // A light with no color of its own is white. A stored value that is not a color is replaced.
+                if light.get("color").map_or_else(|| same("#ffffff"), |stored| stored.as_str().is_some_and(same)) {
+                    continue;
+                }
+                light.insert("color".into(), json!(hex));
+                let params = json!({"ids": [id], "index": t.index, "item": t.item, "params": {"lights": lights}});
+                steps.push(json!({"command": "effect.setParams", "params": params}));
             }
-            light.insert("color".into(), json!(hex));
-            send_to(app, Map::from_iter([("lights".to_owned(), Value::Array(lights))]), &ids(targets))
+            run_steps(app, &steps)
         }
         ColorRow::Material(opened) => material_library::set_base_color(app, opened, color),
     }
@@ -860,12 +913,13 @@ pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), Strin
 /// Marks in `fields` (the first selected object's 3D effect) each setting that the 3D effect of
 /// another selected object has with another value, including each material property separately.
 /// An edit of a mixed setting applies to every effect. The light list (`lights`, where null
-/// is the single light) is left as it is.
+/// is the single light) is left as it is. A light's color is mixed when the effects its Color Picker
+/// writes to ([`share_light_color`]) show it differently: `lightColor` for the single light, and the
+/// light's key in [`revolve::LIGHT_PICKS`] for one of a list.
 pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let Some(st) = app.session.active() else { return };
-    let effects =
-        st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params));
-    let effects: Vec<_> = effects.collect();
+    let targets: Vec<Target> = st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).collect();
+    let effects: Vec<_> = targets.iter().map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params)).collect();
     for (field, key, default) in materials::MATERIAL_KEYS {
         let mut values =
             effects.iter().filter_map(|p| p.get(vectorcraft_effects::MATERIAL)).map(|m| m.get(key).and_then(Value::as_f64).unwrap_or(default));
@@ -885,11 +939,20 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| differs(v, value)))
+            .filter(|(key, value)| !["lights", LIGHT_COLOR].contains(&key.as_str()) && first.get(key.as_str()).is_some_and(|v| differs(v, value)))
             .map(|(key, _)| key)
             .collect();
         for key in differing {
             fields.set_mixed(key.as_str());
+        }
+    }
+    let Some(first) = targets.first() else { return };
+    let single = light_list(&first.params).is_empty();
+    let keys: &[&str] = if single { &[LIGHT_COLOR] } else { &revolve::LIGHT_PICKS };
+    for (index, key) in keys.iter().enumerate() {
+        let shown = light_color(first, index);
+        if targets.iter().skip(1).any(|t| light_color(t, index) != shown && share_light_color(first, t, index)) {
+            fields.set_mixed(*key);
         }
     }
 }

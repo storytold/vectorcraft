@@ -652,7 +652,8 @@ pub(super) fn drop_untaken_light_keys(effect: &str, params: &mut serde_json::Map
     }
 }
 
-const LIGHT_KEYS: [(&str, &str); 6] = [
+/// Each setting of a light in a list, with the effect parameter that holds it for the single light.
+pub(crate) const LIGHT_KEYS: [(&str, &str); 6] = [
     ("color", "lightColor"),
     ("intensity", "lightIntensity"),
     ("rotation", "lightRotation"),
@@ -734,7 +735,12 @@ pub(super) fn set_light_value(fields: &mut DialogFields, key: &str, value: Value
     store_selected(fields, &selected);
 }
 
-/// Picker request keys indexed by light, so the answer goes to the light the picker opened for.
+/// Set as mixed in the selected light's rows when the selected objects show different colors for that light of their lists.
+/// `lightColor` keeps the first object's color there, which the rows write back with the light's other settings.
+const LIGHT_COLOR_MIXED: &str = "__lightColorMixed";
+
+/// Picker request keys indexed by light, so the answer goes to the light the picker opened for. The 3D and Materials
+/// panel marks a key as mixed when the selected objects show different colors for that light.
 pub(crate) const LIGHT_PICKS: [&str; vectorcraft_three_d::MAX_LIGHTS] = [
     "__lightPick0",
     "__lightPick1",
@@ -748,7 +754,7 @@ pub(crate) const LIGHT_PICKS: [&str; vectorcraft_three_d::MAX_LIGHTS] = [
     "__lightPick9",
 ];
 
-/// The light list or single light's color for the light targeted by `key`. A missing target has no snapshot.
+/// The light list, or the single light's six settings, for the light targeted by `key`. A missing target has no snapshot.
 pub(super) fn picked_lights(host: &craft::ui::dialog::DialogHost, parent: craft::ui::dialog::DialogId, key: &str) -> Option<Value> {
     let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
     let fields = host.get_by_id::<HostedParamDialog>(parent)?.fields();
@@ -756,7 +762,7 @@ pub(super) fn picked_lights(host: &craft::ui::dialog::DialogHost, parent: craft:
         list.get(index)?.as_object()?;
         Some(Value::Array(list))
     } else {
-        (index == 0).then(|| fields.text("lightColor").map_or(Value::Null, Value::from))
+        (index == 0).then(|| light_record(fields))
     }
 }
 
@@ -788,7 +794,8 @@ pub(super) fn answer_light_color(
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
         let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
-        let fill = if fields.is_mixed("lightColor") { Mixed::Mixed } else { Mixed::Same(color) };
+        let mixed = fields.is_mixed("lightColor") || fields.is_mixed(LIGHT_COLOR_MIXED);
+        let fill = if mixed { Mixed::Mixed } else { Mixed::Same(color) };
         let swatch = Swatch::new(tl!("Color"), fill).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color("lightColor", color);
@@ -830,6 +837,10 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
                 let mut selected = selected_light(fields);
                 let before = light_record(&selected);
+                let pick = LIGHT_PICKS.get(light_index(fields, explicit_lights(fields).map_or(1, |list| list.len())));
+                if pick.is_some_and(|key| fields.is_mixed(key)) {
+                    selected.set_mixed(LIGHT_COLOR_MIXED);
+                }
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
                 let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
@@ -840,8 +851,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 let out = rows.show(ui);
                 cx.gesture(&out.events);
                 // The nested rows report the swatch's press to this row, which passes it on to the host.
-                let index = light_index(fields, explicit_lights(fields).map_or(1, |list| list.len()));
-                if let (Some(request), Some(key)) = (out.pick_color, LIGHT_PICKS.get(index)) {
+                if let (Some(request), Some(key)) = (out.pick_color, pick) {
                     cx.pick_color(key, request.color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)));
                 }
                 if light_record(&selected) != before {
