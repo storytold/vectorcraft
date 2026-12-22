@@ -693,15 +693,37 @@ pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -
 /// ([`with_write_record`]). The contents noted for the file before ([`note_contents`]) are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn note_written(path: &Path) {
-    WRITTEN_CONTENTS.with(|w| {
-        if let Some(contents) = w.borrow_mut().as_mut() {
-            contents.remove(&contents_key(path));
-        }
-    });
+    forget_under(|| contents_key(path));
     let record = WRITE_RECORD.with(|r| r.borrow().clone());
     if let Some(record) = record {
         record(path);
     }
+}
+
+/// Forgets the contents noted ([`note_contents`]) for the file at the real path `real`, or for every
+/// file in the folder there. A link at `real` is not followed: the notes of the file it leads to
+/// stay. For a change that no file writer made, such as a script's copy or rename, which is not
+/// given to the write record.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_contents(real: &Path) {
+    forget_under(|| {
+        let link = std::fs::symlink_metadata(real).is_ok_and(|meta| meta.file_type().is_symlink());
+        if link { crate::cmd::findfiles::plain(real.to_path_buf()) } else { contents_key(real) }
+    });
+}
+
+/// Forgets the contents noted for the file `key` gives, or for every file in the folder it gives.
+/// `key` is called only when something is noted.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_under(key: impl FnOnce() -> PathBuf) {
+    WRITTEN_CONTENTS.with(|w| {
+        if let Some(contents) = w.borrow_mut().as_mut().filter(|contents| !contents.is_empty()) {
+            let key = key();
+            if contents.remove(&key).is_none() && !key.is_file() {
+                contents.retain(|noted, _| !noted.starts_with(&key));
+            }
+        }
+    });
 }
 
 /// The SHA-256 digest of the last noted write to each path.
