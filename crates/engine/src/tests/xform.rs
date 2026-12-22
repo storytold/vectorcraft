@@ -1270,6 +1270,17 @@ fn distort_command_maps_corners() {
     assert!(close(bounds(&s, a), Rect::new(0.0, 0.0, 100.0, 100.0)));
 }
 
+/// Free Distort warps an object listed twice in `ids` once.
+#[test]
+fn distort_command_warps_an_object_listed_twice_once() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let corners = json!([[0, 0], [200, 0], [200, 200], [0, 200]]);
+    let r = s.execute("object.distort", &json!({"ids": [a.0, a.0], "corners": corners})).unwrap();
+    assert_eq!(r["ids"], json!([a.0]));
+    assert!(close(bounds(&s, a), Rect::new(0.0, 0.0, 200.0, 200.0)), "{:?}", bounds(&s, a));
+}
+
 /// Free Distort warps the art of a linked opacity mask with the object it masks, and one undo puts
 /// both back; an unlinked mask stays where it is.
 #[test]
