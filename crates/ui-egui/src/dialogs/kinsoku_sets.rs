@@ -15,6 +15,8 @@
 //! Behavior reference: the help page
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-kinsoku-for-japanese-line-breaking.html>.
 
+use std::borrow::Borrow;
+
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _};
@@ -101,6 +103,11 @@ fn listed(k: &KinsokuSet) -> Value {
     v
 }
 
+/// The object entries of a set list, without copying their category strings.
+fn listed_sets(sets: &Value) -> impl Iterator<Item = &Map<String, Value>> {
+    sets.as_array().into_iter().flatten().filter_map(Value::as_object)
+}
+
 fn name_of(set: &Map<String, Value>) -> &str {
     set.get("name").and_then(Value::as_str).unwrap_or_default()
 }
@@ -130,17 +137,17 @@ fn take_fields(cats: &[String; 4], set: &mut Map<String, Value>) {
 /// "Kinsoku Set N", the first N that no set in `sets` and none of the document's sets at open (`opened`) is
 /// named. A set Delete took out keeps its name out of New's, so OK gives its paragraphs Hard instead of
 /// the new set's characters.
-fn new_name(sets: &[Map<String, Value>], opened: &[String]) -> String {
-    let taken = |n: &str| sets.iter().any(|s| KinsokuSet::same_name(name_of(s), n)) || opened.iter().any(|k| KinsokuSet::same_name(k, n));
+fn new_name(sets: &[impl Borrow<Map<String, Value>>], opened: &[String]) -> String {
+    let taken = |n: &str| sets.iter().any(|s| KinsokuSet::same_name(name_of(s.borrow()), n)) || opened.iter().any(|k| KinsokuSet::same_name(k, n));
     (1..).map(|n| format!("Kinsoku Set {n}")).find(|n| !taken(n)).unwrap_or_default()
 }
 
 /// Why `typed` cannot name a set beside `sets`: the document's naming rule, or another set of the dialog with it.
-fn name_problem(sets: &[Map<String, Value>], typed: &str) -> Option<PresetError> {
+fn name_problem(sets: &[impl Borrow<Map<String, Value>>], typed: &str) -> Option<PresetError> {
     if KinsokuSet::clean_name(typed).is_none() {
         return Some(PresetError::InvalidName);
     }
-    sets.iter().any(|s| KinsokuSet::same_name(name_of(s), typed)).then_some(PresetError::NameTaken)
+    sets.iter().any(|s| KinsokuSet::same_name(name_of(s.borrow()), typed)).then_some(PresetError::NameTaken)
 }
 
 /// The character `code` names: `U+3001`, `u+3001` or `3001`, in hexadecimal.
@@ -151,7 +158,7 @@ fn code_char(code: &str) -> Option<char> {
 }
 
 /// New's starting points: the built-in sets, then the dialog's own.
-fn bases(list: &[Map<String, Value>]) -> Vec<Entry<String>> {
+fn bases(list: &[&Map<String, Value>]) -> Vec<Entry<String>> {
     let mut v = vec![
         Entry::new("hard".to_owned(), tl!("Hard").to_owned()),
         Entry::new("soft".to_owned(), tl!("Soft").to_owned()),
@@ -200,7 +207,7 @@ impl KinsokuDialog {
 
     /// The sets the dialog holds that are sets, as the command takes them.
     fn list(&self) -> Vec<Map<String, Value>> {
-        self.sets.as_array().map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect()).unwrap_or_default()
+        listed_sets(&self.sets).cloned().collect()
     }
 
     /// Is `sets` a list of sets? One that is not is kept as it is.
@@ -360,20 +367,24 @@ impl KinsokuDialog {
     }
 
     fn body(&mut self, ui: &mut Ui) {
-        let list = self.list();
-        let rows: Vec<PresetRow<String>> = list.iter().map(|s| PresetRow::item(name_of(s).to_owned(), name_of(s), 0)).collect();
-        let mut value = list.get(self.index(list.len())).map(|s| name_of(s).to_owned());
-        let suggestion = new_name(&list, &self.opened);
-        let source = PresetSource::listed(&rows);
-        let refuses = |typed: &str| name_problem(&list, typed);
-        let picker = PresetPicker::new(tl!("Kinsoku Set"), Bind::bound(&mut value), &source, Bind::bound(&mut self.picker))
-            .field(PickerField::Name)
-            .placeholder(tl!("None"));
-        let out = NamedPresetRow::new(tl!("Kinsoku Set"), picker).suggest_name(suggestion).check_name(NameCheck::of_host(&refuses)).show(ui);
-        self.apply(out.events);
+        let events = {
+            let list: Vec<_> = listed_sets(&self.sets).collect();
+            let rows: Vec<PresetRow<String>> = list.iter().map(|s| PresetRow::item(name_of(s).to_owned(), name_of(s), 0)).collect();
+            let mut value = list.get(self.index(list.len())).map(|s| name_of(s).to_owned());
+            let suggestion = new_name(&list, &self.opened);
+            let source = PresetSource::listed(&rows);
+            let refuses = |typed: &str| name_problem(&list, typed);
+            let picker = PresetPicker::new(tl!("Kinsoku Set"), Bind::bound(&mut value), &source, Bind::bound(&mut self.picker))
+                .field(PickerField::Name)
+                .placeholder(tl!("None"));
+            NamedPresetRow::new(tl!("Kinsoku Set"), picker).suggest_name(suggestion).check_name(NameCheck::of_host(&refuses)).show(ui).events
+        };
+        self.apply(events);
 
-        let list = self.list();
-        let entries = bases(&list);
+        let (entries, empty) = {
+            let list: Vec<_> = listed_sets(&self.sets).collect();
+            (bases(&list), list.is_empty())
+        };
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Based on:")).show(ui);
             if let Some(base) = Select::new(tl!("Based on:"), Bind::given(self.base.clone()), &entries).show(ui).events.committed().cloned() {
@@ -381,7 +392,7 @@ impl KinsokuDialog {
                 self.edited();
             }
         });
-        if list.is_empty() {
+        if empty {
             self.show_problem(ui);
             return;
         }

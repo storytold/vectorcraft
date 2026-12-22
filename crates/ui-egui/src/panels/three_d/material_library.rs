@@ -219,8 +219,13 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
     fields.set("height", f64::from(s.height_scale));
     fields.set("offsetU", f64::from(s.offset[0]));
     fields.set("offsetV", f64::from(s.offset[1]));
-    let out =
-        ui.push_id((scope, "material-properties"), |ui| ParamRows::new(tl!("Material Properties"), &params, Bind::given(fields)).show(ui)).inner;
+    // The base color prints with the 3D art: over a CMYK document its row draws the nearest printable color.
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let out = ui
+        .push_id((scope, "material-properties"), |ui| {
+            crate::panels::color::printed_rows(ParamRows::new(tl!("Material Properties"), &params, Bind::given(fields)), cmyk).show(ui)
+        })
+        .inner;
     if out.events.iter().any(|event| matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. }))
         && let Some(values) = out.values
     {

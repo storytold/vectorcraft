@@ -6,8 +6,9 @@ use super::{
     effects, has_multi, ok, selected_roots, str_param,
 };
 use super::{optical_center, transform::transform_patterns};
+use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
-use vectorcraft_doc::hit::{drawn_key_transforms, drawn_transform};
+use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -23,9 +24,18 @@ impl Session {
     pub fn transform_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
     }
-    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info.
-    /// With Direct Selection, the bounds include the selected anchors and any objects selected whole.
-    /// Returns `None` when the selection has no bounds.
+    /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
+    /// moves is measured there. The box around the selection and its handles.
+    pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
+        let doc = &self.doc().ok()?.doc;
+        let ids = outermost(doc, ids.to_vec());
+        let shown = drawn_document(doc, ids.iter().copied());
+        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
+    }
+    /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
+    /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
+    /// Selection, the bounds include the selected anchors and any objects selected whole. Returns
+    /// `None` when the selection has no bounds.
     pub fn selection_page_bounds(&self) -> Option<Rect> {
         self.selection_page_readout().map(|readout| readout.rect)
     }
@@ -34,8 +44,19 @@ impl Session {
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();
-        effects::preview::anchor_page_readout_with(&st.selection, &st.doc, measure)
-            .or_else(|| effects::preview::page_bounds_readout_with(&st.doc, &st.selection.objects, measure))
+        let readout = |ids| {
+            let ids = outermost(&st.doc, ids);
+            let shown = drawn_document(&st.doc, ids.iter().copied());
+            effects::preview::page_bounds_readout_with(&shown, &ids, measure)
+        };
+        if st.selection.anchors.is_empty() {
+            return readout(st.selection.objects.clone());
+        }
+        let objects = readout(st.selection.whole());
+        let anchors = st.selection.drawn_anchors_box(&st.doc);
+        craft_geom::union_opt(objects.map(|r| r.rect), anchors)
+            .map(|rect| effects::preview::PageBoundsReadout { rect, approximate: objects.is_some_and(|r| r.approximate) })
+            .or_else(|| readout(st.selection.objects.clone()))
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds
@@ -275,7 +296,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 if let Some(n) = d.node_mut(*id) {
                     n.transform(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc });
                     if canvas_tiles {
-                        super::pixelgrid::move_tiles(n, Affine::translate(*dv));
+                        vectorcraft_doc::pattern::transform_patterns_only(n, Affine::translate(*dv));
                     }
                     record(*id, xf, sc);
                     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m);

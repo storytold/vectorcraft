@@ -41,8 +41,8 @@ pub(crate) const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity pla
 pub(crate) struct Menus {
     key: Option<u64>,
     target: Option<Target>,
-    /// The context, viewport, and pass last classified by [`last_press`].
-    last_input_pass: Option<InputPass>,
+    /// The root and current floating document pass last classified by [`last_press`].
+    last_input_pass: [Option<InputPass>; 2],
     /// The app-wide wrapping counter advanced when [`pressed_pass`] counts input, or `None` before the first count.
     pressed: Option<u64>,
     /// One bit per pointer button with a press away from the canvas waiting for its release ([`pressed_pass`]).
@@ -179,6 +179,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     prefs.repeat_options_on_make.hash(&mut h);
+    prefs.menu_toggle_checkmarks.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
@@ -419,10 +420,11 @@ pub(crate) fn input_pass(ctx: &egui::Context) -> InputPass {
 /// result and leave the waiting presses alone.
 pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
     let pass = input_pass(ctx);
-    if app.menus.last_input_pass == Some(pass) {
+    let index = usize::from(pass.viewport != egui::ViewportId::ROOT);
+    if app.menus.last_input_pass[index] == Some(pass) {
         return app.menus.pressed;
     }
-    app.menus.last_input_pass = Some(pass);
+    app.menus.last_input_pass[index] = Some(pass);
     let (pressed, in_text, presses_away_from_canvas) = pressed_pass(app, ctx, pass, app.menus.presses_away_from_canvas);
     app.menus.presses_away_from_canvas = presses_away_from_canvas;
     // Input in the edited text counts only when it changed what the rows read from the text since the last rebuild.
@@ -430,6 +432,15 @@ pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Optio
         app.menus.pressed = Some(app.menus.pressed.unwrap_or_default().wrapping_add(1));
     }
     app.menus.pressed
+}
+
+/// Classify the active floating document after its canvas handled input. Only a changed menu
+/// input counter needs to wake the root window.
+pub(crate) fn floating_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let before = app.menus.pressed;
+    if last_press(app, ctx) != before {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 /// Classifies the pass's events when [`last_press`] needs a fresh result. Returns whether the input counts, whether

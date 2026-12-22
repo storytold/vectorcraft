@@ -329,15 +329,15 @@ fn every_color_group_shows_its_swatches_at_once_by_default() {
         let mut app = app();
         app.ui.swatches_view = view;
         app.run("swatch.newGroup", json!({"name": "Second"})).unwrap();
-        app.run("swatch.new", json!({"name": "Teal", "color": "#00ffff", "group": "Second"})).unwrap();
+        app.run("swatch.new", json!({"name": "Second Cyan", "color": "#00ffff", "group": "Second"})).unwrap();
         app.run("swatch.new", json!({"name": "Navy", "color": "#000080", "group": "Second"})).unwrap();
         let mut panel = Panel::new(app, show);
-        for row in ["Red, #ed1c24", "Brights, 5 presets", "Bright Red, #ff1d25", "Second, 2 presets", "Teal, #00ffff"] {
+        for row in ["Red, #ed1c24", "Brights, 5 presets", "Bright Red, #ff1d25", "Second, 2 presets", "Second Cyan, #00ffff"] {
             assert!(panel.shows(row), "{view:?}: {row} is in view");
         }
         panel.click("Bright Red, #ff1d25");
-        panel.click_with("Teal, #00ffff", Modifiers::COMMAND);
-        assert_eq!(selected(&panel.app()), ["Bright Red", "Teal"], "{view:?}: swatches of two groups are picked together");
+        panel.click_with("Second Cyan, #00ffff", Modifiers::COMMAND);
+        assert_eq!(selected(&panel.app()), ["Bright Red", "Second Cyan"], "{view:?}: swatches of two groups are picked together");
         assert!(!panel.shows("Back"), "{view:?}");
     }
 }
@@ -406,8 +406,7 @@ fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     assert!(!panel.shows("Back") && panel.shows("Vivid, 0 presets"));
 }
 
-/// Dropping an ungrouped swatch onto a color group's folder row moves it to the end of that group, with color groups
-/// shown inline (the default) and as folders.
+/// Dropping an ungrouped swatch onto a color group moves it inside that group in both layouts.
 #[test]
 fn dropping_an_ungrouped_swatch_onto_a_folder_moves_it_into_that_group() {
     use crate::tests::panel_harness::Panel;
@@ -419,8 +418,17 @@ fn dropping_an_ungrouped_swatch_onto_a_folder_moves_it_into_that_group() {
             app.ui.swatches_view = view;
             let mut panel = Panel::new(app, show);
             let undo = undo_steps(&panel.app());
+            let before = names_of(&panel.app(), Some("Brights"));
             panel.drag("Red, #ed1c24", "Brights, 5 presets", egui::Modifiers::NONE);
-            assert_eq!(names_of(&panel.app(), Some("Brights")).last().map(String::as_str), Some("Red"), "folders {folders}, {view:?}");
+            let mut after = names_of(&panel.app(), Some("Brights"));
+            if folders {
+                assert_eq!(after.last().map(String::as_str), Some("Red"), "folders, {view:?}");
+            }
+            let moved =
+                after.iter().position(|swatch| swatch == "Red").unwrap_or_else(|| panic!("Red is in Brights with folders {folders}, {view:?}"));
+            after.remove(moved);
+            assert_eq!(after, before, "the other swatches keep their order with folders {folders}, {view:?}");
+            assert!(!names_of(&panel.app(), None).iter().any(|swatch| swatch == "Red"));
             assert_eq!(undo_steps(&panel.app()), undo + 1);
         }
     }
@@ -2213,6 +2221,28 @@ fn selecting_art_scrolls_to_its_swatch() {
     let mut model = std::mem::take(&mut app.ui.swatches_panel);
     assert_eq!(model.focus(&app, Some("Last Ink")), None);
     app.ui.swatches_panel = model;
+}
+
+#[test]
+fn unchanged_art_selection_keeps_the_panels_selection() {
+    let mut app = app();
+    let first = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let second = app.run("shape.rectangle", json!({"x": 60, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [first, second.clone()]})).unwrap();
+    let mut model = Model::default();
+    assert_eq!(model.focus(&app, Some("White")).as_deref(), Some("White"));
+    model.set_swatches(vec!["Red".into()]);
+    assert!(model.selection_is_current(&app));
+    assert_eq!(model.focus(&app, Some("White")), None);
+    assert_eq!(model.names(), vec!["Red"]);
+    assert_eq!(model.focus(&app, Some("Black")).as_deref(), Some("Black"));
+    assert_eq!(model.names(), vec!["Red"]);
+
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    assert!(!model.selection_is_current(&app));
+    assert_eq!(model.focus(&app, Some("Black")).as_deref(), Some("Black"));
+    assert!(model.names().is_empty());
+    assert!(model.selection_is_current(&app));
 }
 
 /// Deselecting art keeps its swatch highlighted (not the White new art gets) until the paints for
