@@ -452,6 +452,22 @@ fn add_variation_cmap(
     cmap.encoding_records.insert(index, EncodingRecord::new(PlatformId::Unicode, 5, CmapSubtable::Format14(table)));
     Ok(())
 }
+
+fn post_table(letters: &Letters, cff: bool) -> Post {
+    let mut post = if cff && letters.plan.is_variable() && !letters.named_glyphs.is_empty() {
+        let nominal_names: Vec<_> = letters.keys().copied().map(crate::font_formats::glyph_name).collect();
+        let names =
+            [".notdef", "space"].into_iter().chain(nominal_names.iter().map(String::as_str)).chain(letters.named_glyphs.keys().map(String::as_str));
+        Post::new_v2(names)
+    } else {
+        Post { version: Version16Dot16::VERSION_3_0, ..Default::default() }
+    };
+    post.italic_angle = Fixed::from_i32(i32::from(letters.plan.italic_angle));
+    post.underline_position = (-100).into();
+    post.underline_thickness = 50.into();
+    post
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -491,7 +507,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let (mut cap_top, mut x_top) = (None, None);
     for (&ch, (path, width)) in letters.iter() {
         let offset = letters.plan.bearing_offset(ch);
-        let bbox = if cff {
+        let bbox = if cff && letters.plan.is_variable() {
+            crate::font_formats::positioned_cubic_outline(path, offset).map_err(|e| format!("{e}\n{ch}"))?.1
+        } else if cff {
             let (bbox, program) = crate::font_formats::cff_glyph(path, *width, offset).map_err(|e| format!("{e}\n{ch}"))?;
             cff_glyphs.push((crate::font_formats::glyph_name(ch), program));
             bbox
@@ -515,7 +533,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     }
     let mut named_ids = BTreeMap::new();
     for (name, (path, width)) in &letters.named_glyphs {
-        let bbox = if cff {
+        let bbox = if cff && letters.plan.is_variable() {
+            crate::font_formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?.1
+        } else if cff {
             let (bbox, program) = crate::font_formats::cff_glyph(path, *width, 0).map_err(|error| format!("{error}\n{name}"))?;
             cff_glyphs.push((name.clone(), program));
             bbox
@@ -649,13 +669,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ul_unicode_range_4: ranges[3],
         ..Default::default()
     };
-    let post = Post {
-        version: Version16Dot16::VERSION_3_0,
-        italic_angle: Fixed::from_i32(i32::from(angle)),
-        underline_position: (-100).into(),
-        underline_thickness: 50.into(),
-        ..Default::default()
-    };
+    let post = post_table(letters, cff);
     let maxp = Maxp {
         num_glyphs: count,
         max_points: Some(points as u16),
@@ -685,8 +699,10 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         .map_err(|e| e.to_string())?;
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
-        let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
-        font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
+        if !letters.plan.is_variable() {
+            let bbox = [bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max];
+            font.add_raw(Tag::new(b"CFF "), crate::font_formats::cff_data(cff_glyphs, family, bbox, letters)?);
+        }
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
@@ -1041,11 +1057,25 @@ mod tests {
         }
         let variable = Features { width_axis: true, ..features.clone() };
         variable.apply(&mut letters)?;
-        let bytes = compile(&letters, "Variable Variation Test", "")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
-        let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing variable alternate")?;
-        assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
-        assert_eq!(face.glyph_hor_advance(alt), Some(525));
+        for bytes in [compile(&letters, "Variable Variation Test", "")?, compile_otf(&letters, "Variable Variation Test", "")?] {
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing variable alternate")?;
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+            assert_eq!(face.glyph_hor_advance(alt), Some(525));
+        }
+        // A fractional outline that survives nominal quantization must also survive at the
+        // narrow endpoint. Scaling the raw fractions first would collapse both x coordinates.
+        for (left, right) in [(1.34, 1.51), (2., 3.), (-3., -2.)] {
+            letters.named_glyphs.insert("A.alt".into(), (Rect::new(left, 0., right, 700.).to_path(0.1), 700));
+            let bytes = compile_otf(&letters, "Narrow Variation Test", "")?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing narrow alternate")?;
+            assert_eq!(face.glyph_index_by_name("A.alt"), Some(alt));
+            assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+            assert_eq!(face.glyph_hor_advance(alt), Some(525));
+            assert!(face.glyph_bounding_box(alt).is_some_and(|bounds| bounds.x_max > bounds.x_min), "{left} to {right}");
+        }
+
         let invalid = Features {
             variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
             ..Default::default()
