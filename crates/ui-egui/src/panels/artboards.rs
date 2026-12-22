@@ -12,6 +12,9 @@
 //! artboard, and a click there locks or unlocks the artboard (`artboard.setProps` with `locked`); Delete
 //! leaves locked artboards.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use craft::behavior::{EditEvent, IconId, Selection, SelectionChange};
 use craft::pages::ui::list::{PageList, PageListEvent, PageListRow};
 use craft::ui::buttons::IconButton;
@@ -517,17 +520,40 @@ fn select_copies(app: &mut VectorcraftApp, all: &[usize], r: &Value) {
     }
 }
 
+/// The rows describe document content and label names, independent of selection and view.
+fn artboard_rows(doc: &Arc<vectorcraft_doc::Document>, revision: u64) -> Rc<Vec<PageListRow>> {
+    type RowsMemo = super::memo::Memo<vectorcraft_doc::Document, Vec<PageListRow>>;
+    thread_local! {
+        static ROWS: std::cell::RefCell<(crate::i18n::Lang, RowsMemo)> = std::cell::RefCell::new((crate::i18n::Lang::EN, RowsMemo::default()));
+    }
+    ROWS.with(|m| {
+        let mut cached = m.borrow_mut();
+        let lang = crate::i18n::current();
+        if cached.0 != lang {
+            *cached = (lang, super::memo::Memo::default());
+        }
+        cached.1.get(doc, revision, || {
+            doc.artboards
+                .iter()
+                .map(|a| {
+                    let row = PageListRow::new(a.name.clone()).locked(a.locked);
+                    if let Some(label) = a.guide_label { row.color_label(label.rgb(), crate::i18n::t(&label.label_text())) } else { row }
+                })
+                .collect()
+        })
+    })
+}
+
 /// Draw the artboard list and its commands, filling the space above a sized panel's footer.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let rows: Vec<PageListRow> =
-        app.session.active().map(|d| d.doc.artboards.iter().map(|a| PageListRow::new(a.name.clone()).locked(a.locked)).collect()).unwrap_or_default();
-    if rows.is_empty() {
+    let Some(st) = app.session.active().filter(|st| !st.doc.artboards.is_empty()) else {
         super::empty_state(ui, "dc-artboards", tl!("No document"), tl!("Open a document to see its artboards."));
         return;
-    }
+    };
+    let rows = artboard_rows(&st.doc, st.revision);
     let n = rows.len();
     let active = selected(app, n);
-    let uid = app.session.active().map_or(0, |d| d.uid);
+    let uid = st.uid;
     let anchor = app.ui.artboards_ui.anchor.filter(|(u, _)| *u == uid).map(|(_, row)| row);
     let mut picked = Selection::new(picked(app, n), Some(active), anchor);
     // Select All's keys with the rows focused are the app's ([`selects_all`]): every artboard with the Artboard tool,

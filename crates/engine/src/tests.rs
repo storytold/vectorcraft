@@ -125,6 +125,7 @@ pub(super) mod linkspanel;
 mod linkwatch;
 mod liquify;
 mod live;
+mod live_ellipse_anchors;
 mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
