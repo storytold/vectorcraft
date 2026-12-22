@@ -135,11 +135,18 @@ impl PlacedDocument {
 
     /// The placed artwork, using the reads retained by a prepared document when available.
     pub fn art_in(&self, n: &Node, doc: Option<&Document>) -> Vec<Node> {
-        self.art_in_budget(n, doc, None).into_iter().collect()
+        self.art_in_budget(n, doc, None, None).into_iter().collect()
     }
 
-    /// Reserve the read artwork before copying and transforming it for live expansion.
-    pub(crate) fn art_in_budget(&self, n: &Node, doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    /// Reserve the read artwork before copying and transforming it for live expansion. Art that
+    /// `place` gives stands for the file's art as placed.
+    pub(crate) fn art_in_budget(
+        &self,
+        n: &Node,
+        doc: Option<&Document>,
+        reserve: Option<&dyn Fn(usize) -> bool>,
+        place: Option<FileArtHook>,
+    ) -> Option<Node> {
         if crossed() {
             return reserve.is_none_or(|charge| charge(2)).then(|| self.crossed_art(n));
         }
@@ -148,6 +155,10 @@ impl PlacedDocument {
         let xf = self.art_xf(read.frame)?;
         if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
             return None;
+        }
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes })) {
+            g.id = n.id;
+            return Some(g);
         }
         Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
     }
@@ -212,6 +223,41 @@ impl PlacedDocument {
         let (w, h) = image_size(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
         let px = Affine::scale_non_uniform(self.width / w as f64, self.height / h as f64);
         Some(ImageObject { key: self.key.clone(), width: w, height: h, xf: self.xf * px, link: None, placement: Default::default(), pixels: None })
+    }
+}
+
+/// The art of a placed document as its file holds it, for a [`FileArtHook`].
+pub struct FileArt<'a> {
+    pub placed: &'a PlacedDocument,
+    pub read: &'a Arc<ReadDocument>,
+    /// The transform from the file's coordinates to those of the placed document.
+    pub xf: Affine,
+    scoped_brushes: bool,
+}
+
+/// Gives the art a placed document shows, placed by [`FileArt::xf`]; `None` places the file's art
+/// as it is.
+pub type FileArtHook<'a> = &'a dyn Fn(&FileArt<'_>) -> Option<Node>;
+
+impl FileArt<'_> {
+    /// The art in the file's coordinates, its resources named as [`Document::with_placed_art`]
+    /// adds them.
+    pub fn art(&self) -> Node {
+        let mut art = (*self.read.art).clone();
+        rename_resources(&mut art, &prefix(&self.placed.key), self.scoped_brushes.then_some(self.placed.key.as_str()));
+        art
+    }
+
+    /// `doc` with the resources of [`Self::art`], from the file as read already: `doc` itself when
+    /// it holds them.
+    pub fn resources<'d>(&self, doc: &'d Document) -> Cow<'d, Document> {
+        if doc.prepared_placement(&self.placed.key) {
+            return Cow::Borrowed(doc);
+        }
+        let mut d = doc.clone();
+        Arc::make_mut(&mut d.placed_reads.files).insert(self.placed.key.clone(), Some(self.read.clone()));
+        add_resources(&mut d, &self.read.doc, &self.placed.key, &prefix(&self.placed.key));
+        Cow::Owned(d)
     }
 }
 

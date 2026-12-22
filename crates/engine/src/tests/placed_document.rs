@@ -3076,6 +3076,89 @@ fn flattened_effects_of_a_placed_document_take_its_scale() {
     }
 }
 
+/// A geometry effect on a placed document, or on a group around it, reshapes the art of the file's
+/// symbols as the placement draws it: at 160% a 4 pt stroke is 6.4 pt wide, on the canvas and in
+/// flattened art.
+#[test]
+fn an_effect_on_a_placed_document_keeps_the_scale_of_its_symbols_strokes() {
+    fn paths(n: &Node, out: &mut Vec<Rect>) {
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.extend(n.geometric_bounds()),
+            NodeKind::Image(_) => panic!("flat colors stay vector"),
+            _ => n.children().into_iter().flatten().for_each(|c| paths(c, out)),
+        }
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-placed-own-effect");
+    for (kind, on_group) in [("path", false), ("symbol", false), ("symbol", true)] {
+        let mut d = Document::new(100.0, 50.0);
+        let paint = |[r, g, b]: [u8; 3]| Paint::solid(Color::rgb8(r, g, b));
+        let look = Appearance::basic(paint(RED), paint(BLUE), 4.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look);
+        let src = dir.file(&format!("{kind}-{on_group}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [group], "opacity": 80})).unwrap();
+        let target = if on_group { group } else { id.0 };
+        s.execute("effect.apply", &json!({"ids": [target], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+        // The stroke covers x 142.8 to 149.2 of the canvas.
+        let before = picture(&s);
+        let (outside, stroke) = (picture_at(&before, 141, 150), picture_at(&before, 146, 150));
+        assert!(near(outside, [255; 3]) && stroke[0] < 150, "{kind}, on the group {on_group}: {outside:?}, {stroke:?}");
+        s.execute("object.flattenTransparency", &json!({"ids": [group], "balance": 100, "preserveAlpha": false})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed());
+        let mut found = vec![];
+        doc.layers.iter().for_each(|l| paths(l, &mut found));
+        let got = found.into_iter().reduce(|a, b| a.union(b)).unwrap();
+        // The page is placed at (120, 110) at 160%, then moved 10 pt.
+        let want = craft_geom::Affine::new([1.6, 0.0, 0.0, 1.6, 130.0, 110.0]).transform_rect_bbox(Rect::new(8.0, 8.0, 92.0, 42.0));
+        let gaps = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(gaps.iter().all(|g| g.abs() < 0.1), "{kind}, on the group {on_group}: {got:?}, expected {want:?}");
+    }
+}
+
+/// A symbol instance in an opacity mask of a placed file, on an object or in a symbol's art, masks
+/// flattened art as it does the canvas: a 10 pt stroke in its art shows 16 pt at 160%.
+#[test]
+fn flattening_scales_the_symbols_in_a_placed_documents_opacity_masks() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-placed-mask-symbols");
+    for kind in ["path", "symbol"] {
+        let mut d = Document::new(100.0, 50.0);
+        let outline = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 10.0);
+        let frame = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 10.0, 80.0, 40.0)), outline);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(frame) });
+        let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Frame".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [group], "opacity": 80})).unwrap();
+        let before = picture(&s);
+        s.execute("object.flattenTransparency", &json!({"ids": [group], "balance": 100, "preserveAlpha": false, "antiAlias": false})).unwrap();
+        let after = picture(&s);
+        assert!(!s.doc().unwrap().doc.has_placed());
+        // The stroke's left side runs along x 152, from x 144 to 160.
+        for (what, picture) in [("canvas", &before), ("flattened", &after)] {
+            let [outside, inside, hole] = [142, 145, 162].map(|x| picture_at(picture, x, 150));
+            assert!(near(outside, [255; 3]) && inside[1] < 100 && near(hole, [255; 3]), "{kind}, {what}: {outside:?}, {inside:?}, {hole:?}");
+        }
+        let share = changed(&before, &after);
+        assert!(share < 0.005, "{kind}: {share} of the picture changed");
+    }
+}
+
 /// Expand, Embed and placing without Link keep the unlinked opacity masks of a file's art over the art.
 #[test]
 fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_art() {
