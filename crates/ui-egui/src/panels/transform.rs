@@ -891,16 +891,29 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     }
 }
 
-/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. Lucide's flip icons are
-/// named for their mirror line: `flip-vertical-2` draws a vertical line (the left-right flip),
-/// `flip-horizontal-2` a horizontal one (top-bottom). The flips mirror along the selection's
-/// bounding box, which turns with rotated objects ([`vectorcraft_doc::Document::bbox_angle`]), so
-/// when the box is nearer a quarter turn than upright, Flip Horizontal mirrors top to bottom on the
-/// page and the two buttons swap icons.
+/// The icon of a button that mirrors left to right on the page. Lucide's flip icons are named for
+/// their mirror line, so this is `flip-vertical-2`, which draws a vertical line.
+pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
+
+/// The icon of a button that mirrors top to bottom on the page: `flip-horizontal-2`, which draws a
+/// horizontal mirror line.
+pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
+
+/// The icons of a horizontal and a vertical flip, in that order, made along axes turned by `degrees`.
+/// Upright, the horizontal flip mirrors left to right ([`FLIP_LEFT_RIGHT_ICON`]); when the axes are
+/// nearer a quarter turn than upright, it mirrors top to bottom on the page and the two icons swap.
+pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
+    let angle = degrees.to_radians();
+    if angle.sin().abs() > angle.cos().abs() { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
+}
+
+/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. The flips mirror
+/// along the selection's bounding box, which turns with rotated objects
+/// ([`vectorcraft_doc::Document::bbox_angle`]), so the icons follow the box's angle
+/// ([`turned_flip_icons`]).
 pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
-    let angle = app.selection_box().map_or(0.0, |b| b.angle.to_radians());
-    let (left_right, top_bottom) = (IconId::new("flip-vertical-2"), IconId::new("flip-horizontal-2"));
-    if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
+    let angle = app.selection_box().map_or(0.0, |b| b.angle);
+    turned_flip_icons(angle).map(IconId::new)
 }
 
 /// Whether the panel shows the object controls, whose options have two display sizes.

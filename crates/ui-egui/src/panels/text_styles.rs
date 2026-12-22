@@ -5,7 +5,8 @@
 //! ([`StylesPanels`]). Alt on New first asks for the style's name (`ui.newCharStyle`, `ui.newParaStyle`).
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 // PLAN: the framework import paths below are assumed from the crate names; adjust to the app's re-exports.
 use craft::behavior::Selection;
@@ -129,6 +130,44 @@ fn duplicate(app: &mut VectorcraftApp, kind: Kind, names: &[String]) {
 
 type StyleRows = Vec<(String, Map<String, Value>, u64)>;
 
+struct DisplayRows {
+    rows: Vec<TextStyleRow>,
+    by_name: HashMap<String, u64>,
+}
+
+type DisplayCache = Option<(Weak<StyleRows>, crate::i18n::Lang, Rc<DisplayRows>)>;
+
+/// The list's display data, reused while the document style list and language are unchanged. Each kind keeps one
+/// presentation, and a weak reference keeps its source allocation identity from being reused after it is dropped.
+fn display_rows(all: &Rc<StyleRows>, kind: Kind) -> Rc<DisplayRows> {
+    thread_local! {
+        static DISPLAY: RefCell<[DisplayCache; 2]> = const { RefCell::new([None, None]) };
+    }
+    let language = crate::i18n::current();
+    DISPLAY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entry = &mut cache[kind as usize];
+        if let Some((source, lang, rows)) = entry
+            && source.as_ptr() == Rc::as_ptr(all)
+            && *lang == language
+        {
+            return rows.clone();
+        }
+        let mut by_name = HashMap::with_capacity(all.len());
+        let rows = all
+            .iter()
+            .enumerate()
+            .map(|(i, style)| {
+                by_name.entry(style.0.clone()).or_insert(i as u64);
+                TextStyleRow::new(i as u64, super::label_or_name(&style.0, i == 0))
+            })
+            .collect();
+        let display = Rc::new(DisplayRows { rows, by_name });
+        *entry = Some((Rc::downgrade(all), language, display.clone()));
+        display
+    })
+}
+
 /// (name, attrs, uses) for every style, Normal first, listed and extracted once per document version.
 fn styles(app: &mut VectorcraftApp, kind: Kind) -> Rc<StyleRows> {
     thread_local! {
@@ -248,8 +287,9 @@ fn take_made(app: &mut VectorcraftApp, kind: Kind) -> Option<String> {
 /// the Normal style.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
     let all = styles(app, kind);
+    let display = display_rows(&all, kind);
     let listed: Vec<&str> = all.iter().map(|s| s.0.as_str()).collect();
-    let id_of = |name: &str| listed.iter().position(|n| *n == name).map(|i| i as u64);
+    let id_of = |name: &str| display.by_name.get(name).copied();
     // Drops a highlight made in another document before the made style replaces it.
     highlighted(app, kind, &listed);
     if let Some(name) = take_made(app, kind) {
@@ -260,15 +300,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
     let (lead, anchor, reveal) = (panel.lead.clone(), panel.anchor.clone(), panel.reveal.take());
     let scope = (panel.document, panel.scope_generation);
     let mut sel = Selection::new(names.iter().filter_map(|n| id_of(n)).collect(), lead.as_deref().and_then(id_of), anchor.as_deref().and_then(id_of));
-    let rows: Vec<TextStyleRow> =
-        listed.iter().enumerate().map(|(i, name)| TextStyleRow::new(i as u64, super::label_or_name(name, i == 0))).collect();
     let cur_id = current(app, kind).and_then(|n| match n {
         None => Some(0),
         Some(n) => id_of(&n),
     });
     let overridden = cur_id.and_then(|i| all.get(i as usize)).is_some_and(|s| has_overrides(app, kind, &s.1));
     let label = if kind == Kind::Char { tl!("Character Styles") } else { tl!("Paragraph Styles") };
-    let mut list = TextStylesPanel::new(label, kind.panel_kind(), &rows, Bind::bound(&mut sel))
+    let mut list = TextStylesPanel::new(label, kind.panel_kind(), &display.rows, Bind::bound(&mut sel))
         .current(cur_id, overridden)
         .target(text_style(app).is_some() || selection_len(app) > 0)
         // A character style has nothing to apply to at a bare caret; the panel then reports a status instead.
