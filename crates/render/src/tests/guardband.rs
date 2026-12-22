@@ -107,6 +107,24 @@ fn only_shapes_far_past_the_view_are_cut() {
     assert_eq!(cuts(&circle, Point::new(0.0, -r), ZOOM), 1);
 }
 
+#[test]
+fn a_live_transformed_fill_uses_the_visible_band_without_moving_its_edge() {
+    let bp = kurbo::Rect::new(0.0, 0.0, 4000.0, 4000.0).to_path(0.1);
+    let mut d = doc_with(&bp, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))]);
+    let layer = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 10}),
+        visible: true,
+    });
+    let at = Point::new(10.0, 20.0);
+    assert!(cuts(&d, at, ZOOM) > 0, "the effected fill is cut near the view");
+    let img = render(&mut Renderer::new(), &d, at, false);
+    let mid = SIZE / 2;
+    assert!(!inked(&img, mid - 1, mid));
+    assert!(inked(&img, mid, mid));
+}
+
 /// A dashed line 8,000 pt long, 3 pt on and 2 pt off from its start, at the closest zoom: the
 /// gap ends at x = 100 and the dash after it ends at x = 103, wherever the view is.
 #[test]

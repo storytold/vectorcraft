@@ -115,13 +115,9 @@ fn a_bitmap_past_the_caps_or_without_a_header_is_no_image() {
     }
 }
 
-/// A colour bitmap font without outline tables (Noto Color Emoji has `CBDT` but no `glyf`) is an
-/// installed font like any other.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_bitmap_only_font_file_is_cataloged() {
-    use crate::fontdb::file_face_names_within;
-    let full = colour_bitmap_font(false).unwrap();
+/// A colour bitmap font without outline tables, as in Noto Color Emoji.
+fn bitmap_only_font(sbix: bool) -> Vec<u8> {
+    let full = colour_bitmap_font(sbix).unwrap();
     let font = skrifa::FontRef::new(&full).unwrap();
     let mut builder = write_fonts::FontBuilder::new();
     for r in font.table_directory.table_records() {
@@ -129,10 +125,29 @@ fn a_bitmap_only_font_file_is_cataloged() {
             builder.add_raw(write_fonts::types::Tag::new(&r.tag().to_be_bytes()), font.table_data(r.tag()).unwrap().as_bytes());
         }
     }
+    builder.build()
+}
+
+#[test]
+fn bitmap_only_session_fonts_are_listed_and_draw_their_glyph() {
+    for sbix in [true, false] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_session_font(bitmap_only_font(sbix)).unwrap(), 1);
+        assert!(!db.catalog().styles(colour_bitmap_family(sbix)).is_empty());
+        let layout = layout(&db, &TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style(sbix)));
+        assert!(layout.glyphs[0].image.is_some(), "the registered bitmap glyph draws");
+    }
+}
+
+/// A colour bitmap font without outline tables is an installed font like any other.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_bitmap_only_font_file_is_cataloged() {
+    use crate::fontdb::file_face_names_within;
     let dir = std::env::temp_dir().join(format!("vc-bitmaps-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Bitmaps.ttf");
-    std::fs::write(&file, builder.build()).unwrap();
+    std::fs::write(&file, bitmap_only_font(false)).unwrap();
     let faces = file_face_names_within(&file, 4, u64::MAX);
     assert_eq!(faces.len(), 1, "the face is cataloged");
 }
