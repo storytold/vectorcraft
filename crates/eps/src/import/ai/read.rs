@@ -682,7 +682,7 @@ struct Reader<'a> {
     /// ([`Structure::envelopes_drawn`]).
     envelopes_drawn: Vec<(NodeId, Node)>,
     /// A group, a plug-in group or a blend just ended, its state (`Xy`, `Xd`, `XW`) not yet read: also
-    /// after its dictionary (its name, its opacity mask and the mask's art).
+    /// after its dictionary (its name, its opacity mask and the mask's art) and a stroke style.
     group_ended: bool,
     /// The group that just ended as an object's drawn look (`9 () XW`), until an operator other than
     /// `Ae` comes: a plug-in's `XP` right after it ends the plug-in group whose drawn art it is.

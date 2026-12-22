@@ -26,6 +26,11 @@ pub(crate) fn array_slots() -> u64 {
     ARRAY_SLOTS.get()
 }
 
+/// Operator `w` sets the stroke style or the fill rule, which a state block can have before its `Xd`.
+fn sets_stroke_style(w: &str) -> bool {
+    matches!(w, "J" | "j" | "w" | "M" | "d" | "XR")
+}
+
 /// Count `slots` that `[` or `]` looked at in [`ARRAY_SLOTS`]; nothing outside tests.
 fn array_slots_looked_at(slots: usize) {
     #[cfg(test)]
@@ -237,6 +242,8 @@ impl<'a> Reader<'a> {
         self.state_block_continues(w);
         let look_ended = std::mem::take(&mut self.look_ended);
         let group_ended = std::mem::take(&mut self.group_ended);
+        // A group's state block can have the stroke style before its `Xd`.
+        self.group_ended = group_ended && sets_stroke_style(w);
         let mesh_ended = std::mem::take(&mut self.mesh_ended);
         let vals = self.operands();
         let vals = self.take_head(vals);
@@ -394,9 +401,9 @@ impl<'a> Reader<'a> {
             "Xd" if group_ended => {
                 let gs = self.gs.clone();
                 let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
-                if let Some(n) =
-                    self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. }))
-                {
+                // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+                let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
+                if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
                     let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
                     (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
                         (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
@@ -673,7 +680,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
-        if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
+        if !sets_stroke_style(w) {
             self.layer_state = None;
             self.mesh_undo = None;
             self.container_undo = None;

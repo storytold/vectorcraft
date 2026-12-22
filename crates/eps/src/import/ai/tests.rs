@@ -11102,18 +11102,22 @@ fn a_plugin_group_takes_the_state_after_its_xp() {
 }
 
 /// A plug-in group's state block with no `Xy` keeps the current transparency, as a group's does; a
-/// blend's too. An opacity mask between the group's end and its state doesn't change that.
+/// blend's too. An opacity mask or a stroke style before its `Xd` doesn't change that.
 #[test]
 fn a_plugin_group_whose_state_has_no_transparency_takes_the_current_one() {
     let current = "0 0.6 0 0 0 Xy\n";
     let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
         .replace("\nU\n9 () XW\n0 Ae\n", &format!("\n{current}U\n9 () XW\n0 Ae\n"));
     let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_u\n%_1 g\n%_10 20 m\n%_10 50 L\n%_40 50 L\n%_f\n%_U\n%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n";
-    for (what, group) in plugin_groups(current).into_iter().chain([("blend", blend)]) {
-        // The state block of the group, also after its opacity mask, then of the layer it is the
-        // last object of.
+    let plain = format!("0 Ae\nu\n{RED}{}f\n{current}U\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    for (what, group) in plugin_groups(current).into_iter().chain([("blend", blend), ("plain group", plain)]) {
+        // The state block of the group, also after its opacity mask and with a stroke style, then of
+        // the layer it is the last object of.
         let (own_state, layer_state) = ("0 0 Xd\n6 () XW\n", "0 0 Xd\n7 () XW\n");
-        for (mask, state, own, of_layer) in [("", own_state, 0.6, 1.0), (mask, own_state, 0.6, 1.0), ("", layer_state, 1.0, 0.6)] {
+        let styled = "0 J 0 j 2 w 10 M []0 d\n0 XR\n0 0 Xd\n6 () XW\n";
+        for (mask, state, own, of_layer) in
+            [("", own_state, 0.6, 1.0), (mask, own_state, 0.6, 1.0), ("", styled, 0.6, 1.0), (mask, styled, 0.6, 1.0), ("", layer_state, 1.0, 0.6)]
+        {
             let doc = read_ok(&layer(&format!("{group}{mask}{state}"))).doc;
             let a = art(&doc);
             assert_eq!(a.len(), 1, "{what}: {a:#?}");
