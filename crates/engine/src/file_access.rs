@@ -690,13 +690,113 @@ pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -
 }
 
 /// Gives `path`, where a file writer has just put a file, to this thread's write record
-/// ([`with_write_record`]).
+/// ([`with_write_record`]). The contents noted for the file before ([`note_contents`]) are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn note_written(path: &Path) {
+    WRITTEN_CONTENTS.with(|w| {
+        if let Some(contents) = w.borrow_mut().as_mut() {
+            contents.remove(&contents_key(path));
+        }
+    });
     let record = WRITE_RECORD.with(|r| r.borrow().clone());
     if let Some(record) = record {
         record(path);
     }
+}
+
+/// The SHA-256 digest of the last noted write to each path.
+#[cfg(not(target_arch = "wasm32"))]
+type WrittenContents = std::collections::HashMap<PathBuf, [u8; 32]>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITTEN_CONTENTS: RefCell<Option<WrittenContents>> = const { RefCell::new(None) };
+}
+
+/// Ends the noting of contents for [`with_written_contents`] on drop (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct ForgetWrittenContents;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ForgetWrittenContents {
+    fn drop(&mut self) {
+        WRITTEN_CONTENTS.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// Runs `f` with [`note_contents`] recording writes for [`wrote_contents`]. A call inside another
+/// shares what the outer one keeps.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_written_contents<T>(f: impl FnOnce() -> T) -> T {
+    let nested = WRITTEN_CONTENTS.with(|w| w.borrow().is_some());
+    if nested {
+        return f();
+    }
+    WRITTEN_CONTENTS.with(|w| *w.borrow_mut() = Some(WrittenContents::new()));
+    let _forget = ForgetWrittenContents;
+    f()
+}
+
+/// The key a file's contents are kept under: its real path, or the path as given when the system
+/// cannot tell that.
+#[cfg(not(target_arch = "wasm32"))]
+fn contents_key(path: &Path) -> PathBuf {
+    crate::cmd::findfiles::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Records a completed write of `bytes` to `path` inside [`with_written_contents`]. Elsewhere it
+/// does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_contents(path: &str, bytes: &[u8]) {
+    use sha2::Digest as _;
+
+    WRITTEN_CONTENTS.with(|w| {
+        if let Some(contents) = w.borrow_mut().as_mut() {
+            contents.insert(contents_key(Path::new(path)), sha2::Sha256::digest(bytes).into());
+        }
+    });
+}
+
+/// Whether the last noted write to `path` is of `bytes`, with no subsequent engine write to that
+/// path. This says nothing about the file's current contents.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
+    use sha2::Digest as _;
+
+    WRITTEN_CONTENTS.with(|w| {
+        let contents = w.borrow();
+        let Some(digest) = contents.as_ref().and_then(|contents| contents.get(&contents_key(Path::new(path)))) else { return false };
+        *digest == <[u8; 32]>::from(sha2::Sha256::digest(bytes))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITING_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous flag on drop (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreWritingAgain(bool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestoreWritingAgain {
+    fn drop(&mut self) {
+        WRITING_AGAIN.with(|a| a.set(self.0));
+    }
+}
+
+/// Runs `f` with the write-again flag set to `again`, restoring its previous value on exit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn writing_again<T>(again: bool, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreWritingAgain(WRITING_AGAIN.with(|a| a.replace(again)));
+    f()
+}
+
+/// Whether the current write is a repeat of a noted write of the same bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_writing_again() -> bool {
+    WRITING_AGAIN.with(|a| a.get())
 }
 
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
@@ -1878,6 +1978,47 @@ mod tests {
         assert_eq!(gate.check_real(device, Access::Read), Err(format!("Script file access denied: {}", device.display())));
         let elsewhere = Path::new(r"\\?\UNC\server\other\a.wasm");
         assert_eq!(gate.check_real(elsewhere, Access::Read), Err(format!("Script file access denied: {}", elsewhere.display())));
+    }
+
+    /// Noted contents record the last noted write until another engine write to the path or the
+    /// end of the outermost [`with_written_contents`]. The write-again flag is scoped to each call.
+    #[test]
+    fn noted_contents_are_known_until_the_file_is_written_again() {
+        let (base, _) = folders("contents");
+        let (a, b) = (s(base.join("out/a.png")), s(base.join("out/b.png")));
+        let write = |path: &str, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            note_written(Path::new(path));
+        };
+        with_written_contents(|| {
+            for path in [&a, &b] {
+                write(path, b"one");
+                assert!(!wrote_contents(path, b"one"), "not noted yet");
+                note_contents(path, b"one");
+            }
+            assert!(!wrote_contents(&a, b"two"), "other bytes");
+            assert!(with_written_contents(|| wrote_contents(&a, b"one")), "a call inside another shares the notes");
+            assert!(wrote_contents(&a, b"one"), "and keeps them");
+            write(&a, b"two");
+            assert!(!wrote_contents(&a, b"one") && !wrote_contents(&a, b"two"), "a file writer wrote it again");
+            assert!(wrote_contents(&b, b"one"));
+            note_contents(&a, b"two");
+            assert!(!is_writing_again());
+            writing_again(wrote_contents(&a, b"two"), || {
+                assert!(is_writing_again());
+                writing_again(false, || {
+                    assert!(!is_writing_again());
+                    writing_again(true, || assert!(is_writing_again()));
+                    assert!(!is_writing_again());
+                });
+                assert!(is_writing_again());
+            });
+            assert!(!is_writing_again());
+        });
+        assert!(!wrote_contents(&a, b"two"), "forgotten");
+        note_contents(&a, b"two");
+        assert!(!wrote_contents(&a, b"two"), "nothing is noted outside");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// A file opened already whose real path the system failed to give is refused under read roots

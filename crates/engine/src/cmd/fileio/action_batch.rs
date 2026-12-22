@@ -261,7 +261,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         written: &written,
         written_files: &written_files,
     };
-    let result = match source {
+    let result = crate::file_access::with_written_contents(|| match source {
         "folder" => batch_folder(s, C, p, override_open, &run),
         "datasets" => {
             let one_file = batch_overwrites_one_file(s, p);
@@ -272,7 +272,7 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(r)
         }
         _ => Err(bad(C, "`source` must be `folder` or `datasets`")),
-    }?;
+    })?;
     s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
     Ok(result)
 }
@@ -887,13 +887,14 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
 /// of another document wrote, or that any other step of the run wrote. A file counts while the name
 /// it was written at still opens it ([`same_file`]), also after another step wrote it again, so a
 /// name the folder opens as that file matches it. A save may write again the files an earlier save
-/// of its document wrote in its own pass.
+/// of its document wrote in its own pass. A save may also write again an image that an SVG links
+/// to when the batch wrote the same bytes to it.
 #[cfg(not(target_arch = "wasm32"))]
 fn checking_saves<T>(run: &Run<'_>, source: &str, save: std::rc::Rc<std::cell::Cell<Option<u64>>>, check: bool, f: impl FnOnce() -> T) -> T {
     let (saving, written, pass) = (save.clone(), run.written.clone(), source.to_string());
     let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &std::path::Path| {
         let document = saving.get();
-        if !check || document.is_none() {
+        if !check || document.is_none() || crate::file_access::is_writing_again() {
             return Ok(());
         }
         // A save that makes a new file replaces nothing.
@@ -4375,6 +4376,45 @@ mod tests {
             assert_eq!(r["failed"], 1, "{r}");
             let error = r["processed"][0]["error"].as_str().unwrap_or_default();
             assert!(error.contains("the save would replace Alpha.vectorcraft, which an earlier step of this batch wrote"), "{error}");
+        }
+    }
+
+    /// Two source files link the same image in a folder that the batch may write but not read:
+    /// the later source's save writes the same image again.
+    #[test]
+    fn batch_saves_link_one_image_in_a_folder_the_batch_may_only_write() {
+        let src = tmp("write-only-linked-src");
+        let mut s = super::super::tests_svg::image_session();
+        for name in ["a.svg", "b.svg"] {
+            s.execute("file.saveCopy", &json!({"path": src.join(name).to_string_lossy(), "format": "svg", "images": "embed"})).unwrap();
+        }
+        let probe = tmp("write-only-linked-probe");
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": src.join("a.svg").to_string_lossy()})).unwrap();
+        let r = s.execute("document.export", &json!({"path": probe.join("a.svg").to_string_lossy(), "images": "link"})).unwrap();
+        let image = std::path::PathBuf::from(r["linked"][0].as_str().unwrap());
+        let name = image.file_name().unwrap();
+        let steps = tmp("write-only-linked-steps");
+        let step = steps.join("step.svg");
+        let step = step.to_string_lossy();
+        for (tag, options, params) in [
+            ("step", json!({"stopOnError": false}), json!({"format": "svg", "images": "link"})),
+            // The step's options are the ones the Folder destination's save uses.
+            (
+                "folder",
+                json!({"destination": "folder", "overrideSave": false, "stopOnError": false}),
+                json!({"path": step, "format": "svg", "images": "link"}),
+            ),
+        ] {
+            let dest = tmp(&format!("write-only-linked-{tag}"));
+            let roots = crate::file_access::AutomationRoots::new(&[src.as_path()], &[dest.as_path(), steps.as_path()]).unwrap();
+            let commands = json!([{"command": "file.saveAs", "params": params}]);
+            let r = crate::file_access::confine(roots.as_ref(), || batch_into(&src, &dest, options, commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            let mut expected = vec!["a.svg".to_string(), "b.svg".to_string(), name.to_string_lossy().into_owned()];
+            expected.sort();
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), std::fs::read(&image).unwrap(), "{tag}: {r}");
         }
     }
 
