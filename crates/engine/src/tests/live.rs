@@ -747,6 +747,27 @@ fn blend_replace_spine_follows_path() {
     assert!(first.distance(Point::new(100.0, 300.0)) < 1.0, "{first:?}");
 }
 
+/// Replace Spine refuses a path with no length for a spine, one of a single anchor or one whose
+/// first subpath is: the document, the selection and the history stay as they are.
+#[test]
+fn blend_replace_spine_refuses_a_path_with_no_length() {
+    for d in ["M100 300", "M100 300 L100 300", "M100 300 M200 300 L300 300"] {
+        let mut s = session();
+        let (_, _, g) = blend(&mut s, json!({"steps": 5}));
+        let path = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        sel(&mut s, &[g, path]);
+        let (doc, selection, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), undo_len(&s));
+        match s.execute("object.blend.replaceSpine", &json!({})) {
+            Err(EngineError::Disabled(_, why)) => assert_eq!(why, "Replace Spine: the selected path has no length", "{d}"),
+            other => panic!("{d}: {other:?}"),
+        }
+        let st = s.doc().unwrap();
+        assert!(st.doc == doc, "{d}: the document is unchanged, the path included");
+        assert!(st.selection == selection, "{d}: the selection is unchanged");
+        assert_eq!(undo_len(&s), undo, "{d}: no undo step");
+    }
+}
+
 /// #6809: after Replace Spine, moving a key object moves the drawn key and its end of the spine,
 /// not only the key's selection outline.
 #[test]
