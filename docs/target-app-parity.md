@@ -321,6 +321,16 @@ depth and readiness figures below use different denominators and remain the
 last recorded estimates. A fresh scored pass across the complete feature-area
 matrix is required before changing those figures or the remaining-hour estimates.
 
+### Current built-in inventory
+
+The current built-in tool catalog contains **113 entries** (103 in toolbar
+groups and 10 in separate add-on groups). The built-in effect catalog contains
+**134 definitions**, of which 56 appear in its pixel-effect classification.
+These counts include VectorCraft-specific add-ons and omit installed plug-in
+entries. They measure current catalog coverage. Matching the corresponding
+reference workflows and validating their interactions and output requires a
+separate assessment.
+
 ### Other changes now on main
 
 - The object context menu includes Expand and Expand Appearance
@@ -398,6 +408,10 @@ and file exchange work. These items do not increase the measured cohort or any
 scored dimension until their behavior is validated and incorporated into main.
 
 ## Headline
+
+The figures in this section come from the prior scored assessment. See the
+[current status review](#current-status-review-2026-12-22) for the latest
+inventory and remaining feature work.
 
 | Number | Value | Kind |
 |---|---|---|
