@@ -15,7 +15,7 @@ use vectorcraft_text::letter_shapes::{LetterShape, LetterShapes, MAX_DISTANCE};
 use vectorcraft_text::retype::is_plain;
 
 use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd};
-use super::{MAX_SPLIT_TOTAL_CONTOURS, Piece, image, selected_roots, split_groups};
+use super::{MAX_SPLIT_TOTAL_CONTOURS, Piece, image, selected_roots, split_groups_with_limit};
 
 pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -23,7 +23,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Similar Fonts to Download",
         [],
         None,
-        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split, a dot or accent goes with the letter under or over it, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (some shapes were left out by the selection or comparison limits)}, closest first; empty when no family looks alike or fewer than three different letters are selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
+        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
         super::fonts::has_searchable_text,
         retype_similar
     )]
@@ -125,6 +125,7 @@ struct Part {
     bounds: Rect,
     nonzero: bool,
     plain: bool,
+    traced: bool,
 }
 
 /// How the letters of `pieces` look: compound paths of several letters split, dots and accents put
@@ -135,8 +136,9 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
     let mut truncated = false;
     'pieces: for piece in pieces {
         cancel::check()?;
-        // The letters traced from an image are grouped already.
-        let groups = if piece.image.is_some() { vec![] } else { split_groups(&piece.path, &mut budget) };
+        let from_image = piece.image.is_some();
+        let (groups, split_limited) = if from_image { (vec![], false) } else { split_groups_with_limit(&piece.path, &mut budget) };
+        truncated |= split_limited;
         let whole = groups.is_empty().then(|| piece.path.clone());
         for path in groups.into_iter().chain(whole) {
             let bounds = path.bounding_box();
@@ -146,7 +148,7 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
                     break 'pieces;
                 }
                 let plain = is_plain(&path);
-                parts.push(Part { path, bounds, nonzero: piece.nonzero, plain });
+                parts.push(Part { path, bounds, nonzero: piece.nonzero, plain, traced: from_image });
             }
         }
     }
@@ -163,18 +165,20 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
             break;
         }
         cancel::check()?;
-        out.extend(LetterShape::of(&part.path, part.nonzero));
+        let (shape, limited) = LetterShape::of_with_limit(&part.path, part.nonzero);
+        truncated |= limited;
+        out.extend(shape);
     }
     Ok((out, truncated))
 }
 
-/// `parts` with each dot and accent joined to the letter it belongs to: the nearest far taller part
-/// right above or below it.
+/// Join each outlined dot and accent to the nearest far taller outlined part right above or below it.
+/// The letters traced from images are already grouped.
 fn with_marks(parts: Vec<Part>) -> Result<Vec<Part>> {
     let letter_of = |mark: &Rect| {
         let near = |(at, part): (usize, &Part)| {
             let b = part.bounds;
-            if part.plain && b.width() > b.height() * 0.5 {
+            if part.traced || (part.plain && b.width() > b.height() * 0.5) {
                 return None;
             }
             let gap = (b.y0 - mark.y1).max(mark.y0 - b.y1);
@@ -187,7 +191,7 @@ fn with_marks(parts: Vec<Part>) -> Result<Vec<Part>> {
     let mut letters = Vec::with_capacity(parts.len());
     for part in &parts {
         cancel::check()?;
-        letters.push(letter_of(&part.bounds));
+        letters.push(if part.traced { None } else { letter_of(&part.bounds) });
     }
     // A mark's letter is far taller than the mark, so following the letters ends at one that is no mark.
     let root = |mut at: usize| {

@@ -80,9 +80,10 @@ fn what_has_no_area_is_no_shape() {
     let mut back = BezPath::new();
     back.move_to((0.0, 0.0));
     back.line_to((10.0, 10.0));
-    for path in [BezPath::new(), line, infinite, long, back] {
-        assert_eq!(LetterShape::of(&path, true), None);
+    for path in [BezPath::new(), line, infinite, back] {
+        assert_eq!(LetterShape::of_with_limit(&path, true), (None, false));
     }
+    assert_eq!(LetterShape::of_with_limit(&long, true), (None, true));
 }
 
 #[test]
@@ -181,6 +182,25 @@ fn a_family_is_listed_by_its_closest_style_and_not_its_first() {
     nearly[CHARS.find('H').unwrap()].as_mut().unwrap().0[1] += 1;
     assert!(t.add(face("Kin", "Nearly"), &nearly) && t.add(face("Kin", "Same"), &same));
     assert_eq!(found(&t, &shapes("Inter", "Regular", "Handgloves")), [("Kin".to_string(), "Same".to_string())]);
+}
+
+#[test]
+fn the_closer_family_wins_even_when_distances_are_nearly_equal() {
+    let shape = |value| {
+        let mut values = [0; VALUES];
+        values[1] = value;
+        LetterShape(values)
+    };
+    let text = [shape(0), shape(32), shape(64)];
+    let mut t = LetterShapes::default();
+    // The extra letter keeps the two faces distinct in the table.
+    assert!(t.add(face("Farther", "Regular"), &[Some(shape(1)), Some(text[1]), Some(text[2]), Some(shape(96))]));
+    assert!(t.add(face("Closer", "Regular"), &text.map(Some)));
+    let (both, _) = t.similar(&text, 2, &|_| true).unwrap();
+    let difference = (both[0].distance - both[1].distance).abs();
+    assert!(difference > 0.0 && difference < ALIKE);
+    let (first, _) = t.similar(&text, 1, &|_| true).unwrap();
+    assert_eq!(first[0].face.family, "Closer");
 }
 
 #[test]

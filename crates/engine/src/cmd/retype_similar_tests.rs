@@ -4,6 +4,22 @@ use vectorcraft_text::letter_shapes::{CHARS, ShapedFace};
 
 use super::*;
 
+fn piece(id: u64, path: BezPath, image: Option<NodeId>) -> Piece {
+    Piece {
+        id: NodeId(id),
+        parent: None,
+        after_barrier: false,
+        path,
+        nonzero: true,
+        filled: true,
+        appearance: Default::default(),
+        opacity: 1.0,
+        blend: Default::default(),
+        keeps_outline: false,
+        image,
+    }
+}
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
@@ -64,6 +80,39 @@ fn a_word_in_one_path_is_read_letter_by_letter() {
     s.execute("object.compoundPath.make", &json!({})).unwrap();
     let found = search(&s, &away());
     assert_eq!(found.first().map(|f| f.family.as_str()), Some("Serif Elsewhere"), "{found:?}");
+}
+
+#[test]
+fn a_compound_past_the_group_limit_is_measured_whole_and_truncated() {
+    let mut path = BezPath::new();
+    for x in 0..257 {
+        path.extend(kurbo::Circle::new((f64::from(x) * 3.0, 0.0), 1.0).to_path(0.1));
+    }
+    let whole = LetterShape::of(&path, true).unwrap();
+    let (read, truncated) = letters(&[piece(1, path, None)]).unwrap();
+    assert!(truncated);
+    assert_eq!(read, [whole]);
+}
+
+#[test]
+fn traced_and_outlined_letters_stay_in_paint_order() {
+    let image = kurbo::Circle::new((0.0, 0.0), 5.0).to_path(0.1);
+    let outline = kurbo::Ellipse::new((20.0, 0.0), (8.0, 5.0), 0.0).to_path(0.1);
+    let expected = [LetterShape::of(&image, true).unwrap(), LetterShape::of(&outline, true).unwrap()];
+    let (read, truncated) = letters(&[piece(2, image, Some(NodeId(1))), piece(3, outline, None)]).unwrap();
+    assert!(!truncated);
+    assert_eq!(read, expected);
+}
+
+#[test]
+fn traced_letters_from_different_images_stay_separate() {
+    let large = kurbo::Circle::new((0.0, 8.0), 5.0).to_path(0.1);
+    // Small enough to be a dot of the large one. The small letter beside it makes small the usual height.
+    let small = |x: f64| kurbo::Circle::new((x, 0.0), 1.9).to_path(0.1);
+    let (read, truncated) =
+        letters(&[piece(3, large, Some(NodeId(1))), piece(4, small(0.0), Some(NodeId(2))), piece(5, small(50.0), Some(NodeId(2)))]).unwrap();
+    assert!(!truncated);
+    assert_eq!(read.len(), 3);
 }
 
 /// The dots of `i` and `j` belong to their letters, alone as separate paths too.

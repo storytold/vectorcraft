@@ -20865,12 +20865,14 @@ has them. The command compares the selection with that table. It requests and do
 document.
 
 - Each selected shape is compared with every letter of a face, at any size, upright and unturned. A compound path of
-  several letters is split, and a dot or an accent goes with the letter under or over it. Plain shapes, such as a
-  rectangle or a triangle, and marks far smaller than the letters are left out.
+  several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
+  or over it. Letters traced from images are already grouped. Plain shapes, such as a rectangle or a triangle, and
+  marks far smaller than the letters are left out.
 - A family ranks by the average difference of its closest face. `likeness` is 1 when the letters look the same and 0 at
   the largest difference listed. Families past that difference are not listed.
-- `truncated` is true when the search leaves out selected shapes past Retype's collection limits, the first 4,096
-  parts scanned for marks, the first 512 letter parts, or the first 64 different shapes compared.
+- `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
+  the first 512 letter parts, or the first 64 different shapes compared. It is also true when splitting or measuring
+  a path hits a limit.
 - At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty.
 - A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
   then the one with the shorter name, stands for both.

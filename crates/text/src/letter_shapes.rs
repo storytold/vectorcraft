@@ -31,7 +31,7 @@ const SAME_LETTER: f64 = 0.03;
 /// The largest mean distance of a family listed. Letters read from a 40 pixel high picture of a face
 /// lie about 0.05 from the face's own, and shapes that are not Latin letters 0.07 or more.
 pub const MAX_DISTANCE: f64 = 0.07;
-/// Mean distances this close say the same about two faces.
+/// Half the maximum mean distance for treating two faces' letters as the same.
 const ALIKE: f64 = 0.005;
 /// The most one shape adds to a face's distance, so a shape that is no letter does not outweigh the
 /// letters beside it.
@@ -137,20 +137,29 @@ fn moments(edges: &[(Point, Point)], nonzero: bool) -> [[f64; ORDER + 1]; ORDER 
 
 impl LetterShape {
     /// Measures `path`, y down, filled by the nonzero rule or else the even-odd rule. `None` for a
-    /// shape with no area, one that is not finite, and one of more than [`MAX_ELEMENTS`] elements.
+    /// shape with no area, invalid geometry, or an outline past the measurement limits.
     pub fn of(path: &BezPath, nonzero: bool) -> Option<Self> {
-        if path.elements().len() > MAX_ELEMENTS || !path.is_finite() {
-            return None;
+        Self::of_with_limit(path, nonzero).0
+    }
+
+    /// Measures as in [`Self::of`] and reports whether an element or flattened point limit was hit.
+    pub fn of_with_limit(path: &BezPath, nonzero: bool) -> (Option<Self>, bool) {
+        if path.elements().len() > MAX_ELEMENTS {
+            return (None, true);
+        }
+        if !path.is_finite() {
+            return (None, false);
         }
         let b = path.bounding_box();
         let ratio = b.width() / b.height();
         if !(ratio.is_finite() && ratio > 0.0 && b.width().is_finite()) {
-            return None;
+            return (None, false);
         }
-        let moments = moments(&edges(path, b)?, nonzero);
+        let Some(edges) = edges(path, b) else { return (None, true) };
+        let moments = moments(&edges, nonzero);
         // Less is the rounding of lines drawn there and back.
         if moments[0][0] < 1e-6 {
-            return None;
+            return (None, false);
         }
         let mut out = [0; VALUES];
         let mut set = |at: usize, v: f64| {
@@ -171,7 +180,7 @@ impl LetterShape {
             }
         }
         set(at, ratio.ln() / 4.0);
-        Some(LetterShape(out))
+        (Some(LetterShape(out)), false)
     }
 
     /// How far `other` is from this shape: 0 for shapes that look the same.
@@ -221,7 +230,7 @@ pub struct LetterShapes {
 impl LetterShapes {
     /// Adds a face with the shape of each character of [`CHARS`], in order, or `None` where it has
     /// none. A face whose letters look as those of a face added before is left out: the shapes could
-    /// not tell them apart. Of faces about as close, [`Self::similar`] lists the one added first
+    /// not tell them apart. At equal distances, [`Self::similar`] lists the one added first
     /// → whether it was added.
     pub fn add(&mut self, face: ShapedFace, letters: &[Option<LetterShape>]) -> bool {
         let letters: Vec<[i8; VALUES]> = (0..LETTERS).map(|k| letters.get(k).copied().flatten().map_or([NONE; VALUES], |shape| shape.0)).collect();
@@ -297,8 +306,8 @@ impl LetterShapes {
             return Ok((vec![], truncated));
         }
         let most = MAX_DISTANCE * different.len() as f64;
-        let mut near: Vec<(usize, Similar)> = vec![];
-        for (at, (face, letters)) in self.faces.iter().zip(self.shapes.chunks(LETTERS)).enumerate() {
+        let mut near = vec![];
+        for (face, letters) in self.faces.iter().zip(self.shapes.chunks(LETTERS)) {
             cancel::check()?;
             let mut sum = 0.0;
             for shape in &different {
@@ -308,20 +317,18 @@ impl LetterShapes {
                 }
             }
             if sum <= most {
-                near.push((at, Similar { face, distance: sum / different.len() as f64 }));
+                near.push(Similar { face, distance: sum / different.len() as f64 });
             }
         }
-        // Each family by its closest face.
-        near.sort_by(|(_, a), (_, b)| a.distance.total_cmp(&b.distance));
+        // Each family by its closest face, with ties in table order.
+        near.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let mut families = std::collections::HashSet::new();
-        near.retain(|(_, s)| {
+        near.retain(|s| {
             let family = s.face.family.to_ascii_lowercase();
             !families.contains(&family) && wanted(s.face) && families.insert(family)
         });
-        // Families about as close stay in the table's order.
-        near.sort_by_key(|(at, s)| ((s.distance / ALIKE).round() as i64, *at));
         near.truncate(count);
-        Ok((near.into_iter().map(|(_, s)| s).collect(), truncated))
+        Ok((near, truncated))
     }
 }
 
