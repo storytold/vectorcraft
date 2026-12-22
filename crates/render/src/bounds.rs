@@ -28,6 +28,24 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
 
+/// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
+/// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
+/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
+/// draws only blank type.
+pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !fx::export_measures_letters(symbols, n) {
+        return effect_bounds(symbols, n);
+    }
+    match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
+        {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+        }
+        _ => fx::export_cull_bounds(symbols, n),
+    }
+}
+
 impl crate::Renderer {
     /// [`effect_bounds`] of `n`, its 3D art measured as this renderer draws and keeps it
     /// (`Renderer::bounds_of`): a pass that measures the same objects again, over each
@@ -87,7 +105,7 @@ pub(crate) fn effect_bounds_with(
                     None => return fx::plain_cull_bounds(symbols, n),
                 },
             };
-            clipping_result_bounds_with(symbols, n, &items, |c| {
+            clipping_result_bounds_with(symbols, n, &items, fx::plain_cull_bounds(symbols, n), |c| {
                 let painted = painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                 effect_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
@@ -111,16 +129,16 @@ pub(crate) fn effect_bounds_with(
     }
 }
 
-/// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
+/// Bounds of `shown`, the region a clipping layer shows, and the art its Pathfinder result draws past it.
 /// Kept members use `member_bounds`, which omits blank result descendants. Geometry that
 /// clips or supplies container paint or a Rasterize image remains intact.
 pub(crate) fn clipping_result_bounds_with(
     symbols: &SymbolBoxes,
     n: &Node,
     items: &[Arc<Node>],
+    shown: Option<Rect>,
     mut member_bounds: impl FnMut(&Arc<Node>) -> Option<Rect>,
 ) -> Option<Rect> {
-    let shown = fx::plain_cull_bounds(symbols, n);
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
     container_result_pieces(n, items).filter(|c| result_piece_paints(c)).fold(shown, |acc, c| {
         let bounds = if retained.contains(&Arc::as_ptr(c)) {

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules};
 
-use super::fileio::{Note, default_name, encode_with_notes, isolated, note_texts, write_file};
+use super::fileio::{Note, default_name, encode_with_notes, isolated_in_layout_box, note_texts, write_file};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -124,7 +124,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
     for r in &sheet.rules {
         let Some(name) = &r.image else { continue };
-        let (d, _) = isolated(doc, &[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
+        let d = isolated_in_layout_box(doc, &[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
         let (png, given) = encode_with_notes(&d, "png", &json!({}))?;
         images.push((name, png));
         for n in given {

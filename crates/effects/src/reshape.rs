@@ -1341,6 +1341,11 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
     outline_art_with(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), false)
 }
 
+/// [`outline_art`], returning `None` if a limit left inline artwork out ([`placed_inline`]).
+pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
+    with_complete_inlines(|| outline_art(doc, n, symbol_art))
+}
+
 /// [`outline_art`] with live objects evaluated through `outline` ([`evaluated_with`]); with
 /// `apart`, also a path or compound path whose Transform effect makes copies
 /// ([`has_transform_copies`]), as the one piece the copies are made from. `symbols` is the document

@@ -17,6 +17,7 @@ struct PlacedExtentKey {
     depth: usize,
     after_reshape: bool,
     brush: bool,
+    letters: bool,
 }
 
 struct PlacedExtent {
@@ -34,6 +35,7 @@ struct SymbolExtentKey {
     placed_prefix: String,
     after_reshape: bool,
     brush: bool,
+    letters: bool,
 }
 
 struct SymbolExtent {
@@ -47,6 +49,9 @@ struct OutputWork {
     placed_prefix: std::cell::RefCell<String>,
     placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
     symbols: std::cell::RefCell<std::collections::HashMap<SymbolExtentKey, SymbolExtent>>,
+    /// Measure type by what its letters and their strokes paint ([`letters_bounds`]) instead of by
+    /// its layout box with room for miters.
+    letters: std::cell::Cell<bool>,
 }
 
 impl OutputWork {
@@ -57,7 +62,16 @@ impl OutputWork {
             placed_prefix: Default::default(),
             placed: Default::default(),
             symbols: Default::default(),
+            letters: std::cell::Cell::new(false),
         }
+    }
+
+    /// Runs `measure` with type measured by its layout box.
+    fn without_letters<T>(&self, measure: impl FnOnce() -> T) -> T {
+        let letters = self.letters.replace(false);
+        let out = measure();
+        self.letters.set(letters);
+        out
     }
 }
 
@@ -781,11 +795,89 @@ pub(crate) fn effect_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 /// Output bounds with a shared limit on expanded symbol and placed-document art. Exhaustion
 /// retains conservative viewport bounds rather than omitting placements.
 pub(crate) fn effect_cull_bounds_with_budget(symbols: &SymbolBoxes, n: &Node, placements: usize) -> Option<Rect> {
+    output_bounds(symbols, n, &OutputWork::new(placements))
+}
+
+fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<Rect> {
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
     let painted_results =
         crate::node_checks::holds_pathfinder(n) || crate::node_checks::holds_instance(n) || crate::node_checks::holds_placed_document(n);
-    cull_bounds_in(symbols, n, true, false, painted_results, &OutputWork::new(placements))
+    cull_bounds_in(symbols, n, true, false, painted_results, work)
+}
+
+/// [`effect_cull_bounds`] of what an export draws of `n`, with type measured by its letters and
+/// their strokes, wherever `n` holds it ([`letters_bounds`]). Type keeps its layout box, with room
+/// for miters, in Outline view, under an effect that makes an image over that box ([`sizes_image`]),
+/// and in placements past the limit on expanded art.
+pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let work = OutputWork::new(OUTPUT_PLACEMENTS);
+    work.letters.set(true);
+    output_bounds(symbols, n, &work)
+}
+
+/// [`plain_cull_bounds`] of `n`, a clip group or clipping layer, with a clipping path that holds
+/// type measured as in [`export_cull_bounds`].
+pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let work = OutputWork::new(OUTPUT_PLACEMENTS);
+    work.letters.set(!outline_view() && !sizes_image(n));
+    shown_bounds(symbols, n, true, false, &work)
+}
+
+/// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type,
+/// in it or in the art of a symbol or placed document it shows? Not when a 3D effect of its own
+/// draws a solid, which both measure.
+pub(crate) fn export_measures_letters(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let solid = crate::node_checks::measures_three_d(n) && (effects::has_solid(n) || !matches!(n.kind, NodeKind::Text(_)));
+    !solid && draws_type(symbols, n)
+}
+
+/// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
+/// counts as drawing some. The art of each symbol is searched once for `symbols`.
+fn draws_type(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut draws = false;
+    n.walk(&mut |c| {
+        draws |= match &c.kind {
+            NodeKind::Text(_) | NodeKind::PlacedDocument(_) => true,
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let found = || symbols.measure_art(symbol, |art| if draws_type(symbols, art) { 1.0 } else { 0.0 });
+                symbols.measured_width("type", symbol, found).is_some_and(|t| t > 0.0)
+            }
+            _ => false,
+        }
+    });
+    draws
+}
+
+/// Is the art now measured drawn in Outline view?
+fn outline_view() -> bool {
+    crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
+}
+
+/// Does an effect of `n` or of one of its fills and strokes make an image over `n`'s box, whose
+/// background can paint where the art in it paints nothing: Rasterize and SVG filters?
+fn sizes_image(n: &Node) -> bool {
+    let images = |fx: &[Effect]| {
+        effects::raster_effects(fx)
+            .iter()
+            .any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(effects::pixel::PixelFx::Svg(_))))
+    };
+    images(&n.appearance.effects) || n.appearance.items.iter().any(|i| images(i.effects()))
+}
+
+/// Does `n`, a symbol's art, hold an object that [`sizes_image`], in it or in the art of the symbols
+/// its instances show? The canvas sizes that image by the layout box of type in it, which the
+/// outlined art of an instance no longer has. Each symbol's art is searched once for `symbols`.
+fn holds_sized_image(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| {
+        holds |= sizes_image(c)
+            || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if {
+                let found = || symbols.measure_art(symbol, |art| if holds_sized_image(symbols, art) { 1.0 } else { 0.0 });
+                symbols.measured_width("sized image", symbol, found).is_some_and(|t| t > 0.0)
+            });
+    });
+    holds
 }
 
 /// [`cull_bounds`] with room for the brush art of the members of the groups and layers in `n`, each
@@ -887,6 +979,9 @@ fn measured_cull_bounds_in(
     if let Some(plain) = super::predicates::plain_in_outline(n) {
         return cull_bounds_in(symbols, &plain, after_reshape, brush, painted_results, work);
     }
+    if work.letters.get() && (outline_view() || sizes_image(n)) {
+        return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
+    }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
     let member = |c: &Node| member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work);
     // The art that a group's or layer's crop marks or Vector Halftone draw holds its members. The
@@ -919,7 +1014,10 @@ fn measured_cull_bounds_in(
             let painted_results = painted_results && !crate::bounds::needs_result_source(art);
             let filter_results = painted_results && effects::has_pathfinder(n);
             let b = if art.clips() {
-                art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b))
+                match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
+                    Some(b) => b,
+                    None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b)),
+                }
             } else {
                 art.children()?
                     .iter()
@@ -954,7 +1052,7 @@ fn measured_cull_bounds_in(
         // region the clip shows, measured as for a clipping layer without one, and the result's
         // visible objects, including unpainted paths in Outline view and path guides.
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
-            let shown = plain_cull_bounds(symbols, n);
+            let shown = shown_bounds(symbols, n, after_reshape, painted_results, work);
             match crate::bounds::container_result_members(symbols.document(), n) {
                 Some(items) => items
                     .iter()
@@ -978,7 +1076,8 @@ fn measured_cull_bounds_in(
         NodeKind::SymbolInstance { symbol, .. }
             if painted_results
                 && symbols.symbol(symbol).is_some_and(|s| {
-                    crate::node_checks::holds_pathfinder(&s.art)
+                    (work.letters.get() && draws_type(symbols, n) && !holds_sized_image(symbols, &s.art))
+                        || crate::node_checks::holds_pathfinder(&s.art)
                         || crate::node_checks::holds_instance(&s.art)
                         || crate::node_checks::holds_placed_document(&s.art)
                 }) =>
@@ -1033,6 +1132,11 @@ fn measured_cull_bounds_in(
         NodeKind::PlacedDocument(p) if work.remaining.get() == 0 => placed_fallback_bounds(symbols, n, p, after_reshape, brush, work),
         NodeKind::SymbolInstance { .. } if work.remaining.get() == 0 => symbol_fallback_bounds(symbols, n, after_reshape, brush, work),
         _ if has_fx(n) => visual_bounds(symbols, n),
+        _ if !has_object_fx(n)
+            && let Some(b) = letters_bounds(symbols, n, after_reshape, painted_results, work) =>
+        {
+            b
+        }
         // The reshaped art (a symbol instance's reshaped art is made from its symbol's art; type's
         // outlines, and an image and the paths of its own fills and strokes, measured one by one
         // with the geometry effects of those fills and strokes), grown by how far the effects in a
@@ -1055,8 +1159,71 @@ fn measured_cull_bounds_in(
             let a = live_content_reach(symbols, n);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
-        _ => plain_cull_bounds(symbols, n),
+        _ => shown_bounds(symbols, n, after_reshape, painted_results, work),
     }
+}
+
+/// What type, or a live object that draws some, paints, when `work` asks for its letters: the union
+/// of the outlines of its glyphs, underlines and strikethroughs, each with the joins, caps and miter
+/// limit of its strokes, of its inline graphics and color glyphs, and of its painted type path. A
+/// blend, envelope or repeat is measured by the art it draws. Unpainted letters count by their
+/// outlines, as unpainted paths do, and blank type paints nothing (`Some(None)`). `None` for other
+/// objects, without `work.letters`, and when a limit leaves some of the art out.
+fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    if !work.letters.get() {
+        return None;
+    }
+    let doc = symbols.document();
+    // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
+    let piece = |c: &Node| {
+        if vectorcraft_brush::has_brush(c) && painted_cull_bounds(symbols, c).is_none() {
+            let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
+            craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
+        } else {
+            member_cull_bounds(symbols, c, after_reshape, true, painted_results, work)
+        }
+    };
+    let add = |acc: Option<Rect>, c: &Node| if c.visible { craft_geom::union_opt(acc, piece(c)) } else { acc };
+    match &n.kind {
+        NodeKind::Text(_) if n.projection().is_none() => {
+            let art = effects::outline_art_with_complete_inlines(Some(doc), n, None)?;
+            Some(art.children()?.iter().fold(None, |acc, c| add(acc, c)))
+        }
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if draws_type(symbols, n) => {
+            let art = effects::expand_live_for_drawing(Some(doc), n);
+            (!art.is_empty()).then(|| art.iter().fold(None, add))
+        }
+        _ => None,
+    }
+}
+
+/// What clip group or clipping layer `n` shows when its clipping path holds type and `work` asks for
+/// its letters: the region that path clips to, and its stroke and frame background, which paint
+/// outside the clip. `None` for other objects and without `work.letters`.
+fn letters_clip_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    if !work.letters.get() || !n.clips() {
+        return None;
+    }
+    let clip = n.children()?.first().filter(|c| c.visible)?;
+    let mut holds_type = false;
+    clip.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_)));
+    if !holds_type {
+        return None;
+    }
+    let region = effects::clip_outline(clip).filter(|(bp, _)| !bp.elements().is_empty()).map(|(bp, _)| bp.bounding_box());
+    let paint = clip.clip_paint();
+    Some(
+        [paint.background, paint.stroke]
+            .iter()
+            .flatten()
+            .filter(|p| p.visible)
+            .fold(region, |acc, p| craft_geom::union_opt(acc, member_cull_bounds(symbols, p, after_reshape, true, painted_results, work))),
+    )
+}
+
+/// [`plain_cull_bounds`] of `n`, or [`letters_clip_bounds`] where it measures `n`.
+fn shown_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
+    letters_clip_bounds(symbols, n, after_reshape, painted_results, work).unwrap_or_else(|| plain_cull_bounds(symbols, n))
 }
 
 /// The existing geometry and object-effect route, also retained in conservative external-art
@@ -1076,6 +1243,12 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     {
         let a = live_content_reach(symbols, n);
         return cull_bounds_in(symbols, r, after_reshape, false, painted_results, work).map(|b| b.inflate(a, a));
+    }
+    // Its art as it is, the effects inside it included, under the object's own raster effects.
+    if reshaped.is_none()
+        && let Some(b) = letters_bounds(symbols, n, after_reshape, painted_results, work)
+    {
+        return b.map(|b| with_own_raster_reach(symbols, n, b));
     }
     let b = match &reshaped {
         Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r),
@@ -1116,7 +1289,8 @@ fn placed_fallback_bounds(
     let prepared = vectorcraft_doc::PlacedDocument { key: format!("{}{}", work.placed_prefix.borrow(), p.key), ..p.clone() };
     let Some(read) = vectorcraft_doc::placed_document::read_cached(&prepared) else { return fallback() };
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
-    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush };
+    let letters = work.letters.get();
+    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters };
     let cached = work.placed.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, &read)).map(|entry| entry.bounds);
     let extent = cached.unwrap_or_else(|| {
         work.depth.set(depth + 1);
@@ -1157,6 +1331,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
                 placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,
                 brush,
+                letters: work.letters.get(),
             };
             let cached = work.symbols.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, source)).map(|entry| entry.bounds);
             cached.unwrap_or_else(|| {

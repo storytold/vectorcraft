@@ -1,0 +1,195 @@
+//! The bounds of the art an export draws measure type by its letters and their strokes: each box is
+//! compared with the pixels the renderer paints. Culling keeps the larger layout box.
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, LineJoin, Node, NodeKind, Symbol, TextObject};
+
+use super::{Renderer, art_bounds, art_bounds_on};
+use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
+
+const PAGE: Rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+const SCALE: f64 = 4.0;
+
+/// 60 pt bold letters with a 10 pt black character stroke, or without one.
+fn letters(stroke: Option<LineJoin>) -> CharStyle {
+    let plain = CharStyle { font_style: "Bold".into(), size: 60.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    match stroke {
+        Some(stroke_join) => CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 10.0, stroke_join, ..plain },
+        None => plain,
+    }
+}
+
+fn type_at(d: &mut Document, x: f64, text: &str, style: CharStyle) -> Node {
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 150.0), text, style))))
+}
+
+fn black_rect(d: &mut Document, r: Rect) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+}
+
+fn page() -> Document {
+    Document::new(PAGE.width(), PAGE.height())
+}
+
+/// `d` with `n` on its first layer.
+fn holding(mut d: Document, n: Node) -> Document {
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// The box of the pixels of the page that `d` paints.
+fn painted(d: &Document) -> Rect {
+    let img = Renderer::new().render_region(d, PAGE, SCALE, false);
+    (0..img.height)
+        .flat_map(|y| (0..img.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| img.pixel(x, y)[3] > 0)
+        .map(|(x, y)| Rect::new(f64::from(x), f64::from(y), f64::from(x + 1), f64::from(y + 1)))
+        .reduce(|a, b| a.union(b))
+        .map(|b| Rect::new(b.x0 / SCALE, b.y0 / SCALE, b.x1 / SCALE, b.y1 / SCALE))
+        .expect("the art paints")
+}
+
+/// The bounds of `d`'s art end where its paint does, to within the size of two pixels.
+#[track_caller]
+fn ends_with_the_paint(d: &Document, what: &str) {
+    let (b, ink) = with_fonts_unchanged(|| (art_bounds(d).unwrap(), painted(d)));
+    let near = |a: f64, b: f64| (a - b).abs() <= 2.0 / SCALE;
+    assert!(near(b.x0, ink.x0) && near(b.y0, ink.y0) && near(b.x1, ink.x1) && near(b.y1, ink.y1), "{what}: {b:?}, painted {ink:?}");
+}
+
+#[test]
+fn stroked_type_is_measured_by_the_joins_its_strokes_draw() {
+    let _fonts = fonts_steady();
+    for stroke in [None, Some(LineJoin::Miter), Some(LineJoin::Round), Some(LineJoin::Bevel)] {
+        // The corners of A, V, M and W are sharp enough for long miters.
+        for text in ["HOME", "AVMW"] {
+            let mut d = page();
+            let n = type_at(&mut d, 60.0, text, letters(stroke));
+            ends_with_the_paint(&holding(d, n), &format!("{text} with {stroke:?} joins"));
+        }
+    }
+}
+
+#[test]
+fn turned_and_stretched_type_is_measured_by_its_letters() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let mut n = type_at(&mut d, 0.0, "HOME", letters(Some(LineJoin::Miter)));
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.xf = Affine::translate((80.0, 40.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(1.2, 0.7) * Affine::translate((0.0, -80.0));
+    }
+    ends_with_the_paint(&holding(d, n), "turned and stretched");
+}
+
+#[test]
+fn type_in_symbols_blends_and_clips_is_measured_by_its_letters() {
+    let _fonts = fonts_steady();
+    let style = letters(Some(LineJoin::Miter));
+
+    let mut d = page();
+    let art = type_at(&mut d, 0.0, "HOME", style.clone());
+    d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
+    let placed = NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::translate((60.0, 40.0)) * Affine::scale(0.8) };
+    let n = Node::new(d.alloc_id(), placed);
+    ends_with_the_paint(&holding(d, n), "a symbol instance");
+
+    let mut d = page();
+    let keys = [60.0, 260.0].map(|x| Arc::new(type_at(&mut d, x, "HO", style.clone())));
+    let n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+    ends_with_the_paint(&holding(d, n), "a blend");
+
+    // The letters clip a rectangle that covers the page, and their stroke paints outside the clip.
+    let mut d = page();
+    let clip = type_at(&mut d, 60.0, "HOME", style);
+    let under = black_rect(&mut d, PAGE);
+    let n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(under)], clip: true });
+    ends_with_the_paint(&holding(d, n), "a clip group");
+}
+
+#[test]
+fn a_shadow_on_type_reaches_past_its_letters() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let mut n = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let plain = holding(d.clone(), n.clone());
+    n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true });
+    let d = holding(d, n);
+    let (plain, b, ink) = with_fonts_unchanged(|| (art_bounds(&plain).unwrap(), art_bounds(&d).unwrap(), painted(&d)));
+    assert!(b.x0 <= plain.x0 && b.x1 >= plain.x1 + 8.0, "the shadow 8 pt right of {plain:?}: {b:?}");
+    let pixel = 1.0 / SCALE;
+    assert!(b.inflate(pixel, pixel).contains_rect(ink), "{b:?} holds the paint {ink:?}");
+    let loose = crate::effect_bounds(&d.symbol_boxes(), &d.layers[0]).unwrap();
+    assert!(b.height() < loose.height(), "without the room for the longest miters: {b:?}, {loose:?}");
+}
+
+#[test]
+fn blank_type_adds_nothing_to_the_arts_bounds() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let blank = type_at(&mut d, 200.0, "   ", letters(Some(LineJoin::Miter)));
+    let square = black_rect(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0));
+    assert_eq!(art_bounds(&holding(d.clone(), blank.clone())), None, "blank type alone draws nothing");
+    let alone = art_bounds(&holding(d.clone(), square.clone()));
+    assert!(alone.is_some());
+    assert_eq!(art_bounds(&holding(holding(d, square), blank)), alone);
+}
+
+/// Rasterize makes its image over the layout box, and its white background paints all of it.
+#[test]
+fn rasterized_type_keeps_the_box_of_its_image() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let mut n = type_at(&mut d, 60.0, "HOME", letters(None));
+    let letters_only = holding(d.clone(), n.clone());
+    n.appearance.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true });
+    let d = holding(d, n);
+    let (plain, b, ink) = with_fonts_unchanged(|| (art_bounds(&letters_only).unwrap(), art_bounds(&d).unwrap(), painted(&d)));
+    assert!(ink.height() > plain.height(), "the background reaches past the letters: {ink:?}, {plain:?}");
+    // The image is on whole pixels of the document's raster effects resolution.
+    assert!(b.inflate(1.0, 1.0).contains_rect(ink), "{b:?} holds the image {ink:?}");
+}
+
+#[test]
+fn culling_keeps_room_for_miters_after_an_export_measured_the_letters() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let n = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let d = holding(d, n);
+    let node = d.layers[0].children().unwrap()[0].clone();
+    let (exported, again, cull, fresh, whole) = with_fonts_unchanged(|| {
+        let symbols = d.symbol_boxes();
+        let mut r = Renderer::new();
+        let exported = r.art_bounds_on(&d, PAGE);
+        (exported, r.art_bounds_on(&d, PAGE), r.effect_bounds(&symbols, &node), crate::effect_bounds(&symbols, &node), art_bounds(&d))
+    });
+    assert_eq!((exported, again), (whole, whole), "the renderer measures an export's box as `art_bounds` does, twice");
+    assert_eq!(cull, fresh, "and keeps its own box for culling");
+    let (whole, cull) = (whole.unwrap(), cull.unwrap());
+    assert!(cull.contains_rect(whole) && cull.height() > whole.height(), "{cull:?} is larger than {whole:?}");
+    assert_eq!(art_bounds_on(&d, PAGE), Some(whole));
+}
+
+/// A clipping layer with a Pathfinder effect is measured on an artboard by the letters its clipping
+/// type shows and by their strokes.
+#[test]
+fn clipping_type_in_a_pathfinder_layer_counts_its_stroke_on_an_artboard() {
+    let _fonts = fonts_steady();
+    let box_of = |stroke| {
+        let mut d = page();
+        let clip = type_at(&mut d, 60.0, "HOME", CharStyle { fill: Paint::None, ..letters(stroke) });
+        let mut d = holding(d, clip);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        if let NodeKind::Layer { clip, .. } = &mut layer.kind {
+            *clip = true;
+        }
+        layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        art_bounds_on(&d, PAGE).unwrap()
+    };
+    let (plain, stroked) = with_fonts_unchanged(|| (box_of(None), box_of(Some(LineJoin::Round))));
+    let half = 5.0 - 1.0 / SCALE;
+    assert!(stroked.inflate(-half, -half).contains_rect(plain), "the stroke reaches 5 pt past {plain:?}: {stroked:?}");
+}

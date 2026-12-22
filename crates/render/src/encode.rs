@@ -250,7 +250,9 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// Bounds of the art an export draws: visible objects off template layers (guides left out),
 /// each measured by [`crate::effect_bounds`]: with its strokes and its effects (the effects of
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
-/// without effects of its own by the art it shows. `None` when nothing would be drawn.
+/// without effects of its own by the art it shows. Type, in groups, symbols and live objects too, is
+/// measured by the outlines of its letters and their strokes instead of its layout box, so blank
+/// type adds nothing. `None` when nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
     doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
@@ -389,15 +391,18 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     ) -> Option<Rect> {
         if art.clips() {
             let clip = art.children().and_then(|ch| ch.first());
-            // The clipping object's stroke and its effects paint outside the clip; a stroke without
-            // effects is already in each contour's bounds.
+            // The clipping object's stroke and its effects paint outside the clip; a path's stroke
+            // without effects is already in each contour's bounds, and type's contours are its glyphs.
             fn has_effects(c: &Node) -> bool {
                 c.appearance.effects.iter().any(|e| e.visible)
                     || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
                     || c.children().into_iter().flatten().any(|c| c.visible && has_effects(c))
             }
-            let painted =
-                clip.and_then(|c| c.clip_paint().stroke).filter(has_effects).and_then(|c| fx::cull_bounds(symbols, &c)).and_then(&mut *keep);
+            let painted = clip
+                .and_then(|c| c.clip_paint().stroke)
+                .filter(|c| has_effects(c) || crate::node_checks::holds_type(c))
+                .and_then(|c| fx::export_cull_bounds(symbols, &c))
+                .and_then(&mut *keep);
             // Art that clips draws only inside its clipping path: each contour of that path is tested on its own.
             let contours = match clip {
                 Some(clip) if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::effects::needs_bake(clip) => {
@@ -596,7 +601,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                         drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)
                     } else {
-                        piece_bounds(c, keep, &mut |p| fx::effect_cull_bounds(symbols, p))
+                        piece_bounds(c, keep, &mut |p| fx::export_cull_bounds(symbols, p))
                     };
                     craft_geom::union_opt(acc, b)
                 })
@@ -686,7 +691,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                     },
                 };
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
-                    craft_geom::union_opt(acc, fx::effect_cull_bounds(symbols, &crate::bounds::painted_result_art(symbols.document(), c)))
+                    craft_geom::union_opt(acc, fx::export_cull_bounds(symbols, &crate::bounds::painted_result_art(symbols.document(), c)))
                 })
             } else {
                 members
@@ -697,30 +702,39 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                 (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
                 _ => match crate::bounds::container_result_members(symbols.document(), n) {
                     Some(items) => Arc::new(items),
-                    None => return fx::plain_cull_bounds(symbols, n),
+                    None => return fx::export_clip_bounds(symbols, n),
                 },
             };
-            crate::bounds::clipping_result_bounds_with(symbols, n, &items, |c| {
+            crate::bounds::clipping_result_bounds_with(symbols, n, &items, fx::export_clip_bounds(symbols, n), |c| {
                 let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                 drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
             })
         }
-        _ => match (without_undrawn(n), held, renderer) {
-            // A new object, measured once a pass by the one it was made from.
-            (Some(kept), Some(a), Some(r)) => {
+        _ => {
+            let kept = without_undrawn(n);
+            // The renderer keeps the room it leaves for type to cull by. An export's box ends where the
+            // letters and their strokes do.
+            let letters = fx::export_measures_letters(symbols, kept.as_ref().unwrap_or(n));
+            let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
+                drawn if letters => fx::export_cull_bounds(symbols, drawn),
+                drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
+            };
+            // A new object, and type, measured once a pass by the object held in the document.
+            if let (Some(a), Some(r)) = (held, renderer.as_deref_mut())
+                && (letters || kept.is_some())
+            {
                 let key = Arc::as_ptr(a) as usize;
                 if let Some((node, b)) = r.pass_bounds.get(&key)
                     && Arc::ptr_eq(node, a)
                 {
                     return *b;
                 }
-                let b = crate::bounds::effect_bounds_with(symbols, &kept, None, Some(r));
+                let b = measure(kept.as_ref(), held, Some(&mut *r));
                 r.pass_bounds.insert(key, (a.clone(), b));
-                b
+                return b;
             }
-            (Some(kept), _, renderer) => crate::bounds::effect_bounds_with(symbols, &kept, None, renderer),
-            (None, held, renderer) => crate::bounds::effect_bounds_with(symbols, n, held, renderer),
-        },
+            measure(kept.as_ref(), held, renderer)
+        }
     }
 }
 
@@ -778,5 +792,7 @@ mod tests_psd;
 mod tests_tga;
 #[cfg(test)]
 mod tests_tiff;
+#[cfg(test)]
+mod tests_type_bounds;
 #[cfg(test)]
 mod tests_web;

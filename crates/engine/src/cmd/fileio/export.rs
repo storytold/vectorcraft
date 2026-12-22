@@ -669,9 +669,11 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 }
 
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
-/// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
-/// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// measures for what it draws for them, their effects included ([`vectorcraft_render::export_bounds`];
+/// symbol instances are measured by their art, and type by its letters and their strokes), with
+/// what the layers and groups that hold them apply (a clipping group or layer is measured by its
+/// clip). Objects that are only blank type have the crop of their layout boxes. `None` when they
+/// have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
@@ -681,8 +683,24 @@ fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
     let symbols = doc.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let bounds =
+        layers.iter().filter_map(|l| vectorcraft_render::export_bounds(&symbols, l)).reduce(|a, b| a.union(b)).or_else(|| layout_crop(doc, &layers));
     (layers, bounds)
+}
+
+/// The bounds of `layers` of `doc` with type measured by its layout box ([`vectorcraft_render::effect_bounds`]).
+fn layout_crop(doc: &Document, layers: &[Arc<Node>]) -> Option<craft_geom::Rect> {
+    let symbols = doc.symbol_boxes();
+    layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b))
+}
+
+/// [`isolated`] for a picture shown in an object's box ([`Node::visual_bounds`]), which holds type
+/// by its layout box: so does the crop.
+pub(crate) fn isolated_in_layout_box(doc: &Document, ids: &[NodeId], name: &str) -> Option<Document> {
+    let layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let mut d = single_artboard(doc, layout_crop(doc, &layers)?, name);
+    d.layers = layers;
+    Some(d)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
