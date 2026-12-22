@@ -51,6 +51,29 @@ fn a_transform_effect_follows_reflections_and_quarter_turns_of_its_art() {
     }
 }
 
+/// The reference point keeps its place in the art, or turns and flips with it, when the placement
+/// stretches one axis far more than the other.
+#[test]
+fn a_reference_point_follows_an_extreme_stretch() {
+    let far = 1e10;
+    let quarter = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let cases = [
+        (Affine::scale_non_uniform(1.0, far), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (Affine::scale_non_uniform(far, 1.0), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (Affine::scale_non_uniform(-1.0, far), [2, 1, 0, 5, 4, 3, 8, 7, 6]),
+        (Affine::new([0.0, far, -1.0, 0.0, 0.0, 0.0]), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        // The cosine of a right angle is not exactly 0.
+        (quarter * Affine::scale_non_uniform(far, 1.0), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        (quarter * Affine::scale_non_uniform(1.0, far), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        // A slight skew moves no point to another one.
+        (Affine::new([1.0, 0.0, 1e-7, 1000.0, 0.0, 0.0]), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ];
+    for (a, want) in cases {
+        let got: [Option<f64>; 9] = std::array::from_fn(|at| placed(json!({"reference": at}), a)["reference"].as_f64());
+        assert_eq!(got, want.map(|at| Some(f64::from(at))), "{a:?}");
+    }
+}
+
 /// Art turned by any angle keeps the turn and reflection of a Transform effect that scales evenly.
 /// Where a stretch would need a skew, the effect keeps its angle and scales, turned the other way
 /// in reflected art.

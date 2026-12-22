@@ -305,10 +305,13 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     // The bounds of the art keep their corners under reflections and quarter turns only.
     if keeps_axes(a) || swaps_axes(a) {
         let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
-        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(a);
-        let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
-        let placed = step(to.y) * 3 + step(to.x);
+        let (x, y) = ((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let [xx, yx, xy, yy, _, _] = a.as_coeffs();
+        // Each axis goes by the sign of the one coefficient that scales it, however much more the
+        // placement stretches the other axis. The other coefficients are rounding or a slight skew.
+        let to = if keeps_axes(a) { [xx * x, yy * y] } else { [xy * y, yx * x] };
+        let step = |v: f64| if v == 0.0 { 1 } else { usize::from(v > 0.0) * 2 };
+        let placed = step(to[1]) * 3 + step(to[0]);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }
