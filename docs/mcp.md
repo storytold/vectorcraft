@@ -20244,6 +20244,25 @@ value rejects the edit. The overrides apply to the targeted paragraphs and are s
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"mojikumi":"yakumonoHankaku"}}}
 ```
 
+`type.mojikumiSets.set {sets: [{name, from?, base, rules?}]}` replaces the active document's custom Mojikumi sets as one
+undo step, and records none when nothing changes. `base` is one of the values above, and `rules` is `{previousClass:
+{nextClass: {minimum, desired, maximum, priority}}}`: the space between two kinds of character in thousandths of an em,
+where a lower priority number is adjusted first. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`,
+`middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
+previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
+use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
+without a rule takes the spacing of `base`. `from` names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
+those that use a set left out take its base. `type.mojikumiSets.list` returns `{sets}`.
+
+`text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
+lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists
+the document's sets after the built-in ones. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a
+space leaves the space out of the line's width.
+
+```json
+{"name":"run_command","arguments":{"command":"type.mojikumiSets.set","params":{"sets":[{"name":"Editorial","base":"yakumonoHankaku","rules":{"ideographic":{"westernLetter":{"minimum":125,"desired":250,"maximum":500,"priority":1}}}}]}}}
+```
+
 ## Kinsoku Set
 
 `text.setFormat {kinsoku: "hard"|"soft"|"none"}` sets the Paragraph panel's Kinsoku Set of the selected type (or `ids`):

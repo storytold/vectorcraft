@@ -850,7 +850,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- editable ruby text in standard SVG and PDF artwork (written as outlines; see [type-parity.md](type-parity.md)), custom Mojikumi sets and the Mojikumi Settings dialog, Retype from images, Retype panel matching depth and fused glyphs (see [type-parity.md](type-parity.md)), Touch Type along a line for a character with no immediately preceding logical character on the same line in the same direction (movement along the baseline is disabled; baseline shift still works)
+- editable ruby text in standard SVG and PDF artwork (written as outlines; see [type-parity.md](type-parity.md)), the Mojikumi Settings dialog (commands define custom Mojikumi sets), Retype from images, Retype panel matching depth and fused glyphs (see [type-parity.md](type-parity.md)), Touch Type along a line for a character with no immediately preceding logical character on the same line in the same direction (movement along the baseline is disabled; baseline shift still works)
 
 <a id="parity-area-type-advanced-cjk-spelling-touch-type-retype-basis"></a>
 

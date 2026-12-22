@@ -833,4 +833,6 @@ pub(super) const DENIED: &[&str] = &[
     "threeD.bevels.edit",
     "threeD.bevels.list",
     "type.compositeFonts.set",
+    "type.mojikumiSets.list",
+    "type.mojikumiSets.set",
 ];
