@@ -6037,6 +6037,11 @@ mod tests {
             app.ui.font_studio = Some(studio);
         }
         panel.frame();
+        // The comparison is below the export and outline-audit sections of the scrollable dialog.
+        let wheel_at = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center_bottom() - egui::vec2(0., 40.);
+        panel.scroll_at(wheel_at, -2000.);
+        panel.advance(1.);
+        panel.frame();
         assert!(panel.shows("Master Compatibility"));
         assert!(panel.shows("Select a point to show its correspondence."));
         assert!(panel.shows_role("Master outline comparison", craft::ui::contract::Role::GRAPHICS_OBJECT));
