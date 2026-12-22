@@ -611,7 +611,7 @@ pub(super) fn build_weighing(
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made } = take_symbol_type(
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
         &mut doc,
         &mut read,
         (&slot_frames, center),
@@ -794,7 +794,7 @@ pub(super) fn build_weighing(
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
-    if came_in_plain(&doc, &type_left_plain, &filled, &retyped_ids) {
+    if came_in_plain(&doc, &type_left_plain, [&filled, &symbol_filled], &retyped_ids) {
         notes.push(ai::TYPE_STYLE_UNREAD.to_string());
     }
     if small.is_some() {
@@ -828,16 +828,23 @@ pub(super) fn build_weighing(
 }
 
 /// Does `doc` hold type of `left`, which lost the drawing of its art style, with none of the type its
-/// look showed beside it? `filled` has what each text slot of the layers became, and `retyped` the
-/// type a live envelope holds in place of a text object.
+/// look showed beside it? `layers` and `symbols` have what each text slot of the layers and of the
+/// symbols' art became, and `retyped` the type a live envelope holds in place of a text object.
 fn came_in_plain(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
-    filled: &std::collections::HashMap<NodeId, Filled>,
+    [layers, symbols]: [&std::collections::HashMap<NodeId, Filled>; 2],
     retyped: &std::collections::HashMap<NodeId, NodeId>,
 ) -> bool {
-    let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    if left.is_empty() {
+        return false;
+    }
+    let in_symbols = symbol_text_objects(doc);
+    let is_type = |id: &NodeId| in_symbols.contains_key(id) || doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+    let came_in = |slot: &NodeId| {
+        let filled = layers.get(slot).or_else(|| symbols.get(slot));
+        filled.is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)))
+    };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(came_in))
 }
 

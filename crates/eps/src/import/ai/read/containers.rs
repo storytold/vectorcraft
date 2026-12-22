@@ -173,6 +173,16 @@ impl<'a> Reader<'a> {
                 self.new_node(NodeKind::Group { children, clip }, &gs)
             }
             Kind::Compound => {
+                // A symbol keeps the slots of a look's type that ungrouping would remove. Slots in
+                // dropped opacity masks leave the symbol incomplete immediately.
+                let mut slots = vec![];
+                if self.symbol.is_some() {
+                    for k in &kids {
+                        if dropped_look_slots(k, &mut slots) {
+                            self.left_out_of_symbol();
+                        }
+                    }
+                }
                 // A group in a compound path (`*u u … U *U`) only holds its paths.
                 let mut kids = ungrouped(kids);
                 // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
@@ -186,7 +196,11 @@ impl<'a> Reader<'a> {
                         .collect();
                     painted = self.compound(fills, &gs);
                 }
-                let Some(n) = self.compound(kids, &gs) else {
+                let Some(mut n) = self.compound(kids, &gs) else {
+                    // With no path to keep the slots with, they are in the compound path's place.
+                    for slot in slots {
+                        self.add(Arc::unwrap_or_clone(slot), opened_hidden || hidden)?;
+                    }
                     if gs.hidden || !self.shown() {
                         self.hidden_unread.extend(unread);
                     } else {
@@ -194,6 +208,9 @@ impl<'a> Reader<'a> {
                     }
                     return Ok(());
                 };
+                if let Some(children) = n.children_mut() {
+                    children.append(&mut slots);
+                }
                 n
             }
             // A group with a clipping path (`q` … `Q`, or a `W` path in a group) is a clipping group.
@@ -1322,6 +1339,23 @@ fn depth(n: &Node) -> usize {
         }
     }
     deepest
+}
+
+/// Collect look slots that are themselves plain groups dropped by [`ungrouped`]. Return whether
+/// any dropped group's opacity mask contains a look slot, including in nested masks.
+fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    if super::is_look_slot(n.name.as_deref()) {
+        out.push(Arc::new(n.clone()));
+    }
+    let mut masked_slot = false;
+    if let Some(m) = n.extras().mask.as_ref() {
+        vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |n| masked_slot |= super::is_look_slot(n.name.as_deref()));
+    }
+    for c in children {
+        masked_slot |= dropped_look_slots(c, out);
+    }
+    masked_slot
 }
 
 /// `kids` with the members of each plain group among them in the group's place, at any depth.

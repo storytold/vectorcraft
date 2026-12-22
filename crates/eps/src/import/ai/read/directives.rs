@@ -7,7 +7,7 @@ use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
-    PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    PatternHead, Place, Raster, SKIPPED, SymbolHead, TypeLeftPlain, VERSIONED_UNENDED,
 };
 use super::{Arc, BrushArtColors, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
@@ -670,8 +670,10 @@ impl<'a> Reader<'a> {
         // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
         // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
         // are left out too. The import also leaves out symbols whose type clips its group or is
-        // in an opacity mask, where it doesn't fill the slots.
+        // in an opacity mask, where it doesn't fill the slots, and symbols with type that a look draws
+        // for no text object of its own (a group's look, say), whose story isn't known.
         let whole = !head.left_out
+            && !kids.iter().any(|n| holds_look_slot(n, 0))
             && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
             && sub.type_clips.is_empty()
             && !kids.iter().any(|n| masks_with_text_slot(n, 0))
@@ -747,14 +749,18 @@ impl<'a> Reader<'a> {
         self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
-    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
-    /// document.
+    /// Keeps a symbol's text slot names and frames, its type that lost its look and its graphic style
+    /// links under their ids in the document.
     fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
-        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
+        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.type_left_plain.is_empty() {
             return;
         }
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
+        // Type that isn't in the art any more doesn't come in, nor does a slot beside it that isn't.
+        self.type_left_plain.extend(sub.type_left_plain.drain(..).filter_map(|t| {
+            Some(TypeLeftPlain { slot: *ids.get(&t.slot)?, beside: t.beside.iter().filter_map(|id| ids.get(id).copied()).collect() })
+        }));
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());
@@ -919,10 +925,11 @@ impl<'a> Reader<'a> {
         self.brush_art_colors.insert(name, colors);
     }
 
-    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
+    /// checking envelopes and aligned dashes, and listing the type beside type that lost its look
+    /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
@@ -931,6 +938,7 @@ impl<'a> Reader<'a> {
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
@@ -1164,6 +1172,11 @@ fn holds_text_slot(n: &Node, depth: usize) -> bool {
         return true;
     }
     super::document::slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_text_slot(c, depth + 1))
+}
+
+/// Whether `n` or an object in it is the slot of type that a look draws ([`super::is_look_slot`]).
+fn holds_look_slot(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH || super::is_look_slot(n.name.as_deref()) || n.children().into_iter().flatten().any(|c| holds_look_slot(c, depth + 1))
 }
 
 /// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import

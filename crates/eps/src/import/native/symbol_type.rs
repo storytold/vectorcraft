@@ -12,7 +12,7 @@ use vectorcraft_doc::TextObject;
 
 use super::build::SlotFonts;
 use super::plan::{Made, StoryReads, blank_frame, make_slots};
-use super::slots::{Content, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, collect_slots, drawn_box, extent, fill_slots, private_use, words};
+use super::slots::{Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, collect_slots, drawn_box, extent, fill_slots, private_use, words};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
@@ -51,6 +51,9 @@ type Regions = HashMap<String, Vec<Region>>;
 
 /// Text objects made from the text document: the story, the frame's place in it, and the object's id.
 type MadeText = Vec<(u32, usize, NodeId)>;
+
+/// What each text slot became, by the slot's id.
+type FilledSlots = HashMap<NodeId, Filled>;
 
 /// Where a symbol's type draws, whether it shows, and its spelling shared by every instance.
 pub(super) struct Region {
@@ -306,8 +309,8 @@ pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames
 /// and the center `template` of the file's template box, set in the fonts `fonts` has for it. Gives
 /// the regions of the type in each symbol's space, by the symbol's name (none unless `place`: they
 /// are for comparing with the page's type), the total story sizes and frame path elements its slots
-/// take, and the text objects made. An error when a symbol holds
-/// type that isn't made, or when the slots take more than [`MAX_TEXT`] in all: the file then isn't
+/// take, the text objects made, and what each slot became. An error when a symbol holds type that
+/// isn't made, or when the slots take more than [`MAX_TEXT`] in all: the file then isn't
 /// read from its layers.
 fn fill_symbol_type(
     doc: &mut Document,
@@ -317,8 +320,8 @@ fn fill_symbol_type(
     place: bool,
     fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
-) -> Result<(Regions, usize, MadeText), String> {
-    let (mut regions, mut made) = (HashMap::new(), vec![]);
+) -> Result<(Regions, usize, MadeText, FilledSlots), String> {
+    let (mut regions, mut made, mut filled) = (HashMap::new(), vec![], HashMap::new());
     let mut budget = MAX_TEXT;
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
@@ -326,7 +329,7 @@ fn fill_symbol_type(
         let (content, shown) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
         let boxes = if place { type_regions(&content, &shown) } else { vec![] };
         let mut nodes = vec![art];
-        let (mut empty, mut filled) = (0, HashMap::new());
+        let mut empty = 0;
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
         // The symbol's art was its one text object, of a blank story of point type: nothing is left of it.
         let art = match nodes.pop() {
@@ -338,7 +341,7 @@ fn fill_symbol_type(
             s.art = art;
         }
     }
-    Ok((regions, MAX_TEXT - budget, made))
+    Ok((regions, MAX_TEXT - budget, made, filled))
 }
 
 /// The page's text objects, each with the strokes around it.
@@ -384,6 +387,8 @@ pub(super) struct SymbolType {
     pub(super) removed: TextObjects,
     /// The text objects made in the symbols' art.
     pub(super) made: MadeText,
+    /// What each text slot of the symbols' art became.
+    pub(super) filled: FilledSlots,
 }
 
 /// Fills the type of `doc`'s symbols ([`fill_symbol_type`]).
@@ -403,9 +408,9 @@ pub(super) fn take_symbol_type(
         return Ok(SymbolType::default());
     }
     let place = !shown.is_empty() || !hidden.is_empty();
-    let (regions, size, made) = fill_symbol_type(doc, read, frames, names, place, fonts, notes)?;
+    let (regions, size, made, filled) = fill_symbol_type(doc, read, frames, names, place, fonts, notes)?;
     let (instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
-    Ok(SymbolType { size, instances, removed, made })
+    Ok(SymbolType { size, instances, removed, made, filled })
 }
 
 /// Places symbol type and filters the selected page lists when there is page type to compare.

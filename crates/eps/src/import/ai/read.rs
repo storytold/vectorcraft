@@ -265,9 +265,8 @@ pub struct Structure {
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.
     pub text_looks: HashMap<NodeId, NodeId>,
-    /// The type on the layers that comes in without its art style or the copies its look drew: the
-    /// importer notes it once it knows which of it came in. A symbol whose art has such copies is
-    /// left out (`Reader::text_slot`).
+    /// The type on the layers and in the symbols' art that comes in without its art style or the
+    /// copies its look drew: the importer notes it once it knows which of it came in.
     pub type_left_plain: Vec<TypeLeftPlain>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.

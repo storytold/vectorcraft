@@ -10724,6 +10724,98 @@ fn type_in_a_styled_groups_contents_is_noted_when_the_contents_come_in() {
     assert!(found.is_empty() && !noted, "{found:?} {notes:?}");
 }
 
+/// [`open_styled_type`] of a file whose symbol Tag has the art `body`, for the type and paths of
+/// Tag's art, or `None` when the symbol was left out.
+#[allow(clippy::type_complexity)]
+fn open_symbol_type(styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, usize)>, bool, Vec<String>) {
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Side\r", 0, (8200.0, 8210.0), (0.0, 0.0), 0.0)]);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", body, 5));
+    let art = native_with_text(&format!("{styles}{defs}{}", layer("Art", true, &square(10, 10))), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let tag = d.symbols.iter().find(|s| s.name == "Tag").map(|s| {
+        let (mut found, mut paths) = (vec![], 0);
+        s.art.walk(&mut |n| match &n.kind {
+            NodeKind::Text(t) => found.push((t.plain_text(), n.appearance.items.len())),
+            NodeKind::Path { .. } => paths += 1,
+            _ => {}
+        });
+        (found, paths)
+    });
+    let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
+    (tag, noted, notes)
+}
+
+#[test]
+fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
+    // GUARDS: a copy of the type in its look left the whole symbol out, also when the copy was then
+    // taken out of the look or went with it, and also when the art style was read.
+    let read = |effect: &str, look: &str| {
+        open_symbol_type(
+            &rim_style(effect),
+            &format!("{}{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", symbol_square(-2.0, -2.0, 2.0, 2.0), commented(&text_object(0))),
+        )
+    };
+    // The style read: the type has its fill and stroke, and nothing is noted.
+    let (tag, noted, notes) = read("", &copies_look());
+    let (styled, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
+    assert!(matches!(styled.as_slice(), [(t, n)] if t == "Bang" && *n > 0), "{styled:?} {notes:?}");
+    assert!(!noted, "{notes:?}");
+    // The style unread: the type comes in without it, and the note says so.
+    let (tag, noted, notes) = read("Made Up Effect", &copies_look());
+    let (plain, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
+    assert!(matches!(plain.as_slice(), [(t, n)] if t == "Bang" && *n < styled[0].1), "{plain:?} {notes:?}");
+    assert!(noted, "{notes:?}");
+    // The style unread, its drawing beside the characters' copy, also as a compound path that the copy
+    // is in: the drawing stays with the square, and there is nothing to note.
+    let drawn = drawn_look();
+    let compound = drawn.replacen("u\n", "u\n*u\n", 1).replacen("f\nU\n", "f\n*U\nU\n", 1);
+    for look in [drawn, compound] {
+        let (tag, noted, notes) = read("Made Up Effect", &look);
+        let (kept, paths) = tag.unwrap_or_else(|| panic!("{look}: the symbol was left out: {notes:?}"));
+        assert!(matches!(kept.as_slice(), [(t, _)] if t == "Bang") && paths == 2, "{look} {kept:?} {paths} {notes:?}");
+        assert!(!noted, "{look} {notes:?}");
+    }
+}
+
+#[test]
+fn type_in_a_symbol_that_lost_its_look_is_not_noted_beside_other_type_that_comes_in() {
+    // GUARDS: which type is beside the copy is known by the ids of the symbol's art in the
+    // document, not by those it was read with.
+    for (other, texts, expected) in
+        [(text_object(1), &["Bang", "Side"][..], false), (format!("1 Xw\n{}0 Xw\n", text_object(1)), &["Bang", "Side"], true)]
+    {
+        let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), commented(&text_object(0)));
+        let (tag, noted, notes) = open_symbol_type(&rim_style("Made Up Effect"), &body);
+        let (found, _) = tag.unwrap_or_else(|| panic!("{other}: the symbol was left out: {notes:?}"));
+        let mut came_in: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
+        came_in.sort_unstable();
+        assert_eq!(came_in, texts, "{other} {notes:?}");
+        assert_eq!(noted, expected, "{other} {notes:?}");
+    }
+}
+
+#[test]
+fn a_symbol_with_a_groups_look_of_type_is_kept_only_when_the_contents_take_its_place() {
+    // GUARDS: a group's look that draws type stays when the group's style isn't read, and the text
+    // document doesn't have that type: keeping such a symbol would leave the whole file's layers unread.
+    let group = |style: &str, copy: &str| {
+        let contents = format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(10, 10));
+        let body = format!("u\n{copy}{}\nU\n9 () XW\n{}1 ({style}) XW\n", square(10, 10), commented(&contents));
+        open_symbol_type(&pathfinder_add_style(), &body)
+    };
+    // The copy among the look's objects, and in a compound path with no path of its own.
+    for copy in [look_copy(1), format!("*u\n{}*U\n", look_copy(1))] {
+        // The group's style read: its contents come in, in place of the look and its copy.
+        let (tag, noted, notes) = group("Add", &copy);
+        let (found, paths) = tag.unwrap_or_else(|| panic!("{copy}: the symbol was left out: {notes:?}"));
+        assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang") && paths == 1, "{copy} {found:?} {paths} {notes:?}");
+        assert!(!noted, "{copy} {notes:?}");
+        // The group's style unread: the look stands for it, with type whose story isn't known.
+        let (tag, noted, notes) = group("Unknown", &copy);
+        assert!(tag.is_none() && !noted, "{copy} {tag:?} {notes:?}");
+    }
+}
+
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
 enum WarpOn {
