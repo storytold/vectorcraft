@@ -1385,6 +1385,23 @@ fn angle_ticks_while_rotating_reach_the_tools() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Level Guides While Rotating (off by default, #13044) reaches the tools' context,
+/// which their rotation drags read. A value that is not a boolean is refused.
+#[test]
+fn level_guides_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(false));
+    let level = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_level_guides);
+    assert!(!level(&mut s), "off by default");
+    set_pref(&mut s, "rotationLevelGuides", json!(true));
+    assert!(level(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationLevelGuides", "value": 1}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still

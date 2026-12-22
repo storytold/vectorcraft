@@ -1710,7 +1710,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let mut held_set = None;
             let reply = dialogs.with(|host| {
-                // Check whether the Color Picker or Missing Fonts can accept the confirm.
+                // A Color Picker refuses OK when its Recolor Artwork row or Effect Gallery layer changed while it was open.
+                // Missing Fonts refuses it when the document's Fonts folder can't be read.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
