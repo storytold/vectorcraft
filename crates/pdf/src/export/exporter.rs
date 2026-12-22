@@ -83,6 +83,7 @@ impl<'a> Exporter<'a> {
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
             in_knockout_mask: false,
+            mask_objects: 0,
             mask_art_left_out: false,
             overprint: false,
             darken_overprints: false,

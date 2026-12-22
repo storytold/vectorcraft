@@ -330,7 +330,18 @@ impl Exporter<'_> {
             ..BrushSearch::new(&self.symbols, &self.brushes)
         };
         let (above, mixes) = match knockout_masks(search(), elements) {
-            Ok(found) => found,
+            Ok(MaskedElements { above, mixes, objects }) => {
+                // A group inside art a mask draws is drawn again with each of its copies.
+                let outer = if self.in_knockout_mask { self.mask_objects } else { 0 };
+                self.mask_objects = outer.saturating_add(objects);
+                if self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS {
+                    // The mask this group is drawn in no longer matches what it masks.
+                    self.mask_art_left_out |= self.in_knockout_mask;
+                    self.warn(KNOCKOUT_SHAPES);
+                    return None;
+                }
+                (above, mixes)
+            }
             Err(warning) => {
                 self.warn(warning);
                 return None;
@@ -348,8 +359,8 @@ impl Exporter<'_> {
                 shown.unwrap_or(whole)
             });
         }
-        // Every mask is made before anything is drawn: when the symbol objects the masks may hold
-        // run out, one would leave out art its element covers, and the group is written as a PDF
+        // Every mask is made before anything is drawn: when the objects the masks may hold run out,
+        // one would leave out or change art its element covers, and the group is written as a PDF
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
         let before = *self.mask_counter();
@@ -358,9 +369,13 @@ impl Exporter<'_> {
         for above in above {
             let shapes: Vec<_> = above.into_iter().filter_map(|j| held[j]).collect();
             masks.push((!shapes.is_empty()).then(|| self.knockout_mask(s, &shapes, page)));
+            if self.mask_art_left_out {
+                break;
+            }
         }
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
         if left_out {
+            self.mask_art_left_out |= self.in_knockout_mask && self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS;
             *self.mask_counter() = before;
             // A shared opacity mask first drawn for these masks may lack part of its art.
             for (_, drawn) in self.shared_masks.iter_mut().filter(|(id, _)| undrawn.contains(id)) {
@@ -550,7 +565,7 @@ impl Exporter<'_> {
         cover(s, page, 0, 1.0);
         for (element, alpha) in elements {
             s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
-            match element.mask {
+            match element.mask.filter(|_| element.level > 0) {
                 None => cover(s, page, element.level, 1.0),
                 Some(m) => {
                     cover(s, page, 0, 1.0);
@@ -1548,8 +1563,9 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout
 pub(crate) const KNOCKOUT_SHAPES: &str = "knockout groups with too many overlapping translucent elements are written as PDF knockout groups: \
      their translucent elements knock out what they cover fully";
 
-/// The most objects the soft masks of one knockout group's elements draw between them: each mask
-/// draws the elements above its own element that overlap it.
+/// The most objects the soft masks of one knockout group's elements draw between them, those of the
+/// knockout groups inside the art they draw included: each mask draws the elements above its own
+/// element that overlap it.
 pub(crate) const MAX_KNOCKOUT_MASK_OBJECTS: usize = 1 << 16;
 
 /// The most elements of one knockout group drawn through soft masks: finding the elements that
@@ -1567,16 +1583,25 @@ pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes 
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
      their opacity masks hide too much of the elements below them";
 
-/// For each element of a knockout group (with its box), the indices of the elements above it that
-/// its mask holds: those whose boxes overlap its own, up to the topmost that does not paint as its
-/// knockout shape ([`paints_as_shape`]) or that can blend with or overprint the elements below it.
-/// The elements over that one leave as much of what is below when they are drawn. Also whether
-/// each element found so can blend with or overprint what is below it. The warning to give instead
+/// What the soft masks of a knockout group's elements hold ([`knockout_masks`]).
+struct MaskedElements {
+    /// For each element, the indices of the elements above it that its mask holds.
+    above: Vec<Vec<usize>>,
+    /// Whether each element a mask holds can blend with or overprint what is below it.
+    mixes: Vec<bool>,
+    /// How many objects the masks draw.
+    objects: usize,
+}
+
+/// The elements that the mask of each element of a knockout group (with its box) holds: those above
+/// it whose boxes overlap its own, up to the topmost that does not paint as its knockout shape
+/// ([`paints_as_shape`]) or that can blend with or overprint the elements below it. The elements
+/// over that one leave as much of what is below when they are drawn. The warning to give instead
 /// ([`KNOCKOUT_SHAPES`]) when there are more than [`MAX_MASKED_ELEMENTS`] elements or the masks
 /// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
 /// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
 /// object count leaves out.
-fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Result<(Vec<Vec<usize>>, Vec<bool>), &'static str> {
+fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Result<MaskedElements, &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
@@ -1610,7 +1635,7 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
         }
         out.push(above);
     }
-    Ok((out, mixes))
+    Ok(MaskedElements { above: out, mixes, objects })
 }
 
 /// The art a [`BrushSearch`] looks through once: a symbol's or a pattern's, by name, or a
@@ -1633,9 +1658,10 @@ struct BrushSearch<'a, 'd> {
     /// is not among them is drawn as a plain stroke.
     brushes: &'a vectorcraft_brush::BrushLookup,
     /// The answer for each symbol's and pattern's art, and each symbol's art with an instance's
-    /// appearance changes, once found, and [`Self::mixes`] for that art: false while it is being
-    /// looked through, so that art that uses itself ends the search.
-    seen: HashMap<(SharedArt, String), (bool, bool)>,
+    /// appearance changes, once found (with and without [`Self::recolored`]), and [`Self::mixes`]
+    /// for that art: false while it is being looked through, so that art that uses itself ends the
+    /// search.
+    seen: HashMap<(SharedArt, bool, String), (bool, bool)>,
     /// Whether something the search looked through can blend with or overprint what is below the
     /// art, from outside opacity-mask art and isolated groups, which keep it to themselves.
     mixes: bool,
@@ -1643,6 +1669,9 @@ struct BrushSearch<'a, 'd> {
     overprints: bool,
     /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
     plate: bool,
+    /// Whether the art of a symbol instance that changes its colors is looked through: its whites
+    /// can be another color, which overprints.
+    recolored: bool,
     /// Discard White Overprint as the document sets it, once a white is found overprinting.
     discard_white: Option<vectorcraft_doc::overprint::DiscardWhite>,
     /// The objects the search may still visit or copy: [`MAX_KNOCKOUT_MASK_OBJECTS`] at the start.
@@ -1662,18 +1691,19 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             mixes: false,
             overprints: false,
             plate: false,
+            recolored: false,
             discard_white: None,
             left: MAX_KNOCKOUT_MASK_OBJECTS,
             exhausted: false,
         }
     }
 
-    /// Whether paint `p`, set to overprint, does so in the file (as [`Exporter::overprinting`]).
+    /// Whether paint `p`, set to overprint, can do so in the file (as [`Exporter::overprinting`]).
     fn overprinted(&mut self, p: &Paint) -> bool {
         if !self.overprints || p.is_none() {
             return false;
         }
-        if !vectorcraft_doc::overprint::is_white(p) {
+        if self.recolored || !vectorcraft_doc::overprint::is_white(p) {
             return true;
         }
         let doc = self.doc;
@@ -1719,6 +1749,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             return true;
         }
         let depth = depth + 1;
+        let outside = self.mixes;
         self.mixes |= n.blend != BlendMode::Normal;
         let mixes = self.mixes;
         self.mixes |= n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
@@ -1733,7 +1764,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         // A fill is drawn when it is visible and paints, and a stroke when it also has a width (as
         // `Exporter::shape` draws them).
         let frame = n.type_path_shape();
-        for item in n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
+        // A symbol instance's fill stains its art and is not drawn.
+        let own = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
+        for item in own.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
             let paint = match item {
                 AppearanceItem::Fill(f) if f.paint.is_none() => continue,
                 AppearanceItem::Fill(f) => &f.paint,
@@ -1745,9 +1778,13 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                     &st.paint
                 }
             };
+            let others = self.mixes;
             self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
             if self.paint(paint, depth) {
                 return true;
+            }
+            if item.opacity() <= 0.0 {
+                self.mixes = others;
             }
         }
         if own_mask && let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
@@ -1768,6 +1805,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 !(n.isolate && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }))
             };
         }
+        if n.opacity <= 0.0 {
+            self.mixes = outside;
+        }
         false
     }
 
@@ -1778,7 +1818,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             NodeKind::SymbolInstance { symbol, .. } => {
                 // Instances can replace pattern paints through overrides or a sampled color.
                 // Count the art before copying it, once for each set of changes.
-                match self.symbols.symbol(symbol) {
+                let recolored = self.recolored;
+                self.recolored |= vectorcraft_doc::symbol_overrides::repaints(n) || n.extras().repeater_color.is_some();
+                let brush = match self.symbols.symbol(symbol) {
                     Some(s) if !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() => {
                         let e = n.extras();
                         let (kind, key) = match e.repeater_color.as_deref() {
@@ -1791,7 +1833,9 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                         })
                     }
                     _ => self.symbol(symbol, depth),
-                }
+                };
+                self.recolored = recolored;
+                brush
             }
             NodeKind::Text(t) => t.runs.iter().any(|r| {
                 let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, depth);
@@ -1830,7 +1874,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
 
     /// The answer of `search` for the shared art `kind` named `name`, found once.
     fn shared(&mut self, kind: SharedArt, name: &str, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let key = (kind, name.to_string());
+        let key = (kind, self.recolored, name.to_string());
         if let Some(&(b, mixes)) = self.seen.get(&key) {
             self.mixes |= mixes;
             return b;
@@ -2111,7 +2155,7 @@ mod tests {
         let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
-            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]).map(|(above, _)| above)
+            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]).map(|m| m.above)
         };
         assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
 

@@ -169,7 +169,11 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask is being drawn: [`Self::symbol_nodes`] then counts
     /// [`Self::mask_symbol_nodes`].
     in_knockout_mask: bool,
-    /// Whether a knockout mask left out symbol art because the objects its copies may hold ran out.
+    /// Objects the masks of the knockout group being drawn hold, those of the knockout groups
+    /// inside the art they draw included.
+    mask_objects: usize,
+    /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
+    /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
 }
 
