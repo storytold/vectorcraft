@@ -44,7 +44,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER};
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -143,7 +143,7 @@ struct Open {
     image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
-    preview_art: vectorcraft_engine::cmd::print::PreviewArtCache,
+    preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -1208,9 +1208,9 @@ fn finish_dialog(
         }
         if !matches!(answer.finish, PrintFinish::Print) {
             let settings = with_dropped_cleared(app, open, settings);
-            let result = app
-                .session
-                .execute("print.preview", &json!({ "settings": settings }))
+            // A cache leaves the images that nothing has tried to decode alone. With one of its own, a
+            // refused check keeps the images that the dialog's preview still has to check.
+            let result = preview_with_art(&app.session, &json!({ "settings": settings }), &mut PreviewArtCache::default())
                 .map_err(|e| e.to_string())
                 .and_then(|_| app.run("print.setup", json!({ "settings": settings })).map(|_| ()));
             return reply(result);
@@ -1362,8 +1362,7 @@ fn load_preview(
         // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
         let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
         let result =
-            with_trim_inner_lobes(trim & 1 != 0, || vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art))
-                .map_err(|e| e.to_string());
+            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
@@ -2449,6 +2448,54 @@ mod plate_cache_tests {
         open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0.clone()
     }
 
+    /// Place a `width` × `height` PNG in the document. Every test shares the decoded images, so each needs a size of its own.
+    fn place_png(app: &mut VectorcraftApp, width: u32, height: u32) -> (vectorcraft_doc::NodeId, Vec<u8>) {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        (vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap()), png)
+    }
+
+    /// Give the image `id` the start of `png` in place of its data, without a new document revision.
+    fn cut_png(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId, mut png: Vec<u8>) -> vectorcraft_doc::ImageBlob {
+        png.truncate(png.windows(4).position(|w| w == b"IDAT").unwrap() + 8);
+        let cut = vectorcraft_doc::ImageBlob::new("image/png", png);
+        let key = cut.content_key();
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        doc.images.insert(key.clone(), cut.clone());
+        let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("{id:?} is not an image") };
+        im.key = key;
+        cut
+    }
+
+    fn names_undecoded(layout: &Value) -> bool {
+        layout["warnings"].to_string().contains("couldn't be decoded")
+    }
+
+    /// Done checks the settings without decoding the images that nothing has tried to decode.
+    #[test]
+    fn done_keeps_the_settings_without_decoding_the_images() {
+        use super::super::tests_print::{hold_confirmation, print_with_manual_jobs, pump, set};
+
+        let (mut app, _jobs) = print_with_manual_jobs(Services::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let (id, png) = place_png(&mut app, 29, 13);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        // The sheet shown keeps the picture of the whole image, so only Done reads the cut one.
+        let cut = cut_png(&mut app, id, png);
+        set(&mut app, "choice", json!("done"));
+        hold_confirmation(&mut app);
+        assert!(app.session.active().unwrap().doc.print_setup.is_none());
+        serve_print_at(&mut app, crate::print::PpdInstant::now());
+        assert!(app.session.active().unwrap().doc.print_setup.is_some(), "Done keeps the settings");
+        assert_eq!(vectorcraft_render::image_known_decodable(&cut), None, "Done decodes nothing");
+        let preview = app.session.execute("print.preview", &json!({})).unwrap();
+        assert!(names_undecoded(&preview), "the image prints: {preview}");
+    }
+
     /// The dialog's preview decodes no images itself. Once the background check finds one that
     /// can't be decoded, a live region says so and the preview is made again and names it.
     #[test]
@@ -2457,24 +2504,12 @@ mod plate_cache_tests {
 
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
-        // Every test shares the decoded images, so this one has a size of its own.
-        let mut png = vec![];
-        image::RgbaImage::from_pixel(23, 11, image::Rgba([200, 30, 30, 255]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
-        let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
-        png.truncate(png.windows(4).position(|w| w == b"IDAT").unwrap() + 8);
-        let cut = vectorcraft_doc::ImageBlob::new("image/png", png);
-        let key = cut.content_key();
-        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
-        doc.images.insert(key.clone(), cut);
-        let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("{id:?} is not an image") };
-        im.key = key;
+        let (id, png) = place_png(&mut app, 23, 11);
+        cut_png(&mut app, id, png);
         app.run("file.print", json!({})).unwrap();
         let mut open = app.print_dialog.open.take().unwrap();
         let settings = json!({});
-        let named = |layout: Value| layout["warnings"].to_string().contains("couldn't be decoded");
+        let named = |layout: Value| names_undecoded(&layout);
         assert!(!named(dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the image yet");
         let check = open.preview_art.start_image_check(0.0).unwrap();
         assert!(open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(), "one check at a time");
