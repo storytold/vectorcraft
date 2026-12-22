@@ -212,7 +212,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "invertTextSelection",
-        "Text selected with a Type tool shows with the colors under it inverted and a line around it, instead of a blue tint. Windows that cannot invert colors, such as those drawn with OpenGL, keep the tint, and so do selections with too many overlapping parts to invert in one frame.",
+        "Text selected with a Type tool shows with the colors under it inverted and a line around it, instead of a blue tint. Windows that cannot invert colors, such as those drawn with OpenGL, keep the tint, and so do selections with too many parts to invert in one frame.",
     ),
     ("placeholderText", "New type made with a Type tool starts with placeholder text, selected, so typing replaces it."),
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),

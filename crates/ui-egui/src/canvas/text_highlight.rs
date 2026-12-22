@@ -13,9 +13,9 @@ use craft::behavior::CanvasView;
 use craft::ui::canvas::canvas_space;
 use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, Role};
 use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
-use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx};
+use craft::ui::style::{ComponentStyle, Metrics, StyleColor, StyleCx};
 use craft_geom::{Point, Rect, Vec2};
-use egui::{Color32, Pos2, Rect as ScreenRect, Response};
+use egui::{Pos2, Rect as ScreenRect, Response};
 use vectorcraft_tools::Overlay;
 
 /// Makes the shape that inverts the colors under triangles that do not overlap, inside a rectangle; both are in the
@@ -34,6 +34,8 @@ const CORNER_EPSILON: f64 = 4.0 * SPLIT_EPSILON;
 const BEYOND: f64 = 8.0;
 /// The work budget for input quads, grid entries, polygon comparisons, cuts, and corner checks in one frame.
 const MAX_STEPS: usize = 2_000_000;
+/// The most outline segments painted per frame. Each segment takes two strokes.
+const MAX_OUTLINE_SEGMENTS: usize = 20_000;
 /// The steps to check the edges of two polygons whose bounds meet.
 const EDGE_CHECK_STEPS: usize = 4;
 /// The steps to process a pair of neighboring quads or cut one piece.
@@ -100,7 +102,7 @@ impl Component for SelectedText<'_> {
 }
 
 /// Paints the highlight of the selected text in `overlays`: inverted by `invert` with a two-tone outline, or
-/// tinted when `invert` is unavailable or the region exceeds the work budget ([`MAX_STEPS`]).
+/// tinted when `invert` is unavailable or the region exceeds the work or outline limit.
 fn paint(
     painter: &egui::Painter,
     draw: &Draw<'_>,
@@ -112,9 +114,8 @@ fn paint(
     let quads = overlays.iter().filter_map(|o| if let Overlay::TextSelection { quad } = o { Some(quad) } else { None });
     let affine = view.affine();
     let inverted = invert.and_then(|invert| Some((invert, Region::new(quads.clone().map(|quad| quad.map(|p| affine * p)), view.rect)?)));
-    let Some((invert, region)) = inverted else {
-        let [r, g, b, a] = TINT;
-        let tint = DataColor::new(Color32::from_rgba_unmultiplied(r, g, b, a));
+    let Some((invert, region)) = inverted.filter(|(_, region)| region.rim.len() <= MAX_OUTLINE_SEGMENTS) else {
+        let tint = super::overlays::data_rgba(TINT);
         for quad in quads {
             draw.data_fill(&PaintShape::Polygon(quad.iter().map(|q| view.to_screen(*q)).collect()), tint);
         }
@@ -392,7 +393,7 @@ fn neighbors(polygons: &[Convex], steps: &mut usize) -> Option<Vec<Vec<usize>>> 
 /// common with both on the same side of it stays with the one that is `other` when it comes `earlier`.
 fn covered(a: Point, b: Point, other: &[Point], earlier: bool) -> Option<(f64, f64)> {
     let (mut from, mut to) = (0.0_f64, 1.0_f64);
-    for (c, d) in edges(other, TOUCH) {
+    for (c, d) in edges(other, 0.0) {
         let (at_a, at_b) = (side(c, d, a), side(c, d, b));
         if at_a.abs() <= TOUCH && at_b.abs() <= TOUCH {
             if !earlier && (b - a).dot(d - c) > 0.0 {

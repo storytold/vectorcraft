@@ -16,10 +16,15 @@ const PPP: f32 = 2.0;
 fn drawn(triangles: Option<&[[Pos2; 3]]>, bounds: Rect, clip: Rect) -> Vec<[u8; 4]> {
     let state = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
     let invert = invert_triangles(&state).expect("inversion is available for the test window");
-    let mut harness =
-        Harness::builder().with_size(WINDOW.size()).with_pixels_per_point(PPP).renderer(WgpuTestRenderer::from_render_state(state)).build_ui(|ui| {
+    let mut harness = Harness::builder()
+        .with_size(WINDOW.size())
+        .with_pixels_per_point(PPP)
+        .with_context_setup(|ctx| ctx.all_styles_mut(|style| style.visuals.panel_fill = Color32::TRANSPARENT))
+        .renderer(WgpuTestRenderer::from_render_state(state))
+        .build_ui(|ui| {
             let painter = ui.ctx().layer_painter(ui.layer_id());
-            for (i, color) in [Color32::BLACK, Color32::WHITE, Color32::from_rgb(200, 60, 20), Color32::from_gray(128)].into_iter().enumerate() {
+            let stripes = [Color32::BLACK, Color32::WHITE, Color32::from_rgba_unmultiplied(200, 60, 20, 128), Color32::from_gray(128)];
+            for (i, color) in stripes.into_iter().enumerate() {
                 painter.rect_filled(Rect::from_min_size(pos2(15.0 * i as f32, 0.0), vec2(15.0, 40.0)), 0.0, color);
             }
             if let Some(triangles) = triangles {
@@ -46,6 +51,7 @@ fn the_colors_under_triangles_are_inverted_inside_the_rectangle_and_clip() {
     assert_eq!(plain.len(), inverted.len());
     let width = (WINDOW.width() * PPP) as usize;
     let mut changed = 0;
+    let mut inverted_partial_alpha = false;
     for (i, (before, after)) in plain.iter().zip(&inverted).enumerate() {
         let center = pos2((i % width) as f32 + 0.5, (i / width) as f32 + 0.5) / PPP;
         let [r, g, b, a] = *before;
@@ -54,8 +60,10 @@ fn the_colors_under_triangles_are_inverted_inside_the_rectangle_and_clip() {
             assert!(after.abs_diff(expected) <= 1, "{center:?}: {before:?} gave {after} for {expected}");
         }
         changed += usize::from(after != before);
+        inverted_partial_alpha |= inverted_area.contains(center) && (1..255).contains(&a);
     }
     assert!(changed > 0);
+    assert!(inverted_partial_alpha, "the inverted area includes pixels with partial alpha");
 }
 
 /// Graphics with the limits of WebGL2, which has no storage buffers, take the shader and the pipeline.

@@ -33,7 +33,7 @@ const CHIP_RING: f32 = 8.0;
 pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
-/// on the canvas of `space`. The extras lie under the tool's own marks.
+/// on the canvas of `space`. Inverted text is painted in `text_inversion`, below both.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay], text_inversion: PaintSlot) {
     let rect = space.view.rect;
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
@@ -201,7 +201,7 @@ fn data(c: [u8; 3]) -> DataColor {
     DataColor::new(Color32::from_rgb(c[0], c[1], c[2]))
 }
 
-fn data_rgba(c: [u8; 4]) -> DataColor {
+pub(super) fn data_rgba(c: [u8; 4]) -> DataColor {
     DataColor::new(Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
 }
 

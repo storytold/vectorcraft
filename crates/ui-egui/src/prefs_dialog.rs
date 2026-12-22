@@ -439,6 +439,25 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
     Some(fields)
 }
 
+/// Sets the requested fields together, restoring the window's edits if any field is refused.
+pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: Vec<(String, Value)>) -> Result<(), String> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let w = app.prefs.as_ref().ok_or("no dialog open")?;
+    let before = (w.draft.clone(), w.touched.clone(), w.reset_units.clone(), w.render_threads_before_toggle, w.state.clone());
+    for (key, value) in fields {
+        if let Err(error) = set_field(app, &key, value) {
+            if let Some(w) = app.prefs.as_mut() {
+                (w.draft, w.touched, w.reset_units, w.render_threads_before_toggle, w.state) = before;
+                w.sync_strings();
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
 /// key, a value of the wrong kind, or a request to enable inverted text selection in an unsupported window.
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {

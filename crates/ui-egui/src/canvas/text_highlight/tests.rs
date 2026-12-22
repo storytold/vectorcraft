@@ -12,6 +12,50 @@ fn region(quads: &[[Point; 4]]) -> Region {
     Region::new(quads.iter().copied(), CANVAS).unwrap()
 }
 
+#[test]
+fn inversion_keeps_the_tint_when_the_outline_exceeds_the_limit() {
+    use craft::ui::canvas::{CanvasSpace, with_canvas_space};
+    use craft::ui::contract::Show as _;
+    use craft::ui::testing::Frames;
+    use egui::{Color32, Shape};
+
+    const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
+    let invert: InvertTriangles = Arc::new(|_, triangles| Shape::rect_filled(ScreenRect::from_points(triangles.as_flattened()), 0.0, INVERTED));
+    let view = CanvasView::new(CANVAS, Point::new(100.0, 80.0), 1.0);
+    let quads: Vec<_> = (0..5100).map(|i| quad(2.0 + 2.0 * f64::from(i % 85), 2.0 + 2.0 * f64::from(i / 85), 1.0, 1.0)).collect();
+    assert!(region(&quads).rim.len() > MAX_OUTLINE_SEGMENTS);
+
+    let mut frames = Frames::new();
+    let mut paint_selection = |quads: &[[Point; 4]]| {
+        let overlays: Vec<_> = quads.iter().map(|&quad| Overlay::TextSelection { quad }).collect();
+        frames.frame_shapes(|ui| {
+            with_canvas_space(ui, CanvasSpace::new(view, 1.0), |ui| {
+                SelectedText::new(&overlays, Some(&invert)).show_at(ui, CANVAS);
+            });
+        })
+    };
+    let small = paint_selection(&quads[..3]);
+    assert!(small.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == INVERTED)));
+
+    let large = paint_selection(&quads);
+    let [r, g, b, a] = TINT;
+    let tint = Color32::from_rgba_unmultiplied(r, g, b, a);
+    assert!(!large.is_empty(), "the large selection still paints");
+    assert!(
+        large.iter().all(|shape| matches!(shape, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == tint))),
+        "the large selection paints only the tint"
+    );
+}
+
+#[test]
+fn narrow_end_to_end_quads_keep_their_long_outline_edges() {
+    let first = quad(20.0, 10.0, 0.0005, 100.0);
+    let second = quad(20.0, 110.0, 0.0005, 100.0);
+    let canvas = CANVAS.with_max_y(220.0);
+    let region = Region::new([first, second].into_iter(), canvas).unwrap();
+    assert!(length(&region) > 399.0, "both quads keep both long sides");
+}
+
 /// Is `p` inside the convex `polygon`, whichever way its corners run?
 fn inside(polygon: &[Point], p: Point) -> bool {
     let sides: Vec<f64> = edges(polygon, 0.0).map(|(a, b)| side(a, b, p)).collect();

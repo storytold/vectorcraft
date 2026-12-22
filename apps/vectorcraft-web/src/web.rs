@@ -194,6 +194,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     Some(mut app) => {
                         // The old services asked the old context for frames.
                         app.services = services;
+                        app.session.can_invert_text_selection = app.services.invert_triangles.is_some();
                         app.status("The graphics were lost and have been restarted");
                         crate::api::connect(None, host.inbox.page.clone(), ctx.clone());
                         app

@@ -15102,11 +15102,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   text selected with a Type tool is highlighted by inverting the colors under it, with a light line and dark halo in
   the theme's overlay colors around it. Off, a blue tint marks the selection. The desktop app inverts in windows
   drawn with wgpu, and the browser app on WebGPU and WebGL2. A window with an sRGB surface or drawn with the OpenGL
-  renderer keeps the tint. A selection also keeps the tint if it is too complex to cut into parts that do not overlap
-  within the frame's work limit, such as several hundred parts that all overlap each other. In a window that cannot invert colors,
-  the Preferences row stays enabled while the setting is on so you can turn it off. The row dims when the setting is off.
-  Where no window can invert colors, `prefs.set`, `prefs.list` and `prefs.import` store the value and add a
-  `warnings` entry while it is on.
+  renderer keeps the tint. A selection with too many separate or overlapping parts to invert in one frame also keeps
+  the tint. In a window that cannot invert colors, the Preferences row stays enabled while the setting is on so you
+  can turn it off. The row dims when the setting is off. Where no window can invert colors, `prefs.set` stores the
+  value and warns when set to true, `prefs.list` adds a warning to the row while the setting is on, and `prefs.import`
+  warns when the file turns it on.
   In Preferences, `ui.dialog.set` refuses `true` and `"true"` for this field when the window cannot invert colors and still accepts `false` and `"false"`.
 
 ```json

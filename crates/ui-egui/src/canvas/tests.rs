@@ -6559,14 +6559,7 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
 fn selected_text_is_inverted_with_the_preference_on_where_the_window_can() {
     const TINT: Color32 = Color32::from_rgba_unmultiplied_const(60, 120, 255, 90);
     const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
-    /// The shapes of `shape` in paint order, without the lists that group them.
-    fn flat(shape: &Shape) -> Vec<&Shape> {
-        match shape {
-            Shape::Vec(shapes) => shapes.iter().flat_map(flat).collect(),
-            shape => vec![shape],
-        }
-    }
-    let painted = |out: &egui::FullOutput| -> Vec<Shape> { out.shapes.iter().flat_map(|s| flat(&s.shape)).cloned().collect() };
+    let painted = |out: &egui::FullOutput| crate::tests_labels::flat_painted_shapes(&out.shapes);
     let position = |shapes: &[Shape], color: Color32| {
         shapes.iter().position(|shape| match shape {
             Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
