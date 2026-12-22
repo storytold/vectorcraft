@@ -2,16 +2,21 @@
 //! (`print.preview`) and the print settings saved with the document (`print.setup`,
 //! [`vectorcraft_doc::Document::print_setup`]).
 
-use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use craft_geom::{Affine, Rect, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, ImageBlob, Node};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_eps::{DataFormat, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
     MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview, PrintSettings,
 };
+use vectorcraft_render::DecodeFailures;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
 use super::fileio::pdf::{merge, pdf_error};
@@ -458,7 +463,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     pv.setting_notes.extend(super::printadvanced::bitmap_notes(C, doc, &laid)?);
     let bitmap = laid.advanced.print_as_bitmap && laid.output.mode == vectorcraft_pdf::OutputMode::Composite;
     let live = !postscript && !bitmap && flattener.is_none();
-    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image } = art_warnings(doc, &laid, &areas(&pv), bitmap, live);
+    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } = art_warnings(doc, &laid, &areas(&pv), bitmap, live);
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count.
     if live {
@@ -611,6 +616,34 @@ struct ArtWarnings {
     images: Vec<PrintedImage>,
     /// Whether an image prints without its pixels ([`super::fonts::PrintedArt::missing_image`]).
     missing_image: bool,
+    /// The objects that print ([`super::fonts::PrintedArt::objects`]).
+    objects: HashSet<NodeId>,
+}
+
+/// The images that failed to decode while the raster effects of the document were rendered.
+struct LostImages {
+    /// Whether any image failed to decode.
+    any: bool,
+    /// Those of each object ([`super::rasterfx::flatten_raster_effects_noting`]).
+    by_object: Vec<(NodeId, DecodeFailures)>,
+    /// The images that staging makes for later effects to draw.
+    staged_images: Vec<ImageBlob>,
+}
+
+impl LostImages {
+    /// Whether a raster effect had no room to decode an image that prints, one that staging makes
+    /// for later effects, or one outside `art`'s images. Count losses of objects that print and
+    /// pieces that the flattening cannot attribute to an object of `art`.
+    fn no_room(&self, art: &Document, printed: &ArtWarnings) -> bool {
+        let first_new_id = art.peek_next_id();
+        // An object that lost only unreadable images doesn't need the search through the images.
+        let mut no_room = self.by_object.iter().filter(|(id, lost)| lost.any_no_room() && (printed.objects.contains(id) || id.0 >= first_new_id));
+        no_room.any(|(_, lost)| {
+            printed.images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
+                || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
+                || lost.no_room_outside(art.images.values())
+        })
+    }
 }
 
 /// Whether one of `images` can't be decoded, so the art it belongs to prints without it.
@@ -650,7 +683,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     fallbacks.extend(incomplete.map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
     let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
-    ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image }
+    ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
 }
 
 pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> Vec<String> {
@@ -688,11 +721,43 @@ fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
     });
 }
 
+/// `doc` with the layers that print as `which` says, without template layers. Symbol art and the other
+/// art of the document leave out the template sublayers that an appearance would read.
 fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
     let mut selected = doc.clone();
     vectorcraft_pdf::keep_layers(&mut selected.layers, which);
     omit_templates(&mut selected.layers);
-    selected
+    match selected.without_template_sublayers() {
+        Cow::Borrowed(_) => selected,
+        Cow::Owned(filtered) => filtered,
+    }
+}
+
+/// The document a job prints empties the template sublayers of a symbol's filled layer, whose shapes
+/// the fill would paint.
+#[cfg(test)]
+#[test]
+fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, NodeKind, Symbol};
+
+    for template in [true, false] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+        let mut sublayer = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is_template, .. } = &mut sublayer.kind {
+            *is_template = template;
+        }
+        sublayer.children_mut().unwrap().push(Arc::new(square));
+        let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+        art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        art.children_mut().unwrap().push(Arc::new(sublayer));
+        doc.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+
+        let selected = select_print_layers(&doc, PrintLayers::VisiblePrintable);
+        let held = &selected.symbols[0].art.children().unwrap()[0];
+        assert_eq!(held.children().unwrap().is_empty(), template, "template sublayer: {template}");
+    }
 }
 
 fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
@@ -814,8 +879,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
-    let flat = super::rasterfx::flatten_raster_effects(warning_art);
-    let effects_lost_image = vectorcraft_render::decode_failures() > undecoded;
+    let (flat, notes) = super::rasterfx::flatten_raster_effects_noting(warning_art);
+    let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
     // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
@@ -845,8 +910,9 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         }
         let printed_areas = areas(&laid_out);
         let live = !bitmap && flattener.is_none();
-        let ArtWarnings { fallbacks: mut warnings, typed, images, missing_image } = art_warnings(warning_art, &set, &printed_areas, bitmap, live);
-        note_undecoded(effects_lost_image, &images, missing_image, &mut prepared_losses)?;
+        let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live);
+        note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
+        let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -936,8 +1002,9 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         collect_copy_areas(&mut areas, sheet.area, sheet.size, placements);
     }
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
-    let ArtWarnings { fallbacks: mut warnings, typed, images, missing_image } = art_warnings(warning_art, &options.settings, &areas, bitmap, false);
-    note_undecoded(effects_lost_image, &images, missing_image, &mut prepared_losses)?;
+    let found = art_warnings(warning_art, &options.settings, &areas, bitmap, false);
+    note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
+    let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
     warnings.extend(transparency_warning);
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
@@ -957,13 +1024,15 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
-/// hold (`missing`: drawing one counts no decode failure), or when the raster effects of the
-/// document lost an image (`lost`) and one of the `images` that print with such effects can't be
-/// decoded. The effects of all the art are rendered, also where nothing prints, and the writer
-/// finds only the finished pixels.
-fn note_undecoded(lost: bool, images: &[PrintedImage], missing: bool, losses: &mut Vec<String>) -> Result<()> {
-    let noted = losses.iter().any(|w| w == super::rasterfx::UNDECODED);
-    if !noted && (missing || lost && any_undecodable(images.iter().filter(|image| image.in_effect))?) {
+/// hold (drawing one counts no decode failure), when an image that prints with raster effects
+/// cannot be decoded and the effects lose an image, or when a raster effect runs out of room to
+/// decode an image as described by [`LostImages::no_room`]. The effects of all of `art` are rendered,
+/// also where nothing prints, and the writer finds only the finished pixels.
+fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
+    if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
+        return Ok(());
+    }
+    if printed.missing_image || lost.no_room(art, printed) || (lost.any && any_undecodable(printed.images.iter().filter(|image| image.in_effect))?) {
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
