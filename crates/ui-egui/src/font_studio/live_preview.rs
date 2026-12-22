@@ -27,7 +27,7 @@ struct Running {
     ticket: Arc<()>,
     /// The revision of the drawing the job reads.
     revision: u64,
-    /// The settings changed after the job started, so its result is dropped.
+    /// The settings changed or the drawing was left after the job started, so its result is dropped.
     stale: bool,
 }
 
@@ -58,11 +58,13 @@ impl LivePreview {
         }
     }
 
-    /// Takes what the settings shown gave: the picture, or why there is none.
+    /// Takes what the settings shown gave: the picture, or why there is none. Any pending job is now stale.
     pub(super) fn settle(&mut self, drawn: Result<Picture, String>) {
         self.settled = true;
         self.due = None;
-        self.running = None;
+        if let Some(running) = &mut self.running {
+            running.stale = true;
+        }
         match drawn {
             Ok(picture) => {
                 self.shown = Some(picture);
@@ -72,10 +74,9 @@ impl LivePreview {
         }
     }
 
-    /// Drops the job, picture and error when the drawing is no longer active.
+    /// Drops the picture and error and marks the job stale when the drawing is no longer active.
     pub(super) fn leave(&mut self) {
         self.restart();
-        self.running = None;
         self.shown = None;
         self.error = None;
     }
@@ -116,7 +117,7 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
     if studio.live.settled || studio.live.running.is_some() {
         return;
     }
-    let Some(state) = app.session.active() else { return };
+    let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
     // Wait for tool edits and gestures to end before reading the drawing.
     if app.session.tool_editing() || crate::canvas::in_gesture(app, ctx) {
         studio.live.due = None;
@@ -146,11 +147,13 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
     ctx.request_repaint();
 }
 
-/// Shows what the job `ticket` drew for drawing `uid`, unless the drawing is no longer active, or it or its settings
-/// changed after the job started. Then [`update`] starts another job.
+/// Takes the reported job from the active Studio or its draft. Shows the result only if the drawing is active
+/// and its revision and settings still match.
 fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<(Picture, String), String>) {
     let revision = app.session.active().filter(|state| state.uid == uid).map(|state| state.revision);
-    let Some(studio) = app.ui.font_studio.as_mut().filter(|studio| studio.uid == Some(uid)) else { return };
+    let Some(studio) = app.ui.font_studio.as_mut().filter(|studio| studio.uid == Some(uid)).or_else(|| app.ui.font_drafts.get_mut(&uid)) else {
+        return;
+    };
     let Some(running) = studio.live.running.take_if(|running| Arc::ptr_eq(&running.ticket, ticket)) else { return };
     // Results arrive before the window's next frame, so it may not have seen the drawing's last change.
     if running.stale || revision != Some(running.revision) {
@@ -274,6 +277,20 @@ mod tests {
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.as_ref().unwrap().lines, ["AA"]);
     }
 
+    /// A Studio starts no job for another drawing.
+    #[test]
+    fn an_inactive_studio_starts_no_job() {
+        let panel = studio_with_a_clean_glyph();
+        let mut app = panel.app();
+        let mut studio = app.ui.font_studio.take().unwrap();
+        app.session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        assert_ne!(studio.uid, app.session.active().map(|state| state.uid));
+        studio.live.colors = Some((vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation()));
+        studio.live.due = Some(0.);
+        super::update(&mut studio, &mut app, panel.ctx());
+        assert!(studio.live.running.is_none());
+    }
+
     /// Switching drawings while a job runs drops its result, and the first drawing is drawn again on return.
     #[test]
     fn switching_drawings_drops_the_running_jobs_result() {
@@ -285,14 +302,41 @@ mod tests {
         assert!(panel.app().background.looking_up(), "the job started");
         let uid = panel.app().session.active().unwrap().uid;
         panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.font_drafts.get(&uid).unwrap().live.running.is_some());
         crate::background::wait_lookups(&mut panel.app());
-        assert!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.is_none(), "the result is dropped before the next frame");
-        panel.frame();
-        panel.frame();
+        assert!(panel.app().ui.font_drafts.get(&uid).unwrap().live.running.is_none());
         assert!(panel.app().ui.font_drafts.get(&uid).unwrap().live.shown.is_none());
         assert!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.is_none());
         assert!(panel.app().session.set_active(0));
         panel.frame();
+        assert!(!panel.shows(PICTURE));
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE));
+    }
+
+    /// Returning before a job reports waits for it before drawing again.
+    #[test]
+    fn returning_to_a_drawing_waits_for_its_running_job() {
+        let mut panel = studio_with_a_clean_glyph();
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        let ticket = panel.app().ui.font_studio.as_ref().unwrap().live.running.as_ref().unwrap().ticket.clone();
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        panel.frame();
+        assert!(panel.app().session.set_active(0));
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        let running = panel.app().ui.font_studio.as_ref().unwrap().live.running.clone().unwrap();
+        assert!(running.stale);
+        assert!(std::sync::Arc::ptr_eq(&running.ticket, &ticket));
+        crate::background::wait_lookups(&mut panel.app());
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().live.running.is_none());
         assert!(!panel.shows(PICTURE));
         draw(&mut panel);
         assert!(panel.shows(PICTURE));

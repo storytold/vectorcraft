@@ -200,6 +200,9 @@ pub(crate) struct Studio {
     fit_dialog_rect: Option<egui::Rect>,
     #[serde(skip)]
     error: String,
+    /// A distinct error from the outline check.
+    #[serde(skip)]
+    outline_error: Option<String>,
     /// The picture of the settings shown; `None` while they have not been drawn.
     #[serde(skip)]
     preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
@@ -773,14 +776,15 @@ impl Studio {
         self.suggestion = None;
         self.drop_preview();
         self.error.clear();
+        self.outline_error = None;
         self.mapped.clear();
         self.checked_format = None;
         self.audit = None;
         self.clear_specimen_notice();
     }
 
-    /// Settings read again from the drawing take over what belongs to the window: the picture on screen, the measured
-    /// heights and the format to export.
+    /// Settings read again from the drawing keep the window state, including its picture, pending preview job,
+    /// measured heights and export format. The pending job becomes stale.
     fn keep_window_state(&mut self, before: Studio) {
         self.live = before.live;
         self.live.restart();
@@ -814,7 +818,7 @@ impl Studio {
     }
 
     /// Checks the outlines, then whether the font builds as TTF. The outline report shows also when the font does not
-    /// build. The font's error comes before an error of the outline check.
+    /// build. Distinct errors from both checks are shown, with the font's error first.
     fn check(&mut self, app: &mut VectorcraftApp) -> Result<(), String> {
         self.checked_format = None;
         let audited = self.build(app, "audit");
@@ -828,7 +832,12 @@ impl Studio {
             self.clear_specimen_notice();
         }
         self.show_results = Some(Results::OutlineReport);
-        self.build(app, "validate").and(audited)
+        let validated = self.build(app, "validate");
+        self.outline_error = match (&validated, &audited) {
+            (Err(font), Err(outline)) if font != outline => Some(outline.clone()),
+            _ => None,
+        };
+        validated.and(audited)
     }
 
     /// Clears the size notice and drops the specimen export that may still report its sizes.
@@ -839,6 +848,7 @@ impl Studio {
 
     fn perform_action(&mut self, app: &mut VectorcraftApp, action: &str) {
         self.error.clear();
+        self.outline_error = None;
         self.suggestion = None;
         // Each export clears the previous size notice and save error before validation.
         if matches!(action, "ttf" | "otf" | "woff" | "woff2" | "svg" | "ufoz" | "png" | "csv" | "pdf" | "web" | "ttc" | "otc") {
@@ -2248,9 +2258,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if add.is_some() || jump.is_some() {
         s.error.clear();
+        s.outline_error = None;
     }
     if assign {
         s.error.clear();
+        s.outline_error = None;
         s.assigned_artboards = None;
         s.assigned_announce = false;
         let params = serde_json::json!({"indices": picked, "characters": s.assign_characters, "useArtboardNames": s.assign_use_names, "autoSpace": s.auto_space});
@@ -2283,6 +2295,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if std::mem::take(&mut s.add_all_missing) {
         s.error.clear();
+        s.outline_error = None;
         let required = if s.coverage.is_empty() { &s.sample } else { &s.coverage };
         match add_glyph_artboards(app, required, s.auto_space) {
             Ok(first) => jump = first,

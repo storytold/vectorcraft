@@ -484,7 +484,10 @@ impl Contents<'_> {
             if ui.button(tr("Set custom metrics")).clicked() {
                 match s.set_custom_metrics(&st.doc) {
                     Ok(()) => changed = true,
-                    Err(error) => s.error = error,
+                    Err(error) => {
+                        s.error = error;
+                        s.outline_error = None;
+                    }
                 }
             }
             let mut remove = None;
@@ -869,6 +872,9 @@ impl Contents<'_> {
         if !s.error.is_empty() {
             show_error(ui, lang, &s.error);
         }
+        if let Some(error) = &s.outline_error {
+            show_error(ui, lang, error);
+        }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
             let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
             notice(ui, Tone::Warn, warnings.join(" "));
@@ -983,6 +989,29 @@ mod tests {
         assert!(panel.shows("No outline issues found."), "the outline report stays beside the font's error");
         assert!(!panel.shows("TTF export is ready."));
         assert!(panel.app().ui.font_studio.as_ref().is_some_and(|studio| !studio.error.is_empty()));
+    }
+
+    /// Check shows distinct errors from both checks.
+    #[test]
+    fn check_shows_both_errors() {
+        let mut panel = studio_with_a_clean_glyph();
+        {
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            // The audit checks the baseline first, while export checks the margin first.
+            studio.baseline = Some(1001);
+            studio.margin = 501;
+            studio.perform_action(&mut app, "check");
+            studio.baseline = None;
+            studio.margin = 50;
+            app.ui.font_studio = Some(studio);
+        }
+        panel.frame();
+        let font = "Use an integer margin from 0 to 500.";
+        let outline = "Use an integer baseline from 0 to 1,000.";
+        assert!(panel.shows(font));
+        assert!(panel.shows(outline));
+        assert!(panel.rect(font).top() < panel.rect(outline).top());
     }
 
     /// A new spacing proof scrolls into view below a long outline report.
