@@ -6327,8 +6327,13 @@ fn cmd_released_while_carrying_art_suspends_snapping_when_pressed_again() {
 // One frame of the canvas as the app runs it, with Escape taken last in the pass; the commands the
 /// frame's keys fired then run, as the next frame's input takes them first.
 fn typing_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    typing_frame_at(app, ctx, None, events)
+}
+
+/// [`typing_frame`] at `time` seconds, or one frame after the last one.
+fn typing_frame_at(app: &mut VectorcraftApp, ctx: &egui::Context, time: Option<f64>, events: Vec<egui::Event>) -> egui::FullOutput {
     app.ui_ctx = Some(ctx.clone());
-    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time, events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
         show(app, ui);
         crate::shortcuts::escape(app, ui.ctx());
@@ -6641,6 +6646,50 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
     typing_frame(&mut app, &ctx, [tap(egui::Key::Home).to_vec(), vec![preedit("k", 1)]].concat());
     typing_frame(&mut app, &ctx, vec![preedit("", 0), egui::Event::Ime(egui::ImeEvent::Commit("k".into()))]);
     assert_eq!(plain(&app, id), "0abx9t\tupq1\n\nk2");
+}
+
+/// The caret of edited type blinks on the canvas, and a forward Delete, which leaves the caret where it is, shows it at
+/// once.
+#[test]
+fn a_forward_delete_starts_the_text_carets_blink_over() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, tap(egui::Key::Home).to_vec());
+    let caret = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session
+            .overlays(view)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::TextCaret { a, b, at, .. } => Some((a, b, at)),
+                _ => None,
+            })
+            .expect("the Type tool has a caret")
+    };
+    // Whether the frame `after` seconds after the last one paints the caret.
+    let caret_painted = |app: &mut VectorcraftApp, after: f64, events: Vec<egui::Event>| {
+        let time = ctx.input(|i| i.time) + after;
+        let out = typing_frame_at(app, &ctx, Some(time), events);
+        let xf = app.canvas_view().unwrap();
+        let (a, b, _) = caret(app);
+        let (a, b) = (xf.to_screen(a), xf.to_screen(b));
+        let along = |points: &[Pos2]| matches!(points, [p, q] if p.distance(a) < 1.5 && q.distance(b) < 1.5);
+        flat_shapes(out.shapes).iter().any(|shape| match shape {
+            Shape::LineSegment { points, .. } => along(points),
+            Shape::Path(path) => along(&path.points),
+            _ => false,
+        })
+    };
+    assert!(caret_painted(&mut app, 0.01, vec![]), "on after a move");
+    assert!((0..100).any(|_| !caret_painted(&mut app, 0.05, vec![])), "it turns off");
+    let before = caret(&mut app);
+    caret_painted(&mut app, 0.01, tap(egui::Key::Delete).to_vec());
+    assert_eq!(plain(&app, id), "bc");
+    assert_eq!(caret(&mut app), before, "Delete leaves the caret endpoints and text offset unchanged");
+    assert!(caret_painted(&mut app, 0.01, vec![]), "on after the Delete");
 }
 
 /// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
