@@ -5636,7 +5636,8 @@ mod inline_frame_tests {
             let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![row; side]), true);
             mask.linked = false;
             let mut sliced = square(&mut doc);
-            sliced.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0);
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            sliced.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
             sliced.extras_mut().mask = Some(Box::new(mask));
             doc.symbols.push(Symbol { name: "Sliced".into(), art: Arc::new(sliced), dynamic: false });
             doc.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
