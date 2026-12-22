@@ -422,7 +422,7 @@ impl Search {
         }
         *bytes = visitor.bytes.load(Ordering::Relaxed);
         failed.extend(std::mem::take(&mut *visitor.failures()).into_iter().map(|(path, why)| (findfiles::plain(path), why.to_string())));
-        let whole = progress.stopped().is_none() && !visitor.spent.load(Ordering::Relaxed);
+        let whole = progress.stopped().is_none() && progress.deep == 0 && !visitor.spent.load(Ordering::Relaxed);
         let mut files = progress.hits;
         files.sort();
         Ok((files, whole, progress.unreadable))
@@ -964,6 +964,29 @@ mod tests {
         } else {
             assert_eq!(found.looked.as_ref().map(|looked| looked.folder.as_path()), Some(dir.to_path_buf().as_path()));
         }
+    }
+
+    /// A subfolder below the depth limit isn't searched, and a note says that the search was cut
+    /// short. A hidden one is left out at any depth, which leaves the search complete.
+    #[test]
+    fn a_subfolder_too_deep_to_search_leaves_the_search_incomplete() {
+        let dir = vectorcraft_testkit::TempDir::new("document-font-depth");
+        let deepest = (0..LIMITS.depth).fold(dir.to_path_buf(), |folder, _| folder.join("sub"));
+        std::fs::create_dir_all(deepest.join(".hidden")).unwrap();
+        let search = Search {
+            wanted: vec![WantedFont { family: "Beside Deep Sans".into(), style: "Regular".into(), installed: None }],
+            truncated: false,
+            versions: vec![BTreeSet::from([None])],
+            places: vec![dir.to_path_buf()],
+            rules: None,
+        };
+        let whole = search.read_until(None, 0);
+        assert!(whole.looked.is_some() && whole.notes.is_empty(), "{:?}", whole.notes);
+
+        std::fs::create_dir(deepest.join("sub")).unwrap();
+        let cut = search.read_until(None, 0);
+        assert!(cut.looked.is_none());
+        assert_eq!(cut.notes, [CUT_SHORT]);
     }
 
     #[test]
