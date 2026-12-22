@@ -81,11 +81,12 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
 /// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
 #[test]
 fn the_dialog_gives_every_engine_setting() {
-    let engine = WebSettings::default();
+    let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
     let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
-    for key in engine.to_json().as_object().unwrap().keys() {
-        assert!(given.get(key).is_some(), "`{key}` is missing from {given}");
-    }
+    let settings = engine.to_json();
+    let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
+    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
 }
 
 /// One frame of the host and the pump; returns what the frame asked the platform to open.
