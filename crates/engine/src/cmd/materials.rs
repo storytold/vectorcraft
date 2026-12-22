@@ -7,6 +7,8 @@ use vectorcraft_render::effects;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, fileio, has_doc, switch_or, text_param};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ambientcg;
 mod formats;
 pub(crate) mod gltf;
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
@@ -37,7 +39,7 @@ const C: &str = "material";
 const LIBRARY_SUFFIX: &str = ".vcmaterial.zip";
 
 pub(super) fn specs() -> Vec<CommandSpec> {
-    vec![
+    let specs = vec![
         cmd!(query "material.list", "Materials", [], None, "{} → {materials, builtIn} document materials and built-in surfaces", has_doc, list),
         cmd!(query "material.get", "Material Properties", [], None, "{name, builtIn?: false} → the material's editable surface and map references", has_doc, get),
         cmd!(
@@ -133,7 +135,10 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             always,
             library_remove
         ),
-    ]
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
+    let specs = specs.into_iter().chain(ambientcg::specs()).collect();
+    specs
 }
 
 fn name<'a>(p: &'a Value, key: &str) -> Result<&'a str> {

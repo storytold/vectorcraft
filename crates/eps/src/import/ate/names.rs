@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 23] = [
+const CHAR_FEATURES: [Key; 24] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -108,6 +108,7 @@ const CHAR_FEATURES: [Key; 23] = [
     ("VerticalScale", "7", Kind::Other),
     ("Tracking", "8", Kind::Other),
     ("BaselineShift", "9", Kind::Other),
+    ("CharacterRotation", "10", Kind::Other),
     ("FontCaps", "12", Kind::Other),
     ("FontBaseline", "13", Kind::Other),
     ("BaselineDirection", "35", Kind::Other),
@@ -126,7 +127,7 @@ const CHAR_FEATURES: [Key; 23] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 23] = [
+const PARA_FEATURES: [Key; 26] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -141,6 +142,9 @@ const PARA_FEATURES: [Key; 23] = [
     ("ConsecutiveHyphens", "13", Kind::Other),
     ("Zone", "14", Kind::Other),
     ("HyphenateCapitalized", "15", Kind::Other),
+    ("WordSpacing", "17", Kind::Other),
+    ("LetterSpacing", "18", Kind::Other),
+    ("GlyphSpacing", "19", Kind::Other),
     ("KeepTogether", "23", Kind::Other),
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),
