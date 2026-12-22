@@ -159,19 +159,63 @@ impl Document {
 
     /// [`Self::art_bounds`] without the art of template layers ([`Self::without_template_layers`]) and
     /// without the instances of symbols that hold no other art, which draw nothing but have a box:
-    /// where a picture that leaves template layers out is to fit.
+    /// where a picture that leaves template layers out is to fit. A symbol whose box places other art
+    /// ([`Self::symbols_that_place`]) is measured with the art that picture places by it
+    /// ([`Self::without_template_sublayers`]).
     pub fn art_bounds_without_template_layers(&self) -> Option<craft_geom::Rect> {
-        let std::borrow::Cow::Owned(mut d) = self.without_template_layers() else { return self.art_bounds() };
+        let d = self.without_template_layers();
         let changed: Vec<Option<Arc<Node>>> = {
             let (symbols, mut known) = (d.symbol_boxes(), std::collections::HashMap::new());
-            d.art_roots().map(|n| without_artless_members(&symbols, n, &mut known)).collect()
+            d.art_roots().map(|n| with_artless_objects_emptied(&symbols, n, &mut known)).collect()
         };
+        if matches!(d, std::borrow::Cow::Borrowed(_)) && changed.iter().all(Option::is_none) {
+            return self.art_bounds();
+        }
+        let mut d = d.into_owned();
         for (root, new) in d.art_roots_mut().zip(changed) {
             if let Some(new) = new {
                 *root = new;
             }
         }
+        let drawn = self.without_template_sublayers();
+        let placing = drawn.symbols_that_place();
+        for (symbol, drawn) in d.symbols.iter_mut().zip(&drawn.symbols) {
+            if placing.contains(drawn.name.as_str()) {
+                symbol.art = drawn.art.clone();
+            }
+        }
         d.art_bounds()
+    }
+
+    /// The names of the symbols whose boxes decide where other art is drawn: those with 9-slice
+    /// guides, those with an instance in a blend, envelope or repeat, and those with an instance in
+    /// the art of one of these.
+    fn symbols_that_place(&self) -> std::collections::HashSet<&str> {
+        fn instances<'a>(n: &'a Node, places: bool, found: &mut Vec<&'a str>) {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && places
+            {
+                found.push(symbol);
+            }
+            let places = places || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+            for c in n.children().into_iter().flatten() {
+                instances(c, places, found);
+            }
+        }
+        let boxes = self.symbol_boxes();
+        let mut found: Vec<&str> = self.symbols.iter().map(|s| s.name.as_str()).filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        for root in self.art_roots() {
+            instances(root, false, &mut found);
+        }
+        let mut names = std::collections::HashSet::new();
+        while let Some(name) = found.pop() {
+            if names.insert(name)
+                && let Some(symbol) = boxes.symbol(name)
+            {
+                instances(&symbol.art, true, &mut found);
+            }
+        }
+        names
     }
 
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
@@ -377,34 +421,35 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node
     Some(Arc::new(new))
 }
 
-/// `n` without the members of its layers and groups that hold no art ([`crate::SymbolBoxes::holds_art`]),
-/// or `None` when nothing changes. The clipping path of a clipping layer or group stays.
-fn without_artless_members<'a>(
+/// `n` with an empty group, which has no box, in place of each symbol instance, blend, envelope and
+/// repeat in it that holds no art ([`crate::SymbolBoxes::holds_art`]), or `None` when nothing changes.
+/// It looks in layers, groups and Intertwine objects, whose boxes are those of their members. A blend,
+/// envelope or repeat that holds art stays as it is: the boxes of all its objects place what it draws.
+/// A clipping layer or group stays too: its box is that of its clipping path.
+fn with_artless_objects_emptied<'a>(
     symbols: &crate::SymbolBoxes<'a>,
     n: &'a Arc<Node>,
     known: &mut std::collections::HashMap<&'a str, bool>,
 ) -> Option<Arc<Node>> {
-    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
-    let mut changed = false;
-    let mut kept = Vec::with_capacity(children.len());
+    let children = match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } | NodeKind::Intertwine { children } => children,
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            return (!symbols.holds_art(n, known)).then(|| Arc::new(Node::group(n.id, vec![])));
+        }
+        _ => return None,
+    };
+    let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate() {
-        if *clip && i == 0 {
-            kept.push(c.clone());
-        } else if !symbols.holds_art(c, known) {
-            changed = true;
-        } else if let Some(new) = without_artless_members(symbols, c, known) {
-            changed = true;
-            kept.push(new);
-        } else {
-            kept.push(c.clone());
+        if let Some(new) = with_artless_objects_emptied(symbols, c, known)
+            && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+        {
+            *slot = new;
         }
     }
-    if !changed {
-        return None;
-    }
+    let changed = changed?;
     let mut new = Node::clone(n);
     if let Some(held) = new.children_mut() {
-        *held = kept;
+        *held = changed;
     }
     Some(Arc::new(new))
 }
