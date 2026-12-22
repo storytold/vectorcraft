@@ -173,6 +173,8 @@ pub struct OutImage {
     pub height: u32,
     /// Straight RGBA, 8 bits a channel, row by row from the top: `4 × width × height` bytes.
     pub rgba: Vec<u8>,
+    /// Optional image file beside the imported file or in one of its subfolders.
+    pub linked_path: Option<String>,
     /// Maps pixel space (one unit a pixel, y down) into the document.
     pub transform: Affine,
     pub name: Option<String>,
@@ -349,7 +351,7 @@ fn undeclared(kind: OutputKind) -> Error {
 const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "frame", "onPath", "fill", "transform", "name"];
 
 /// The keys an image object may have.
-const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name"];
+const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name", "linkedPath"];
 
 /// The keys a layer may have.
 const LAYER_KEYS: &[&str] = &["name", "visible", "locked", "objects", "children"];
@@ -570,7 +572,27 @@ fn decode_image(v: &Value, at: &str) -> Result<OutImage> {
         return Err(wrong());
     }
     let rgba = craft_vectorcraft_format::base64::decode(b64).filter(|p| p.len() as u64 == want).ok_or_else(wrong)?;
-    Ok(OutImage { width: w as u32, height: h as u32, rgba, transform: transform(o, "transform", at)?, name: name(o, "name", false, at)? })
+    let linked_path = o.get("linkedPath").map(|value| linked_image_path(value, at)).transpose()?;
+    Ok(OutImage {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+        linked_path,
+        transform: transform(o, "transform", at)?,
+        name: name(o, "name", false, at)?,
+    })
+}
+
+fn linked_image_path(value: &Value, at: &str) -> Result<String> {
+    let invalid = || out_err(at, "`linkedPath` must name a relative image file using forward slashes");
+    let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= 4096).ok_or_else(invalid)?;
+    if path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part.bytes().all(|byte| matches!(byte, b'.' | b' ')))
+    {
+        return Err(invalid());
+    }
+    Ok(path.to_string())
 }
 
 /// Decode the ordered layer forest, sharing the object ownership and layer budget.
@@ -790,6 +812,18 @@ mod tests {
             assert!(rich_with(|v| v["artboards"][0]["rect"] = json!(rect)).is_err(), "{rect:?}");
         }
         assert!(rich_with(|v| v["artboards"][0]["rect"] = json!([3_999_999.0, 3_999_999.0, 1.0, 1.0])).is_ok());
+    }
+
+    #[test]
+    fn importer_image_link_keeps_its_relative_name_and_preview() {
+        let out = rich_with(|v| v["objects"][1]["linkedPath"] = json!("images/mark.png")).unwrap();
+        let ImportObject::Image(image) = &out.objects[1] else { panic!("expected the importer's image") };
+        assert_eq!(image.linked_path.as_deref(), Some("images/mark.png"));
+        assert_eq!(image.rgba.len(), 8);
+
+        for path in [".../mark.png", ".. /mark.png", "images/ /mark.png", "images//mark.png"] {
+            assert!(rich_with(|v| v["objects"][1]["linkedPath"] = json!(path)).is_err(), "{path}");
+        }
     }
 
     /// An importer listing every output kind returns type, an embedded image, paths, layers and

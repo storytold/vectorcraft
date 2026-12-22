@@ -487,6 +487,8 @@ impl VectorcraftApp {
         plugin_runs::poll(self);
         trace_runs::poll(self);
         crate::panels::concept_vector::poll(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
@@ -750,6 +752,8 @@ impl VectorcraftApp {
         // A change to the document the Home screen covers, made by work that finished this frame or outside a command
         // (a synchronous place, a background job), shows the document before the frame is drawn.
         crate::menus::reveal_covered_changes(self);
+        // A selection made on the canvas drops the rows picked in the Links panel, which may be closed.
+        crate::panels::links::drop_stale_picks(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An

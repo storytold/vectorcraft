@@ -810,7 +810,7 @@ impl Node {
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
-        for c in children.iter_mut() {
+        for c in children.iter_mut().chain(&mut spec.plate_source_keys) {
             Arc::make_mut(c).transform_scaled(a, sc);
         }
         if let Some(s) = &mut spec.spine {

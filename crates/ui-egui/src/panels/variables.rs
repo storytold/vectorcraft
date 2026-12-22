@@ -161,11 +161,12 @@ fn build_rows(st: &DocState, xml_id: bool) -> Rows {
     BUILT.with(|n| n.set(n.get() + 1));
     // In the order `variable.sort` set, which `variable.list` reports too.
     let all = &st.doc.variables.variables;
+    let objects = st.doc.variables.objects_by_name();
     let vars: Vec<VarRow> = variable_order(st, xml_id)
         .into_iter()
         .filter_map(|i| all.get(i))
         .map(|v| {
-            let bound: Vec<u64> = st.doc.variables.objects_of(&v.name).iter().map(|i| i.0).collect();
+            let bound: Vec<u64> = objects.get(v.name.as_str()).into_iter().flatten().map(|id| id.0).collect();
             let object = match bound.as_slice() {
                 [] => String::new(),
                 [one] => st.doc.node(NodeId(*one)).map(|n| n.identify_label(xml_id)).unwrap_or_default(),
