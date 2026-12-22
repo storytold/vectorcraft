@@ -66,6 +66,12 @@ fn the_colors_under_triangles_are_inverted_inside_the_rectangle_and_clip() {
     assert!(inverted_partial_alpha, "the inverted area includes pixels with partial alpha");
 }
 
+/// Without triangles, the window is drawn as it is without the shape.
+#[test]
+fn no_triangles_invert_nothing() {
+    assert!(drawn(Some(&[]), WINDOW, WINDOW) == drawn(None, WINDOW, WINDOW), "a pixel changed without a triangle over it");
+}
+
 /// Graphics with the limits of WebGL2, which has no storage buffers, take the shader and the pipeline.
 #[test]
 fn the_pipeline_fits_the_limits_of_webgl2() {

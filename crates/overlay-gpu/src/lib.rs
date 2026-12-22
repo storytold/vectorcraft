@@ -28,6 +28,10 @@ pub fn invert_triangles(state: &RenderState) -> Option<impl Fn(Rect, &[[Pos2; 3]
     let pipeline = InvertPipeline(pipeline(&state.device, state.target_format));
     state.renderer.write().callback_resources.insert(pipeline);
     Some(|rect: Rect, triangles: &[[Pos2; 3]]| -> Shape {
+        // wgpu panics on a slice of an empty vertex buffer.
+        if triangles.is_empty() {
+            return Shape::Noop;
+        }
         let points = triangles.iter().flatten().copied().collect();
         Callback::new_paint_callback(rect, Invert { points, uploaded: Mutex::new(None) }).into()
     })
