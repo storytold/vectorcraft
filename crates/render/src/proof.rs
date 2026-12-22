@@ -870,12 +870,20 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     a
 }
 
-/// Sample the composited coverage of one ink where the preview would draw it. The grayscale
-/// plate uses white for no ink, including empty paper, and does not include editor marks.
-pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &ProofSetup, plate: &str, at: craft_geom::Point) -> Option<f64> {
+/// Center of the one-point document cell that contains `at`, using the last cell at the far edge.
+pub fn plate_sample_center(doc: &Document, at: craft_geom::Point) -> Option<craft_geom::Point> {
     if !doc.within_limit(at) {
         return None;
     }
+    let edge = doc.coord_limit() - 0.5;
+    let center = |axis: f64| (axis.floor() + 0.5).min(edge);
+    Some(craft_geom::Point::new(center(at.x), center(at.y)))
+}
+
+/// Sample the composited coverage of one ink where the preview would draw it. The grayscale
+/// plate uses white for no ink, including empty paper, and does not include editor marks.
+pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &ProofSetup, plate: &str, at: craft_geom::Point) -> Option<f64> {
+    let at = plate_sample_center(doc, at)?;
     let region = craft_geom::Rect::new(at.x - 0.5, at.y - 0.5, at.x + 0.5, at.y + 0.5);
     let opts = RenderOptions {
         background: Some([255; 4]),

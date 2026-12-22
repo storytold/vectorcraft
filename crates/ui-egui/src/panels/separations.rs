@@ -192,14 +192,11 @@ enum InkReadout {
 fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> {
     view.separations.as_ref()?;
     let st = app.session.active()?;
-    let at = app.hover_doc?;
-    if !at.is_finite() {
-        return None;
-    }
+    let at = proof::plate_sample_center(&st.doc, app.hover_doc?)?;
     Some(InkPoint {
         document: st.uid,
         revision: st.revision,
-        at: craft_geom::Point::new(at.x.floor() + 0.5, at.y.floor() + 0.5),
+        at,
         setup: view.setup.clone(),
         color_generation: cms::profiles_generation(),
         color_settings: crate::panels::color_key(),

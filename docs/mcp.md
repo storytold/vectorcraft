@@ -10464,8 +10464,8 @@ error.
 
 `color.samplePlate {x, y, plate}` samples a process or spot plate at document coordinates in points.
 Get the plate name from `color.plates`. The reply contains `plate` and `percent`. It uses the
-current proof setup and composited separations, including overprint. On desktop, the Separations
-Preview panel shows those percentages while the pointer is over the canvas.
+current proof setup and composited separations, including overprint. Both the command and the desktop
+Separations Preview panel measure the same one-point document cell containing the sample point.
 
 ## Brush libraries
 

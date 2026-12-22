@@ -935,6 +935,17 @@ fn sample_plate_reads_ink_coverage_at_the_document_point() {
 }
 
 #[test]
+fn sample_plate_reads_the_cell_containing_a_fractional_point() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    rect(&mut s, 10.0, 0.0, 20.0, 40.0, json!({"c":100,"m":0,"y":0,"k":0}));
+    let mut sample = |x: f64| s.execute("color.samplePlate", &json!({"x":x,"y":20.3,"plate":"Cyan"})).unwrap()["percent"].as_f64().unwrap();
+    assert_eq!(sample(9.8), 0.0);
+    assert_eq!(sample(10.3), sample(10.5));
+    assert!(sample(10.3) > 99.0);
+}
+
+#[test]
 fn sample_plate_uses_the_documents_canvas_limits() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = session();
