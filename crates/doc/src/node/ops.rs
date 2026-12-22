@@ -490,7 +490,8 @@ impl Node {
                         None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                     }
                 });
-                self.projected(Some(bounds))
+                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
@@ -725,8 +726,9 @@ impl Node {
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
-                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(symbol, self.art_stroke_scale()));
-                self.projected(Some(b)).map(|b| b.inflate(o, o))
+                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol));
+                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
+                self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
                 // Character paint can extend past the glyphs. The type path has its own paint.

@@ -5,6 +5,7 @@
 //! applied wherever an instance is drawn or exported ([`dynamic_art`]), and an instance's fill
 //! stains the art after them ([`instance_art`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,65 @@ pub(crate) fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) 
         o.apply(&mut n, None);
         Some(n)
     })
+}
+
+/// The path from the root of `art` to the group whose drawing an override of the object at `path`
+/// can turn on: the outermost clip group or clip layer on the way to it, or the object itself when it
+/// is a group or layer without a clipping path. `None` for other objects, under a hidden object
+/// and when `path` names no object.
+fn turned_on_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
+    let mut n = art;
+    for (at, &i) in path.iter().take(MAX_PATH_DEPTH).enumerate() {
+        if n.clips() {
+            return Some(&path[..at]);
+        }
+        n = groups_children(n)?.get(i as usize).filter(|c| c.visible)?;
+    }
+    (path.len() <= MAX_PATH_DEPTH && groups_children(n).is_some()).then_some(path)
+}
+
+/// The groups and layers of symbol art `art` that draw only with the paint overrides of instance
+/// `inst`, with the overrides on them and their strokes at the weights in the art: clip groups and
+/// clip layers left without art to show ([`Node::is_clip_without_art`]) until an override paints
+/// their clipping path, and groups and layers whose own appearance an override paints, which then
+/// paints along their members.
+pub(crate) fn groups_shown_by_paint(art: &Node, inst: &Node) -> Vec<Node> {
+    let mut groups: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
+    for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
+        if let Some(at) = turned_on_by(art, &o.path) {
+            groups.entry(at).or_default().push(o);
+        }
+    }
+    let shown = groups.into_iter().filter_map(|(at, overrides)| {
+        let source = part(art, at)?;
+        let paints = |n: &Node| if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
+        if paints(source) {
+            return None;
+        }
+        let mut n = source.clone();
+        for o in overrides {
+            if let Some(changed) = part_mut(&mut n, &o.path[at.len()..]) {
+                o.apply(changed, None);
+            }
+        }
+        if !paints(&n) {
+            return None;
+        }
+        // The group's own paint draws along the clipping frames in it.
+        Some(crate::symbols::without_hidden_members(&n, true).unwrap_or(n))
+    });
+    shown.collect()
+}
+
+/// What decides which groups [`groups_shown_by_paint`] gives for `overrides` and how far they
+/// paint: for each override of a fill or a stroke, its path, and for each of the two paints whether
+/// it paints and how far past an edge ([`Paint::contour_outset`]).
+pub(crate) type PaintKey = Vec<(Vec<u32>, [Option<u64>; 2])>;
+
+/// The [`PaintKey`] of `overrides`.
+pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
+    let reach = |p: &Option<Paint>| p.as_ref().map(|p| if p.is_none() { u64::MAX } else { p.contour_outset().to_bits() });
+    overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()).map(|o| (o.path.clone(), [reach(&o.fill), reach(&o.stroke)])).collect()
 }
 
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
