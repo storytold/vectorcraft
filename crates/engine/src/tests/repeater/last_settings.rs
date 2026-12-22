@@ -235,6 +235,25 @@ fn applying_a_geometry_preset_counts_for_the_repeater_it_changes() {
     assert_eq!(info(&mut s)["spaceX"], json!(3.0));
 }
 
+/// Pasting identical geometry on an older Repeater leaves the newest Repeater as the source for
+/// new Repeaters.
+#[test]
+fn pasting_identical_geometry_keeps_the_last_repeater() {
+    let mut s = session();
+    shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+
+    last_settings(&mut s, true);
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": older.0})).unwrap();
+    let result = s.execute("object.repeater.geometry.paste", &json!({"id": older.0, "data": packet})).unwrap();
+    assert_eq!(result, json!({"changed": false}));
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0));
+}
+
 /// Each step of a batch takes the settings from before it: a batch that undoes a change and then
 /// deletes the Repeater leaves the settings from after the Undo.
 #[test]
@@ -415,7 +434,16 @@ fn make_treats_null_data_as_omitted_in_a_saved_step() {
     assert_eq!(undo_steps(&s), steps);
 
     s.replay("object.repeater.make", &params).unwrap();
-    assert_ne!(info(&mut s)["spaceX"], json!(7.0));
+    let with_null = info(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[boundary, square]);
+    s.replay("object.repeater.make", &json!({})).unwrap();
+    let without_data = info(&mut s);
+    for key in ["spaceX", "spaceY", "extentW", "extentH"] {
+        assert!(with_null[key].is_number() && without_data[key].is_number(), "{key} must be a number");
+        assert_eq!(with_null[key], without_data[key], "{key}");
+    }
+    assert_ne!(with_null["spaceX"].as_f64(), Some(7.0));
 }
 
 /// When the last Repeater has the Template geometry, a make whose shapes match none of the
