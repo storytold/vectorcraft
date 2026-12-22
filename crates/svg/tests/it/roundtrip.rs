@@ -492,36 +492,59 @@ fn aligned_text_on_path_anchors_within_its_span() {
         }
     }
     // Centred tracked type that nearly fills an open path, and right-aligned tracked type, end past
-    // it by part or all of the tracking after their last character; they read back with every
-    // character drawn where it was, also after a kerned pair ("VA").
-    for (text, justify, slack) in [("Aligned", Justify::Center, 2.8), ("LAVA", Justify::Center, 2.8), ("LAVA", Justify::Right, 1.0)] {
-        let style = CharStyle { size: 14.0, tracking: 400.0, ..CharStyle::default() };
+    // it by part or all of the tracking after their last character; they read back aligned as they
+    // were, with every glyph where it was: after a kerned pair ("VA"), turned along a curve, and
+    // in a ligature that ends the line ("fi" in Source Serif 4, tracked little enough to form),
+    // also centred type as long as the path.
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to((0.0, 200.0));
+    arc.curve_to((0.0, 60.0), (60.0, 0.0), (200.0, 0.0));
+    let straight = |w: f64, slack: f64| {
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((w + slack, 100.0));
+        line
+    };
+    for (text, family, size, tracking, justify, slack) in [
+        ("Aligned", None, 14.0, 400.0, Justify::Center, Some(2.8)),
+        ("Aligned", None, 14.0, 400.0, Justify::Center, Some(0.0)),
+        ("LAVA", None, 14.0, 400.0, Justify::Center, Some(2.8)),
+        ("LAVA", None, 14.0, 400.0, Justify::Right, Some(1.0)),
+        ("Arc", None, 40.0, 400.0, Justify::Right, None),
+        ("Sci-fi", Some("Source Serif 4"), 14.0, 20.0, Justify::Right, Some(0.1)),
+    ] {
+        let mut style = CharStyle { size, tracking, ..CharStyle::default() };
+        if let Some(family) = family {
+            style.font_family = family.into();
+        }
         let w: f64 = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(Point::ZERO, text, style.clone()))
             .glyphs
             .iter()
             .map(|g| g.advance)
             .sum();
-        let mut line = craft_geom::BezPath::new();
-        line.move_to((0.0, 100.0));
-        line.line_to((w + slack, 100.0));
+        let path = slack.map_or_else(|| arc.clone(), |slack| straight(w, slack));
         let mut t = TextObject::point(Point::ZERO, text, style);
-        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
         t.para.justify = justify;
         let glyphs = |t: &TextObject| {
             let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-            (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin.x)).collect::<Vec<_>>())
+            (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin, g.angle)).collect::<Vec<_>>())
         };
         let before = glyphs(&t);
-        let case = format!("{text} {justify:?}");
-        assert!(!before.0 && before.1.len() == text.len(), "{case}: the line fits: {before:?}");
+        let case = format!("{text} {justify:?} {slack:?}");
+        // One glyph a character, but the "fi" ligature.
+        let count = if text.ends_with("fi") { text.len() - 1 } else { text.len() };
+        assert!(!before.0 && before.1.len() == count, "{case}: the line fits: {before:?}");
         let id = Document::new(200.0, 200.0).alloc_id();
         let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
         let r = import(&svg).unwrap();
         let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
         let after = glyphs(t);
-        assert!(!after.0 && after.1.len() == text.len(), "{case}: every character reads back: {after:?}");
-        for ((b, x), (_, y)) in before.1.iter().zip(&after.1) {
-            assert!((x - y).abs() < 0.01, "{case}, byte {b}: at {x}, read back at {y}");
+        assert!(!after.0 && after.1.len() == count, "{case}: every glyph reads back: {after:?}");
+        let TextKind::OnPath { start, .. } = &t.kind else { panic!("{case}: not type on a path: {:?}", t.kind) };
+        assert!(t.para.justify == justify && *start >= 0.0, "{case}: read back {:?} from {start}", t.para.justify);
+        for ((b, p, a), (_, q, c)) in before.1.iter().zip(&after.1) {
+            assert!((*p - *q).hypot() < 0.01 && (a - c).abs() < 1e-3, "{case}, byte {b}: at {p:?} turned {a}, read back at {q:?} turned {c}");
         }
     }
 }
