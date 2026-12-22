@@ -7713,6 +7713,27 @@ fn plugins_keep_settings_and_a_cache_of_their_own_in_the_store() {
     plugin_storage_calls_are_charged_the_files_they_read_and_write();
 }
 
+/// What a filter a script ran wrote to its settings and cache stays when the script fails, as it
+/// does when a `plugin.run` is undone; the documents are put back.
+#[test]
+fn storage_a_filter_wrote_in_a_script_stays_when_the_script_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-storage-script");
+    let id = "test.engine.storing.script";
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    install_storing(&mut s, id, WRITES);
+    let undo = s.doc().unwrap().history.undo.len();
+    let source =
+        format!("vc.run('shape.rectangle', {{x: 0, y: 0, width: 5, height: 5}}); vc.run('plugin.run', {{id: '{id}', ids: []}}); throw 'after';");
+    let e = s.execute("script.run", &json!({"source": source})).unwrap_err().to_string();
+    assert!(e.contains("after"), "the filter ran: {e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run(&mut s, "plugin.info", json!({"id": id}))["cacheBytes"], json!(3));
+    replace_storing(&mut s, id, READS);
+    run(&mut s, "plugin.run", json!({"id": id, "ids": []}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A `storage` folder in the plug-in store that is a link leads out of the store: the plug-in
 /// installs without `replace` although a folder for its id is there, its storage calls fail as
 /// unavailable, and removing the plug-in deletes nothing the link leads to.

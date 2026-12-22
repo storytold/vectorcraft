@@ -234,6 +234,27 @@ fn each_filter_dialog_opens_with_its_own_last_parameters() {
     }
 }
 
+/// A filter a script runs leaves the last filter as it was, whether or not one ran before.
+#[test]
+fn a_filter_a_script_runs_is_not_the_last_filter() {
+    let mut app = app();
+    let (menu, scripted) = ("test.ui.last.menu", "test.ui.last.scripted");
+    install(&mut app, &filter(menu, "Menu", N));
+    install(&mut app, &filter(scripted, "Scripted", N));
+    let source = format!("vc.run('plugin.run', {{id: '{scripted}', params: {{n: 7}}, ids: []}});");
+    let run_script = |app: &mut VectorcraftApp| {
+        app.session.script_frames = false;
+        let undo = undo_len(app);
+        app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+        assert_eq!(undo_len(app), undo + 1, "the filter ran");
+    };
+    run_script(&mut app);
+    assert_eq!(app.last_filters.last_id(), None);
+    app.run("plugin.run", json!({"id": menu, "n": 2, "ids": []})).unwrap();
+    run_script(&mut app);
+    assert_eq!(app.last_filters.last_id(), Some(menu));
+}
+
 /// A batch step, a direct `plugin.run` and an Action Batch step count; a failed run, a plug-in's own
 /// command and a live effect don't.
 #[test]

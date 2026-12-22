@@ -164,8 +164,13 @@ pub const STEP_LABEL: &str = "Run Script";
 
 /// `id`, as `vc.run` is given it, is one a script may not run: a command that would leave the run's
 /// transaction, change something outside the documents that a rollback could not put back, or clear
-/// the undo steps from before the run, which the run keeps.
+/// the undo steps from before the run, which the run keeps. Of the `plugin.*` commands a script may
+/// run only `plugin.run`, an installed filter's run on the documents; the commands plug-ins add
+/// (`plugin.<id>.<command>`) are refused with the ones that install, approve and remove plug-ins.
+/// What a filter writes to its own settings and cache, with the permissions a person granted it, is
+/// the one change of `plugin.run` that a rollback leaves in place, as an undo does.
 pub fn refused_to_scripts(id: &str) -> bool {
+    const ALLOWED: &[&str] = &["script.check", "stroke.widthProfile.setStart", "plugin.run"];
     const PREFIXES: &[&str] = &[
         "script.",
         "plugin.",
@@ -200,7 +205,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.clearHistory",
     ];
     let saved_preset = (id.contains("resets.") || id.contains(".preset.")) && !id.ends_with(".list") && !id.ends_with(".apply");
-    id != "script.check" && id != "stroke.widthProfile.setStart" && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
+    !ALLOWED.contains(&id) && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
 /// The error for a script's command that [`refused_to_scripts`] names.
