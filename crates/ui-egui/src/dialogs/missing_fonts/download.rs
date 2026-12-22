@@ -7,8 +7,8 @@
 //! `downloadAccess` (`on`, `notChosen`, `off`, or empty where there is no font store), `downloadState` (empty,
 //! `reading`, `downloading` or `stopping`), `downloadProgress` (`{done, total}` in bytes, while it runs),
 //! `downloadErrors` (`{family, style, error}` of each font the last download failed for), `downloadError` (why the
-//! dialog's last Download or Turn On Font Downloads was refused, or else why the font list can't be read), `download`
-//! (set it and confirm to download: `true` for every font that can be, or an array of `{family, style}`) and
+//! dialog's last Download or Turn On Font and Language Pack Downloads was refused, or else why the font list can't be
+//! read), `download` (set it and confirm to download: `true` for every font that can be, or an array of `{family, style}`) and
 //! `stopDownload` (set it and confirm to stop the download). Both action fields read `false` when unset.
 
 use craft::theme::variant::Tone;
@@ -109,8 +109,8 @@ pub(crate) fn details(ui: &Ui, offer: &Offer) -> String {
     )
 }
 
-/// What Download does while downloads are `access`, with Turn On Font Downloads once they are off → whether that was
-/// pressed.
+/// What Download does while downloads are `access`, with Turn On Font and Language Pack Downloads once they are off →
+/// whether that was pressed.
 pub(crate) fn consent(ui: &mut Ui, access: Option<Access>) -> bool {
     match access {
         Some(Access::On) => {
@@ -118,14 +118,14 @@ pub(crate) fn consent(ui: &mut Ui, access: Option<Access>) -> bool {
         }
         Some(Access::NotChosen) => {
             Text::new(tl!(
-                "Download gets the font files from the internet and installs them for every Craft app. It also turns on font downloads in every Craft app."
+                "Download gets the font files from the internet and installs them for every Craft app. It also turns on font and language pack downloads in every Craft app."
             ))
             .shade(Shade::Muted)
             .show(ui);
         }
         Some(Access::Off) => {
-            Notice::new(Tone::Warn, tl!("Font downloads are turned off in every Craft app, so nothing is downloaded.")).show(ui);
-            return clicked(&Button::new(tl!("Turn On Font Downloads")).id_salt("downloads-on").show(ui));
+            Notice::new(Tone::Warn, tl!("Font and language pack downloads are turned off in every Craft app.")).show(ui);
+            return clicked(&Button::new(tl!("Turn On Font and Language Pack Downloads")).id_salt("downloads-on").show(ui));
         }
         None => {}
     }

@@ -373,9 +373,19 @@ impl Writer<'_> {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
+        // These definitions outlive a failed envelope write. Write them before taking the marks
+        // for the envelope's temporary art so each rollback can restore its own text and warnings.
+        for child in content {
+            vectorcraft_doc::swatches::walk_with_masks(child, &mut |node| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                    self.define_symbol(symbol);
+                }
+            });
+        }
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
+        let defined = self.defined_symbols.len();
         self.nest += 1;
         self.hidden += 1;
         // The group before the dictionary: the grid, or the contents while they are edited.
@@ -428,8 +438,10 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // The stories of the type in the lines taken out go with them.
-            self.texts.take_back(texts);
+            // A committed definition may still refer to stories written after the mark.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

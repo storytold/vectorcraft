@@ -1704,13 +1704,17 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
     }
     let setup = app.begin_interaction(label);
     if setup.is_ok() {
+        let taking_over = app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview && label != it.label);
+        if taking_over {
+            app.session.move_dialog_text_place_to_base();
+        }
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
             // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
             // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
             // any panel's drag.
-            if it.dialog_preview && label != it.label {
+            if taking_over {
                 it.label = label.to_string();
                 it.dialog = false;
                 it.dialog_preview = false;

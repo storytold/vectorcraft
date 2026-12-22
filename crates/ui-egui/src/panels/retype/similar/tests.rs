@@ -253,7 +253,7 @@ fn downloads_that_are_off_are_turned_on_by_a_button_of_their_own() {
     let store = Fake::new(Access::Off);
     let mut panel = Panel::new(listed(&store, &[("Zz Static", "Bold")]), show);
     assert!(!panel.enabled("Download Zz Static Bold"));
-    panel.click("Turn On Font Downloads");
+    panel.click("Turn On Font and Language Pack Downloads");
     step(&mut panel.app());
     assert_eq!((store.access(), installed(&store)), (Access::On, vec![]), "turning them on downloads nothing");
     panel.frame();
