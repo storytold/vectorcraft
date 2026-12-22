@@ -800,6 +800,10 @@ fn rename_edits(app: &mut VectorcraftApp, edits: &[SwatchEdit]) {
 
 /// Keep the selection on the swatch under the name the engine actually gave it.
 fn rename_swatch_in_place(app: &mut VectorcraftApp, swatch: &str, proposed: &str, selected: &str) {
+    let proposed = proposed.trim();
+    if proposed.is_empty() || proposed == swatch {
+        return;
+    }
     let reply = app.run("swatch.edit", json!({"name": swatch, "newName": proposed}));
     let kept = reply.as_ref().ok().and_then(|r| r["name"].as_str()).unwrap_or(swatch);
     let selection = &mut app.ui.swatches_panel.state.selection;

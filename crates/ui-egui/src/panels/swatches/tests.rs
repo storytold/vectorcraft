@@ -707,6 +707,18 @@ fn renaming_in_place_to_the_same_name_records_nothing() {
     assert_eq!(undo_steps(&app), undo);
 }
 
+#[test]
+fn forwarded_blank_and_unchanged_swatches_do_not_record_undo() {
+    let mut app = app();
+    let before = doc(&app);
+    let undo = undo_steps(&app);
+    for name in ["", " ", "Red", " Red "] {
+        rename_swatch_in_place(&mut app, "Red", name, "Red");
+        assert_eq!(doc(&app), before);
+        assert_eq!(undo_steps(&app), undo);
+    }
+}
+
 /// An empty name renames nothing, and neither does a name a swatch already has: swatches and colour groups share one
 /// set of names, and the status bar says why.
 #[test]
