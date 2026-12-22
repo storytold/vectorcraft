@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::Vec2;
+use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain};
@@ -168,7 +168,8 @@ type Images = HashMap<(usize, bool), Arc<ImageBlob>>;
 enum Answer {
     Searching,
     Found,
-    NotFound(Images),
+    /// Not found by uses drawn at least this deep: 0 when the depth limit skipped nothing.
+    NotFound(Images, usize),
 }
 
 /// A search of the objects on a page, and of the art they draw, for what is [`Sought`]. Pattern
@@ -183,6 +184,8 @@ struct Search<'s, 'a> {
     seen: HashMap<(usize, u32, u32, bool), Answer>,
     /// Recursive uses skipped so far, which can make a negative answer incomplete.
     recursive_uses: usize,
+    /// Objects, and cached searches that left some out, skipped so far for being drawn too deep.
+    depth_cuts: usize,
     /// Which named art brush expansion leaves out.
     brushed: vectorcraft_brush::Known,
     /// Remaining work for materialized art, uncached definitions and named art image entries.
@@ -208,6 +211,7 @@ impl<'s, 'a> Search<'s, 'a> {
             pattern_depth: 0,
             seen: HashMap::new(),
             recursive_uses: 0,
+            depth_cuts: 0,
             brushed: vectorcraft_brush::Known::new(),
             left: vectorcraft_doc::MAX_SYMBOL_NODES as usize,
             room,
@@ -221,6 +225,7 @@ impl<'s, 'a> Search<'s, 'a> {
     /// counts as showing it once [`Self::left`] runs out.
     fn node(&mut self, n: &Node, page: Option<Rect>, at: At) -> bool {
         if at.depth >= MAX_DRAWN_DEPTH || n.is_guide() || !self.written.writes(n) {
+            self.depth_cuts += usize::from(at.depth >= MAX_DRAWN_DEPTH);
             return false;
         }
         let mut filtered;
@@ -250,6 +255,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return self.reaches(n, page)
                 && match (&n.kind, page) {
                     (NodeKind::Text(t), Some(page)) => self.text_reaches(n, t, page),
+                    (NodeKind::SymbolInstance { symbol, xf }, _) => self.instance_fits(n, symbol, *xf, page.is_some()),
                     _ => true,
                 };
         }
@@ -404,13 +410,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return match &n.kind {
                 NodeKind::SymbolInstance { symbol, xf } => {
                     let Some(sym) = self.ex.symbols.symbol(symbol) else { return false };
-                    let changed;
-                    let art = if Self::changes_symbol(n) {
-                        changed = instance_art(&sym.art, n);
-                        &changed
-                    } else {
-                        sym.art.as_ref()
-                    };
+                    let art = &*Self::shown_art(&sym.art, n);
                     let source = vectorcraft_doc::placed_document::mounted_source_xf(n, *xf, self.mounted_origin);
                     let xf = source.unwrap_or(*xf);
                     let map = doc.symbol_slice_map(symbol, xf);
@@ -506,6 +506,24 @@ impl<'s, 'a> Search<'s, 'a> {
         count <= self.room
     }
 
+    /// Whether the instance `n` of the symbol `name` fits in the page's symbol objects. Only an
+    /// instance on the page (`placed`) has the transform `xf` it is drawn with, which decides how
+    /// many objects 9-slice guides cut its art into.
+    fn instance_fits(&mut self, n: &Node, name: &str, xf: Affine, placed: bool) -> bool {
+        if !self.has_room(name) {
+            return false;
+        }
+        let ex = self.ex;
+        let (true, Some(sym)) = (placed, ex.symbols.symbol(name)) else { return true };
+        let xf = vectorcraft_doc::placed_document::mounted_source_xf(n, xf, self.mounted_origin).unwrap_or(xf);
+        ex.doc.symbol_slice_map(name, xf).is_none_or(|map| map.most_placed(&Self::shown_art(&sym.art, n), ex.doc) <= self.room)
+    }
+
+    /// The art of a symbol as the instance `n` shows it.
+    fn shown_art<'n>(art: &'n Node, n: &Node) -> Cow<'n, Node> {
+        if Self::changes_symbol(n) { Cow::Owned(instance_art(art, n)) } else { Cow::Borrowed(art) }
+    }
+
     /// Whether the exporter uses modified symbol art for this instance.
     fn changes_symbol(n: &Node) -> bool {
         !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some() || scales_art_strokes(n)
@@ -520,7 +538,8 @@ impl<'s, 'a> Search<'s, 'a> {
                 return false;
             }
             Some(Answer::Found) => return true,
-            Some(Answer::NotFound(images)) => {
+            Some(Answer::NotFound(images, depth)) if at.depth >= *depth => {
+                self.depth_cuts += usize::from(*depth > 0);
                 let Some(left) = self.left.checked_sub(images.len()) else { return true };
                 self.left = left;
                 for (key, blob) in images.iter() {
@@ -528,11 +547,13 @@ impl<'s, 'a> Search<'s, 'a> {
                 }
                 return false;
             }
-            None => {}
+            // A use drawn less deep may show what the depth limit skipped.
+            Some(Answer::NotFound(..)) | None => {}
         }
         self.seen.insert(key, Answer::Searching);
         let outer = std::mem::take(&mut self.images);
         let before = self.recursive_uses;
+        let cuts = self.depth_cuts;
         let found = search(self);
         let images = std::mem::replace(&mut self.images, outer);
         let cache = !found && self.recursive_uses == before;
@@ -548,7 +569,8 @@ impl<'s, 'a> Search<'s, 'a> {
         if found {
             self.seen.insert(key, Answer::Found);
         } else if cache {
-            self.seen.insert(key, Answer::NotFound(images));
+            let depth = if self.depth_cuts == cuts { 0 } else { at.depth };
+            self.seen.insert(key, Answer::NotFound(images, depth));
         } else {
             // An enclosing definition may find what a recursive use skipped. A later search
             // outside that definition needs its own answer, so only cache complete misses.
@@ -827,6 +849,26 @@ mod tests {
         }
     }
 
+    /// An instance's own opacity and blend mode count only when its art, here 2 objects, has room.
+    #[test]
+    fn an_instance_without_room_does_not_count_its_own_opacity_or_blend_mode() {
+        let page = Rect::new(0.0, 0.0, 40.0, 20.0);
+        for (opacity, blend, blends) in [(0.5, BlendMode::Normal, false), (1.0, BlendMode::Multiply, true)] {
+            let square = Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut d = Document::new(200.0, 200.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])) });
+            let id = d.alloc_id();
+            let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            (n.opacity, n.blend) = (opacity, blend);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let set = crate::PdfSettings::default();
+            let mut ex = Exporter::new(&d, &set);
+            for (room, expected) in [(1, (false, false)), (2, (true, blends))] {
+                assert_eq!((ex.shows_transparency(page, room), ex.blends_with_paper(page, room)), expected, "{blend:?} at {opacity}, room {room}");
+            }
+        }
+    }
+
     #[test]
     fn nested_symbols_register_an_image_with_unknown_pixels_once() {
         use image::ImageEncoder;
@@ -861,6 +903,30 @@ mod tests {
         assert!(!search.node(&instance(0), None, At::default()));
         assert_eq!(search.images.len(), 1);
         assert_eq!(search.left, left - 2);
+    }
+
+    /// A use at the depth limit misses the Multiply square in the symbol's group. That answer
+    /// stands for other uses as deep, but not for a use drawn less deep.
+    #[test]
+    fn a_symbol_cut_off_by_the_depth_limit_is_searched_again_where_it_is_drawn_less_deep() {
+        let mut square =
+            Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        square.blend = BlendMode::Multiply;
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])) });
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        for (sought, name) in [(Sought::Transparency, "transparency"), (Sought::Blending, "blending")] {
+            let mut search = Search::new(&ex, sought, vectorcraft_doc::MAX_SYMBOL_NODES);
+            // The group is one level deeper than the instance, and the square two.
+            let deep = At { depth: MAX_DRAWN_DEPTH - 2, ..At::default() };
+            assert!(!search.node(&instance, None, deep), "{name}: the square is past the depth limit");
+            let left = search.left;
+            assert!(!search.node(&instance, None, deep), "{name}: another use as deep");
+            assert_eq!(search.left, left, "{name}: another use as deep is not searched again");
+            assert!(search.node(&instance, None, At::default()), "{name}: the square is within the depth limit");
+        }
     }
 
     #[test]

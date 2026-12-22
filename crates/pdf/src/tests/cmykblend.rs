@@ -638,6 +638,43 @@ fn symbol_art_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
 }
 
 #[test]
+fn the_blend_mode_of_an_instance_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // An instance of a group of two opaque squares: 3 objects.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut instance = symbol(&mut d, "Art", Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ()))]));
+    instance.blend = BlendMode::Multiply;
+    // Another symbol draws it in a group: 2 objects more.
+    let mut nested = d.clone();
+    let outer = symbol(&mut nested, "Outer", Node::group(NodeId(0), vec![Arc::new(instance.clone())]));
+    add(&mut nested, outer);
+    for (limit, expected) in [(2, "none"), (5, "open")] {
+        assert_eq!(page_group_within(&nested, limit, 1), expected, "nested, within {limit} objects");
+    }
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(2, 1, "none"), (3, 1, "open"), (5, 2, "none"), (6, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // The 9-slice guides cut the square with a gradient into nine clip groups of a clipping path
+    // and a copy: 29 objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let sliced = square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    instance.blend = BlendMode::Multiply;
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
+    }
+}
+
+#[test]
 fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     for (opacity, blend, group) in FILLS {
