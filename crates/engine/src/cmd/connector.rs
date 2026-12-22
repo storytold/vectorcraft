@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point};
+use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::connector::{
-    Attachment, Binding, Connector, MAX_WAYPOINTS, Route, attach, elbow_through, waypoints_around, waypoints_reattached,
+    Attachment, Binding, Connector, Label, MAX_WAYPOINTS, Route, attach, elbow_through, waypoints_around, waypoints_reattached,
 };
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
@@ -15,6 +15,7 @@ use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
 const SET: &str = "connector.set";
+const LABEL: &str = "connector.label";
 
 #[cfg(test)]
 thread_local! {
@@ -40,6 +41,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, radius?: pt | null (the corner radius of a rounded route; null is the default), reroute?: bool = false (with a moved start or end of an elbow that has waypoints: the one to three corners nearest that end are found again, around the shapes in the way, and the rest stay), waypoints?: [[x, y], …] (the points one connector's route passes through in order; [] removes them), nudge?: {index, dx, dy, big?, fine?} (moves one waypoint by the keyboard increment in the direction dx, dy; big is ten times and fine a tenth), start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
             has_doc,
             set
+        ),
+        cmd!(
+            "connector.label",
+            "Smart Connector Label",
+            [],
+            None,
+            "{id: connector, at?: [x, y] (default: the middle of the route), text?: string = \"Label\"} gives the connector its label, a centred point type object of its own with a white backing behind its characters, at the part of the route nearest `at`, and selects it; a connector has one label, so one that has a label gets no other and its label is selected → {id: the label, created: bool}. The label keeps its place along the route and its distance from it as the route changes; moved by hand it takes its new place on the route; it is deleted with its connector. Edit, style and turn it as any type",
+            has_doc,
+            label
         ),
         cmd!(
             query "connector.get",
@@ -252,8 +262,143 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     let handles: Vec<_> = c.route.span_middles(from, to, waypoints).iter().map(xy).collect();
     let waypoints: Vec<_> = waypoints.iter().map(xy).collect();
     Ok(
-        json!({"id":id,"route":c.route,"radius":c.radius,"start":c.start,"end":c.end,"points":[xy(&a), xy(&b)],"waypoints":waypoints,"handles":handles}),
+        json!({"id":id,"route":c.route,"radius":c.radius,"start":c.start,"end":c.end,"points":[xy(&a), xy(&b)],"waypoints":waypoints,"handles":handles,"label":label_of(&st.doc, id)}),
     )
+}
+
+/// The text object that labels connector `id`.
+fn label_of(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let mut found = None;
+    doc.walk(|node| {
+        if found.is_none() && node.extras().connector_label.is_some_and(|label| label.connector == id) {
+            found = Some(node.id);
+        }
+    });
+    found
+}
+
+fn label(s: &mut Session, p: &Value) -> Result<Value> {
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, Justify, NodeKind, TextObject};
+    let id = p.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| bad(LABEL, "Missing connector id"))?;
+    let at = match p.get("at") {
+        None => None,
+        Some(at) => {
+            let point = at.as_array().and_then(|xy| Some(Point::new(xy.first()?.as_f64()?, xy.get(1)?.as_f64()?))).filter(|p| p.is_finite());
+            Some(point.ok_or_else(|| bad(LABEL, "`at` takes two finite coordinates"))?)
+        }
+    };
+    let text = match p.get("text") {
+        None => "Label",
+        Some(text) => text.as_str().filter(|text| !text.is_empty()).ok_or_else(|| bad(LABEL, "`text` must be a string that is not empty"))?,
+    };
+    let st = s.doc()?;
+    let node = st.doc.node(id).ok_or_else(|| bad(LABEL, "Unknown connector"))?;
+    if node.extras().connector.is_none() {
+        return Err(bad(LABEL, "The object is not a smart connector"));
+    }
+    if let Some(existing) = label_of(&st.doc, id) {
+        s.select(|_, selection| selection.set([existing]))?;
+        return Ok(json!({"id": existing, "created": false}));
+    }
+    let route = node.path_data().ok_or_else(|| bad(LABEL, "The connector has no route"))?.clone();
+    let parent = st.doc.parent_of(id);
+    let system_layout = st.doc.setup.system_layout;
+    let style = super::create::new_type_style(s, &json!({}), LABEL)?;
+    let mut type_object = TextObject::point(Point::ZERO, text, style);
+    type_object.para = super::create::new_type_para();
+    type_object.para.justify = Justify::Center;
+    type_object.system_layout = system_layout;
+    super::typecmd::refresh_bounds(&mut type_object);
+    let made = s.edit("Smart Connector Label", |doc, selection| {
+        let label_id = doc.alloc_id();
+        let mut made = Node::new(label_id, NodeKind::Text(Box::new(type_object)));
+        // A white fill of the label's own below its characters, a little larger than they are, hides the line
+        // under the label.
+        let mut backing = FillLayer::new(Paint::solid(Color::WHITE));
+        backing.effects.push(Effect {
+            id: "convertToShape.rectangle".into(),
+            params: json!({"relative": true, "extraW": 8, "extraH": 4}),
+            visible: true,
+        });
+        made.appearance.items.insert(0, AppearanceItem::Fill(backing));
+        made.appearance.set_contents_at(1);
+        let center = made.geometric_bounds().map_or(Point::ZERO, |bounds| bounds.center());
+        let place =
+            Label::on(id, &route, at.unwrap_or_else(|| Label { connector: id, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO }.center(&route)));
+        // A new label sits on the line itself.
+        let place = Label { offset: Vec2::ZERO, ..place };
+        let place = Label { placed: place.center(&route), ..place };
+        if let NodeKind::Text(t) = &mut made.kind {
+            t.xf = craft_geom::Affine::translate(place.placed - center) * t.xf;
+        }
+        made.extras_mut().connector_label = Some(place);
+        // Above its connector, so that its backing covers the line.
+        let index = doc.index_path(id).and_then(|path| path.last().map(|i| i + 1)).unwrap_or(usize::MAX);
+        doc.insert(parent, index, made)?;
+        selection.set([label_id]);
+        Ok(label_id)
+    })?;
+    Ok(json!({"id": made, "created": true}))
+}
+
+/// Keeps each connector label at its place on its connector's route, in the same history step as the edit that
+/// changed the route. A label whose center is not where it was put has been moved by hand: it takes the place on
+/// the route nearest to where it is now. A label whose connector is gone goes with it, and one whose connector is
+/// an ordinary path now is type like any other.
+pub(crate) fn refresh_labels(doc: &mut Arc<Document>, selection: &mut Selection) {
+    enum Change {
+        Remove,
+        Unlink,
+        Place(Label, Vec2),
+    }
+    let mut labels = Vec::new();
+    doc.walk(|node| {
+        if let Some(label) = node.extras().connector_label {
+            labels.push((node.id, label, node.geometric_bounds().map(|bounds| bounds.center())));
+        }
+    });
+    let mut changes = Vec::new();
+    for (id, label, center) in labels {
+        let Some(connector) = doc.node(label.connector) else {
+            changes.push((id, Change::Remove));
+            continue;
+        };
+        let Some(route) = connector.path_data().filter(|_| connector.extras().connector.is_some()) else {
+            changes.push((id, Change::Unlink));
+            continue;
+        };
+        let Some(center) = center else { continue };
+        let now = if center.distance(label.placed) > 1e-6 { Label::on(label.connector, route, center) } else { label };
+        let now = Label { placed: now.center(route), ..now };
+        if now != label || now.placed.distance(center) > 1e-9 {
+            changes.push((id, Change::Place(now, now.placed - center)));
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let doc = Arc::make_mut(doc);
+    for (id, change) in changes {
+        match change {
+            Change::Remove => {
+                if doc.remove(id).is_ok() {
+                    selection.remove(id);
+                }
+            }
+            Change::Unlink => {
+                if let Some(node) = doc.node_mut(id) {
+                    node.extras_mut().connector_label = None;
+                }
+            }
+            Change::Place(label, by) => {
+                let Some(node) = doc.node_mut(id) else { continue };
+                node.extras_mut().connector_label = Some(label);
+                if let vectorcraft_doc::NodeKind::Text(t) = &mut node.kind {
+                    t.xf = craft_geom::Affine::translate(by) * t.xf;
+                }
+            }
+        }
+    }
 }
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
@@ -645,6 +790,49 @@ mod tests {
         // Moving a connected shape reroutes through the same waypoints: no new way around is looked for.
         session.execute("object.move", &json!({"ids": [right], "dx": 0.0, "dy": 80.0})).unwrap();
         assert_eq!(waypoints(&mut session, &id), drawn);
+    }
+
+    #[test]
+    fn a_connector_label_follows_its_route_keeps_the_place_it_is_moved_to_and_goes_with_its_connector() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": "elbow"});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let made = session.execute("connector.label", &json!({"id": id, "text": "yes"})).unwrap();
+        assert_eq!(made["created"], true);
+        let label = NodeId(made["id"].as_u64().unwrap());
+        assert_eq!(session.execute("connector.get", &json!({"id": id})).unwrap()["label"], made["id"]);
+        // Where the label is, and how far that is from the place its link gives it on the route as it is now.
+        let placed = |session: &Session| {
+            let doc = &session.active().unwrap().doc;
+            let node = doc.node(label).unwrap();
+            let link = node.extras().connector_label.unwrap();
+            let route = doc.node(link.connector).unwrap().path_data().unwrap();
+            let center = node.geometric_bounds().unwrap().center();
+            (center, center.distance(link.center(route)), link.offset)
+        };
+        let (first, off, offset) = placed(&session);
+        assert!(off < 1e-6 && offset.hypot() < 1e-6, "a new label is on the line: {off} {offset:?}");
+        // The route changes: the label goes with it.
+        session.execute("object.move", &json!({"ids": [right], "dx": 0.0, "dy": 90.0})).unwrap();
+        let (moved, off, _) = placed(&session);
+        assert!(off < 1e-6 && moved.distance(first) > 1.0, "{first:?} {moved:?} {off}");
+        // Moved by hand, it keeps its distance from the line as the route changes again.
+        session.execute("object.move", &json!({"ids": [label.0], "dx": 17.0, "dy": -14.0})).unwrap();
+        let (_, off, offset) = placed(&session);
+        assert!(off < 1e-6 && offset.hypot() > 1.0, "the move is the label's offset: {off} {offset:?}");
+        session.execute("object.move", &json!({"ids": [left], "dx": 0.0, "dy": 40.0})).unwrap();
+        let (_, off, after) = placed(&session);
+        assert!(off < 1e-6 && (after - offset).hypot() < 1e-6, "{off} {after:?}");
+        // A connector has one label.
+        let again = session.execute("connector.label", &json!({"id": id})).unwrap();
+        assert_eq!((again["created"].clone(), again["id"].clone()), (json!(false), made["id"].clone()));
+        // The label goes with its connector, and comes back with it.
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("edit.clear", &json!({})).unwrap();
+        assert!(session.active().unwrap().doc.node(label).is_none());
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert!(session.active().unwrap().doc.node(label).is_some());
     }
 
     #[test]

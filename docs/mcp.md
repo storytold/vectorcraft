@@ -24101,7 +24101,15 @@ leg across its length, up or down for a level leg and left or right for an uprig
 grow or shrink to follow. A leg that ends on an end of the connector cannot leave it: it keeps a lead out of the
 end, half its length, and a new leg joins the lead to the moved part. A dragged leg is drawn into line with the
 corners and ends beside it when it comes close, and legs that then lie on one line become one, so a leg dragged
-back leaves the simpler route; Alt turns that off. The legs are kept as the connector's waypoints, one at each
+back leaves the simpler route; Alt turns that off. **Labels.** `connector.label {id, at?: [x, y], text?}` gives a connector its one label: a centred point type object
+of its own, above the connector, with a white fill below its characters that hides the line under it. A double-click
+on a connector with the Selection tool makes the label where it was clicked and takes the Type tool to edit it (a
+connector that has its label has it selected). The label keeps its place along the route (a fraction of the route's
+length) and its distance from the line as the route changes; dragged, it takes the place on the route nearest to where
+it is put; turned, it stays turned. It is type like any other to edit and style, `connector.get` reports it as `label`,
+it is deleted with its connector, and a copy of it alone is plain type.
+
+The legs are kept as the connector's waypoints, one at each
 corner. A stored corner that an end has moved past (after its object moved) is kept but not drawn out to:
 the route turns where it meets its own next leg, so no leg runs out and back. A rounded elbow also has one corner widget, inside its first corner between legs long enough to hold it, a ring
 around a dot as on a shape with live corners: dragging it away from the corner or toward it sets the radius of all

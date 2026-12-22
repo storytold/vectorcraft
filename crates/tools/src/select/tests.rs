@@ -3972,6 +3972,27 @@ fn the_bounding_box_of_point_type_follows_measure_type_by_glyph_bounds() {
     assert_eq!(memo.measurements(), 4, "the same revision measured again for the setting");
 }
 
+/// A double-click on a smart connector gives it its label where it was clicked and takes the Type tool to edit it,
+/// in place of isolating the connector as a path; a connector that has its label only has it selected.
+#[test]
+fn a_double_click_on_a_connector_gives_it_a_label_to_edit() {
+    use vectorcraft_doc::connector::{Connector, Label, Route};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, TextObject};
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let mut wire = Node::path(d.alloc_id(), craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(500.0, 300.0)), Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+    let wire = d.insert(Some(layer), usize::MAX, wire).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let double = |d: &vectorcraft_doc::Document| SelectionTool::default().pointer(&cx(d, &s, &p), &ev(PointerKind::DoubleClick, 400.0, 300.0));
+    let label = Action::Exec("connector.label".into(), json!({"id": wire.0, "at": [400.0, 300.0]}));
+    assert_eq!(double(&d), vec![label.clone(), Action::SwitchTool("type".into())]);
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 350.0), "yes", Default::default()))));
+    text.extras_mut().connector_label = Some(Label { connector: wire, at: 0.5, offset: Vec2::ZERO, placed: Point::ZERO });
+    d.insert(Some(layer), usize::MAX, text).unwrap();
+    assert_eq!(double(&d), vec![label]);
+}
+
 /// A double-click on a symbol instance edits its symbol in symbol editing mode (`symbol.edit`), and
 /// one outside the symbol's art in that mode leaves it, as it leaves isolation mode. An instance
 /// inside the art of the symbol being edited is not entered.

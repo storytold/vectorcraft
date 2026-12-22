@@ -3155,9 +3155,14 @@ impl SelectionTool {
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
             }
-            // A smart connector's path is the app's to route: there are no anchors of it to edit in isolation.
+            // A smart connector's path is the app's to route: there are no anchors of it to edit in isolation. A
+            // double-click gives it its label where it was clicked, and the Type tool, which takes the click
+            // again, edits the label there. A connector that has its label has it selected.
             if cx.doc.node(top).is_some_and(|n| n.extras().connector.is_some()) {
-                return vec![];
+                let mut labelled = false;
+                cx.doc.walk(|n| labelled |= n.extras().connector_label.is_some_and(|label| label.connector == top));
+                let label = Action::Exec("connector.label".into(), json!({ "id": top.0, "at": [p.x, p.y] }));
+                return if labelled { vec![label] } else { vec![label, Action::SwitchTool("type".into())] };
             }
             if cx.doc.node(top).is_some_and(
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),

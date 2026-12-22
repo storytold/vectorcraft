@@ -100,6 +100,8 @@ pub struct NodeExtras {
     pub connector: Option<crate::connector::Connector>,
     /// The points a connector's route passes through between its ends, in order, in document coordinates.
     pub connector_waypoints: Vec<craft_geom::Point>,
+    /// A text object that labels a connector: the connector and its place along the route.
+    pub connector_label: Option<crate::connector::Label>,
     /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
     pub port_frame: Option<craft_geom::Affine>,
     /// The straight segment's local vector from first to last anchor before its frame became singular.
@@ -244,6 +246,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     connector: None,
     port_frame: None,
     connector_waypoints: Vec::new(),
+    connector_label: None,
     port_segment_delta: None,
     flare: None,
     intertwine: None,

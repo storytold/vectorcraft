@@ -635,6 +635,42 @@ fn in_the_way(doc: &Document, symbols: &SymbolBoxes, at: [Attachment; 2], ends: 
     (own, others)
 }
 
+/// The place of a text object that labels a connector: it stays at the same part of the route as the route
+/// changes. The text is an object of its own, so it is edited, styled and turned as any type is. Kept on the text.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Label {
+    pub connector: NodeId,
+    /// How far along the route the label is, as a fraction of the route's length.
+    pub at: f64,
+    /// From that point of the route to the center of the label.
+    pub offset: Vec2,
+    /// Where the center of the label was put last. A label whose center is elsewhere has been moved by hand, and
+    /// takes that place on the route.
+    pub placed: Point,
+}
+
+impl Label {
+    /// The label of `connector` with its center at `center`: at the part of `route` nearest to it.
+    pub fn on(connector: NodeId, route: &PathData, center: Point) -> Self {
+        let arc = craft_geom::ArcPath::new(route);
+        let at = arc.fraction_at(center).unwrap_or(0.5);
+        let (on_route, _) = arc.at(at * arc.len());
+        Self { connector, at, offset: center - on_route, placed: center }
+    }
+
+    /// Where the center of the label belongs on `route`.
+    pub fn center(&self, route: &PathData) -> Point {
+        let arc = craft_geom::ArcPath::new(route);
+        arc.at(self.at.clamp(0.0, 1.0) * arc.len()).0 + self.offset
+    }
+
+    /// The label as read from a file, or None for one with a number that is no place.
+    pub fn usable(self) -> Option<Self> {
+        (self.at.is_finite() && self.offset.is_finite() && self.placed.is_finite()).then_some(self)
+    }
+}
+
 /// The corners of the elbow from `from` to `to` through `waypoints`, both ends included.
 pub fn elbow_through(from: Attachment, to: Attachment, waypoints: &[Point]) -> Vec<Point> {
     let path = Route::Elbow.path_through(from, to, waypoints, None).to_bezpath();
