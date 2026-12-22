@@ -357,7 +357,14 @@ fn the_shadow_cast_from_the_solids_drawn_is_the_shadow_of_solids_built_for_it() 
                     let (path, rule) = profile(&n).unwrap();
                     vec![Profile { path, rule, items: solid_paint_sources(&n).1, opacity: 1.0, scopes: vec![] }]
                 };
-                let (drawn, _) = art_for(None, &n, std::slice::from_ref(fx), &shapes, Build::Vector, false, &mut None).unwrap();
+                let (drawn, _) = art_for(
+                    None,
+                    &n,
+                    std::slice::from_ref(fx),
+                    &shapes,
+                    ArtBuild { build: Build::Vector, apart: false, warning: &mut None, paint_bytes: &mut 0 },
+                )
+                .unwrap();
                 let p = crate::merged_params(&fx.id, &fx.params);
                 let (caster, settings, cast) = cast_shadow(&fx.id, &p, &shapes).unwrap().unwrap();
                 let alone = shadow::scoped_art(n.id, &caster, settings, cast, has_masks(&shapes));
@@ -442,7 +449,7 @@ fn cast_parts(n: &Node) -> [(Vec<f32>, String); 2] {
         vec![Profile { path, rule, items: solid_paint_sources(n).1, opacity: 1.0, scopes: vec![] }]
     };
     let p = crate::merged_params(&fx.id, &fx.params);
-    let (_, built) = surfaces_for(None, n, fx, &shapes, true).unwrap();
+    let (_, built) = surfaces_for(None, n, fx, &shapes, true, &mut 0).unwrap();
     [cast_shadow(&fx.id, &p, &shapes), cast_built(&fx.id, &p, &shapes, built)].map(|c| {
         let (caster, settings, cast) = c.unwrap().unwrap();
         let inks = cast.iter().map(|(_, ink, _)| ink.opacity).collect();
