@@ -62,10 +62,32 @@ fn pencil_follows_the_hand_and_shows_no_smart_guides() {
     assert_eq!(v["points"][0], json!([102.0, 98.0]));
 }
 
-/// Snap to Grid and Snap to Pixel are not Smart Guides: they still move the Pencil's ends (and an
-/// Alt line's), while the points between follow the hand.
+/// #2958: with Snap to Grid on, a freehand Pencil stroke pressed and released near grid points
+/// starts and ends where the pointer was, with or without Snap to Pixel.
 #[test]
-fn pencil_ends_still_snap_to_the_grid_and_pixels() {
+fn a_freehand_pencil_stroke_keeps_its_ends_off_the_grid() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+    let both = ToolContext { snap_to_grid: true, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let hand = [(301.3, 302.6), (351.4, 420.2), (447.7, 452.9)];
+    for cx in [&grid, &both] {
+        for q in [hand[0], hand[2]] {
+            let q = Point::new(q.0, q.1);
+            assert!(craft_geom::snap::snap_point_to_grid(q, cx.grid_step()) != q, "{q:?} is off the grid");
+        }
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, cx, &hand, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        assert_eq!(v["points"], json!(hand.map(|(x, y)| [x, y])));
+    }
+}
+
+/// Snap to Pixel is not Smart Guides: it still moves the ends of a freehand Pencil stroke, while
+/// the points between follow the hand. An Alt line ends on the grid or a pixel, whichever snaps.
+#[test]
+fn pencil_ends_still_snap_to_pixels_and_alt_lines_to_the_grid_too() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
@@ -79,11 +101,13 @@ fn pencil_ends_still_snap_to_the_grid_and_pixels() {
     for cx in [&grid, &pixel] {
         let (first, last) = (on(cx, hand[0]), on(cx, hand[2]));
         assert!(first != Point::new(hand[0].0, hand[0].1) && last != Point::new(hand[2].0, hand[2].1));
-        let mut t = GestureTool::new("pencil");
-        let acts = drag(&mut t, cx, &hand, Mods::default());
-        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
-        assert_eq!(v["points"], json!([[first.x, first.y], [351.4, 420.2], [last.x, last.y]]));
-        // Alt's straight line ends on the grid or a pixel too.
+        if !cx.snap_to_grid {
+            let mut t = GestureTool::new("pencil");
+            let acts = drag(&mut t, cx, &hand, Mods::default());
+            let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+            assert_eq!(v["points"], json!([[first.x, first.y], [351.4, 420.2], [last.x, last.y]]));
+        }
+        // Alt's straight line starts and ends on the grid or a pixel.
         let mut t = GestureTool::new("pencil");
         let acts = drag_held(&mut t, cx, &[hand[0], hand[2]], Mods { alt: true, ..Mods::default() });
         let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
@@ -3716,6 +3740,37 @@ fn the_eraser_tip_follows_the_stylus_wheel() {
 
 /// The Eraser's tip outline follows a pen turned in place, which adds no stroke point, and the
 /// release erases with that reading; and its size passes 1296 pt as `path.eraseRegion` sweeps it.
+#[test]
+fn standing_the_pen_upright_restores_the_carried_bearing_of_previous_samples() {
+    for id in ["eraser", "blobBrush"] {
+        let mut tool = GestureTool::new(id);
+        if id == "eraser" {
+            tool.set_option("angleMode", &json!("bearing"));
+            tool.set_option("angleVariation", &json!(90.0));
+        } else {
+            tool.set_option("sizeMode", &json!("stylusWheel"));
+            tool.set_option("sizeVariation", &json!(10.0));
+        }
+        let event = |x, tilt| PointerEvent {
+            pen: Some(PenPose { tilt: Some(tilt), rotation: None, wheel: None }),
+            ..PointerEvent::new(PointerKind::Drag, x, 50.0)
+        };
+        tool.push(Point::new(0.0, 50.0), &event(0.0, [45.0, 0.0]));
+        let first = tool.bearing;
+        assert!(first.is_some());
+        for i in 1..256 {
+            let x = f64::from(i);
+            tool.push(Point::new(x, 50.0), &event(x, [0.0, 0.0]));
+        }
+        tool.push(Point::new(256.0, 50.0), &event(256.0, [0.0, 45.0]));
+        assert_ne!(tool.bearing, first);
+        tool.refresh_last_pose(&event(256.0, [0.0, 0.0]));
+        assert_eq!(tool.bearing, first);
+        assert_eq!(tool.bearings.last().copied(), Some(first));
+        assert_eq!(tool.first_bearing, first);
+    }
+}
+
 #[test]
 fn the_eraser_tip_turns_in_place_and_passes_a_nib_size() {
     let (d, _) = doc_with_rect();

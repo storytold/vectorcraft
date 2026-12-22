@@ -728,6 +728,28 @@ fn low_latency_drawing_defaults_off_and_takes_only_a_boolean() {
     assert!(!s.prefs.low_latency_drawing);
 }
 
+/// File Handling › Show App Icon Instead of Artwork in File Explorer (#12974): off by default, for
+/// preference files written before it and for a malformed saved value, which leaves the other
+/// preferences as they are. It is a boolean only and is kept through a save/load round trip.
+#[test]
+fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "explorerAppIcon"})).unwrap(), json!(false));
+    s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    for bad in [json!(1), json!(null), json!("on")] {
+        assert!(s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": bad})).is_err(), "{bad}");
+        assert!(s.prefs.explorer_app_icon);
+    }
+    let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(back.explorer_app_icon);
+    for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
+        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
+    }
+    s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
+    assert!(!s.prefs.explorer_app_icon);
+}
+
 /// Performance › Linux Display Server (#1151): automatic by default, X11 by value or label, and
 /// anything else is an error that changes nothing.
 #[test]
@@ -1248,6 +1270,16 @@ fn snap_to_point_lands_a_dragged_selection_on_anchors() {
         at
     };
     assert_eq!(drag(&mut s, v), (275.0, 75.0), "the centre lands on the anchor");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(drag(&mut s, v), (276.5, 76.0), "Allow Snapping suppresses the enabled point snap");
+    set_pref(&mut s, "allowSnapping", json!(true));
+    assert_eq!(drag(&mut s, v), (275.0, 75.0), "the point mode resumes without changing the view");
+    gesture(&mut s, v, &[(Down, 125.0, 125.0), (Drag, 200.0, 110.0)]);
+    set_pref(&mut s, "allowSnapping", json!(false));
+    gesture(&mut s, v, &[(Drag, 301.5, 101.0), (Up, 301.5, 101.0)]);
+    assert_eq!(top_left(&s, a), (276.5, 76.0), "an active drag stops using its cached point targets");
+    s.execute("edit.undo", &json!({})).unwrap();
+    set_pref(&mut s, "allowSnapping", json!(true));
     set_pref(&mut s, "snapToPointTolerance", json!(1));
     assert_eq!(drag(&mut s, v), (276.5, 76.0), "1.8 px is beyond 1 px");
     set_pref(&mut s, "snapToPointTolerance", json!(2));
@@ -1351,6 +1383,23 @@ fn angle_ticks_while_rotating_reach_the_tools() {
     let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
+/// Smart Guides › Level Guides While Rotating (off by default, #13044) reaches the tools' context,
+/// which their rotation drags read. A value that is not a boolean is refused.
+#[test]
+fn level_guides_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(false));
+    let level = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_level_guides);
+    assert!(!level(&mut s), "off by default");
+    set_pref(&mut s, "rotationLevelGuides", json!(true));
+    assert!(level(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationLevelGuides", "value": 1}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(true), "unchanged");
 }
 
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
@@ -2135,6 +2184,79 @@ fn missing_glyph_protection_keeps_glyphs_a_new_font_lacks() {
     set_pref(&mut s, "missingGlyphProtection", json!(false));
     s.execute("text.setStyle", &json!({"font": to})).unwrap();
     assert_eq!(fonts(&s), [to, to, to]);
+}
+
+/// Missing Glyph Protection checks the characters drawn: in All Caps and Small Caps, a letter takes
+/// a new font that has its capital, and keeps its font when the new one has only the letter as typed.
+#[test]
+fn missing_glyph_protection_checks_the_capitals_drawn() {
+    const FROM: &str = "Source Sans 3";
+    const TO: &str = "Cased Protection Test";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = vectorcraft_text::FileFontInfo { family: TO.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    for (case, fonts) in [(None, [FROM, TO]), (Some("allCaps"), [TO, FROM]), (Some("smallCaps"), [TO, FROM])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hx", "font": FROM})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if let Some(case) = case {
+            s.execute("text.setFormat", &json!({case: true})).unwrap();
+        }
+        s.execute("text.setStyle", &json!({"font": TO})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), fonts, "{case:?}");
+    }
+    // A change of font and case keeps the old font only where it has the characters drawn after it:
+    // with All Caps off, "h" is in neither the old font nor the new one.
+    let one = |family: &str, ch| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyph = vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &[glyph]).unwrap());
+    };
+    one("Cased Protection Capital", 'H');
+    one("Cased Protection Other", 'z');
+    let mut s = new_doc();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "h", "font": "Cased Protection Capital"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.setFormat", &json!({"ids": [id.0], "allCaps": true})).unwrap();
+    let change = json!({"id": id.0, "start": 0, "end": 1, "font": "Cased Protection Other", "allCaps": false});
+    s.execute("text.setRangeStyle", &change).unwrap();
+    assert_eq!(style_at(&s, id, 0).font_family, "Cased Protection Other");
+}
+
+/// Missing Glyph Protection keeps a letter and its mark in one font, as layout draws them: both keep
+/// the old font when the new one has the letter but not the mark, in the case they are drawn in.
+#[test]
+fn missing_glyph_protection_keeps_a_letter_and_its_mark_together() {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let add = |family: &str, chars: &[char]| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    };
+    const OLD: &str = "Cluster Protection Old";
+    const NEW: &str = "Cluster Protection New";
+    // U+0345 is drawn as the capital iota U+0399 in Small Caps.
+    add(OLD, &[' ', 'e', '\u{301}', 'H', '\u{399}', 'x']);
+    add(NEW, &['e', 'H', 'x']);
+    for (text, small_caps) in [("e\u{301}x", false), ("h\u{345}", true)] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setFormat", &json!({"ids": [id.0], "smallCaps": small_caps})).unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), [OLD, OLD], "{text:?}");
+        if text.ends_with('x') {
+            assert_eq!(style_at(&s, id, 3).font_family, NEW);
+        }
+    }
+    // A mark on a space is kept with it. When the old font lacks the mark, the letter keeps it alone.
+    for (text, fonts) in [(" \u{301}", [OLD, OLD]), ("\u{399}\u{300}", [OLD, NEW])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        let mark = text.len() - '\u{300}'.len_utf8();
+        assert_eq!([0, mark].map(|b| style_at(&s, id, b).font_family), fonts, "{text:?}");
+    }
 }
 
 /// A character that keeps its font through Missing Glyph Protection keeps that font's Variable
@@ -2929,7 +3051,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
 
     let mut s = deferred_bloat("Bloat", false, "selection");
     let r = s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(r, json!({"undone": "Bloat"}));
+    assert_eq!(r, json!({"undone": "Bloat", "name": "Bloat"}));
 }
 
 /// Typing kept as its own step when a tool's drag begins, or when a Cmd press lends the Selection
@@ -3334,6 +3456,19 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
+/// is not saved again.
+#[test]
+fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
+    for beside in [true, false] {
+        let read: Prefs = serde_json::from_value(json!({"addToolMenuBeside": beside, "toolStripsInRow": true})).unwrap();
+        assert!(read.tool_strips_in_row, "the other settings are read");
+        assert!(read.to_json().get("addToolMenuBeside").is_none(), "the key is not saved again");
+    }
+    let mut s = Session::new();
+    assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
 }
 
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once

@@ -48,6 +48,19 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
 }
 
+#[test]
+fn the_font_sample_text_choice_is_shared_and_saved() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let before = picker_settings(&app);
+    assert!(before.sample_text.is_none());
+    let mut after = before.clone();
+    after.sample_text = Some("alphabet".to_owned());
+    crate::font_menu::store_picker_settings(&mut app, &before, after);
+    assert_eq!(picker_settings(&app).sample_text.as_deref(), Some("alphabet"));
+    let restored: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+    assert_eq!(restored.font_sample_text.as_deref(), Some("alphabet"));
+}
+
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {
@@ -667,9 +680,8 @@ fn a_wheel_run_that_moves_its_range_on_to_the_next_frame_stays_one_run() {
 }
 
 /// A wheel run over the family field while typing is in progress previews and sets the family on the whole
-/// selected range, the characters just typed included, with Real-time Drawing on and with it off, when the
-/// typed characters are not yet in the document as the run starts. With Real-time Drawing on, the picker's
-/// sample reads the typed characters before the run starts.
+/// selected range, the characters just typed included, with Real-time Drawing on and with it off. The
+/// picker's sample reads the typed characters before the run starts.
 #[test]
 fn a_wheel_run_during_typing_reaches_the_typed_characters() {
     for real_time in [true, false] {
@@ -687,11 +699,9 @@ fn a_wheel_run_during_typing_reaches_the_typed_characters() {
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
         assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
-        assert_eq!(frame_text(&app, id), if real_time { "AbCd" } else { "Ab" }, "the document holds the typing only with Real-time Drawing on");
+        assert_eq!(frame_text(&app, id), "AbCd", "the document holds the typing (real-time drawing {real_time})");
         app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-        if real_time {
-            assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters while the typing lasts");
-        }
+        assert_eq!(sample_text(&app).as_deref(), Some("AbCd"), "the sample reads the typed characters (real-time drawing {real_time})");
         let gesture = GestureId::new(1);
         apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
         apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
@@ -718,4 +728,26 @@ fn show_samples_on_white_is_a_saved_preference_the_menus_follow() {
     assert!(saved.font_samples_on_white, "saved and read back");
     let older: vectorcraft_engine::Prefs = serde_json::from_str("{}").unwrap();
     assert!(!older.font_samples_on_white, "preferences saved before it read as off");
+}
+
+/// The Contextual Task Bar hangs under the selection, and a live font preview changes the selected type's width: the
+/// bar, and the font list open from it, stay where they were while the preview shows, and follow the type again once it ends.
+#[test]
+fn the_task_bar_holds_its_place_while_a_font_previews() {
+    use crate::canvas::task_bar::offered;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    selected_inter(&mut app);
+    let view = app.view_mut().unwrap();
+    view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let before = offered(&mut app).expect("the bar hangs under the selected type").anchor;
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    let bounds = app.selection_bounds().unwrap();
+    assert_ne!(bounds.x1, before[1].x, "the preview resized the type");
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the bar stays under where the type was");
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "and through the next family's preview");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(offered(&mut app).unwrap().anchor, before, "the type is back as it was");
+    apply_family(&mut app, set("Inter", "Source Serif 4"), None);
+    assert_ne!(offered(&mut app).unwrap().anchor, before, "a pick moves the bar with the type");
 }

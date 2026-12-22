@@ -39,6 +39,34 @@ pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__taskBar", "General", "Enable Contextual Task Bar"),
 ];
 
+/// Searchable names on the drawing-related Preferences pages, using the actual row placement
+/// rather than the engine's preference categories (which can differ from the window).
+pub(crate) fn drawing_page_search_words(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, String)> {
+    placement::PREF_PLACEMENT
+        .iter()
+        .filter(|page| matches!(page.id, "Selection & Anchor Display" | "Type" | "Units" | "Guides & Grid" | "Smart Guides" | "Slices"))
+        .map(move |page| {
+            let mut words = Vec::new();
+            for section in page.sections {
+                if !section.title.is_empty() {
+                    words.push(section.title);
+                    words.push(crate::i18n::tr(lang, section.title));
+                }
+                for key in section.keys {
+                    let label = spec(key)
+                        .map(|sp| sp.label)
+                        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == *key).map(|field| field.2))
+                        .or_else(|| model::OPTION_DIALOGS.iter().find(|dialog| dialog.0 == *key).map(|dialog| dialog.1));
+                    if let Some(label) = label {
+                        words.push(label);
+                        words.push(crate::i18n::tr(lang, label));
+                    }
+                }
+            }
+            (page.id, words.join("\n"))
+        })
+}
+
 /// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
 /// BSDs, where the desktop may draw the window's frame. macOS and Windows never read it.
 const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
@@ -317,7 +345,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state)).remember(SaveKey::new("vectorcraft.preferences")).show(ui, &mut live)
+        PreferencesWindow::new(Bind::bound(&mut state))
+            .size(egui::vec2(800.0, 600.0))
+            .page_steps()
+            .remember(SaveKey::new("vectorcraft.preferences"))
+            .show(ui, &mut live)
     };
     w.state = state;
     if let Some(request) = out.pick_color {
@@ -522,14 +554,12 @@ pub(crate) fn options_method(app: &mut VectorcraftApp, ctx: &egui::Context, meth
     result
 }
 
-/// The file name Export Preferences… suggests.
-const PREFS_FILE_NAME: &str = "VectorCraft Preferences.json";
-
 /// Export Preferences…: the applied preferences (`prefs.export`) go to a file picked in a save
 /// dialog (the web downloads it). Changes in the window not yet applied with OK are not in it.
 fn export_preferences(app: &mut VectorcraftApp) {
     // PLAN: assumed fl.A21 `save_command_output_named(app, id, name, params, then)` returning `Result<Value, String>`.
-    let r = crate::io::save_command_output_named(app, "prefs.export", PREFS_FILE_NAME, json!({}), |_, _| Ok(Value::Null));
+    let name = crate::io::dated_settings_filename("VectorCraft Preferences", "json");
+    let r = crate::io::save_command_output_named(app, "prefs.export", &name, json!({}), |_, _| Ok(Value::Null));
     if let Err(e) = r
         && e != "cancelled"
     {

@@ -188,35 +188,37 @@ fn default_ratio(h: &reader::Header) -> (Unit, f64) {
 
 /// The name of `$INSUNITS` code `code`.
 fn units_name(code: i64) -> &'static str {
-    const NAMES: [&str; 25] = [
-        "Unitless",
-        "Inches",
-        "Feet",
-        "Miles",
-        "Millimeters",
-        "Centimeters",
-        "Meters",
-        "Kilometers",
-        "Microinches",
-        "Mils",
-        "Yards",
-        "Angstroms",
-        "Nanometers",
-        "Microns",
-        "Decimeters",
-        "Decameters",
-        "Hectometers",
-        "Gigameters",
-        "Astronomical units",
-        "Light years",
-        "Parsecs",
-        "US survey feet",
-        "US survey inches",
-        "US survey yards",
-        "US survey miles",
-    ];
-    usize::try_from(code).ok().and_then(|i| NAMES.get(i)).copied().unwrap_or("Unitless")
+    usize::try_from(code).ok().and_then(|i| UNITS_NAMES.get(i)).copied().unwrap_or("Unitless")
 }
+
+/// The names [`DxfInfo::units`] reports, indexed by `$INSUNITS` code.
+pub const UNITS_NAMES: [&str; 25] = [
+    "Unitless",
+    "Inches",
+    "Feet",
+    "Miles",
+    "Millimeters",
+    "Centimeters",
+    "Meters",
+    "Kilometers",
+    "Microinches",
+    "Mils",
+    "Yards",
+    "Angstroms",
+    "Nanometers",
+    "Microns",
+    "Decimeters",
+    "Decameters",
+    "Hectometers",
+    "Gigameters",
+    "Astronomical units",
+    "Light years",
+    "Parsecs",
+    "US survey feet",
+    "US survey inches",
+    "US survey yards",
+    "US survey miles",
+];
 
 /// Read what `bytes` holds: its version, units, layouts and layers.
 pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {

@@ -23,7 +23,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document};
+use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded, mask_drops_on};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -44,18 +44,34 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PreparedNotes::default())
+}
+
+/// What [`prepare_noting`] reports about the art it prepares for printing.
+#[derive(Default)]
+pub(crate) struct PreparedNotes {
+    /// Notes on the options, such as an image Print as Bitmap prints below its resolution.
+    pub(crate) notes: Vec<String>,
+    /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
+    /// distortion, which the job that prints the art cannot find in it.
+    pub(crate) losses: Vec<String>,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `notes`.
+/// added to `output.notes`. `output.losses` takes what the printed copy lost
+/// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
+/// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
+/// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
+/// `postscript`: the job prints PostScript, which prints the document's colors without the printer
+/// profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
-    notes: &mut Vec<String>,
+    postscript: bool,
+    output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
     let bitmap = set.advanced.print_as_bitmap && composite;
@@ -63,10 +79,24 @@ pub(crate) fn prepare_noting(
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let mut printed = vectorcraft_pdf::printed_document(doc, set);
+    let (mut printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    output.losses.extend(losses);
     if bitmap {
-        let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
-        notes.extend(capped_note(set, lowest));
+        let failed = vectorcraft_render::decode_failures();
+        let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
+        if vectorcraft_render::decode_failures() > failed {
+            // The areas come from the bitmap document that prints.
+            let pages = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
+            let undecoded = match pages.as_deref() {
+                Some(pages) => bitmap_draws_undecoded(cmd, &printed, set, rich_black, pages)?,
+                None => true,
+            };
+            if undecoded {
+                output.losses.push(super::rasterfx::UNDECODED.to_owned());
+            }
+        }
+        output.notes.extend(capped_note(set, lowest));
         return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };
@@ -75,7 +105,34 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
-    Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
+    // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
+    // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
+    let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
+    let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
+        let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
+        match (pages.as_deref(), after.as_deref()) {
+            (Some(before), Some(after))
+                if before.len() == after.len()
+                    && before.iter().zip(after).all(|(a, b)| {
+                        (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
+                    }) =>
+            {
+                output_notes.undecoded
+            }
+            (None, None) => output_notes.undecoded,
+            _ if !output_notes.undecoded_anywhere => false,
+            _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
+        }
+    } else {
+        output_notes.undecoded
+    };
+    if undecoded {
+        output.losses.push(super::rasterfx::UNDECODED.to_owned());
+    }
+    Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 
 /// Shared limit on artwork copied or generated while outlining simulated character overprints.
@@ -719,41 +776,111 @@ pub(crate) fn bitmap_notes(cmd: &str, doc: &Document, set: &PrintSettings) -> Re
     let printed = vectorcraft_pdf::printed_document(doc, set);
     let regions = vectorcraft_pdf::print_regions(&printed, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, &printed);
-    let lowest = regions
+    let resolutions = regions
         .iter()
         .map(|(_, r)| (outset(*r, bleed), placed_scale(&printed, set, *r)))
         .filter(|(area, _)| vectorcraft_pdf::prints_art_in(&printed, *area))
         .map(|(area, placed)| {
             let (x, y) = bitmap_scale(area, asked, placed);
-            (x / placed.0).min(y / placed.1) * 72.0
-        })
-        .reduce(f64::min);
+            (area, (x / placed.0).min(y / placed.1) * 72.0)
+        });
+    let lowest = lowest_printed_resolution(&printed, &printed, set, resolutions);
     Ok(capped_note(set, lowest).into_iter().collect())
 }
 
-/// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
-/// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
-/// where nothing is drawn get none. Also the lowest resolution an image prints at (ppi), `None`
-/// without images.
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Option<f64>)> {
-    let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
-    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
-    let ppi = bitmap_ppi(doc, set);
-    let mut art = doc.clone();
-    drop_guides(&mut art.layers);
+/// The lowest capped resolution among regions with artwork on a selected sheet.
+fn lowest_printed_resolution(
+    source: &Document,
+    laid_out: &Document,
+    set: &PrintSettings,
+    resolutions: impl IntoIterator<Item = (Rect, f64)>,
+) -> Option<f64> {
+    let asked = set.advanced.bitmap_resolution;
+    let mut capped = resolutions.into_iter().filter(|(_, ppi)| asked > 0.0 && ppi.is_finite() && *ppi < asked - 1e-6).peekable();
+    capped.peek()?;
+    let pages = vectorcraft_pdf::preview(laid_out, set).ok().map(|pv| super::print::areas(&pv));
+    capped
+        .filter(|(area, _)| {
+            pages.as_ref().is_none_or(|pages| {
+                pages.iter().any(|page| {
+                    let intersection = area.intersect(*page);
+                    intersection.area() > 0.0 && vectorcraft_pdf::prints_art_in(source, intersection)
+                })
+            })
+        })
+        .map(|(_, ppi)| ppi)
+        .reduce(f64::min)
+}
+
+/// The options Print as Bitmap draws `doc` with.
+fn bitmap_options(doc: &Document, set: &PrintSettings, rich_black: bool) -> RenderOptions {
     let anti_alias = if doc.raster_effects.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    let opts = RenderOptions {
+    RenderOptions {
         skip_templates: true,
         anti_alias,
         rich_black,
         overprint_preview: set.advanced.overprints == PrintOverprints::Simulate,
         rasterize_bands: true,
         ..Default::default()
-    };
+    }
+}
+
+/// Whether a printed part of a region could lose masked art or counts an image decode failure
+/// when drawn at the region's horizontal and vertical bitmap scales.
+fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool, pages: &[Rect]) -> Result<bool> {
+    let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
+    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
+    let mut art = doc.clone();
+    drop_guides(&mut art.layers);
+    let opts = bitmap_options(doc, set, rich_black);
+    let ppi = bitmap_ppi(doc, set);
+    let mut renderer = vectorcraft_render::Renderer::new();
+    for (_, r) in regions {
+        cancel::check()?;
+        let area = outset(r, bleed);
+        let placed = placed_scale(doc, set, r);
+        let scale = bitmap_scale(area, ppi, placed);
+        if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
+            continue;
+        }
+        for &page in pages {
+            cancel::check()?;
+            let intersection = area.intersect(page);
+            if intersection.area() <= 0.0 {
+                continue;
+            }
+            let width = whole_pixels(intersection.width() * scale.0) as u32;
+            let height = whole_pixels(intersection.height() * scale.1) as u32;
+            let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-intersection.x0, -intersection.y0));
+            let failed = vectorcraft_render::decode_failures();
+            renderer.render(&art, width, height, view, &opts);
+            cancel::check()?;
+            if vectorcraft_render::decode_failures() > failed {
+                return Ok(true);
+            }
+            // Check the mask within the raster if the sheet draw does not detect a decode failure.
+            if mask_drops_on(doc, art.layers.iter().map(Arc::as_ref), intersection, area, scale, &opts)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
+/// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
+/// where nothing is drawn get none. Also the region and resolution of each image (ppi).
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>)> {
+    let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
+    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
+    let ppi = bitmap_ppi(doc, set);
+    let mut art = doc.clone();
+    drop_guides(&mut art.layers);
+    let opts = bitmap_options(doc, set, rich_black);
     let mut out = doc.clone();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
-    let mut lowest: Option<f64> = None;
+    let mut resolutions = vec![];
     for (_, r) in regions {
         let area = outset(r, bleed);
         let placed = placed_scale(doc, set, r);
@@ -775,12 +902,39 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));
         let printed_ppi = (scale.0 / placed.0).min(scale.1 / placed.1) * 72.0;
-        lowest = Some(lowest.map_or(printed_ppi, |l| l.min(printed_ppi)));
+        resolutions.push((area, printed_ppi));
     }
     let mut layer = Node::layer(out.alloc_id(), "Bitmap", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok((out, lowest))
+    Ok((out, resolutions))
+}
+
+#[cfg(test)]
+#[test]
+fn bitmap_resolution_note_only_counts_art_on_selected_tiles() {
+    use serde_json::json;
+
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 9000, "height": 2})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 8990, "y": 0, "width": 10, "height": 2})).unwrap();
+    let settings = json!({
+        "scaling": "tileFull", "autoRotate": false,
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 600}
+    });
+    let all = session.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let last_tile = all["tiles"][0]["tiles"].as_array().unwrap().len();
+    assert!(last_tile > 1);
+    for (tile, expected) in [(1, false), (last_tile, true)] {
+        let mut settings = settings.clone();
+        settings["tileRange"] = json!(tile.to_string());
+        for command in ["print.preview", "file.print"] {
+            let result = session.execute(command, &json!({"settings": settings})).unwrap();
+            let capped =
+                result["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("Print as Bitmap prints at"));
+            assert_eq!(capped, expected, "{command}, tile {tile}");
+        }
+    }
 }

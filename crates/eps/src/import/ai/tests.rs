@@ -1019,6 +1019,172 @@ fn a_gradient_in_a_patterns_definition_is_placed_from_the_canvas() {
     assert!(geom.start.distance(Point::new(10.0, 0.0)) < 1e-9 && geom.end.distance(Point::new(10.0, -20.0)) < 1e-9, "{geom:?}");
 }
 
+/// An image in a pattern's definition is placed by a matrix written about the canvas point of art
+/// space's origin (here 7941, 7941), as the pattern's gradients are, in Illustrator's data and in
+/// VectorCraft's that says so: `[10 0 0 -10 -7941 7921]` spreads its 2 × 2 pixels over the 20 pt
+/// tile, which it would miss by about 7,900 pt read in plain art space. Data VectorCraft wrote
+/// before that, and other apps', have the matrix in the tile's own space, `[10 0 0 10 0 20]`.
+#[test]
+fn an_image_in_a_patterns_definition_is_placed_from_the_canvas() {
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7921 ]", "[ 10 0 0 10 0 20 ]");
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    for (creator, marker, m) in [
+        ("Adobe Illustrator(R) 24.0", "", about_canvas),
+        (own, marker.as_str(), about_canvas),
+        (own, "", in_tile),
+        ("test", marker.as_str(), in_tile),
+        ("Adobe IllustratorX 1.0", "", in_tile),
+    ] {
+        let tile = rect_path(0.0, 0.0, 20.0, 20.0).replace('\n', "\n%_");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Grain)\n(Grain) 0 0 20 20\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n%_{tile}n\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nABCDEFGHIJKL%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let file = stream(&format!("{pattern}{}", layer(&(rect_path(0.0, 0.0, 1.0, 1.0) + "f\n"))))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        let def = doc.pattern("Grain").unwrap();
+        let mut images = vec![];
+        let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+        while let Some(n) = stack.pop() {
+            match &n.kind {
+                NodeKind::Image(im) => images.push(im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 2.0, 2.0))),
+                _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+            }
+        }
+        let [placed] = images[..] else { panic!("{creator} {marker}: {:#?}", def.art) };
+        // The pattern's space is y down: the tile is 0..20 × -20..0 there.
+        let room = def.tile.inflate(1e-6, 1e-6);
+        assert!(
+            def.tile.area() > 0.0 && room.contains(placed.origin()) && room.contains(Point::new(placed.x1, placed.y1)),
+            "{creator} {marker}: {placed:?} in {:?}",
+            def.tile
+        );
+        assert!(placed.area() > 0.9 * def.tile.area(), "{creator} {marker}: {placed:?} covers the tile {:?}", def.tile);
+    }
+}
+
+/// @yoriswind's cases from #10321: an embedded or linked image in a pattern's tile, under creators
+/// with and without the mark, with no `%%Creator` and with no template box. Under this template box
+/// the canvas point of art space's origin is (7860, 8559). Written about it, as Illustrator writes
+/// it (`[2 1 1 -3 -7855 8566]`), and in the tile's own space, as VectorCraft's earlier saves did
+/// (`[2 -1 1 3 5 -7]`), the image's pixel (0, 0) lands at (5, 7) in the pattern's y-down space,
+/// (2, 0) at (9, 9) and (0, 1) at (4, 10). Without a template box, or from a creator the reader
+/// doesn't take that way, the matrix is read in the tile's own space.
+#[test]
+fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
+    let template = "%AI3_TemplateBox: 331.5 367.5 331.5 367.5\n";
+    let canvas_matrix = "[2 1 1 -3 -7855 8566]";
+    let tile_matrix = "[2 -1 1 3 5 -7]";
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    for (creator, marker, template, matrix, linked) in [
+        (Some("Adobe Illustrator(R) 24.0"), "", template, canvas_matrix, false),
+        (Some("Adobe Illustrator"), "", template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), "", template, tile_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), "", tile_matrix, false),
+        (Some("Adobe Illustrator"), "", "", tile_matrix, false),
+        (None, "", template, tile_matrix, false),
+        (Some("Other App"), marker.as_str(), template, tile_matrix, false),
+    ] {
+        let raster = if linked {
+            raster7("(a.tif) 0 XG\n", matrix, (2, 1), "XF", "")
+        } else {
+            format!(
+                "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{matrix} 2 1 0 Xh\n{matrix} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+                 %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+            )
+        };
+        let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 -16 16 0\n{raster}E\n%AI3_EndPattern\n{}", layer(""));
+        let creator_line = creator.map_or_else(String::new, |name| format!("%%Creator: {name}\n"));
+        let header = format!("{creator_line}{marker}{template}");
+        let source = stream(&pattern).replacen("%%Creator: test\n", &header, 1);
+        let result = read(source.as_bytes()).unwrap();
+        let mut images = vec![];
+        result.doc.visit_images(|_, image| images.push(image));
+        assert_eq!(images.len(), 1, "{creator:?}, {matrix}: {:?}", result.warnings);
+        assert_eq!(images[0].link.is_some(), linked);
+        for ((u, v), (x, y)) in [((0.0, 0.0), (5.0, 7.0)), ((2.0, 0.0), (9.0, 9.0)), ((0.0, 1.0), (4.0, 10.0))] {
+            let got = images[0].xf * Point::new(u, v);
+            assert!((got - Point::new(x, y)).hypot() < 1e-9, "{creator:?}, {marker:?}, {matrix}: pixel ({u}, {v}) at {got:?}");
+        }
+    }
+}
+
+/// The asymmetric tile from @yoriswind's replay for #10320: a 20 × 40 tile whose only art is a
+/// 2 × 2 image of four colors over its upper half. Illustrator's data and VectorCraft's with the
+/// mark write the image's matrix about the canvas point (here 7941, 7941), `[10 0 0 -10 -7941 7901]`;
+/// the legacy control, VectorCraft's data without the mark, writes it in the tile's own space,
+/// `[10 0 0 10 0 40]`. All three come in the same: over the upper half, the first row on top. An
+/// image mirrored about the tile's y = 0 would land in the lower half with its rows reversed. A
+/// period of the tiling then needs one instance of the art (what SVG export places in its pattern),
+/// and `.ai` save writes the image once, in the pattern's definition, and reopens it in place.
+#[test]
+fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
+    let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
+    let own = crate::ai_editing::CREATOR_TEXT;
+    let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
+    // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
+    let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
+        let who = format!("{creator} {marker:?}");
+        let pattern = format!(
+            "%AI3_BeginPattern: (Tall)\n(Tall) 0 0 20 40\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n\
+             %_%AI5_File:\n%_%AI5_BeginRaster\n%_() 1 XG\n%_/DeviceRGB XN\n%_{m} 2 2 0 Xh\n%_{m} 0 0 2 2 2 2 8 3 0 0 1 0 4 4 0 0\n\
+             %_%%BeginData: 15\nXI\nzAAAzAAAzzzA%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_N\n%_U\nE\n%AI3_EndPattern\n"
+        );
+        let fill = format!("(Tall) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+        let file = stream(&format!("{pattern}{}", layer(&fill)))
+            .replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{marker}"), 1)
+            .replace("%%EndComments", "%AI3_TemplateBox: 250.5 -250.5 250.5 -250.5\n%%EndComments");
+        let doc = read(file.as_bytes()).unwrap().doc;
+        // The color at `p` in the pattern's space, `None` off the image.
+        let colors = |doc: &Document| {
+            let def = doc.pattern("Tall").unwrap();
+            let mut found = vec![];
+            let mut stack: Vec<&Node> = def.art.iter().map(|a| a.as_ref()).collect();
+            while let Some(n) = stack.pop() {
+                match &n.kind {
+                    NodeKind::Image(im) => found.push(im.clone()),
+                    _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+                }
+            }
+            let [im] = &found[..] else { panic!("{who}: {:#?}", def.art) };
+            let rgba = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap().to_rgba8();
+            let at = |x: f64, y: f64| {
+                let q = im.xf.inverse() * Point::new(x, y);
+                ((0.0..2.0).contains(&q.x) && (0.0..2.0).contains(&q.y)).then(|| {
+                    let i = (q.y as usize * 2 + q.x as usize) * 4;
+                    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+                })
+            };
+            // The pattern's space is y down: the tile is 0..20 × -40..0, its upper half -40..-20.
+            [at(5.0, -35.0), at(15.0, -35.0), at(5.0, -25.0), at(15.0, -25.0), at(5.0, -15.0), at(15.0, -5.0)]
+        };
+        let want = [Some(red), Some(green), Some(blue), Some(yellow), None, None];
+        let def = doc.pattern("Tall").unwrap();
+        assert_eq!(def.tile, Rect::new(0.0, -40.0, 20.0, 0.0), "{who}");
+        assert_eq!(colors(&doc), want, "{who}");
+        let (pw, ph) = def.period();
+        assert_eq!(def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)).len(), 1, "{who}");
+
+        let out = crate::ai_editing::export_ai_editing(&doc, &opts).unwrap();
+        let program = String::from_utf8_lossy(&out.program);
+        assert_eq!(program.matches("%AI5_BeginRaster").count(), 1, "{who}: {:?}", out.warnings);
+        let (_, def_text) = program.split_once("%AI3_BeginPattern: (Tall)").unwrap_or_else(|| panic!("{who}: {:?}", out.warnings));
+        // The saved document's canvas point of art space's origin is (8091, 8141).
+        assert!(def_text.contains("[10 0 0 -10 -8091 8101] 2 2 0 Xh"), "{who}: {def_text}");
+        let (private, _) = crate::ai_editing::private_data(&doc, &opts).unwrap();
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        assert_eq!(colors(&back), want, "{who}, saved and reopened");
+    }
+}
+
 /// A pattern whose definition it can't read whole isn't kept: a fill with it is something the file
 /// has that isn't read, where it shows. Its definition costs nothing else.
 #[test]
@@ -1408,16 +1574,17 @@ fn rejected_pattern_style_conversions_are_reported_alongside_valid_styles() {
     let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
     assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
     assert!(result.warning.is_none());
-    // A simple pattern fill can fail before its resolver runs, in either paint order.
+    // A simple pattern fill can fail before its resolver runs, in either paint order. A pattern
+    // stroke is resolved too, so a stroke in a pattern the file doesn't define is reported.
     let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
     let unread = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n";
     for (paints, xd, accepted, warned) in [
         (pattern.to_string(), "0 1 Xd", true, false),
         (format!("{pattern}{unread}"), "1 1 Xd", false, true),
         (format!("{unread}{pattern}"), "1 1 Xd", false, true),
-        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, false),
+        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, true),
         (pattern.to_string(), "", false, true),
-        (format!("{pattern}{unread}"), "1 0 Xd", false, false),
+        (format!("{pattern}{unread}"), "1 0 Xd", false, true),
     ] {
         let simple = format!("/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 O\n{paints}{xd}\n/Paint ;\n/Def ;\n");
         let setup = format!("{DOTS}{}", styles_and_list(&[simple, fill_style("Solid", "0 g\n")], &["Simple", "Solid"]));
@@ -2376,6 +2543,78 @@ fn a_transparency_set_in_a_dictionary_s_art_stays_after_it() {
     assert_eq!((paths[1].opacity, paths[1].blend), (1.0, BlendMode::Normal), "the state the text's art set");
 }
 
+/// A text object of story `story` whose frame is a box at x `x`, its art `paint` and the operator `op`.
+fn framed_text(story: u32, x: f64, paint: &str, op: &str) -> String {
+    format!(
+        "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{paint}{}{op}\nX+\n; /ConfiningPath ,\n\
+         2 /TextAntialiasing ,\n;\n",
+        rect_path(x, 0.0, x + 10.0, 10.0)
+    )
+}
+
+/// The fills and strokes that each of `art`'s text slots holds for its frame.
+fn frame_paints(art: &[Arc<Node>]) -> Vec<Option<Node>> {
+    art.iter().filter(|n| slot_of(n.name.as_deref()).is_some()).map(|n| n.type_path_shape()).collect()
+}
+
+#[test]
+fn a_text_s_slot_holds_the_paint_of_its_frame() {
+    // GUARDS: the fill and the stroke of an area text's frame were dropped with its dictionary: a
+    // filled text box came in as its text alone. The writer leaves out what doesn't change, so the
+    // frame of the next text, or the next object, has no operators for the paint it shares.
+    let paint = format!("{RED}0 0 1 0 0 0 1 XA\n3 w\n[4 2]0 d\n");
+    let body = [framed_text(0, 0.0, &paint, "b"), framed_text(1, 20.0, "", "b"), framed_text(2, 40.0, "", "n"), rect_path(60.0, 0.0, 70.0, 10.0)];
+    let a = art(&read_ok(&layer(&format!("{}b\n", body.concat()))).doc);
+    assert_eq!(a.len(), 4, "three texts and a path: {a:#?}");
+    let frames = frame_paints(&a);
+    let [Some(first), Some(second), None] = frames.as_slice() else { panic!("{frames:#?}") };
+    assert_eq!(first.appearance.items.len(), 2, "a fill and a stroke: {:?}", first.appearance);
+    assert_eq!(second.appearance.items, first.appearance.items, "the next text's frame");
+    assert_eq!(a[3].appearance.items, first.appearance.items, "the next object");
+    let x = |n: &Node| n.geometric_bounds().unwrap().x0;
+    assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
+}
+
+#[test]
+fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
+    // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
+    // a transparency written after the text object was its text's alone, its frame left opaque.
+    let read = |body: &str| {
+        let r = read_ok(&layer(body));
+        let a = art(&r.doc);
+        let frame = frame_paints(&a).remove(0).expect("the frame's paint");
+        let rows: Vec<(f32, BlendMode)> = frame.appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        ((a[0].opacity, a[0].blend), rows, r.warnings)
+    };
+    let plain = (1.0, BlendMode::Normal);
+    let half = (0.5, BlendMode::Normal);
+    let after = |state: &str| format!("{state} 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let before = read(&format!("0 0.5 0 0 0 Xy\n{}", framed_text(0, 0.0, RED, "f")));
+    assert_eq!((before.0, before.1), (half, vec![plain]), "set before the text");
+    let trailing = read(&format!("{}{}", framed_text(0, 0.0, RED, "f"), after("0 0.5")));
+    assert_eq!((trailing.0, trailing.1), (half, vec![plain]), "set after it");
+    assert!(trailing.2.is_empty(), "{:?}", trailing.2);
+    // One that the frame's own art sets is the frame's.
+    let multiply = format!("1 0.25 0 0 0 Xy\n{RED}");
+    let own = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 1")));
+    assert_eq!((own.0, own.1), (plain, vec![(0.25, BlendMode::Multiply)]), "set in the frame's art");
+    assert!(own.2.is_empty(), "{:?}", own.2);
+    // Beside another of the text object's there is no place for it.
+    let both = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
+    assert_eq!((both.0, both.1), (half, vec![plain]));
+    assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
+}
+
+#[test]
+fn a_text_frame_hidden_in_its_own_art_doesnt_paint() {
+    // GUARDS: `1 Xw` in the frame's art hides it, whatever its text object does.
+    for (hide, painted) in [("1 Xw\n", false), ("", true)] {
+        let a = art(&read_ok(&layer(&framed_text(0, 0.0, &format!("{hide}{RED}"), "f"))).doc);
+        let paths = a.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!((paths, frame_paints(&a)[0].is_some(), a[0].visible), (0, painted, true), "{hide:?}: {a:#?}");
+    }
+}
+
 #[test]
 fn a_transparency_set_in_a_clipping_group_stays_after_it() {
     // GUARDS: `Q` ends a clipping group but doesn't take the transparency back to what it was at
@@ -2389,6 +2628,29 @@ fn a_transparency_set_in_a_clipping_group_stays_after_it() {
     assert_eq!((a[0].opacity, a[0].blend), (0.8, BlendMode::Screen), "the glow's own state");
     assert!(matches!(a[1].kind, NodeKind::Group { clip: true, .. }), "{:?}", a[1].kind);
     assert_eq!((a[2].opacity, a[2].blend), (1.0, BlendMode::Normal), "the state set inside the clipping group");
+}
+
+#[test]
+fn a_fill_rule_set_in_a_clipping_group_stays_after_it() {
+    // GUARDS: `Q` ends a clipping group but doesn't take the fill rule back to what it was at its
+    // `q`: PostScript keeps no fill rule in its graphics state, and the writer sets `XR` only when
+    // the next object's rule differs from the last one written. An even-odd clipping path, then a
+    // ring (a compound of two same-direction subpaths) with no `XR`: restored at `Q`, the ring
+    // filled non-zero and came in as a solid disc.
+    let clip = format!("q\n{RED}{}f\n1 XR\n{}h\nW\nn\nQ\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(0.0, 0.0, 200.0, 100.0));
+    let ring = format!("*u\n{RED}{}f\n{}f\n*U\n", rect_path(40.0, 0.0, 80.0, 40.0), rect_path(50.0, 10.0, 70.0, 30.0));
+    let body = format!("0 XR\n{RED}{}f\n{clip}{RED}{}f\n{ring}", rect_path(0.0, 0.0, 200.0, 100.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let a = art(&read_ok(&layer(&body)).doc);
+    let rule = |n: &Node| match &n.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(a.len(), 4, "{a:#?}");
+    assert_eq!(rule(&a[0]), craft_geom::FillRule::NonZero, "the background's own rule");
+    assert!(matches!(a[1].kind, NodeKind::Group { clip: true, .. }), "{:?}", a[1].kind);
+    assert_eq!(rule(&a[2]), craft_geom::FillRule::EvenOdd, "the rule set inside the clipping group");
+    assert!(matches!(a[3].kind, NodeKind::Compound { .. }), "{:?}", a[3].kind);
+    assert_eq!(rule(&a[3]), craft_geom::FillRule::EvenOdd, "the ring keeps its hole");
 }
 
 #[test]
@@ -3394,9 +3656,58 @@ fn one_bit_images_read_each_channel() {
 }
 
 /// A gray image `w` × 1 in hex with ImageMask `mask` and `bits` bits a pixel, after the fill `fill`.
+/// An image mask ends with `F`, as Illustrator writes one it colorizes.
 fn masked_gray(fill: &str, bits: u32, mask: u32, w: u32, hex: &[u8]) -> Vec<u8> {
     let text = String::from_utf8(image("[ 1 0 0 1 0 100 ]", (w, 1), ("DeviceGray", 1, 0), hex, hex.len())).unwrap();
-    text.replacen(" 8 1 0 0 1 0 ", &format!(" {bits} 1 0 0 0 {mask} "), 1).replacen("(L) Ln\n", &format!("(L) Ln\n{fill}"), 1).into_bytes()
+    let paint = if mask == 1 { "F" } else { "N" };
+    text.replacen(" 8 1 0 0 1 0 ", &format!(" {bits} 1 0 0 0 {mask} "), 1)
+        .replacen("(L) Ln\n", &format!("(L) Ln\n{fill}"), 1)
+        .replacen("%AI5_EndRaster\r\nN\r\n", &format!("%AI5_EndRaster\r\n{paint}\r\n"), 1)
+        .into_bytes()
+}
+
+/// The color that colorizes the first image of the art.
+fn image_colorize(doc: &Document) -> Option<Paint> {
+    let a = art(doc);
+    let img = a.iter().find(|n| matches!(n.kind, NodeKind::Image(_)))?;
+    img.extras().colorize.as_deref().cloned()
+}
+
+/// An image mask that ends with `F` is colorized with the fill in effect, even when an earlier path
+/// set it: Illustrator writes a fill color only when it changes.
+#[test]
+fn an_image_mask_ending_with_f_takes_the_fill_an_earlier_path_left() {
+    let fill = "0 0 0 0 (White) 0 x\n0 0 m\n10 0 L\n10 10 L\nf\n";
+    let doc = read(&masked_gray(fill, 1, 1, 4, b"60")).unwrap().doc;
+    assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
+}
+
+/// An image mask that ends with `N` is one Illustrator didn't colorize: its pixels paint black,
+/// whatever fill an earlier path left, and it stays an image mask a fill can colorize.
+#[test]
+fn an_image_mask_ending_with_n_is_black() {
+    let fill = "0 0 0 0 (White) 0 x\n0 0 m\n10 0 L\n10 10 L\nf\n";
+    let text = String::from_utf8(masked_gray(fill, 1, 1, 4, b"60")).unwrap();
+    let text = text.replacen("%AI5_EndRaster\r\nF\r\n", "%AI5_EndRaster\r\nN\r\n", 1);
+    let r = read(text.as_bytes()).unwrap();
+    let Some(Paint::Solid { color, swatch: None, .. }) = image_colorize(&r.doc) else { panic!("{:?}", image_colorize(&r.doc)) };
+    assert_eq!(color.to_rgba8(1.0), Color::BLACK.to_rgba8(1.0));
+    let a = art(&r.doc);
+    let Some(NodeKind::Image(im)) = a.iter().map(|n| &n.kind).find(|k| matches!(k, NodeKind::Image(_))) else { panic!() };
+    assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "an image a fill color can colorize");
+    // A linked image mask too.
+    let xf = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "").replace(" 8 3 0 0 0 0 XF", " 1 1 0 0 0 1 XF");
+    let linked = |paint: &str| {
+        let r = read(stream7(&layer7("L", &format!("0 0 1 0 (Ink) 0.5 0 Xx\n{xf}{paint}\n"))).as_bytes()).unwrap();
+        image_colorize(&r.doc)
+    };
+    let colorize = linked("F");
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Ink"), "F: {colorize:?}");
+    let colorize = linked("N");
+    assert!(
+        matches!(&colorize, Some(Paint::Solid { swatch: None, color, .. }) if color.to_rgba8(1.0) == Color::BLACK.to_rgba8(1.0)),
+        "N: {colorize:?}"
+    );
 }
 
 /// ImageMask 1 on a 1-bit gray image: the image is colorized with the fill color, so its black
@@ -3449,8 +3760,10 @@ fn image_masks_are_colorized_with_the_fill() {
 }
 
 /// A gray image `w` × 1 (`bits` bits a pixel, `alpha` channels, data `data`) whose colour space is
-/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`.
-fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
+/// set by `xc` (the operands of `XC`) instead of `/DeviceGray XN`, with `flag` as the number after
+/// bin-ascii (ImageMask's place): 2 for samples that are the gray the ink shows (0 at 100 %), 3 for
+/// samples that are the ink's tints (255 at 100 %).
+fn ink_image(xc: &str, bits: u32, alpha: u32, flag: u32, w: u32, data: &[u8]) -> Vec<u8> {
     let mut out = image("[ 1 0 0 1 0 100 ]", (w, 1), ("DeviceGray", 1, alpha), data, data.len() + 3);
     // In place, as bytes: the samples aren't text.
     let mut swap = |from: &[u8], to: &[u8]| {
@@ -3458,17 +3771,18 @@ fn ink_image(xc: &str, bits: u32, alpha: u32, w: u32, data: &[u8]) -> Vec<u8> {
         out.splice(at..at + from.len(), to.iter().copied());
     };
     swap(b"/DeviceGray XN\n", format!("{xc} XC\n").as_bytes());
-    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 0 ").as_bytes());
+    swap(format!(" 8 1 {alpha} 0 1 0 ").as_bytes(), format!(" {bits} 1 {alpha} 0 1 {flag} ").as_bytes());
     out
 }
 
-/// An image in one ink's Separation space (`n [… (name) /Separation] XC`): its samples are the
-/// ink's tints (255 at 100 %), so it opens as a grayscale image of them, black at 100 %, colorized
-/// by the ink's spot swatch; its alpha channel becomes its opacity mask.
+/// An image in one ink's Separation space (`n [… (name) /Separation] XC`) opens as a grayscale
+/// image of the ink, black at 100 %, colorized by the ink's spot swatch; its alpha channel becomes
+/// its opacity mask. With the number 3 after bin-ascii its samples are the ink's tints (255 at
+/// 100 %), so they are inverted.
 #[test]
 fn separation_images_are_colorized_with_their_ink() {
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let r = read(&ink_image(black, 8, 0, 3, &[0, 128, 255])).unwrap();
+    let r = read(&ink_image(black, 8, 0, 3, 3, &[0, 128, 255])).unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), tint }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
@@ -3482,24 +3796,77 @@ fn separation_images_are_colorized_with_their_ink() {
 
     // An RGB alternate gives the ink's colour; an alpha channel becomes the opacity mask.
     let white = "1 [1 1 1 /DeviceRGB (White Ink) /Separation]";
-    let r = read(&ink_image(white, 8, 1, 2, &[255, 255, 255, 0])).unwrap();
+    let r = read(&ink_image(white, 8, 1, 2, 2, &[0, 0, 255, 0])).unwrap();
     let a = art(&r.doc);
     let Some(Paint::Solid { color, swatch: Some(swatch), .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
     assert_eq!((swatch.as_str(), color.to_rgba8(1.0)), ("White Ink", Color::rgb(1.0, 1.0, 1.0).to_rgba8(1.0)));
     assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
 
-    // 1 bit a pixel: a set bit is the ink at 100 % (101).
-    let r = read(&ink_image(black, 1, 0, 3, b"\xa0")).unwrap();
+    // 1 bit a pixel (101): with 3 a set bit is the ink at 100 %, with 2 a clear bit is.
+    let r = read(&ink_image(black, 1, 0, 3, 3, b"\xa0")).unwrap();
     let a = art(&r.doc);
     assert!(a[0].extras().colorize.is_some());
     let img = pixels(&r.doc).0;
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 255, 0]);
+    let r = read(&ink_image(black, 1, 0, 2, 3, b"\xa0")).unwrap();
+    assert!(art(&r.doc)[0].extras().colorize.is_some());
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 0, 255]);
 
-    // A device space, and the ink None (which paints nothing), leave the image as it was.
-    for xc in ["/DeviceGray", "1 [0 0 0 1 /DeviceCMYK (None) /Separation]"] {
-        let doc = read(&ink_image(xc, 8, 0, 2, &[0, 200])).unwrap().doc;
+    // A device space, and the ink None (which paints nothing), leave the image as it was, whatever
+    // the number after bin-ascii.
+    for (xc, flag) in [("/DeviceGray", 2), ("/DeviceGray", 3), ("1 [0 0 0 1 /DeviceCMYK (None) /Separation]", 3)] {
+        let doc = read(&ink_image(xc, 8, 0, flag, 2, &[0, 200])).unwrap().doc;
         assert!(art(&doc)[0].extras().colorize.is_none(), "{xc}");
         assert_eq!(pixels(&doc).0.get_pixel(1, 0).0, [200, 200, 200, 255], "{xc}");
+    }
+}
+
+/// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the
+/// ink shows, 0 at 100 % (the PDF part's Separation image of the same art holds 255 minus each
+/// sample), so they open as they are, not inverted.
+#[test]
+fn separation_image_samples_marked_2_are_gray_levels() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let r = read(&ink_image(ink, 8, 1, 2, 3, &[0, 128, 255, 255, 255, 0])).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert!(
+        matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+        "{:?}",
+        a[0].extras().colorize
+    );
+    assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
+    let img = pixels(&r.doc).0;
+    assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [0, 128, 255], "100 % ink, half, none");
+}
+
+/// Only 2 reads as gray levels: 0, a number no file seen so far writes, and no number at all (the
+/// operands end at bin-ascii) keep the reading from before 2 was told apart, samples as the ink's
+/// tints (255 at 100 %), inverted as 3's are.
+#[test]
+fn separation_image_samples_marked_0_or_unknown_are_still_tints() {
+    let ink = "1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation]";
+    let samples = [0, 128, 255, 255, 255, 0];
+    let unmarked = {
+        let mut data = ink_image(ink, 8, 1, 0, 3, &samples);
+        let (from, to) = (b" 8 1 1 0 1 0 4 4 0 0\n".as_slice(), b" 8 1 1 0 1\n".as_slice());
+        let at = data.windows(from.len()).position(|w| w == from).unwrap();
+        data.splice(at..at + from.len(), to.iter().copied());
+        data
+    };
+    let cases = [("0", ink_image(ink, 8, 1, 0, 3, &samples)), ("7", ink_image(ink, 8, 1, 7, 3, &samples)), ("none", unmarked)];
+    for (flag, data) in cases {
+        let r = read(&data).unwrap();
+        assert!(r.warnings.is_empty(), "flag {flag}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert!(
+            matches!(a[0].extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"),
+            "flag {flag}: {:?}",
+            a[0].extras().colorize
+        );
+        let img = pixels(&r.doc).0;
+        assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0], "flag {flag}: no ink, half, 100 % ink");
     }
 }
 
@@ -3507,10 +3874,10 @@ fn separation_images_are_colorized_with_their_ink() {
 /// Registration in the Registration colour.
 #[test]
 fn separation_images_of_process_plates_and_registration() {
-    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [0 0 0 1 /DeviceCMYK (Black) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     assert_eq!(art(&r.doc)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
     assert!(r.doc.swatches.iter().all(|s| !s.spot), "no spot swatch for a process plate");
-    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, &[0, 255])).unwrap();
+    let r = read(&ink_image("1 [1 1 1 1 /DeviceCMYK (All) /Separation]", 8, 0, 2, 2, &[0, 255])).unwrap();
     let swatch = art(&r.doc)[0].extras().colorize.as_deref().and_then(|p| if let Paint::Solid { swatch, .. } = p { swatch.clone() } else { None });
     assert_eq!(swatch.as_deref(), Some(vectorcraft_color::swatch::REGISTRATION));
 }
@@ -3540,7 +3907,7 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
 #[test]
 fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 16, &samples);
+    let data = ink_image("1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]", 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&data).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -3570,13 +3937,35 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
     let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
     assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
     let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
-    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    let ink = ink_image(black, 8, 1, 2, 2, &[0, 255, 255, 64]);
     assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
     let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
-    let ink = ink_image(black, 8, 1, 16, &samples);
+    let ink = ink_image(black, 8, 1, 2, 16, &samples);
     let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
     assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
     assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
+}
+
+#[test]
+fn small_grayscale_bitmaps_keep_their_channel_and_optional_alpha() {
+    use craft_image_codecs::ChannelLayout;
+    for alpha in [false, true] {
+        let mut samples = vec![31, 192];
+        if alpha {
+            samples.extend([73, 211]);
+        }
+        let bytes = image("[ 1 0 0 1 0 100 ]", (2, 1), ("DeviceGray", 1, u32::from(alpha)), &samples, 6);
+        let doc = read(&bytes).unwrap().doc;
+        let a = art(&doc);
+        let NodeKind::Image(im) = &a[0].kind else { panic!("expected an image") };
+        let decoded = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap();
+        assert_eq!(decoded.layout(), if alpha { ChannelLayout::GrayA } else { ChannelLayout::Gray });
+        let actual = pixels(&doc).0;
+        for x in 0..2 {
+            let gray = samples[x];
+            assert_eq!(actual.get_pixel(x as u32, 0).0, [gray, gray, gray, if alpha { samples[2 + x] } else { 255 }]);
+        }
+    }
 }
 
 #[test]
@@ -6582,12 +6971,12 @@ fn a_symbol_cut_off_by_a_trailer_isnt_kept() {
     assert_unread(&r, "symbols");
 }
 
-/// A symbol whose art holds type, a placed file, non-native art, an image it can't place or a
+/// A symbol whose art holds type it can't place, a placed file, non-native art, an image it can't place or a
 /// gradient the file doesn't define isn't kept. Its instances come in as the page draws them, within the box of the rest of its art, an
 /// instance right on a layer as well as one in a group.
 #[test]
 fn a_symbols_art_it_leaves_out_gives_its_instances_the_box_of_the_rest() {
-    let typed = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
+    let typed = "/AI11Text :\n0 /FreeUndo ,\n1 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
     let placed = "%AI5_BeginPlace\n%AI5_EndPlace\n".to_string();
     let foreign =
         "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n%,u@!!/MSk8%41#ocdN=10d&\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n"
@@ -6596,7 +6985,7 @@ fn a_symbols_art_it_leaves_out_gives_its_instances_the_box_of_the_rest() {
     let gradient = format!("Bb\n1 (Nowhere) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(-2.0, -2.0, 2.0, 2.0));
     let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
     for (what, left, head) in [
-        ("type", typed, template),
+        ("type in a threaded frame", typed, template),
         ("a placed file", placed, template),
         ("non-native art", foreign, template),
         ("an image without a template box", image, ""),
@@ -6621,6 +7010,93 @@ fn a_symbols_art_it_leaves_out_gives_its_instances_the_box_of_the_rest() {
         let r = read_ok(&format!("{template}{defs}{}", layer(&instance("Kept", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]))));
         assert_eq!(r.doc.symbols.len(), 1, "{what}: {:?}", r.warnings);
         assert!(r.unread.is_empty(), "{what}");
+    }
+}
+
+/// Type in a symbol's art is kept as the slot of its story, in the symbol's art, for the import to
+/// fill from the text document. The reader skips `An` in the type's frame (its `/Art`).
+/// Type the import can't place leaves the symbol out, its instances coming in as the page draws
+/// them: type a look draws, type without a story, a threaded frame after the first, type in a file
+/// without a template box, and type with an unsupported frame operator.
+#[test]
+fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
+    let typed = |head: &str| format!("/AI11Text :\n{head}/Art :\nX=\n0 0 m\n9 0 L\n9 9 L\nn\n1 An\nX+\n; /ConfiningPath ,\n;\n");
+    let story = "0 /FreeUndo ,\n0 /FrameIndex ,\n3 /StoryIndex ,\n";
+    let body = |head: &str, top: &str| {
+        let defs = symbols(&symbol("Typed", &(dot() + &typed(head)), 5));
+        format!("{top}{defs}{}", layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])))
+    };
+    let r = read_ok(&body(story, template));
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    let art = r.doc.symbols[0].art.children().expect("the symbol's art is a group");
+    let stories: Vec<_> = art.iter().filter_map(|n| slot_of(n.name.as_deref())).collect();
+    assert_eq!(stories, [Some(3)]);
+    assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
+    assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    // Of type written plainly and on `%_` lines, the plain copy stays; a story only on `%_` lines stays.
+    let commented = |story: u32| -> String {
+        typed(&format!("0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n")).lines().map(|l| format!("%_{l}\n")).collect()
+    };
+    for copies in [typed(story) + &commented(3) + &commented(4), commented(3) + &typed(story) + &commented(4)] {
+        let defs = symbols(&symbol("Typed", &(dot() + &copies), 5));
+        let r = read_ok(&format!("{template}{defs}{}", layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]))));
+        assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+        let stories: Vec<_> = r.doc.symbols[0].art.children().unwrap().iter().filter_map(|n| slot_of(n.name.as_deref())).collect();
+        assert_eq!(stories, [Some(3), Some(4)], "{copies}");
+    }
+    // The reader skips the frame's `An` on a layer too.
+    let r = read_ok(&format!("{template}{}", layer(&typed(story))));
+    assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
+    for (what, head, top) in [
+        ("a look's type", "1 /FreeUndo ,\n0 /FrameIndex ,\n3 /StoryIndex ,\n", template),
+        ("no story", "0 /FreeUndo ,\n", template),
+        ("a threaded frame", "0 /FreeUndo ,\n1 /FrameIndex ,\n3 /StoryIndex ,\n", template),
+        ("no template box", story, ""),
+    ] {
+        let r = read(stream(&body(head, top)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(r.doc.symbols.is_empty(), "{what}");
+        assert_unread(&r, "symbols");
+    }
+    // Large Canvas scaling leaves the symbol out unless its art is already at its own size.
+    let large = stream(&body(story, template)).replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
+    let r = read(large.as_bytes()).unwrap();
+    assert!(r.doc.symbols.is_empty());
+    assert_unread(&r, "symbols");
+    let own = large.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let r = read(own.as_bytes()).unwrap();
+    assert_eq!(r.doc.symbols.len(), 1);
+    assert!(r.unread.is_empty());
+    // So it does when the file gives the scale after the definitions, with the symbols that show the
+    // one left out.
+    let shows = symbol("Outer", &instance("Typed", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), 5);
+    let defs = symbols(&(symbol("Typed", &(dot() + &typed(story)), 5) + &symbol("Dot", &dot(), 5) + &shows));
+    let shown = layer(&["Typed", "Dot"].map(|s| instance(s, [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])).concat());
+    let scale = "%AI24_LargeCanvasScale: 10\n";
+    let late = stream(&format!("{template}{defs}{scale}{shown}"));
+    let r = read(late.as_bytes()).unwrap();
+    assert_eq!(r.doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot"]);
+    assert_unread(&r, "symbols");
+    let r = read(late.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1).as_bytes()).unwrap();
+    assert_eq!(r.doc.symbols.len(), 3);
+    // After a layer, instances of the symbol are already made: the layers aren't read.
+    let e = read(stream(&format!("{template}{defs}{shown}{scale}")).as_bytes()).err().unwrap_or_default();
+    assert!(e.contains("large canvas scale"), "{e}");
+    // Another operator the reader doesn't know in the frame leaves the symbols unread.
+    let unknown_frame = body(story, template).replace("1 An", "1 Zq");
+    let e = read(stream(&unknown_frame).as_bytes()).err().unwrap_or_default();
+    assert!(e.contains("symbols"), "{e}");
+    // Type that clips its group, or that is in an opacity mask, isn't filled in a symbol.
+    let typed = typed(story);
+    let clip = format!("q\n{}{typed}Q\n", dot());
+    let mask_art: String = typed.lines().map(|l| format!("%_{l}\n")).collect();
+    let mask = format!("{}%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n", dot());
+    for (what, art) in [("a clip", clip), ("a mask", mask)] {
+        let defs = symbols(&symbol("Typed", &art, 5));
+        let body = format!("{template}{defs}{}", layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])));
+        let r = read(stream(&body).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(r.doc.symbols.is_empty(), "{what}");
+        assert_unread(&r, "symbols");
     }
 }
 
@@ -6712,9 +7188,15 @@ fn versioned_content_that_does_not_end_is_read_with_a_note() {
 #[test]
 fn non_native_art_that_is_not_a_pdf_is_left_out_with_a_note() {
     let foreign = "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n%,u@!!/MSk8%41#ocdN=10d&\n%_O%*mGn(RduU.]4`[u[.f\n%_;(]<[%\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n0 0 Xd\n6 () XW\n0 Ae\n";
-    let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
-    assert_eq!(art(&s.doc).len(), 1);
-    assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{:?}", s.warnings);
+    // GUARDS: the data's end split across two lines (`~` ending one, `%>` starting the next) wasn't
+    // found, so the rest of the layer was skipped as data.
+    for split in [false, true] {
+        let foreign = if split { foreign.replace("\\~>\n", "\\~\n%>\n") } else { foreign.to_string() };
+        assert_eq!(foreign.contains("~\n%>"), split);
+        let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
+        assert_eq!(art(&s.doc).len(), 1, "split {split}");
+        assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "split {split}: {:?}", s.warnings);
+    }
 }
 
 /// The same data in a symbol's definition: its `%_` line with a `(` opens no string, so the
@@ -8662,29 +9144,36 @@ fn an_object_with_bas_relief_comes_in_with_its_settings() {
     ]
     .concat();
     let lines: String = crate::ps::ascii85(&settings).lines().map(|l| format!("%{l}\n")).collect();
-    let style = format!(
-        "%AI9_BeginArtStyles\n\
-        /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
-        /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
-        /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
-        {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
-        %AI9_EndArtStyles\n",
-        settings.len()
-    );
-    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
-    let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let r = read_ok(&format!("{style}{}", layer(&art_)));
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1);
-    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "the object, not its look");
-    let [relief] = a[0].appearance.effects.as_slice() else { panic!("{:#?}", a[0].appearance) };
-    assert_eq!(
-        (relief.id.as_str(), &relief.params),
-        ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"}))
-    );
-    assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    // GUARDS: a block whose end was split across two lines (`~` ending one, `%>` starting the next)
+    // wasn't read.
+    let split = lines.replace("~>\n", "~\n%>\n");
+    assert!(split.contains("~\n%>\n"));
+    for (lines, split) in [(lines, false), (split, true)] {
+        let style = format!(
+            "%AI9_BeginArtStyles\n\
+            /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+            /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
+            /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
+            {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
+            %AI9_EndArtStyles\n",
+            settings.len()
+        );
+        let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+        let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let r = read_ok(&format!("{style}{}", layer(&art_)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "split {split}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "split {split}: the object, not its look");
+        let [relief] = a[0].appearance.effects.as_slice() else { panic!("split {split}: {:#?}", a[0].appearance) };
+        assert_eq!(
+            (relief.id.as_str(), &relief.params),
+            ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"})),
+            "split {split}"
+        );
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "split {split}: {:?}", r.warnings);
+    }
 }
 
 #[test]

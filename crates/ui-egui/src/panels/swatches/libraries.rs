@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES};
 use vectorcraft_color::{Swatch, SwatchLibrary};
 use vectorcraft_doc::Document;
-use vectorcraft_engine::cmd::patternlib::PATTERN_LIBRARIES;
+use vectorcraft_engine::cmd::patternlib::{CATEGORY as PATTERN_CATEGORY, PATTERN_LIBRARIES};
 use vectorcraft_engine::cmd::swatchlib;
 
 use super::actions::deletable;
@@ -24,10 +24,16 @@ fn library_refs(libs: Vec<swatchlib::LibraryInfo>) -> Vec<LibraryRef> {
     libs.into_iter().map(|l| LibraryRef { submenu: library_panel::submenu(l.category), id: l.id, name: l.name }).collect()
 }
 
-/// The swatch libraries with solid colours (not the gradient-only ones), for Limit to Library.
+/// The swatch libraries with solid colours, for Limit to Library.
 pub(crate) fn colour_libraries(app: &VectorcraftApp) -> Vec<LibraryRef> {
     let has_colours = |id: &str| swatchlib::library(&app.session, id).is_some_and(|(_, lib)| lib.iter().any(|w| w.paint.color().is_some()));
-    library_refs(swatchlib::libraries(&app.session).into_iter().filter(|l| l.category != "gradients" && has_colours(&l.id)).collect())
+    // Built-in gradient and pattern libraries cannot supply solid colours. Do not materialize them.
+    library_refs(
+        swatchlib::libraries(&app.session)
+            .into_iter()
+            .filter(|l| !matches!(l.category, "gradients" | PATTERN_CATEGORY) && has_colours(&l.id))
+            .collect(),
+    )
 }
 
 /// The library choices of a `Select`: the document's swatches, a separator, the colour libraries at
@@ -87,8 +93,19 @@ impl SwatchLibraries {
     }
 }
 
+/// What a library's tiles read besides its swatches.
+#[derive(MemoProps)]
+pub(crate) struct TileInputs {
+    /// Whether the active document, which a click adds the swatch to, is in CMYK color mode.
+    cmyk: bool,
+    /// The color settings and profiles in use, which decide how the swatches' colors show.
+    colors: u64,
+    /// The documents the pattern swatches draw from, by swatch name.
+    patterns: PatternSources,
+}
+
 /// The documents a library's pattern swatches draw from, by swatch name.
-pub(crate) struct PatternSources(HashMap<String, Arc<Document>>);
+struct PatternSources(HashMap<String, Arc<Document>>);
 
 /// Covered by the browser's rows: they name the library, whose pattern documents stay as it loaded them.
 impl MemoProps for PatternSources {
@@ -105,7 +122,7 @@ impl LibraryKind for SwatchLibraries {
     type Lib = Arc<SwatchLibrary>;
     type Items = SwatchLibrary;
     type Item = Swatch;
-    type Thumbs = PatternSources;
+    type Thumbs = TileInputs;
 
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef> {
         library_refs(swatchlib::libraries(&app.session))
@@ -162,16 +179,18 @@ impl LibraryKind for SwatchLibraries {
         row.search_name = Some(w.name.clone());
         row
     }
-    fn thumbs(app: &VectorcraftApp, lib: &Self::Lib, context_items: &[library_panel::ItemIndex]) -> PatternSources {
+    fn thumbs(app: &VectorcraftApp, lib: &Self::Lib, context_items: &[library_panel::ItemIndex]) -> TileInputs {
         let sources = context_items
             .iter()
             .filter_map(|&index| Self::item_at(lib, index))
             .filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|doc| (w.name.clone(), doc)));
-        PatternSources(sources.collect())
+        let patterns = PatternSources(sources.collect());
+        TileInputs { cmyk: crate::panels::color::cmyk_document(app), colors: crate::panels::color_key(), patterns }
     }
-    /// A pattern library's pattern, or a loaded library's, drawn from the library.
-    fn thumb(sources: &PatternSources, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
-        paint_swatch(cx, rect, &w.paint, false, (w.global, w.spot), sources.0.get(&w.name).map(|d| &**d));
+    /// The swatch's tile as the active document shows its colors; a pattern library's pattern, or a loaded library's,
+    /// drawn from the library.
+    fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
+        paint_swatch(cx, rect, &w.paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name).map(|d| &**d));
     }
     fn drags() -> bool {
         true

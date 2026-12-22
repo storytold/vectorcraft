@@ -876,6 +876,28 @@ fn close(a: &serde_json::Value, want: f64) -> bool {
     a.as_f64().is_some_and(|a| (a - want).abs() < 1e-6)
 }
 
+#[test]
+fn a_warp_keeps_its_typed_settings_and_leaves_bad_settings_as_drawn() {
+    let valid = "4 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n-0.2 /Real (DeformHoriz) ,\n1 /Bool (Rotate) ,\n";
+    let style = distort_effect_style(DEFORM, valid);
+    assert!(style.plain, "{style:?}");
+    let [effect] = style.effects.as_slice() else { panic!("{style:?}") };
+    assert_eq!(effect.id, "warp.arch");
+    assert_eq!(
+        (&effect.params["bend"], &effect.params["horizontal"], &effect.params["orientation"]),
+        (&json!(40.0), &json!(-20.0), &json!("vertical"))
+    );
+
+    for malformed in [
+        valid.replace("4 /Int", "4.5 /Int"),
+        valid.replace("4 /Int", "-1e30 /Int"),
+        valid.replace("0.4 /Real", "2 /Real"),
+        valid.replace("1 /Bool", "2 /Bool"),
+    ] {
+        assert!(!distort_effect_style(DEFORM, &malformed).plain, "{malformed}");
+    }
+}
+
 /// Every switch of the Transform effect, as files write them.
 const SWITCHES: &str = "0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
 
@@ -1610,7 +1632,7 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
     let [
         StyleItem::Fill(fill),
-        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _ },
+        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _, pattern: None },
     ] = items.as_slice()
     else {
         panic!("{items:?}")
@@ -1640,11 +1662,21 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = &gradient_stroke else { panic!("{gradient_stroke:?}") };
     let [StyleItem::Stroke { paint: Paint::Gradient(g), width, .. }] = items.as_slice() else { panic!("{items:?}") };
     assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 90.0, None, 2.0));
+    // A pattern stroke names its swatch, as a stroke filter's does; the stroke's last paint counts.
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let ramp = "1 Bb\n2 (Ramp) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for (paint, patterned) in [(dots.to_string(), true), (format!("{ramp}\n{dots}"), true), (format!("{dots}\n{ramp}"), false)] {
+        let stroke = one(&format!("{paint}\n1 0 Xd\n"));
+        let Some(Ok(items)) = &stroke else { panic!("{paint}: {stroke:?}") };
+        let [StyleItem::Stroke { paint: p, pattern, .. }] = items.as_slice() else { panic!("{paint}: {items:?}") };
+        assert_eq!(pattern.as_ref().map(|(name, ..)| name.as_str()), patterned.then_some("Dots"), "{paint}");
+        assert_eq!(matches!(p, Paint::Pattern { .. }), patterned, "{paint}");
+    }
     // Reject incomplete or unsupported paint operations.
     for paint in [
         format!("0 0 1 0 k\n{stroke}"),
         "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
-        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
+        "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
         "2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 1 Xd\n".to_string(),
         "0 0 1 0 k\n1 1 Xd\n".to_string(),
     ] {

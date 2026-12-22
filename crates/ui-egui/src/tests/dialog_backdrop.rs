@@ -128,8 +128,8 @@ fn about_keeps_the_window_colors() {
     });
 }
 
-/// The window paints the same shapes whether its bars run their controls or replay their last run: new frame times run
-/// the status bar, and the next frame, with the same frame times, replays every bar.
+/// The window paints the same shapes whether its bars run their controls or replay their last run: a new status message
+/// runs the status bar, and the next frame, with the same message, replays every bar.
 #[test]
 fn a_replayed_status_bar_paints_the_shapes_of_its_run() {
     use craft::ui::testing::{MemoRun, last_pass_memo_runs};
@@ -139,15 +139,21 @@ fn a_replayed_status_bar_paints_the_shapes_of_its_run() {
     };
     let mut window = Window::new();
     window.settled();
-    window.frame_ms = 2.0;
+    window.app.status("Saved recovery data");
     let run = window.frame(vec![]);
     let ran: Vec<_> = bars(&window.ctx).into_iter().filter(|(_, run)| matches!(run, MemoRun::Ran)).map(|(id, _)| id).collect();
-    let [status] = ran[..] else { panic!("new frame times run the status bar alone, not {ran:?}") };
+    let [status] = ran[..] else { panic!("a new status message runs the status bar alone, not {ran:?}") };
     let replay = window.frame(vec![]);
     let replayed = bars(&window.ctx);
     assert!(replayed.iter().any(|(id, _)| *id == status), "the status bar shows as a memoized bar in the next frame");
-    assert!(replayed.iter().all(|(_, run)| matches!(run, MemoRun::Replayed)), "the same frame times replay every bar");
+    assert!(replayed.iter().all(|(_, run)| matches!(run, MemoRun::Replayed)), "the same message replays every bar");
     assert_eq!(painted(&run), painted(&replay), "a replayed bar paints the shapes its run painted");
+    // The timings show in their own room: new frame times replay every bar too.
+    window.frame_ms = 2.0;
+    window.frame(vec![]);
+    let timed = bars(&window.ctx);
+    assert_eq!(timed.len(), replayed.len(), "every bar shows as a memoized bar");
+    assert!(timed.iter().all(|(_, run)| matches!(run, MemoRun::Replayed)), "new frame times replay every bar");
 }
 
 /// The controls behind a dialog look as they did, and take no press: a click on a tool or on the canvas outside the

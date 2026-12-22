@@ -91,7 +91,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             (
                 st.and_then(|st| ui.asset_export_panel.docs.get(&st.uid)).map(|doc| {
                     (
-                        doc.selection.items.clone(),
+                        borrowed(ctx, "asset-export-selection", &doc.selection.items),
                         doc.selection.lead,
                         doc.selection.anchor,
                         doc.applied.clone(),
@@ -112,7 +112,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                session.recent_colors.clone(),
+                borrowed(ctx, "recent-colors", &session.recent_colors),
                 session.selected_freeform_point(),
                 session.shown_stop(),
                 session.previews_stop(),
@@ -183,7 +183,16 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 app.host.files().can_pick(),
             ),
         ),
-        "stroke" => generation(ctx, id, (stroke_profiles(app), session.arrowheads.heads().to_vec(), text_context(app, ctx))),
+        "stroke" => {
+            let arrowheads = keep(
+                ctx,
+                "stroke-arrowheads",
+                session.arrowheads.heads(),
+                |previous: &Vec<_>, heads| previous.as_slice() == *heads,
+                |heads| heads.to_vec(),
+            );
+            generation(ctx, id, (stroke_profiles(app, ctx), arrowheads, text_context(app, ctx)))
+        }
         "layers" => generation(
             ctx,
             id,
@@ -226,11 +235,14 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     session.tool_wants_text(),
                     prefs.show_contour_gradient,
                     prefs.override_char_color,
+                    prefs.fade_region_outside_artboard,
+                    prefs.artboard_update_while_dragging,
                 ),
-                (character(app, ctx), stroke_profiles(app), length_format(app)),
-                file_capabilities(app),
+                (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
+                (file_capabilities(app), crate::place::selection_can_edit_original(app)),
                 panels::properties::memo_quick_actions(app),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
+                (vectorcraft_render::effects::stroke::trim_key(), borrowed(ctx, "new-doc-presets", &prefs.new_doc_presets)),
             ),
         ),
         "flattenerPreview" => generation(
@@ -244,7 +256,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ),
         ),
         // Browser state itself is in BodyInputs. The recent strip and option link read session state.
-        "swatches" => generation(ctx, id, (session.recent_colors.clone(), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover)),
+        "swatches" => generation(
+            ctx,
+            id,
+            (borrowed(ctx, "recent-colors", &session.recent_colors), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover),
+        ),
         _ => 0,
     }
 }
@@ -282,7 +298,7 @@ fn character(app: &VectorcraftApp, ctx: &Context) -> impl PartialEq + Send + Syn
         (ui.character_hide_options, ui.character_font_height, ui.snap_to_glyph_options, ui.view.snap_to_glyph),
         (prefs.show_east_asian_options, prefs.show_indic_options, prefs.glyph_snap, app.session.east_asian_type_unit()),
         crate::font_menu::picker_settings(app),
-        ui.font_filters.clone(),
+        (ui.font_filters.clone(), crate::font_menu::recently_added_recheck(app)),
         text_context(app, ctx),
     )
 }
@@ -347,6 +363,8 @@ pub(crate) fn alignment(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         prefs.align_glyph_bounds_point,
         prefs.align_glyph_bounds_area,
         prefs.align_optical_centers,
+        prefs.align_outside_edges,
+        prefs.align_push_together,
     )
 }
 
@@ -368,9 +386,14 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
     )
 }
 
-pub(crate) fn stroke_profiles(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+/// Keep the same exact profile and order readings for all their displays in this viewport.
+pub(crate) fn stroke_profiles(app: &VectorcraftApp, ctx: &Context) -> (bool, u64, u64) {
     let prefs = &app.session.prefs;
-    (prefs.new_art_basic, prefs.width_profiles.clone(), prefs.width_profile_order.clone())
+    (
+        prefs.new_art_basic,
+        borrowed(ctx, "stroke-width-profiles", &prefs.width_profiles),
+        borrowed(ctx, "stroke-width-profile-order", &prefs.width_profile_order),
+    )
 }
 
 /// Paint, selection and units can change independently of the document revision. Keeping these
