@@ -21,15 +21,23 @@ pub(crate) enum ToolHover {
     /// hover once the view is still.
     Pending,
     /// The tool got a hover with these view settings.
-    Picked { screen: Option<vectorcraft_tools::ScreenFrame>, hide_templates: bool, anchor_labels: bool },
+    Picked {
+        screen: Option<vectorcraft_tools::ScreenFrame>,
+        hide_templates: bool,
+        anchor_labels: bool,
+        corner_widgets: bool,
+        mods: vectorcraft_tools::Mods,
+    },
 }
 
 impl ToolHover {
-    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool) -> Self {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool, mods: vectorcraft_tools::Mods) -> Self {
         Self::Picked {
             screen: view.screen,
             hide_templates: view.hide_templates,
             anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
+            corner_widgets: view.corner_widgets,
+            mods: vectorcraft_tools::Mods { ctrl: false, ..mods },
         }
     }
 }
@@ -296,14 +304,14 @@ pub struct CanvasCache {
     /// The selected live rectangles the per-corner fields set, as one hash, for (document uid,
     /// File › Revert count, revision).
     pub(crate) selected_rectangles: Option<((u64, u64, u64), u64)>,
-    /// The Image Trace presets, for the session's preset revision.
-    pub(crate) trace_presets: Option<(u64, Arc<crate::panels::image_trace::PresetList>)>,
+    /// The Image Trace presets, for the session's preset revision and interface language.
+    pub(crate) trace_presets: Option<((u64, crate::i18n::Lang), Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information for document identity, revision, and full selection.
     pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
-    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (vectorcraft_engine::cmd::AttributesInfo, bool))>,
+    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
     pub(crate) svg_info: Option<(crate::panels::svg_interactivity::SelKey, crate::panels::svg_interactivity::Info)>,
     /// The CSS Properties panel's code, for the panel's key.

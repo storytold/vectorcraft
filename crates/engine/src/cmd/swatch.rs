@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a stop may give sourceStop, a zero-based index into the original ramp, to preserve the display color of an exact copied mixed-ink stop; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -1009,6 +1009,116 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
     Ok(plan)
 }
 
+/// A mixed spot/process stop's ink identity, independent of geometry, opacity and tint.
+type MixedInkKey<'a> = (&'a str, [u32; 4]);
+type MixedStopKey<'a> = (MixedInkKey<'a>, u32, ColorKey);
+
+fn mixed_stop_key<'a>(stop: &'a GradientStop, color: &Color, tint_percent: f32) -> Option<MixedStopKey<'a>> {
+    let plates = stop.plates?;
+    let inks = (stop.swatch.as_deref()?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?]);
+    Some((inks, float_key(tint_percent)?, color_key(color)?))
+}
+
+/// An existing imported mixed-ink stop carries its composite display color as well as the inks.
+/// A replacement with that exact color and ink identity keeps it when only placement or opacity
+/// changed. A changed tint of the same spot and process inks uses the document's print equivalent.
+fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient, params: &Value) {
+    let previous: HashSet<_> = old.stops.iter().filter_map(|stop| mixed_stop_key(stop, &stop.color, stop.tint * 100.0)).collect();
+    if previous.is_empty() {
+        return;
+    }
+    let old_inks: HashSet<_> = previous.iter().map(|(inks, _, _)| *inks).collect();
+    let old_names: HashSet<_> = old_inks.iter().map(|(name, _)| *name).collect();
+    let old_tints: HashSet<_> = previous.iter().map(|(inks, tint, _)| (*inks, *tint)).collect();
+    let old_colors: HashSet<_> = previous.iter().map(|(inks, _, color)| (*inks, *color)).collect();
+    let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
+    // As `parse_stops` does, order the already validated input by its normalized offset, keeping
+    // the order of coincident stops. A stop with no explicit color is intentionally resolved normally.
+    let Some(mut input) = stops.iter().map(|stop| Some((stop.get("offset")?.as_f64()?.clamp(0.0, 1.0) as f32, stop))).collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    if input.len() != new.stops.len() {
+        return;
+    }
+    input.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Reserve unchanged stops at their old offsets first, then match relocated stops by their
+    // remaining occurrences. Only an explicitly identified source can be reused for a copy.
+    let mut occurrences = HashMap::new();
+    let mut positions = HashMap::new();
+    for stop in &old.stops {
+        if let Some(key) = mixed_stop_key(stop, &stop.color, stop.tint * 100.0) {
+            *occurrences.entry(key).or_insert(0usize) += 1;
+            *positions.entry((key, stop.offset.to_bits())).or_insert(0usize) += 1;
+        }
+    }
+    let supplied = new
+        .stops
+        .iter()
+        .zip(input)
+        .map(|(stop, (offset, provided))| {
+            // The app serializes a stop's tint as f32 percent (stops_json). Reading and reserializing
+            // that percent during link resolution can move the stored fraction by one ULP. Match the
+            // supplied percent against the original serialization, not the newly rounded fraction.
+            let tint_percent = provided.get("tint").and_then(Value::as_f64).map_or(stop.tint * 100.0, |tint| tint.clamp(0.0, 100.0) as f32);
+            let color = provided.get("color").and_then(color_value)?;
+            let supplied_key = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset)?;
+            // Use the original ramp's ink-name reference. The replacement stops must be
+            // available for mutation after this matching pass.
+            let (name, plates) = supplied_key.0;
+            let key = ((*old_names.get::<str>(name)?, plates), supplied_key.1, supplied_key.2);
+            let source_stop = provided
+                .get("sourceStop")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| old.stops.get(index));
+            let source = source_stop.and_then(|source| mixed_stop_key(source, &source.color, source.tint * 100.0));
+            // An invalid index has no source identity and follows ordinary matching.
+            Some((key, color, source_stop.is_some(), source == Some(key)))
+        })
+        .collect::<Vec<_>>();
+    let mut preserved = vec![false; supplied.len()];
+    for (i, (stop, value)) in new.stops.iter().zip(&supplied).enumerate() {
+        if let Some((key, _, sourced, explicit_source)) = value
+            && (!*sourced || *explicit_source)
+            && let Some(count) = positions.get_mut(&(*key, stop.offset.to_bits()))
+            && *count > 0
+            && let Some(remaining) = occurrences.get_mut(key)
+        {
+            *count -= 1;
+            *remaining -= 1;
+            preserved[i] = true;
+        }
+    }
+    let profiles = vectorcraft_color::cms::active();
+    for (i, (stop, value)) in new.stops.iter_mut().zip(supplied).enumerate() {
+        let Some((key, color, sourced, explicit_source)) = value else { continue };
+        let relocated = !preserved[i]
+            && !sourced
+            && occurrences.get_mut(&key).is_some_and(|count| {
+                if *count == 0 {
+                    return false;
+                }
+                *count -= 1;
+                true
+            });
+        if preserved[i] || relocated || explicit_source {
+            stop.color = color;
+        } else if old_inks.contains(&key.0)
+            && let Some(plates) = stop.plates
+            && let Some(composite) = vectorcraft_doc::inks::mixed_stop_color(doc, &profiles, key.0.0, stop.tint, plates, profiles.settings().intent)
+        {
+            // If another stop already used the new tint, a genuine tint edit can still send the
+            // calculated composite. A small channel tolerance accounts only for tint percent rounding.
+            let same_composite = color.model() == vectorcraft_color::cms::Model::Cmyk
+                && color.to_cmyk().into_iter().zip(composite.to_cmyk()).all(|(a, b)| (a - b).abs() <= 1.0e-6);
+            if !old_tints.contains(&(key.0, key.1)) || old_colors.contains(&(key.0, key.2)) || same_composite {
+                stop.color = composite;
+            }
+        }
+    }
+}
+
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
     let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
@@ -1045,9 +1155,11 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Paint::solid(own.unwrap_or(color)))
             }
             // Stored as `swatch.new` stores it.
-            (Some(new @ Paint::Gradient(_)), Paint::Gradient(_)) | (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => {
-                Some(stored_paint(new, v))
+            (Some(Paint::Gradient(mut new)), Paint::Gradient(old)) => {
+                preserve_mixed_stop_colors(d, &mut new.gradient, &old.gradient, v);
+                Some(stored_paint(Paint::Gradient(new), v))
             }
+            (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => Some(stored_paint(new, v)),
             _ => return Err(bad(C, format!("`{name}` takes a paint of its own kind (colour, gradient or pattern)"))),
         },
         None => None,

@@ -53,12 +53,13 @@ impl Document {
         if self.assets.iter().all(|a| a.nodes.iter().all(|id| self.node(*id).is_some())) {
             return;
         }
-        let mut assets = std::mem::take(&mut self.assets);
-        for a in &mut assets {
-            a.nodes.retain(|id| self.node(*id).is_some());
+        // Find surviving members together when artwork was deleted: missing ids can each
+        // otherwise require another walk through the document tree.
+        let paths = self.index_paths(self.assets.iter().flat_map(|a| a.nodes.iter().copied()));
+        for a in &mut self.assets {
+            a.nodes.retain(|id| paths.contains_key(id));
         }
-        assets.retain(|a| !a.nodes.is_empty());
-        self.assets = assets;
+        self.assets.retain(|a| !a.nodes.is_empty());
     }
 
     /// `ids` that are in the document, back to front.
