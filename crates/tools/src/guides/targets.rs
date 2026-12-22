@@ -379,19 +379,6 @@ fn radial_touches(seg: &PathSeg, center: Point) -> Vec<(Point, Vec2)> {
     sampled.chain(touch_params(seg, center, true)).map(|t| (seg.eval(t), seg_direction(seg, t))).collect()
 }
 
-/// Along axis `x`, does dragging `handle` move the box's minimum edge (true) or maximum (false)?
-fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
-    let (ax, ay) = handle.axes();
-    if x && !ax || !x && !ay {
-        return None;
-    }
-    if x {
-        Some(matches!(handle, Handle::Left | Handle::TopLeft | Handle::BottomLeft))
-    } else {
-        Some(matches!(handle, Handle::Top | Handle::TopLeft | Handle::TopRight))
-    }
-}
-
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
@@ -2335,8 +2322,18 @@ impl Targets {
         if let Some((q, k)) = on {
             return (out, self.label(q, k.label()).into_iter().collect(), true);
         }
+        let mut marks = vec![];
+        if !self.boxes.is_empty() && !from_center {
+            let resize = Resize { bx, edges, origin, handle, proportional };
+            let ([x, y], spaced) = self.space_resize(&resize, [nx, ny], [hit_x.is_some(), hit_y.is_some()], tol);
+            if !spaced.is_empty() {
+                hit = true;
+                (nx, ny, out) = (x, y, resize.scale([x, y]));
+                marks.extend(spaced.into_iter().flat_map(|(page_x, gaps)| gaps.into_iter().flat_map(move |g| self.gap_marks(g, page_x, tol))));
+            }
+        }
         // The lines run from the target's own point across the resized box, on the page.
-        let mut nr = landed(out);
+        let nr = landed(out);
         let mut ov = vec![];
         if let Some((x, from)) = hit_x {
             ov.extend(self.line(Point::new(x, from.y.min(nr.y0)), Point::new(x, from.y.max(nr.y1))));
@@ -2347,50 +2344,115 @@ impl Targets {
         if hit_x.is_some() || hit_y.is_some() {
             ov.extend(self.label(to_doc * at(nx, ny, handle), "align"));
         }
-        if !self.boxes.is_empty() && !from_center {
-            let aligned = [hit_x.is_some(), hit_y.is_some()];
-            for (is_x, lined_up) in [(true, aligned[0]), (false, aligned[1])] {
-                if lined_up {
-                    continue;
-                }
-                let scale = if is_x { nx } else { ny };
-                if let Some((len, new_len, gaps)) = self.resize_spacing(nr, is_x, handle, scale, tol)
-                    && let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len)
-                {
-                    hit = true;
-                    let (ax, ay) = handle.axes();
-                    if is_x {
-                        nx *= f;
-                        if proportional && ay {
-                            ny *= f;
-                        }
-                    } else {
-                        ny *= f;
-                        if proportional && ax {
-                            nx *= f;
-                        }
-                    }
-                    out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
-                    nr = landed(out);
-                    ov.extend(gaps.into_iter().flat_map(|g| self.gap_marks(g, is_x, tol)));
-                }
-            }
-        }
+        ov.extend(marks);
         (out, ov, hit)
     }
 
-    /// Equal gaps for the resized box `nr` along one axis, found by moving only the edge the
-    /// `handle` drags; with the axis `scale` negative the drag has flipped the box, and that edge is
-    /// the other one. Of the shifts within `tol`, the nearest that keeps the edge on its side of the
-    /// fixed one wins. Returns the box's length along the axis, its length after the shift and the
-    /// gaps to mark.
-    fn resize_spacing(&self, nr: Rect, is_x: bool, handle: Handle, scale: f64, tol: f64) -> Option<(f64, f64, Vec<[f64; 3]>)> {
-        let moves_min = resize_moves_min_edge(handle, is_x)? != (scale < 0.0);
-        let (lo, hi) = span(&nr, is_x);
+    /// Spacing Guides for the resize `to` at the scale `n`: on each page axis (x, y) not already
+    /// `lined_up`, the dragged edge goes where it leaves equal gaps. A proportional resize has one
+    /// scale for both axes, so the first axis lined up or spaced sets it. Returns the scale, and
+    /// for each axis spaced (`true`: x) the equal gaps.
+    fn space_resize(&self, to: &Resize, mut n: [f64; 2], lined_up: [bool; 2], tol: f64) -> ([f64; 2], Vec<(bool, Vec<[f64; 3]>)>) {
+        let mut spaced: Vec<(bool, Vec<[f64; 3]>)> = vec![];
+        for (page_x, taken) in [(true, lined_up[0]), (false, lined_up[1])] {
+            if taken || (to.proportional && (lined_up.contains(&true) || !spaced.is_empty())) {
+                continue;
+            }
+            let Some((m, gaps)) = self.space_resized_axis(to, n, page_x, tol) else { continue };
+            // The second spacing can change which boxes overlap the first axis's row.
+            if let Some((first_x, first)) = spaced.first_mut() {
+                let Some(held) = self.resize_gaps(to, m, *first_x, tol) else { continue };
+                *first = held;
+            }
+            n = m;
+            spaced.push((page_x, gaps));
+        }
+        (n, spaced)
+    }
+
+    /// The scale that carries the dragged edge of `to` from where the scale `n` puts it to equal
+    /// gaps along the page's x axis (`page_x`) or y axis, and those gaps. None where the box at
+    /// that scale does not have them, as when its other edge moves too.
+    fn space_resized_axis(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<([f64; 2], Vec<[f64; 3]>)> {
+        let axis = to.axis(page_x)?;
+        let (edge, still) = to.edge(n, axis, page_x);
+        let (shift, _) = self.resize_shift(to.landed(n), page_x, edge < still, tol)?;
+        let f = (edge + shift - still) / (edge - still);
+        if !f.is_finite() || f <= 0.0 {
+            return None;
+        }
+        let mut m = n;
+        m[axis] *= f;
+        if to.proportional {
+            m[1 - axis] *= f;
+        }
+        Some((m, self.resize_gaps(to, m, page_x, tol)?))
+    }
+
+    /// The equal gaps that the box of `to` already has at the scale `n`.
+    fn resize_gaps(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<Vec<[f64; 3]>> {
+        let (edge, still) = to.edge(n, to.axis(page_x)?, page_x);
+        self.resize_shift(to.landed(n), page_x, edge < still, tol).filter(|(shift, _)| shift.abs() <= 1e-6).map(|(_, gaps)| gaps)
+    }
+
+    /// How far to move only the minimum (`moves_min`) or the maximum edge of the resized box `r`
+    /// along one page axis for equal gaps, and the gaps then. Of the shifts within `tol`, the
+    /// nearest that keeps the edge on its side of the other one wins.
+    fn resize_shift(&self, r: Rect, page_x: bool, moves_min: bool, tol: f64) -> Option<(f64, Vec<[f64; 3]>)> {
+        let (lo, hi) = span(&r, page_x);
         let keeps_side = |shift: f64| if moves_min { lo + shift < hi } else { hi + shift > lo };
-        let (shift, gaps) = self.spacing_shift(nr, is_x, tol, Some(moves_min), Some(&keeps_side))?;
-        let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
-        Some((hi - lo, new_len, gaps))
+        self.spacing_shift(r, page_x, tol, Some(moves_min), Some(&keeps_side))
+    }
+}
+
+/// A resize of the box `bx` by `handle` about `origin`, whose `edges` line up in its place
+/// ([`Targets::snap_scale_edges`]). A scale is one along the box's own x and y.
+struct Resize<'a> {
+    bx: &'a OrientedBox,
+    edges: Option<(Rect, bool)>,
+    origin: Point,
+    handle: Handle,
+    proportional: bool,
+}
+
+impl Resize<'_> {
+    /// The scale `n` in the box's own frame.
+    fn scale(&self, [x, y]: [f64; 2]) -> Affine {
+        Affine::translate(self.origin.to_vec2()) * Affine::scale_non_uniform(x, y) * Affine::translate(-self.origin.to_vec2())
+    }
+
+    /// The box whose edges line up, on the page, at the scale `n`.
+    fn landed(&self, n: [f64; 2]) -> Rect {
+        scale_landed(self.bx, self.edges, self.scale(n))
+    }
+
+    /// The box's own axis (0: x, 1: y) that runs along the page's x axis (`page_x`) or y axis.
+    /// None when the handle does not drag an edge along it, and for a box turned to neither, whose
+    /// bounds on the page follow both of its axes.
+    fn axis(&self, page_x: bool) -> Option<usize> {
+        let [a, b, c, d, _, _] = self.bx.to_doc().as_coeffs();
+        let along = if page_x { [a, c] } else { [b, d] };
+        let axis = match along.map(|v| v.abs() > 1e-9) {
+            [true, false] => 0,
+            [false, true] => 1,
+            _ => return None,
+        };
+        let (ax, ay) = self.handle.axes();
+        [ax, ay][axis].then_some(axis)
+    }
+
+    /// Where the edge that the handle drags is along the page's x axis (`page_x`) or y axis at the
+    /// scale `n`, and where a scale of 0 along the box's `axis` puts it: the edge is on one side of
+    /// that place, and on the other once the drag has flipped the box.
+    fn edge(&self, n: [f64; 2], axis: usize, page_x: bool) -> (f64, f64) {
+        let (v, off) = scale_lands(self.bx.rect, self.edges, self.origin, self.handle);
+        let along = |[x, y]: [f64; 2]| {
+            let p = self.bx.to_doc() * (self.origin + Vec2::new(x * v.x, y * v.y) + off);
+            if page_x { p.x } else { p.y }
+        };
+        let mut still = n;
+        still[axis] = 0.0;
+        (along(n), along(still))
     }
 }
 
@@ -2402,21 +2464,6 @@ fn scale_lands(r: Rect, edges: Option<(Rect, bool)>, origin: Point, h: Handle) -
         Some((g, false)) => (h.pos(g) - origin, Vec2::ZERO),
         None => (h.pos(r) - origin, Vec2::ZERO),
     }
-}
-
-/// What the scale `out` of `bx` is multiplied by along x (`is_x`) or y for the box whose edges
-/// line up to go from length `len` to `new_len` ([`Targets::snap_scale_edges`]). When the margins
-/// between `bx` and those edges keep their size, the scale multiplies `bx`'s own length, which
-/// changes by as much. None for a length that would collapse.
-fn spacing_factor(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine, is_x: bool, len: f64, new_len: f64) -> Option<f64> {
-    let scaled = if matches!(edges, Some((_, true))) {
-        let (lo, hi) = span(&(bx.to_doc() * out).transform_rect_bbox(bx.rect), is_x);
-        hi - lo
-    } else {
-        len
-    };
-    let grown = scaled + new_len - len;
-    (len > 1e-9 && new_len > 1e-9 && scaled > 1e-9 && grown > 1e-9).then(|| grown / scaled)
 }
 
 /// The box whose edges line up ([`Targets::snap_scale_edges`]), on the page, after the scale `out`

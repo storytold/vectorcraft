@@ -344,6 +344,97 @@ fn spacing_guides_resize_skips_a_spacing_that_would_flip_the_box() {
     assert!((out.x0 - 55.0).abs() < 1e-9 && (out.x1 - 59.0).abs() < 1e-9, "{out:?}");
 }
 
+/// The targets for resizing a selected rectangle over `moved` among rectangles over `others`.
+fn resize_targets(moved: Rect, others: &[Rect]) -> Targets {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let ids: Vec<_> = others
+        .iter()
+        .chain([&moved])
+        .map(|r| {
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(*r), Appearance::default_art())).unwrap();
+            id
+        })
+        .collect();
+    let s = Selection { objects: ids[others.len()..].to_vec(), ..Default::default() };
+    Targets::for_scale(&cx(&d, &s, &paint()))
+}
+
+/// A proportional drag of a side handle scales the box across too when a spacing moves the side.
+#[test]
+fn spacing_guides_keep_a_proportional_side_resize_uniform() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let t = resize_targets(r, &[Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)]);
+    let a = scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), true, false);
+    let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::Right, a, true, false, 4.0);
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!((out.width() - out.height()).abs() < 1e-9, "one scale for both axes: {out:?}");
+}
+
+/// A proportional corner has one scale: once its x is spaced, or in line with a target, a spacing
+/// along y does not pull it away again.
+#[test]
+fn spacing_guides_keep_the_first_axis_of_a_proportional_corner() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    // Equal gaps along y would put the bottom at 197.
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 47.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+    let spaced = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    let in_line = [Rect::new(200.0, 400.0, 240.0, 440.0), Rect::new(320.0, 400.0, 360.0, 440.0)];
+    for beside in [spaced, in_line] {
+        let t = resize_targets(r, &[above_and_below, beside].concat());
+        let a = scale_for_drag(r, Handle::BottomRight, Point::new(198.0, 198.0), true, false);
+        let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::BottomRight, a, true, false, 4.0);
+        let out = a.transform_rect_bbox(r);
+        assert!((out.x1 - 200.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{beside:?}: {out:?}");
+    }
+}
+
+/// The right handle of a box turned a quarter drags its bottom edge on the page: the gaps beside it
+/// that it cannot change are no snap, and the gaps above and below it are.
+#[test]
+fn spacing_guides_resize_of_a_quarter_turned_box_spaces_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    let on_page = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let bx = OrientedBox { angle: -90.0, rect: Rect::new(100.0, -200.0, 200.0, -100.0) };
+    let drag = scale_for_drag(bx.rect, Handle::Right, Point::new(198.0, -150.0), false, false);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(252.0, 70.0, 302.0, 230.0)];
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 50.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+
+    let (a, ov) = resize_targets(on_page, &beside).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    assert_eq!((a, ov.len()), (drag, 0), "{ov:?}");
+
+    let (a, ov) = resize_targets(on_page, &above_and_below).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    let out = (bx.to_doc() * a).transform_rect_bbox(bx.rect);
+    assert!((out.y0 - 100.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!(!ov.is_empty());
+}
+
+/// With strokes that scale, the edges that line up are inside the box the handle drags and the far
+/// one moves a little too. A gap repeated from two other objects lands exactly, and equal gaps
+/// either side that the far edge would leave again are no snap.
+#[test]
+fn spacing_guides_resize_of_inner_edges_marks_only_gaps_that_hold() {
+    use crate::bbox::scale_for_drag;
+    let (inner, outer) = (Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(95.0, 95.0, 205.0, 205.0));
+    let bx = OrientedBox::aligned(outer);
+    let drag = scale_for_drag(outer, Handle::Right, Point::new(202.9, 150.0), false, false);
+    let snap = |others: &[Rect]| resize_targets(inner, others).snap_scale_edges(&bx, Some((inner, false)), Handle::Right, drag, false, false, 4.0);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+
+    let (a, ov) = snap(&beside);
+    assert_eq!((a, ov.len()), (drag, 0), "{ov:?}");
+
+    let (a, ov) = snap(&[beside[0], beside[1], Rect::new(350.0, 70.0, 400.0, 230.0)]);
+    let out = a.transform_rect_bbox(inner);
+    assert!((out.x1 - 200.0).abs() < 1e-9, "50 pt from the next object, as the two beyond are: {out:?}");
+    assert!(!ov.is_empty());
+}
+
 /// Preferences › Smart Guides › Display Options (#394): the colour, and Alignment Guides and
 /// Anchor/Path Labels off, change what shows and never where a point lands.
 #[test]

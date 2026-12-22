@@ -14856,7 +14856,9 @@ Guides change where a snapped point lands:
   lie within 0.2% of the radius of the ellipse fitted to them and go once round its center.
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
-  guides pull.
+  guides pull. A resize by a bounding box handle, not from the center, snaps the dragged edge the same way when the box
+  is square to the page or turned by quarter turns. A proportional resize has one scale, set by the first axis that
+  lines up or is spaced evenly.
 - `drawingSpacingGuides` (off by default): with Smart Guides and `spacingGuides` on, a `pointer_gesture` with
   the Rectangle or Ellipse tool snaps the moving corner of a new page-aligned shape to match nearby gaps, marking
   the equal gaps. The press stays fixed during sizing, and point, path, alignment, pixel and grid snaps keep
