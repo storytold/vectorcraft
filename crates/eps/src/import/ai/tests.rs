@@ -7509,8 +7509,7 @@ fn art_that_loses_its_mixed_inks_is_noted() {
         let data = ascii85_comment_lines(pdf);
         layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
     };
-    let solid =
-        |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
+    let solid = |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
     // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
     // the art is placed.
     let gradient = |inks: &str, from: &str, to: &str| {
