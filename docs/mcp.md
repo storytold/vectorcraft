@@ -13429,8 +13429,9 @@ the object's center, as measured before the warp. This covers the objects inside
 group, each at its own center, and the art of a linked opacity mask; an unlinked mask's art keeps its angle, except
 in a graph's copies of its marker and column designs, whose unlinked masks are warped with the graph. A warp
 that mirrors the object keeps the angle nearer the old one, and an object whose x axis the warp collapses keeps its
-angle. `object.resetBoundingBox` squares the boxes the warp turned to the page again. Corners that equal the corners of
-the box being warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is
+angle. `object.resetBoundingBox` squares the boxes the warp turned to the page again: those of the unlinked masks of a
+graph's design copies when the graph or an object around it is selected, not when a copy is selected on its own.
+Corners that equal the corners of the box being warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is
 VectorCraft's own.
 
 ```json
