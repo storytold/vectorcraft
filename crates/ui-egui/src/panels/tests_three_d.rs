@@ -1379,7 +1379,7 @@ fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
 
 /// In a list of lights the picker colors the light selected when it opened and leaves the others. A list that changed
 /// under the open picker, or one that replaced the single light, takes no answer. A light with no color of its own
-/// shows and opens on white, whatever the single light's color is.
+/// shows and opens on white, whatever the single light's color is. An oversized list falls back to the single light.
 #[test]
 fn the_lights_color_swatch_sets_the_selected_light_of_a_list() {
     let mut app = app();
@@ -1417,6 +1417,18 @@ fn the_lights_color_swatch_sets_the_selected_light_of_a_list() {
         refuses(&mut panel, picker, EFFECT_CHANGED);
         assert_eq!(setting(&panel, "lights").0, other, "{before}");
     }
+
+    {
+        let mut app = panel.app();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = Value::Array(vec![json!({"color": "#112233"}); vectorcraft_three_d::MAX_LIGHTS + 1]);
+    }
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ff8040");
+    close_picker(&mut panel, picker, "#ff8040", false);
 }
 
 /// Objects whose lists of lights differ only in colors all take the picked color in the selected light, as one undo step,
@@ -1495,17 +1507,24 @@ fn the_lights_color_picker_matches_lists_by_value_and_leaves_out_unreadable_ones
 /// A saved light whose color is not a color shows and opens on white, and OK replaces the stored value, also with white.
 #[test]
 fn the_lights_color_picker_replaces_a_stored_value_that_is_not_a_color() {
-    let mut app = app();
-    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": [{"color": "#112233"}]}})).unwrap();
-    let st = app.session.active_mut().unwrap();
-    let id = st.selection.objects[0];
-    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
-    node.appearance.effects[0].params["lights"] = json!([{"color": 42}]);
-    let mut panel = with_dialogs(app, "lighting");
-    let history = undo_len(&panel.app());
-    let picker = press_well(&mut panel, "Color");
-    close_picker(&mut panel, picker, "#ffffff", true);
-    assert_eq!(setting(&panel, "lights"), (json!([{"color": "#ffffff"}]), history + 1));
+    for stored in [json!(42), json!("ff0000 ")] {
+        let mut app = app();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": [{"color": "#112233"}]}})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = json!([{"color": stored}]);
+        let mut panel = with_dialogs(app, "lighting");
+        assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ffffff"), "{stored}");
+        let history = undo_len(&panel.app());
+        let picker = press_well(&mut panel, "Color");
+        assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ffffff", "{stored}");
+        let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+        assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+        panel.frame();
+        panel.frame();
+        assert_eq!(setting(&panel, "lights"), (json!([{"color": "#ffffff"}]), history + 1), "{stored}");
+    }
 }
 
 /// The picker writes to the objects selected when it opened, whatever is selected at its OK, and gives them all the

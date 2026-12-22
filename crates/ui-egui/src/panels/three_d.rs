@@ -324,9 +324,9 @@ impl ColorRow {
     }
 }
 
-/// The explicit lights in `params`; empty when the effect has its single light.
+/// The explicit lights in `params`. Returns an empty slice when the editor uses the single light, including for oversized lists.
 fn light_list(params: &Value) -> &[Value] {
-    params.get("lights").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    params.get("lights").and_then(Value::as_array).filter(|list| list.len() <= vectorcraft_three_d::MAX_LIGHTS).map_or(&[], Vec::as_slice)
 }
 
 /// Whether a color picked for light `index` of the 3D effect `first` also goes to `other`: both have a single light, or
@@ -337,15 +337,11 @@ fn share_light_color(first: &Target, other: &Target, index: usize) -> bool {
     let Some(defaults) = vectorcraft_effects::default_params(&other.effect).filter(|defaults| defaults.get(LIGHT_COLOR).is_some()) else {
         return false;
     };
-    let is_color = |v: &Value| {
-        let digits = v.as_str().and_then(|hex| hex.strip_prefix('#'));
-        digits.is_some_and(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
     let colorless = |t: &Target| -> Vec<Value> {
         let mut lights = light_list(&t.params).to_vec();
         for (i, light) in lights.iter_mut().enumerate() {
             let Some(light) = light.as_object_mut() else { continue };
-            if i == index || light.get("color").is_some_and(is_color) {
+            if i == index || light.get("color").and_then(Value::as_str).and_then(revolve::parse_light_color).is_some() {
                 light.remove("color");
             }
             for (key, field) in revolve::LIGHT_KEYS {
@@ -376,7 +372,7 @@ fn light_color(t: &Target, index: usize) -> Srgba {
     } else {
         lights.get(index).and_then(|light| light.get("color")).cloned()
     };
-    stored.as_ref().and_then(Value::as_str).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0))
+    stored.as_ref().and_then(Value::as_str).and_then(revolve::parse_light_color).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0))
 }
 
 /// Opens the Color Picker on the first selected 3D effect's color for this row.

@@ -790,10 +790,19 @@ pub(super) fn answer_light_color(
     Some(())
 }
 
+/// Parses a stored light color in the engine's opaque `#rrggbb` form.
+pub(crate) fn parse_light_color(hex: &str) -> Option<Srgba> {
+    let digits = hex.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Srgba::from_hex(hex)
+}
+
 /// The light's color swatch asks for the picker, which [`light_editor`] passes on under the light's own key.
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
-        let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
+        let color = fields.text("lightColor").and_then(parse_light_color).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
         let mixed = fields.is_mixed("lightColor") || fields.is_mixed(LIGHT_COLOR_MIXED);
         let fill = if mixed { Mixed::Mixed } else { Mixed::Same(color) };
         let swatch = Swatch::new(tl!("Color"), fill).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);

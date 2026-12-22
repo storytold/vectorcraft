@@ -139,7 +139,7 @@ pub(crate) struct Open {
     /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
     /// otherwise. OK answers nothing when the row at its key no longer matches.
     pub row: Option<Value>,
-    /// The opening 3D dialog's light list or single light's color. OK requires the snapshot to still match.
+    /// The opening 3D dialog's light list or all six settings of its single light. OK requires the snapshot to still match.
     lights: Option<Value>,
     /// The canvas this picker can sample, when it is the top dialog.
     canvas: Option<CanvasSample>,
