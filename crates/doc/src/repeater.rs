@@ -2905,12 +2905,15 @@ mod tests {
             // Grid and guide placements rotate the stretch axes by the grid angle. Recursion
             // passes that rotation to the copy turn, and Template's placement frame supplies it.
             let axes = Affine::rotate(plain.angle.to_radians());
+            // The source bounds are measured in the source frame, and the copies map document points.
+            let center = plain.source_frame().inverse() * source.center();
+            let centers = |copies: &[Affine]| copies.iter().map(|copy| *copy * center).collect::<Vec<_>>();
             let before = copies(&plain);
             assert!(before.len() > 1, "{geometry:?} angle={angle} tone={tone}");
             for rotation in [30.0, 360.0, -360.0] {
                 let turned = RepeaterGrid { copy_rotation: rotation, ..plain.clone() };
                 let after = copies(&turned);
-                let (moved, kept) = (centers(&after, source), centers(&before, source));
+                let (moved, kept) = (centers(&after), centers(&before));
                 assert_eq!(moved.len(), kept.len(), "{geometry:?} angle={angle} tone={tone} {rotation}");
                 assert!(
                     moved.iter().zip(&kept).all(|(a, b)| a.distance(*b) < 1e-9),
