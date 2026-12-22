@@ -14,7 +14,7 @@
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
-//! An importer at plug-in API level 4 may also return point type, embedded images, nested
+//! An importer at plug-in API level 4 may also return editable type, embedded images, nested
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
@@ -415,7 +415,7 @@ fn build_layer(doc: &mut Document, l: import::OutLayer, index: usize, members: &
     Ok(Arc::new(layer))
 }
 
-/// Point type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill
+/// Editable type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill
 /// `t` gives, laid out.
 fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     let mut style = crate::cmd::textstyles::normal_char_style(doc);
@@ -434,6 +434,11 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
         style.fill = fill;
     }
     let mut text = TextObject::point(Point::ZERO, &t.text, style);
+    if let Some(rect) = t.frame {
+        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+    } else if let Some(on_path) = t.on_path {
+        text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
+    }
     text.xf = t.transform;
     text.para = crate::cmd::create::new_type_para();
     text.system_layout = doc.setup.system_layout;
