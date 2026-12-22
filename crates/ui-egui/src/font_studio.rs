@@ -1461,6 +1461,11 @@ fn section<R>(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui) -
     section_header(ui, title).show(ui, body);
 }
 
+/// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
+/// The dialog keeps its height when a drag narrows it, and under this width the wrapped rows push the open sections
+/// below its bottom edge.
+const LEAST_DIALOG_WIDTH: f32 = 400.;
+
 /// The width under which a select with long entries takes the width of its dialog and cuts a longer face.
 const NARROW_SELECT: f32 = 360.;
 
@@ -1475,9 +1480,10 @@ fn captioned_slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, r
 }
 
 /// Adds a slider, its number field and `caption`, which names both, to a wrapping row, and returns whether the value
-/// changed. The caption wraps to the width of the dialog; the text of an egui slider never wraps, and in a narrow dialog
-/// it would widen the body past the view.
+/// changed: a step past an end of the range leaves the value and is no change. The caption wraps to the width of the
+/// dialog; the text of an egui slider never wraps, and in a narrow dialog it would widen the body past the view.
 fn slider_in_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, caption: &str) -> bool {
+    let before = *value;
     let rail = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
     // A drag over the number changes it as fast as a drag along the rail; a key steps it by one.
     let along_rail = (range.end().to_f64() - range.start().to_f64()) / f64::from(ui.spacing().slider_width);
@@ -1492,7 +1498,9 @@ fn slider_in_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, rang
         *value = *range.end();
     }
     let label = ui.label(caption);
-    rail.labelled_by(label.id).changed() | number.labelled_by(label.id).changed()
+    rail.labelled_by(label.id);
+    number.labelled_by(label.id);
+    *value != before
 }
 
 fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang: crate::i18n::Lang) {
@@ -2154,6 +2162,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // A tool window: Tab and Shift+Tab move on past its first and last controls to the rest of the window.
     let width = s.min_dialog_width;
+    let least_width = width.max(LEAST_DIALOG_WIDTH);
     let fit_rect = s.fit_dialog_rect;
     let dialog = Dialog::new(tr("Create Font").to_owned())
         .modeless()
@@ -2161,7 +2170,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         .initial_focus(Initial::Keep)
         .overlay(|overlay| {
             let focus = overlay.focus.trap(false);
-            overlay.focus(focus).min_size(egui::vec2(width, 0.)).fit_saved_layer_size_to_room(true)
+            overlay.focus(focus).min_size(egui::vec2(least_width, 0.)).fit_saved_layer_size_to_room(true)
         })
         .opened(Bind::bound(&mut open));
     // A section opened or closed after the dialog opened resizes the dialog to the body from the same top left, or from
@@ -5829,6 +5838,16 @@ mod tests {
             reset.interact_rect.expand(0.5).contains_rect(reset.rect) && reset.rect.expand(0.5).contains_rect(reset.interact_rect),
             "the Reset metrics interaction rect matches the unclipped rect within 0.5 points"
         );
+
+        // The wrapped rows make the body taller than the dialog; the body scrolls to an action below the view.
+        for action in ["Save Settings", "OTC"] {
+            panel.focus(action);
+            for _ in 0..6 {
+                panel.advance(0.1);
+                panel.frame();
+            }
+            assert!(panel.focused(action) && focused_shows_whole(&panel), "{action} scrolls into the narrowed dialog's view");
+        }
     }
 
     /// In a constrained window, the primary actions stay keyboard reachable and uncut.
@@ -5911,13 +5930,101 @@ mod tests {
         let mut path = Vec::new();
         for _ in 0..250 {
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-            path.push(panel.focus_stop());
+            path.push(panel.focus_name().unwrap_or_else(|| panel.focus_stop()));
             assert!(focused_shows_whole(&panel), "every control holds the focus and shows whole: {path:#?}");
             if panel.focused("OTC") {
                 break;
             }
         }
         assert!(panel.focused("OTC"), "Tab reaches the last action through {path:#?}");
+        for control in [
+            "Characters to import",
+            "Version (for example 1.025)",
+            "License text",
+            "Components (Á=A+´@300:720)",
+            "Mark anchors (choose top or bottom)",
+            "Family",
+            "Characters to assign",
+            "Sample",
+            "Baseline from top (1,000 units)",
+            "Ascender",
+            "Space advance",
+            "Style",
+            "Weight",
+            "Style name",
+            "Set instance",
+            "Intermediate master rules at this weight (A=B)",
+            "Width axis",
+            "Preview width (%)",
+            "Slant axis",
+            "Preview slant (degrees)",
+            "Fit margins to visible outlines",
+            "Margin on each side",
+            "Target gap",
+            "Suggest Kerning",
+            "Character for custom metrics",
+            "Set custom metrics",
+            "Advance A",
+            "Left bearing A",
+            "Reset metrics A",
+            "Target character",
+            "Target metric",
+            "Source character",
+            "Source metric",
+            "Scale",
+            "Offset",
+            "Set metric link",
+            "Kerning pair",
+            "Kerning adjustment in font units",
+            "Left characters",
+            "Right characters",
+            "Set all combinations",
+            "Characters to check",
+            "Character set",
+            "Character set name",
+            "Find a glyph by character or code point",
+            "Filter glyph artboards",
+            "Import Feature File…",
+            "Export Feature File…",
+            "Alternates (A=BC)",
+            "Weight masters (A=B)",
+            "Preview alternate (0 for original)",
+            "Preview weight",
+            "Small caps (a=ᴀ)",
+            "Stylistic set",
+            "Replacements (A=B)",
+            "Preview small caps",
+            "Move A layer 1 up",
+            "Move A layer 1 down",
+            "Preview palette",
+            "Add palette",
+            "Remove palette",
+            "Red #FF0000",
+            "Green #FF0000",
+            "Blue #FF0000",
+            "Variation base character (U+0041)",
+            "Variation selector (U+FE00)",
+            "Alternate glyph name",
+            "Set variation sequence",
+            "Save Settings",
+            "Check Outlines",
+            "Web font package",
+        ] {
+            assert!(path.iter().any(|stop| stop == control), "Tab stops at {control}: {path:#?}");
+        }
+        // A slider and its number field share a caption, and two sections have a kerning adjustment field.
+        for shared in [
+            "Baseline from top (1,000 units)",
+            "Preview width (%)",
+            "Preview slant (degrees)",
+            "Margin on each side",
+            "Target gap",
+            "Preview alternate (0 for original)",
+            "Preview weight",
+            "Kerning adjustment in font units",
+        ] {
+            assert_eq!(path.iter().filter(|stop| *stop == shared).count(), 2, "Tab stops at both controls named {shared}: {path:#?}");
+        }
 
         // The slider of the width axis and its number field follow the check box.
         panel.focus("Width axis");
@@ -5928,10 +6035,14 @@ mod tests {
         {
             if let Some(studio) = panel.app().ui.font_studio.as_mut() {
                 studio.features.preview_width = from;
+                // The result of a glyph check, which a changed setting clears.
+                studio.mapped = "A".into();
             }
             panel.key(key, egui::Modifiers::NONE);
-            let width = panel.app().ui.font_studio.as_ref().map(|studio| studio.features.preview_width);
-            assert_eq!(width, Some(to), "{key:?} steps {} from {from} by one within its range", panel.focus_stop());
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().expect("Create Font is open");
+            assert_eq!(studio.features.preview_width, to, "{key:?} steps the width from {from} by one within its range");
+            assert_eq!(studio.mapped.is_empty(), from != to, "{key:?} from {from} clears the results only when the width changes");
         }
     }
 
