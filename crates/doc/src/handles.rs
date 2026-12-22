@@ -2,8 +2,9 @@
 
 use craft_geom::{Anchor, Point};
 
-/// The smallest change of length, as a fraction of it, that [`handle_factor`] gives.
-const LEAST_CHANGE: f64 = 1e-12;
+/// The rounding of [`handle_factor`]'s own arithmetic, as a fraction of the longer of the handle and
+/// the line from the anchor to the point given. A smaller change of length counts as none.
+const ROUNDING: f64 = 4.0 * f64::EPSILON;
 
 /// `a` with both handles scaled by one factor, each along its own line: the factor that takes the
 /// outgoing (`out`) or incoming handle's end to the point of its line nearest `pos`
@@ -23,12 +24,14 @@ pub fn handle_factor(a: Anchor, out: bool, pos: Point) -> Option<f64> {
     let v = if out { a.h_out - a.p } else { a.h_in - a.p };
     // `f64::hypot` keeps a long handle from overflowing the square of its length.
     let len = v.x.hypot(v.y);
-    let factor = (pos - a.p).dot(v / len) / len;
+    let to = pos - a.p;
+    let factor = to.dot(v / len) / len;
     if !factor.is_finite() {
         return None;
     }
     let factor = factor.max(0.0);
-    Some(if (factor - 1.0).abs() <= LEAST_CHANGE { 1.0 } else { factor })
+    let rounding = ROUNDING * (to.x.hypot(to.y) / len).max(1.0);
+    Some(if (factor - 1.0).abs() <= rounding { 1.0 } else { factor })
 }
 
 /// `a` with both handles `factor` times as long. The anchor stays where it is and keeps its kind, a
@@ -94,6 +97,24 @@ mod tests {
         let a = Anchor { p, h_in: p - v * 0.37, h_out: p + v, kind: AnchorKind::Smooth };
         assert_eq!(scale_handles(a, true, a.h_out), Some(a));
         assert_eq!(scale_handles(a, true, a.h_out + craft_geom::Vec2::new(45.6, 12.3)), Some(a));
+    }
+
+    /// A point far to the side of a short handle's end leaves both handles as they are.
+    #[test]
+    fn a_point_far_beside_the_end_changes_nothing() {
+        let a = Anchor { p: Point::ZERO, h_in: Point::new(-5000.0, -5000.0), h_out: Point::new(1.0, 1.0), kind: AnchorKind::Smooth };
+        assert_eq!(scale_handles(a, true, Point::new(-2999.0, 3001.0)), Some(a));
+    }
+
+    /// On an infinite canvas a handle can be 900,000,000 pt long, and 0.0004 pt is then about 40 px at
+    /// the highest zoom: the edit counts, however small a fraction of the length it is.
+    #[test]
+    fn a_small_move_of_a_very_long_handle_counts() {
+        let a = Anchor { p: Point::ZERO, h_in: Point::new(-450_000_000.0, 0.0), h_out: Point::new(900_000_000.0, 0.0), kind: AnchorKind::Smooth };
+        let pos = Point::new(900_000_000.0 + 0.0004, 0.0);
+        let got = scale_handles(a, true, pos).unwrap();
+        assert!(got.h_out.distance(pos) < 1e-6 && got.h_in.distance(Point::new(-450_000_000.0 - 0.0002, 0.0)) < 1e-6, "{got:?}");
+        assert_eq!(scale_handles(a, true, a.h_out), Some(a));
     }
 
     #[test]
