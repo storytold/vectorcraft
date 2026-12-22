@@ -1924,6 +1924,35 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
     }
 }
 
+/// Export 3D Object opens Asset Export large enough to show its export settings, down to the 3D format, above the
+/// Export button, and no larger than a small laptop's window.
+#[test]
+fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.frames(3);
+    crate::panels::three_d::export_3d_object(&mut h.app).unwrap();
+    h.frames(3);
+    let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
+    let bounds = |label: &str| -> Vec<Rect> {
+        h.nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .collect()
+    };
+    let export = *bounds("Export").first().expect("the Export button is drawn");
+    for label in ["+ Add Scale", "3D Format:"] {
+        let found = bounds(label);
+        assert!(!found.is_empty(), "{label} is drawn");
+        assert!(found.iter().all(|r| r.bottom() <= export.top() + 0.5), "{label} at {found:?} is in view above Export at {export:?}");
+    }
+}
+
 /// An unknown panel, a panel without display sizes or a missing `panel` is an error, and the
 /// panels keep their sizes.
 #[test]
