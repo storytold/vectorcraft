@@ -1345,6 +1345,10 @@ handle); a Mesh tool click inside a mesh envelope adds a row and a column. While
 selected the Control bar shows its controls (Edit Envelope / Edit Contents, warp style, orientation, bend and
 distortions or mesh rows and columns, Reset, Envelope Options); each runs an `object.envelope.*` command.
 
+## Retype commands
+
+The open window supports `ui.retype` to show the Retype panel. `type.retypeFonts` lists matching fonts for supported selected outlines and readable placed images. The separate `type.retype` command converts supported lettering to editable type when its matching and placement checks succeed. See [Retype panel](mcp.md#retype-panel) for the query's results and matching scope. Opening the panel and finding matching fonts leave the selected artwork unchanged.
+
 ## OpenType feature values in text commands
 
 `text.setRangeStyle`, `text.setStyle` and the character style commands take OpenType features as a list of tags in
