@@ -126,17 +126,21 @@ impl Selection {
     pub fn contains_object(&self, doc: &Document, id: NodeId) -> bool {
         !self.objects.is_empty() && (self.contains(id) || doc.ancestry(id).is_some_and(|a| a.iter().any(|x| self.contains(*x))))
     }
+    /// Keep the selected objects and guides while clearing individual point and segment picks.
+    pub fn clear_path_picks(&mut self) {
+        self.anchors.clear();
+        self.segments.clear();
+        self.key_anchor = None;
+        self.pen_endpoint.0 = None;
+    }
     pub fn clear(&mut self) {
         self.objects.clear();
-        self.anchors.clear();
-        self.pen_endpoint.0 = None;
-        self.segments.clear();
+        self.clear_path_picks();
         self.key = None;
         self.target = None;
         self.slices.clear();
         self.guides.clear();
         self.key_guide = None;
-        self.key_anchor = None;
         self.symbol_part = None;
         self.on_path_member = None;
         self.type_paths.clear();

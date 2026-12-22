@@ -2016,7 +2016,16 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
     let mut compiled =
         std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
-    Ok((regular, compiled.collect::<Result<_, _>>()?))
+    let compiled: Vec<_> = compiled.collect::<Result<_, _>>()?;
+    // Rounding to the font grid can reverse a thin contour that matched when it was drawn.
+    let rounded = |glyph: &SimpleGlyph| crate::font_design::glyph_path(glyph).ok_or("Remove stray points and collapsed contours.");
+    let regular_path = rounded(&regular)?;
+    for (master, glyph) in letters.plan.weight_sources(ch).zip(&compiled) {
+        if crate::font_design::contours_reverse(&regular_path, &rounded(glyph)?)? {
+            return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
+        }
+    }
+    Ok((regular, compiled))
 }
 
 /// Converts a glyph with its weight masters and compares their points as variable export does.
@@ -2960,14 +2969,40 @@ mod tests {
     }
 
     #[test]
-    fn variable_otf_rejects_weight_master_winding_that_changes_on_the_grid() -> Result<(), String> {
+    fn variable_otf_refuses_a_contour_that_reverses_on_the_grid() -> Result<(), String> {
+        let thin = craft_geom::BezPath::from_svg("M0,0 L1.49,2 L1.51,3 Z").map_err(|error| error.to_string())?;
+        let mut glyphs = Letters::from([('A', (thin, 600))]);
+        Features { width_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Thin Contour", "", "otf").expect_err("rounding reverses the contour");
+        assert!(error.contains("winding") && error.ends_with("\nA"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_fonts_reject_weight_master_winding_that_changes_on_the_grid() -> Result<(), String> {
         let outer = "M-20,-20 L-20,20 L20,20 L20,-20 Z";
         let base = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1,2 L1,3 Z")).map_err(|error| error.to_string())?;
         let heavy = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1.49,2 L1.51,3 Z")).map_err(|error| error.to_string())?;
         let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
         Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
-        let error = export(&glyphs, "Weight Counter", "", "otf").expect_err("rounding reverses the heavy counter");
-        assert!(error.contains("winding"), "{error}");
+        for format in ["otf", "ttf", "woff", "woff2"] {
+            let error = export(&glyphs, "Weight Counter", "", format).expect_err("rounding reverses the heavy counter");
+            assert!(error.contains("winding") && error.contains("\nA=B"), "{format}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variable_ttf_keeps_crossing_weight_masters_whose_rounded_lobes_balance() -> Result<(), String> {
+        let bow = |svg| craft_geom::BezPath::from_svg(svg).map_err(|error| error.to_string());
+        let (base, heavy) = (bow("M0,0 L10.2,0 L0,20 L10,20 Z")?, bow("M0,0 L12.2,0 L0,20 L12,20 Z")?);
+        let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
+        Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Crossing", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or("Missing weight axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_max), Some(12));
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect};
 
 use crate::image_quad::max_stretch;
-use crate::pattern::MIN_GRID_PITCH;
+use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::transformed;
 use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol};
 
@@ -124,9 +124,14 @@ pub struct SymbolBoxes<'a> {
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
+    /// How many objects of symbol art were read to find those depths ([`Self::shown`]).
+    depth_objects: Cell<u64>,
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
+    /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
+    /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
+    inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
     /// Set while symbol art or a click's box is measured, and always in boxes made by
     /// [`Self::quick`]: instances are then measured by their art boxes alone
     /// ([`Self::placed_visual`] returns `None`).
@@ -339,7 +344,9 @@ impl Document {
             names: OnceCell::new(),
             measured: RefCell::default(),
             depths: RefCell::default(),
+            depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
+            inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
@@ -799,6 +806,22 @@ impl<'a> SymbolBoxes<'a> {
         self.geometric_work_limit_hit() || self.preview_work_limited.get()
     }
 
+    /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
+    /// work they allow once that limit was hit, the objects placed through 9-slice guides, the
+    /// objects read to find how deep symbols nest, and once for each symbol whose art they measured,
+    /// the objects, path points and Repeat copies of its art. The art of a symbol that holds an
+    /// instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
+    pub fn bounds_work_used(&self) -> u64 {
+        let placed = (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get());
+        let measured = self.measured.borrow();
+        measured
+            .keys()
+            .filter(|name| self.depth(name).is_some())
+            .filter_map(|name| self.symbol_art(name))
+            .fold(placed, |sum, art| sum.saturating_add(placement_work(art, false, true, true)))
+            .saturating_add(self.depth_objects.get())
+    }
+
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
     pub(crate) fn charge_repeat_measurement(&self, work: u64) -> Option<()> {
         if self.exact_geometry { self.charge_geometric_work(work) } else { Some(()) }
@@ -842,6 +865,89 @@ impl<'a> SymbolBoxes<'a> {
                     && (art.needs_transformed_geometry([a, b, c, d]) || art.needs_transformed_geometry([a * scale, b * scale, c * scale, d * scale]))
             },
         )
+    }
+
+    /// Whether placing this subtree by `xf` can lay out the copies of a Repeat, in symbols included,
+    /// past the box that holds them now transformed by `xf`: a Grid Repeat keeps its rows and columns
+    /// along the document axes. The Repeats in inline graphics are left to
+    /// [`Self::shows_turned_repeats_inline`].
+    pub(crate) fn lays_out_repeats_again(&self, node: &Node, xf: Affine) -> bool {
+        if linear(xf) == IDENTITY_LINEAR {
+            return false;
+        }
+        let past = |xf: Affine, minimum: f64| positive_uniform_scale(linear(xf)).is_none_or(|k| k < minimum);
+        self.subtree_has(
+            node,
+            |part| matches!(part.kind, NodeKind::Repeat(_)) && past(xf, minimum_uniform_scale(part)),
+            // The box of an instance holds the copies as its own transform lays them out, which
+            // `xf` can also undo.
+            |art, inner| art.rebuilds_when_scaled && [inner, xf * inner].into_iter().any(|m| past(m, art.minimum_uniform_scale)),
+        )
+    }
+
+    /// Whether type in this subtree placed by `xf`, or in the symbol art it shows, draws a Repeat in
+    /// its inline graphics that is turned or stretched unevenly on the way, at any depth of the
+    /// symbols and inline graphics in them. The box of such type holds its graphics as they lie in a
+    /// line of type, and not the copies laid out along the document axes.
+    pub(crate) fn shows_turned_repeats_inline(&self, node: &Node, xf: Affine) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        let turned = turns_or_stretches(xf);
+        node.try_walk(&mut |part| {
+            let shows = match &part.kind {
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    self.draws_inline_repeat(symbol, InlineUse { inline: false, turned: turned || turns_or_stretches(*xf) })
+                }
+                NodeKind::Text(t) => inlines_shown(t, turned).any(|(symbol, shown)| self.draws_inline_repeat(symbol, shown)),
+                _ => false,
+            };
+            if shows { Break(()) } else { Continue(()) }
+        })
+        .is_break()
+    }
+
+    /// Whether the art of the symbol named `name`, shown as `shown` says, draws a turned or stretched
+    /// Repeat in an inline graphic. Each symbol it reaches is looked into once for each
+    /// [`InlineUse`], so symbols that show themselves end the search too, and what is found to draw
+    /// none is kept for later searches.
+    fn draws_inline_repeat(&self, name: &str, shown: InlineUse) -> bool {
+        let known = |name: &str, shown: InlineUse| self.inline_repeats.borrow().get(&shown).and_then(|k| k.get(name).copied());
+        if let Some(known) = known(name, shown) {
+            return known;
+        }
+        let first = (name.to_string(), shown);
+        let mut seen = HashSet::from([first.clone()]);
+        let mut todo = vec![first];
+        let mut found = false;
+        while let Some((symbol, by)) = todo.pop()
+            && !found
+        {
+            if let Some(known) = known(&symbol, by) {
+                found = known;
+                continue;
+            }
+            let Some(art) = self.symbol_art(&symbol) else { continue };
+            let mut show = |symbol: &str, by: InlineUse| {
+                let next = (symbol.to_string(), by);
+                if seen.insert(next.clone()) {
+                    todo.push(next);
+                }
+            };
+            art.walk(&mut |part| match &part.kind {
+                NodeKind::Repeat(_) => found |= by.inline && by.turned,
+                NodeKind::SymbolInstance { symbol, xf } => show(symbol, InlineUse { turned: by.turned || turns_or_stretches(*xf), ..by }),
+                NodeKind::Text(t) => inlines_shown(t, by.turned).for_each(|(symbol, by)| show(symbol, by)),
+                _ => {}
+            });
+        }
+        let mut kept = self.inline_repeats.borrow_mut();
+        if found {
+            kept.entry(shown).or_default().insert(name.to_string(), true);
+        } else {
+            for (symbol, by) in seen {
+                kept.entry(by).or_default().insert(symbol, false);
+            }
+        }
+        found
     }
 
     /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
@@ -1273,7 +1379,9 @@ impl<'a> SymbolBoxes<'a> {
     fn shown(&self, art: &Node) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut names = vec![];
+        let mut objects = 0;
         art.walk(&mut |n| {
+            objects += 1;
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && seen.insert(symbol.as_str())
                 && self.symbol_art(symbol).is_some()
@@ -1281,6 +1389,7 @@ impl<'a> SymbolBoxes<'a> {
                 names.push(symbol.clone());
             }
         });
+        self.depth_objects.set(self.depth_objects.get().saturating_add(objects));
         names
     }
 }
@@ -1295,21 +1404,30 @@ pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u
 /// [`geometric_measurement_cost`] for a placed copy of `node`, which also transforms the art of
 /// its unlinked opacity masks ([`crate::pattern::place_art`]).
 pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
-    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node))
+    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node, MaskScope::default()))
 }
 
-/// The geometry of the unlinked masks of `node` and its descendants, masks inside mask art included.
-fn unlinked_mask_work(node: &Node) -> u64 {
+/// The geometry of the masks of `node`, in `outer`, and its descendants that
+/// [`geometric_measurement_cost`] leaves out because they do not move with their objects, masks
+/// inside mask art included.
+fn unlinked_mask_work(node: &Node, outer: MaskScope) -> u64 {
+    let scope = outer.at(node);
     let mask = node.extras().mask.as_ref().map_or(0, |m| {
         // The mask's art moves as authored: its Repeats are not expanded.
-        let own = if m.linked { 0 } else { placement_work(&m.art, true, true, true) };
-        own.saturating_add(unlinked_mask_work(&m.art))
+        let own = if scope.moves(m) { 0 } else { placement_work(&m.art, true, true, true) };
+        own.saturating_add(unlinked_mask_work(&m.art, scope.mask_art()))
     });
-    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child)))
+    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child, scope)))
 }
 
 // Sliced placements reserve their expanded node count, including masks, before placing art.
 fn placement_work(node: &Node, measure_copies: bool, count_nodes: bool, count_geometry: bool) -> u64 {
+    scoped_placement_work(node, MaskScope::default(), measure_copies, count_nodes, count_geometry)
+}
+
+/// [`placement_work`] for a `node` in `outer`.
+fn scoped_placement_work(node: &Node, outer: MaskScope, measure_copies: bool, count_nodes: bool, count_geometry: bool) -> u64 {
+    let scope = outer.at(node);
     let repeats = match &node.kind {
         NodeKind::Repeat(_) if measure_copies => 0,
         NodeKind::Repeat(repeat) => repeat.kind.count() as u64,
@@ -1319,16 +1437,20 @@ fn placement_work(node: &Node, measure_copies: bool, count_nodes: bool, count_ge
     // change a geometric query into an enclosing-rectangle estimate.
     let geometry = if count_geometry { geometry_work(node) } else { 0 };
     let own = u64::from(count_nodes && !node.is_ruler_guide()).saturating_add(repeats).saturating_add(geometry);
-    // When counting transformed geometry, an unlinked mask stays in place and shares its art.
-    let mask =
-        node.extras().mask.as_ref().filter(|m| !count_geometry || m.linked).map_or(0, |m| placement_work(&m.art, false, count_nodes, count_geometry));
+    // When counting transformed geometry, a mask that stays in place shares its art.
+    let mask = node
+        .extras()
+        .mask
+        .as_ref()
+        .filter(|m| !count_geometry || scope.moves(m))
+        .map_or(0, |m| scoped_placement_work(&m.art, scope.mask_art(), false, count_nodes, count_geometry));
     let child_measures_copies = measure_copies
         && matches!(
             node.kind,
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Intertwine { .. } | NodeKind::Repeat(_)
         );
     node.children().into_iter().flatten().fold(own.saturating_add(mask), |total, child| {
-        total.saturating_add(placement_work(child, child_measures_copies, count_nodes, count_geometry))
+        total.saturating_add(scoped_placement_work(child, scope, child_measures_copies, count_nodes, count_geometry))
     })
 }
 
@@ -1386,6 +1508,37 @@ fn minimum_uniform_scale(node: &Node) -> f64 {
 fn positive_uniform_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
     // Repeat spacing uses the square root of the determinant.
     (a == d && b == 0.0 && c == 0.0 && a > 0.0 && (a * a).is_normal()).then_some(a)
+}
+
+/// The linear part of `xf`.
+fn linear(xf: Affine) -> [f64; 4] {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a, b, c, d]
+}
+
+/// Whether `xf` does more than move and scale evenly.
+fn turns_or_stretches(xf: Affine) -> bool {
+    positive_uniform_scale(linear(xf)).is_none()
+}
+
+/// How symbol art is shown, for [`SymbolBoxes::draws_inline_repeat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct InlineUse {
+    /// The art is in an inline graphic of type.
+    inline: bool,
+    /// Something around the art turns it or stretches it unevenly.
+    turned: bool,
+}
+
+/// The symbols that the inline graphics of `t` show, and how, with `turned` for what is around the
+/// type. Type on a path and vertical type can turn their characters, and so can a character's own
+/// rotation and scales.
+fn inlines_shown(t: &crate::TextObject, turned: bool) -> impl Iterator<Item = (&str, InlineUse)> {
+    let turned = turned || turns_or_stretches(t.xf) || t.vertical || matches!(t.kind, crate::TextKind::OnPath { .. });
+    t.runs.iter().filter_map(move |r| {
+        let turned = turned || r.style.rotation != 0.0 || r.style.h_scale != r.style.v_scale;
+        Some((r.inline.as_ref()?.symbol.as_str(), InlineUse { inline: true, turned }))
+    })
 }
 
 /// Whether the linear part of a placement maps each coordinate axis to a coordinate axis.
@@ -1676,6 +1829,7 @@ mod tests {
         symbols.geometric_work.set(Some(32));
         assert!(placed.geometric_bounds_with(&symbols).is_some());
         assert!(symbols.bounds_work_limit_hit(), "the path alone exceeds the allowance");
+        assert!(symbols.bounds_work_used() >= MAX_SYMBOL_NODES, "a limit that was hit counts in full");
         assert_eq!(symbols.measured_placements.borrow().values().filter(|b| b.is_some()).count(), 0);
 
         let exact = d.symbol_boxes().with_exact_geometry();
@@ -2378,6 +2532,60 @@ mod tests {
         let s = d.symbol_boxes().quick();
         assert!(masked.visual_bounds_with(&s).is_some());
         assert_eq!(s.sliced_placed.get(), 13);
+        let used = s.bounds_work_used();
+        s.sliced_placed.set(0);
+        assert_eq!(used - s.bounds_work_used(), 13);
+    }
+
+    /// An instance that keeps its art's axes is measured by the art's box, and only the first one
+    /// measures the art.
+    #[test]
+    fn the_art_box_of_a_symbol_counts_as_work_once() {
+        let mut d = Document::new(200.0, 200.0);
+        let squares = (0..20).map(|_| rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0)).collect();
+        symbol(&mut d, "Row", squares);
+        let (a, b) = (instance(&mut d, "Row", Affine::IDENTITY), instance(&mut d, "Row", Affine::translate((50.0, 0.0))));
+        let s = d.symbol_boxes();
+        assert_eq!(s.bounds_work_used(), 0);
+        assert!(a.geometric_bounds_with(&s).is_some());
+        let used = s.bounds_work_used();
+        // Each square is an object with four points.
+        assert!(used >= 20 * 5, "{used}");
+        assert!(b.geometric_bounds_with(&s).is_some());
+        assert_eq!(s.bounds_work_used(), used);
+    }
+
+    /// Art that is read and never measured counts its objects, and not the copies of its Repeats.
+    #[test]
+    fn a_symbol_inside_itself_counts_the_objects_read_and_not_the_copies() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let mut spec = crate::RepeatSpec::grid(vec![tile], 0.0, 0.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (500, 500);
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let own = instance(&mut d, "Loop", Affine::IDENTITY);
+        symbol(&mut d, "Loop", vec![grid.clone(), own]);
+        let inner = instance(&mut d, "Loop", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![grid.clone(), inner]);
+        symbol(&mut d, "Grid", vec![grid]);
+        let work = |name: &str, d: &mut Document| {
+            let placed = instance(d, name, Affine::IDENTITY);
+            let s = d.symbol_boxes();
+            let square = placed.geometric_bounds_with(&s) == Some(SYMBOL_SQUARE);
+            (square, s.bounds_work_used())
+        };
+        // The group, the grid, its tile and the instance, for each symbol read.
+        assert_eq!(work("Loop", &mut d), (true, 4));
+        assert_eq!(work("Holder", &mut d), (true, 8));
+        // Art that is measured counts the copies too.
+        let (square, used) = work("Grid", &mut d);
+        assert!(!square && used >= 500 * 500, "{used}");
+        // Also when nothing in it has a box.
+        let empty = (0..20).map(|_| Node::group(d.alloc_id(), vec![])).collect();
+        symbol(&mut d, "Empty", empty);
+        // The 21 groups, read once for the depth and once for the box.
+        assert_eq!(work("Empty", &mut d), (true, 2 * 21));
     }
 
     #[test]

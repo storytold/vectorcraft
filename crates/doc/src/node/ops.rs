@@ -810,7 +810,7 @@ impl Node {
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
-        for c in children.iter_mut() {
+        for c in children.iter_mut().chain(&mut spec.plate_source_keys) {
             Arc::make_mut(c).transform_scaled(a, sc);
         }
         if let Some(s) = &mut spec.spine {
@@ -942,6 +942,11 @@ impl Node {
             && m.linked
         {
             Arc::make_mut(&mut m.art).transform_scaled(a, sc);
+        }
+        if self.extras().graph.is_some() {
+            for c in self.children_mut().into_iter().flatten() {
+                crate::pattern::place_design_masks(Arc::make_mut(c), a, *sc);
+            }
         }
         // The area where an Intertwine member is drawn over the others moves with it, and so do a
         // distorted image's corners.
