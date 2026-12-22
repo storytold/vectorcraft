@@ -674,6 +674,31 @@ fn a_segment_shift_clicked_as_a_length_is_entered_leaves_the_picked_ones() {
     assert_eq!(picked, Some(3), "every segment but the one clicked");
 }
 
+/// A Shift-click on a segment of a path whose anchors are all picked keeps them picked and picks the segment, as it does
+/// without a length to enter. Without the shown picks put back, only the segment's two ends stay picked.
+#[test]
+fn a_segment_shift_clicked_as_a_length_is_entered_keeps_the_picked_anchors() {
+    let picks = |entering: bool| {
+        let mut s = session();
+        let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        s.select(|_, sel| {
+            sel.anchors.insert(square, (0..4).map(|anchor| (0, anchor)).collect());
+        })
+        .unwrap();
+        s.select_tool("directSelection", no_snapping()).unwrap();
+        let (at, mods) = (Point::new(150.0, 200.0), vectorcraft_tools::Mods { shift: true, ..Default::default() });
+        if entering {
+            scale_and_press_with(&mut s, at, mods);
+        } else {
+            s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods), no_snapping()).unwrap();
+        }
+        let selection = &s.doc().unwrap().selection;
+        (selection.partial(square).map(|anchors| anchors.len()), selection.segments.get(&square).map(|segments| segments.len()))
+    };
+    assert_eq!(picks(false), (Some(4), Some(1)));
+    assert_eq!(picks(true), picks(false), "the anchors picked on the square as it was shown");
+}
+
 /// Shift+Alt on a curved segment straightens it when the press also enters a length.
 #[test]
 fn a_segment_clicked_with_shift_and_alt_as_a_length_is_entered_becomes_straight() {

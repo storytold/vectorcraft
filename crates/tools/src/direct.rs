@@ -739,31 +739,22 @@ fn line_end_leave(cx: &ToolContext, grab: Point) -> Option<Leave> {
     sp.segment_is_line(seg).then(|| Leave::contact(sp.anchors[other].p))
 }
 
-/// Gives the actions with which the Shift-click `action` toggles its anchor or segment among those picked on the art
-/// `shown`, where the edit the press entered left the path selected as a whole; any other action as it is.
+/// Puts the anchors and segments picked on the art `shown` back before the Shift-click `action` that toggles one of
+/// them, where the edit the press entered left the path selected as a whole; any other action as it is.
 fn toggle_shown_picks(shown: &ToolContext, now: &ToolContext, action: Action) -> Vec<Action> {
     let Action::Exec(cmd, args) = &action else { return vec![action] };
-    let Some(id) = args["id"].as_u64().map(NodeId).filter(|_| args["mode"] == "toggle") else { return vec![action] };
-    let (Some(picks), None) = (shown.selection.partial(id), now.selection.partial(id)) else { return vec![action] };
-    let segments = shown.selection.segments.get(&id);
-    if cmd == "select.segments" {
-        let picked = segments.map(|segments| Action::Exec(cmd.clone(), json!({"id": id.0, "segments": segments, "mode": "add"})));
-        return picked.into_iter().chain([action]).collect();
-    }
-    if cmd != "select.anchors" {
+    if !matches!(cmd.as_str(), "select.anchors" | "select.segments") || args["mode"] != "toggle" {
         return vec![action];
     }
-    // The ends of picked segments are not picked anchors.
-    let mut picks = if segments.is_some() { BTreeSet::new() } else { picks.clone() };
-    let index = |v: &Value| v.as_u64().and_then(|i| usize::try_from(i).ok());
-    for pair in args["anchors"].as_array().into_iter().flatten() {
-        if let (Some(si), Some(ai)) = (index(&pair[0]), index(&pair[1]))
-            && !picks.remove(&(si, ai))
-        {
-            picks.insert((si, ai));
-        }
+    let Some(id) = args["id"].as_u64().map(NodeId) else { return vec![action] };
+    let (Some(anchors), None) = (shown.selection.partial(id), now.selection.partial(id)) else { return vec![action] };
+    let anchors = json!({"items": [{"id": id.0, "anchors": anchors}], "mode": "replace"});
+    let mut out = vec![Action::Exec("select.anchorsMany".into(), anchors)];
+    if let Some(segments) = shown.selection.segments.get(&id) {
+        out.push(Action::Exec("select.segments".into(), json!({"id": id.0, "segments": segments, "mode": "add"})));
     }
-    vec![Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": id.0, "anchors": picks}], "mode": "replace"}))]
+    out.push(action);
+    out
 }
 
 /// Does the anchor of the art `shown` at `p` stand there in the art there is `now` too?

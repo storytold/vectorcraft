@@ -2641,9 +2641,9 @@ impl Tool for SelectionTool {
             State::Pie(d) => o.extend(d.overlays(cx)),
             State::Sides(d) => o.extend(d.overlays(cx)),
             State::BlendWidget(d) => o.extend(d.overlays(cx)),
-            State::RotateAll(d) => o.extend(d.overlays(cx)),
-            State::Space(d) => o.extend(d.overlays(cx)),
-            State::MoveAll(d) => o.extend(d.overlays(cx)),
+            State::RotateAll(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
+            State::Space(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
+            State::MoveAll(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
             State::Loaded { press: Some((start, cur)), .. } => o.push(Overlay::Marquee(Rect::from_points(*start, *cur))),
             _ => {}
         }
@@ -2687,11 +2687,14 @@ impl Tool for SelectionTool {
             // Loaded text: the link cursor where a click threads it into the object there (for a
             // press held down, the object pressed on until the drag draws a new frame).
             State::Loaded { from, press, .. } => {
-                let at = match press {
-                    Some((start, cur)) => new_frame_rect(cx, start, cur).is_none().then_some(start),
-                    None => Some(p),
+                let to = match press {
+                    Some((start, cur)) if new_frame_rect(cx, start, cur).is_none() => {
+                        self.thread_to.unwrap_or_else(|| thread_target(cx, from, start))
+                    }
+                    Some(_) => None,
+                    None => thread_target(cx, from, p),
                 };
-                return if at.and_then(|q| thread_target(cx, from, q)).is_some() { Cursor::LoadedTextLink } else { Cursor::LoadedText };
+                return if to.is_some() { Cursor::LoadedTextLink } else { Cursor::LoadedText };
             }
             _ => {}
         }
@@ -2859,6 +2862,16 @@ impl SelectionTool {
         self.edge_click = None;
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
         Some(vec![])
+    }
+
+    /// The readouts of an Objects on Path widget's drag next to the pointer: the drag counts the pointer's positions
+    /// [`Self::path_widget_offset`] away from where they are.
+    fn by_the_pointer(&self, readouts: Vec<Overlay>) -> impl Iterator<Item = Overlay> {
+        let offset = self.path_widget_offset;
+        readouts.into_iter().map(move |readout| match readout {
+            Overlay::Measure { p, text } => Overlay::Measure { p: p - offset, text },
+            other => other,
+        })
     }
 
     /// Holds the widget of an Objects on Path group that `d` drags, `offset` from where the pointer is.
