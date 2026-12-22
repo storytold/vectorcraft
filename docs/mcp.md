@@ -7332,6 +7332,10 @@ Group. Construction mode ends when the group was in it.
 outside the bounds the group's original shapes had before the move, in the move's undo step. A shape whose bounds still
 overlap them only moves. The Selection tool sends it at the end of a move in Construction mode.
 
+A paint command on a face of a Shaper Group, such as `paint.setFill {color, ids}`, changes the whole visible face. A
+merged face keeps the opacity and blend mode of the original shape its merge started in, also after an original shape
+has moved.
+
 ## Intertwine
 
 `object.intertwine.arrange {id?, at?|area?, order?, member?}` changes the order the objects of an Intertwine group are
