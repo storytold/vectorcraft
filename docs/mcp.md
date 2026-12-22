@@ -20205,7 +20205,10 @@ default) its fonts join the document's, replacing a font of the same name, as on
 only returns them. Opening a `.vccomposite` file imports it.
 
 Type › Composite Fonts… (shown with Show East Asian Options) opens the Composite Fonts dialog on the document's fonts:
-Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. New adds a
+Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. Units
+shows those numeric attributes in percent (the default) or in Q, using VectorCraft's fixed display reference of 13 Q
+per 100%. Switching the display unit preserves the stored percentages, and Q edits convert to the same percentages
+and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
 one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
