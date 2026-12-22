@@ -121,6 +121,8 @@ pub struct FontDb {
     /// Keeps [`FontDb::canonical`]'s answers for names other than the loaded and installed
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
+    /// Non-empty axis ranges of cataloged font faces.
+    file_axes: Mutex<css_face::FileAxes>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
     /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
     /// it; a rescan forgets them.

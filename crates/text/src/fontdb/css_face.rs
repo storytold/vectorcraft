@@ -3,7 +3,8 @@
 //! needs a family name of its own: the face's legacy family name (name ID 1) or its PostScript name.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 use craft::font_catalog::FaceInfo;
 use vectorcraft_doc::CharStyle;
@@ -13,6 +14,18 @@ use super::face::{FontFace, Variation, VariationAxis};
 use super::names::{name, norm};
 use super::traits::FontMatch;
 use super::{Arc, FontDb, StringId};
+
+#[derive(Default)]
+pub(super) struct FileAxes {
+    generation: u64,
+    ranges: HashMap<(PathBuf, u32), Vec<VariationAxis>>,
+}
+const FILE_AXES_MAX: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static AXIS_FILE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Why a CSS font declaration can lead to a different face ([`FontDb::css_face`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,31 +203,27 @@ impl FontDb {
     fn family_members(&self, family: &str, axes: &BTreeMap<String, f64>) -> Vec<Member> {
         let mut members: Vec<Member> = Vec::new();
         let mut styles = HashSet::new();
+        let mut file_axes = HashMap::new();
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
             if styles.insert(norm(&f.style)) {
                 members.push(Member::Loaded(f.clone()));
             }
         }
-        let mut file_axes = BTreeMap::new();
         for f in self.catalog().styles(family) {
             if f.family.eq_ignore_ascii_case(family) && styles.insert(norm(&f.style)) {
-                // Read axis ranges once per variable font file and face index when settings matter.
+                // Read axis ranges only when settings matter.
                 let ranges = if f.variable && !axes.is_empty() {
                     f.path.as_ref().map_or_else(Vec::new, |path| {
+                        if let Some(Member::Loaded(face)) = members
+                            .iter()
+                            .find(|member| matches!(member, Member::Loaded(face) if face.path.as_ref() == Some(path) && face.index == f.index))
+                        {
+                            return face.axes();
+                        }
+                        // Remember empty ranges until the next family lookup.
                         file_axes
                             .entry((path.clone(), f.index))
-                            .or_insert_with(|| {
-                                if let Some(Member::Loaded(face)) = members.iter().find(
-                                    |member| matches!(member, Member::Loaded(face) if face.path.as_ref() == Some(path) && face.index == f.index),
-                                ) {
-                                    return face.axes();
-                                }
-                                self.read_unloaded_file(path, f.file_bytes.unwrap_or(0).min(256 << 20))
-                                    .faces
-                                    .iter()
-                                    .find(|face| face.index == f.index)
-                                    .map_or_else(Vec::new, |face| face.axes())
-                            })
+                            .or_insert_with(|| self.cataloged_axes(path, f.index, f.file_bytes.unwrap_or(0).min(256 << 20)))
                             .clone()
                     })
                 } else {
@@ -224,6 +233,46 @@ impl FontDb {
             }
         }
         members
+    }
+
+    /// Read axis ranges without loading the font into the database.
+    fn cataloged_axes(&self, path: &std::path::Path, index: u32, max_len: u64) -> Vec<VariationAxis> {
+        let mut cache = self.file_axes.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.catalog.generation();
+        if cache.generation != generation {
+            cache.ranges.clear();
+            cache.generation = generation;
+        }
+        let cache = &mut cache.ranges;
+        let key = (path.to_path_buf(), index);
+        if let Some(ranges) = cache.get(&key) {
+            return ranges.clone();
+        }
+        if cache.len() >= FILE_AXES_MAX {
+            cache.clear();
+        }
+        #[cfg(test)]
+        AXIS_FILE_READS.with(|c| c.set(c.get() + 1));
+        let file = self.read_unloaded_file(path, max_len);
+        let ranges = file.faces.iter().find(|face| face.index == index).map_or_else(Vec::new, |face| face.axes());
+        // Retry reads that yield no ranges.
+        if !ranges.is_empty() {
+            cache.insert(key, ranges.clone());
+        }
+        for face in &file.faces {
+            if cache.len() >= FILE_AXES_MAX {
+                break;
+            }
+            if face.index != index
+                && let std::collections::hash_map::Entry::Vacant(entry) = cache.entry((path.to_path_buf(), face.index))
+            {
+                let ranges = face.axes();
+                if !ranges.is_empty() {
+                    entry.insert(ranges);
+                }
+            }
+        }
+        ranges
     }
 
     /// How a CSS declaration of weight `weight`, slant `italic` and the width of `st`'s `wdth`
@@ -358,6 +407,53 @@ mod tests {
         let bold = Member::Loaded(bold);
         assert_eq!(member.looks(&axes), (instanced.axis_value(*b"wght").unwrap(), width, instanced.italic));
         assert!(member.same_design(&bold, &axes));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cataloged_variable_axis_ranges_are_cached() {
+        use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+        let dir = std::env::temp_dir().join(format!("vc-css-axes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = variable_font().unwrap();
+        let path = dir.join("Variable.ttf");
+        std::fs::write(&path, &bytes).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let index = db.catalog().styles(VARIABLE_FAMILY).into_iter().find(|face| face.variable).unwrap().index;
+        let axes = BTreeMap::from([("wght".to_string(), 650.0)]);
+        let reads = || AXIS_FILE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        assert!(db.cataloged_axes(&path, index, 1).is_empty());
+        assert!(!db.cataloged_axes(&path, index, bytes.len() as u64).is_empty());
+        assert_eq!(reads(), before + 2);
+        let members = db.family_members(VARIABLE_FAMILY, &axes);
+        assert!(members.iter().any(|m| matches!(m, Member::Cataloged(_, ranges) if !ranges.is_empty())));
+        assert_eq!(reads(), before + 2);
+        db.family_members(VARIABLE_FAMILY, &axes);
+        assert_eq!(reads(), before + 2);
+        // Trailing padding changes the file length without changing its faces.
+        bytes.extend_from_slice(&[0; 4]);
+        std::fs::write(&path, &bytes).unwrap();
+        db.catalog().rescan();
+        let members = db.family_members(VARIABLE_FAMILY, &axes);
+        assert!(members.iter().any(|m| matches!(m, Member::Cataloged(_, ranges) if !ranges.is_empty())));
+        assert_eq!(reads(), before + 3);
+        db.family_members(VARIABLE_FAMILY, &axes);
+        assert_eq!(reads(), before + 3);
+        db.changed();
+        db.family_members(VARIABLE_FAMILY, &axes);
+        assert_eq!(reads(), before + 4);
+        // Keep the catalog entries while the font file is invalid.
+        std::fs::write(&path, b"invalid font").unwrap();
+        db.changed();
+        let members = db.family_members(VARIABLE_FAMILY, &axes);
+        let unread = members.iter().filter(|m| matches!(m, Member::Cataloged(f, ranges) if f.variable && ranges.is_empty()));
+        assert!(unread.count() > 1);
+        assert_eq!(reads(), before + 5);
+        db.family_members(VARIABLE_FAMILY, &axes);
+        assert_eq!(reads(), before + 6);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

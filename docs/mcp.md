@@ -2550,10 +2550,12 @@ font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one tha
 with a warning. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
 better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
-family, and an embedded face's rule uses the first of them. The names come from the font version the type asks for.
+family, each only when it identifies the face, and an embedded face's rule uses the first of them. The names come from
+the font version the type asks for, or from the version drawn when that one isn't installed.
 A face that neither name tells apart, a face identified only by its PostScript name when CSS matching alone cannot
-identify it, and a style that isn't installed whose name says more than a weight and a slant, get a warning unless
-the fonts are embedded. Import reads these names back to the face's family and style. When the face isn't installed, the
+identify it, and a style that isn't installed whose name says more than a weight and a slant, get a warning.
+`embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
+warning. Import reads these names back to the face's family and style. When the face isn't installed, the
 `data-vc-face` attribute that export writes next to the names gives them. `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
