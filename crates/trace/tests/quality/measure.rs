@@ -82,6 +82,10 @@ fn seg_dist(p: Point, a: Point, b: Point) -> f64 {
     p.distance(a + ab * t)
 }
 
+/// The longest comparison segment cut into pieces: far past any image measured (a few thousand
+/// pixels), and short enough that the pieces of one segment stay within a few million.
+const MAX_SEGMENT: f64 = 1.0e6;
+
 impl Outline {
     /// The outlines of `paths`, cut into pieces at most half a pixel long. With `inside`, pieces
     /// within a pixel of the edge of an image that size are left out (the background's frame).
@@ -91,6 +95,11 @@ impl Outline {
             for line in polylines(path, 0.02) {
                 for i in 0..line.len() {
                     let (a, b) = (line[i], line[(i + 1) % line.len()]);
+                    // A segment of a comparison file that is not finite, or that starts and ends far
+                    // outside the measured image, adds nothing to measure and is not subdivided.
+                    if !(a.is_finite() && b.is_finite()) || a.distance(b) > MAX_SEGMENT {
+                        continue;
+                    }
                     let n = (a.distance(b) / 0.5).ceil().max(1.0) as usize;
                     for k in 0..n {
                         let (p, q) = (a.lerp(b, k as f64 / n as f64), a.lerp(b, (k + 1) as f64 / n as f64));
