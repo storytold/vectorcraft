@@ -1499,6 +1499,75 @@ mod expansion_tests {
         }
     }
 
+    /// The sampled copies that stay linked because they are in a clipping path do not keep Expand
+    /// from baking the effects there, and the reply lists the copies that a Transform effect makes
+    /// of them too. A copy in perspective keeps the effects around it live.
+    #[test]
+    fn effects_in_a_clipping_path_are_baked_beside_sampled_copies() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::Effect;
+
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 150, "copies": 1}), visible: true };
+        for (how, on_path, on_group, projected, copies) in [
+            ("on a path", vec![offset], vec![], false, 2),
+            ("on the group", vec![], vec![shadow.clone()], false, 2),
+            ("copying the group", vec![], vec![shadow.clone(), transform], false, 4),
+            ("beside a copy in perspective", vec![], vec![shadow], true, 2),
+        ] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let holder = s
+                .edit("Add clipping group", |doc, sel| {
+                    let mut sampled = sampled_instance(doc);
+                    if projected {
+                        sampled.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                            projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                            ..Default::default()
+                        }));
+                    }
+                    let path = |doc: &mut Document, x| {
+                        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default())
+                    };
+                    let source = vec![Arc::new(path(doc, 40.0)), Arc::new(sampled)];
+                    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(source, 90.0, 0.0)));
+                    let mut sibling = path(doc, 100.0);
+                    sibling.appearance.effects = on_path;
+                    let mut clipping = Node::group(doc.alloc_id(), vec![Arc::new(repeat), Arc::new(sibling)]);
+                    clipping.appearance.effects = on_group;
+                    let art = path(doc, 0.0);
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clipping), Arc::new(art)]);
+                    group.set_clips(true);
+                    let holder = doc.insert(doc.default_layer(), 0, group)?;
+                    sel.set([holder]);
+                    Ok(holder)
+                })
+                .unwrap();
+            let clipping = |s: &Session| s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0].clone();
+            let region = |s: &Session| vectorcraft_render::effects::clip_outline(&clipping(s)).expect("the paths clip").0.bounding_box();
+            let before = region(&s);
+            let reply = s.execute("object.expand", &json!({"stroke": false, "fill": false})).unwrap();
+            let mut linked = HashSet::new();
+            let (mut instances, mut effects) = (0, 0);
+            clipping(&s).walk(&mut |node| {
+                effects += node.appearance.effects.len();
+                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                    instances += 1;
+                    linked.insert(node.id.0);
+                }
+            });
+            assert_eq!(effects, usize::from(projected), "{how}");
+            assert_eq!((instances, linked.len()), (copies, copies), "{how}: each copy has an id of its own");
+            let reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
+            assert_eq!(reported.len(), copies, "{how}: {reply}");
+            assert_eq!(reported.into_iter().collect::<HashSet<_>>(), linked, "{how}");
+            let after = region(&s);
+            let same = [(before.x0, after.x0), (before.y0, after.y0), (before.x1, after.x1), (before.y1, after.y1)];
+            assert!(same.iter().all(|(a, b)| (a - b).abs() < 1e-6), "{how}: {before:?} became {after:?}");
+        }
+    }
+
     /// The clipping path of a clip group among the copies keeps its sampled instance, and the art it
     /// clips does not. An envelope draws the art of both.
     #[test]

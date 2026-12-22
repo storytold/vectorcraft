@@ -274,12 +274,13 @@ fn an_instance_in_an_envelope_in_a_clipping_path_stays_an_instance() {
 }
 
 /// An envelope that is not in a clipping path draws the art of an instance that is the clipping path
-/// of a clip group in it, so Expand gives that art.
+/// of a clip group in it, so Expand gives that art and its Stroke option counts the strokes in it.
 #[test]
 fn an_instance_that_clips_inside_an_envelope_expands() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    let clipping = square_symbol(&mut s, "Square");
+    stroked_square(&mut s);
+    let clipping = NodeId(s.execute("symbol.new", &json!({"name": "Ring"})).unwrap()["id"].as_u64().unwrap());
     s.edit("Clip", |d, sel| {
         let layer = d.layers[0].id;
         let clipping = d.remove(clipping)?;
@@ -296,6 +297,8 @@ fn an_instance_that_clips_inside_an_envelope_expands() {
     assert!(s.execute("object.expand", &json!({"fill": false, "stroke": false})).is_err());
     assert!(is_instance(&s, clipping));
     s.select(|_, sel| sel.set([envelope])).unwrap();
+    let info = s.execute("object.expand.info", &json!({})).unwrap();
+    assert_eq!(info["stroke"], json!(true), "{info}");
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let expanded = s.doc().unwrap().doc.node(envelope).unwrap();
     assert!(matches!(expanded.kind, NodeKind::Group { .. }));
