@@ -5933,13 +5933,17 @@ fn superscript_and_subscript_come_back_at_the_documents_proportions() {
     assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
-/// The text document of program `text` (LF line ends), decoded, with its UTF-16 strings' zero
-/// bytes left out.
-fn text_document(text: &str) -> String {
-    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return String::new() };
+/// The decoded bytes of the text document in program `text` (LF line ends).
+fn text_document_bytes(text: &str) -> Vec<u8> {
+    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return Vec::new() };
     let end = text.find("%AI11_EndTextDocument").unwrap();
     let packed: String = text[start..end].lines().skip(2).filter(|l| *l != ";").map(|l| l.strip_prefix('%').unwrap_or(l)).collect();
-    String::from_utf8_lossy(&crate::ps::ascii85_decode(&packed).unwrap()).replace('\0', "")
+    crate::ps::ascii85_decode(&packed).unwrap()
+}
+
+/// The decoded text document with its UTF-16 strings' zero bytes left out.
+fn text_document(text: &str) -> String {
+    String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
@@ -6429,8 +6433,14 @@ fn type_that_keeps_a_postscript_name_is_written_under_it() {
     let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
     let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
     t.runs[0].style.font_postscript = Some("KeptsaveInk-Regular".into());
-    let written = text_document(&program(&doc));
-    assert!(written.contains("(KeptsaveInk-Regular)") && written.contains("(KeptsaveInkRegular)"), "both names are in the font set");
+    let contains_font = |text: &[u8], name: &str| {
+        let mut literal = vec![b'(', 0xfe, 0xff];
+        literal.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        literal.push(b')');
+        text.windows(literal.len()).any(|window| window == literal.as_slice())
+    };
+    let written = text_document_bytes(&program(&doc));
+    assert!(contains_font(&written, "KeptsaveInk-Regular") && contains_font(&written, "KeptsaveInkRegular"), "both names are in the font set");
     assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
     let back = read_back(&doc);
     let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
@@ -6450,7 +6460,7 @@ fn type_that_keeps_a_postscript_name_is_written_under_it() {
     let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
     let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
     t.runs[0].style.font_axes.insert("wght".into(), 700.0);
-    assert!(!text_document(&program(&doc)).contains("(KeptsaveInk-Regular)"), "the face it is drawn in");
+    assert!(!contains_font(&text_document_bytes(&program(&doc)), "KeptsaveInk-Regular"), "the face it is drawn in");
     assert!(lossy(&doc), "with Variable Font settings");
 }
 
