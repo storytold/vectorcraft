@@ -342,7 +342,7 @@ fn share_light_color(first: &Target, other: &Target, index: usize) -> bool {
         let mut lights = light_list(&t.params).to_vec();
         for (i, light) in lights.iter_mut().enumerate() {
             let Some(light) = light.as_object_mut() else { continue };
-            if i == index || light.get("color").and_then(Value::as_str).and_then(revolve::parse_light_color).is_some() {
+            if i == index || light.get("color").and_then(Value::as_str).and_then(revolve::parse_rgb_hex).is_some() {
                 light.remove("color");
             }
             for (key, field) in revolve::LIGHT_KEYS {
@@ -373,7 +373,7 @@ fn light_color(t: &Target, index: usize) -> Srgba {
     } else {
         lights.get(index).and_then(|light| light.get("color")).cloned()
     };
-    stored.as_ref().and_then(Value::as_str).and_then(revolve::parse_light_color).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0))
+    stored.as_ref().and_then(Value::as_str).and_then(revolve::parse_rgb_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0))
 }
 
 /// Opens the Color Picker on the first selected 3D effect's color for this row.
@@ -385,6 +385,7 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     let mut targets: Vec<(u64, Target)> = st.selection.objects.iter().filter_map(|id| Some((id.0, st.doc.node(*id).and_then(find)?))).collect();
     let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
     let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {
+        request.title = Some(tl!("Color").into());
         request.key = LIGHT_COLOR.into();
         request.color = Some(light_color(&first, index));
         targets.retain(|(_, t)| share_light_color(&first, t, index));
@@ -931,13 +932,21 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let Some(first) = effects.first() else { return };
     // The form writes whole numbers as integers; unchanged effects may keep a float. As in
     // effect.setParams, these are the same setting when their numeric values match.
-    let differs = |a: &Value, b: &Value| a != b && !((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|number| b.as_f64() == Some(number)));
+    let differs = |key: &str, a: &Value, b: &Value| {
+        if key == SHADING_CUSTOM {
+            parse_shading_color(a.as_str()) != parse_shading_color(b.as_str())
+        } else {
+            a != b && !((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|number| b.as_f64() == Some(number)))
+        }
+    };
     for other in effects.iter().skip(1) {
         let differing: Vec<&String> = other
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(key, value)| !["lights", LIGHT_COLOR].contains(&key.as_str()) && first.get(key.as_str()).is_some_and(|v| differs(v, value)))
+            .filter(|(key, value)| {
+                !["lights", LIGHT_COLOR].contains(&key.as_str()) && first.get(key.as_str()).is_some_and(|v| differs(key, v, value))
+            })
             .map(|(key, _)| key)
             .collect();
         for key in differing {

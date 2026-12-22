@@ -1389,6 +1389,7 @@ fn the_lights_color_swatch_sets_the_selected_light_of_a_list() {
     let mut panel = with_dialogs(app, "lighting");
     let history = undo_len(&panel.app());
     let picker = press_well(&mut panel, "Color");
+    assert!(panel.shows_role("Color", craft::ui::contract::Role::DIALOG));
     close_picker(&mut panel, picker, "#ff8040", true);
     let want = json!([{"color": "#112233", "rotation": 20.0}, {"color": "#ff8040", "rotation": -35.0}]);
     assert_eq!(setting(&panel, "lights"), (want, history + 1));
@@ -1586,7 +1587,7 @@ fn the_custom_shading_color_swatch_opens_the_color_picker() {
     let st = app.session.active_mut().unwrap();
     let id = st.selection.objects[0];
     let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
-    node.appearance.effects[0].params["shadingCustom"] = json!("ff0000");
+    node.appearance.effects[0].params["shadingCustom"] = json!("ff0000 ");
     let mut panel = with_dialogs(app, "lighting");
     assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#000000"));
     let picker = press_well(&mut panel, "Color");
@@ -1599,6 +1600,13 @@ fn the_custom_shading_color_swatch_opens_the_color_picker() {
     refuses(&mut panel, picker, "The active document changed while the Color Picker was open");
     panel.app().run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
+
+    let other = panel.app().run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#FF8040"});
+    panel.app().run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, other]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
 }
 
 /// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the
