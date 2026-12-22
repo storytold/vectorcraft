@@ -11,7 +11,7 @@ use craft::ui::menu::HelpEntry;
 
 use super::{full_name, last_segment, without_ellipsis};
 use crate::VectorcraftApp;
-use crate::i18n::{Lang, fmt, tr, tr_ctx, tr_id};
+use crate::i18n::{Lang, fmt, tr, tr_id};
 
 /// A setting's name in English and in the interface language.
 type Name = (String, String);
@@ -230,8 +230,8 @@ const fn titled(command: &'static str, title: &'static str, labels: &'static [&'
     Dialog { command, title: Some(title), labels }
 }
 
-/// The dialogs that write their labels themselves, including the opening page of each 3D effect.
-/// Generic parameter dialogs use [`PARAMETERS`] and the menu items' own values. Other effects use their rows.
+/// The dialogs that write their labels themselves. Generic parameter dialogs use [`PARAMETERS`] and the menu items' own
+/// values, and effects use their rows.
 const DIALOGS: &[Dialog] = &[
     dialog(
         "file.documentSetup",
@@ -447,19 +447,6 @@ const DIALOGS: &[Dialog] = &[
     titled("ui.layerOptions", "Layer Options", &["Color:", "Template", "Dim Images to:"]),
     titled("ui.layersPanelOptions", "Layers Panel Options", &["Row Size:", "Show Layers Only"]),
     dialog("ui.placementOptionsDialog", &["Preserve:", "Alignment:", "Clip to Bounding Box"]),
-    dialog(
-        "effect:threeD.extrude",
-        &["Depth", "Twist", "Taper", "Cap", "Bevel Shape", "Width", "Height", "Repeat", "Space", "Bevel Inside", "Bevel both sides"],
-    ),
-    dialog(
-        "effect:threeD.revolve",
-        &["Revolve angle", "Axis side", "Offset", "Cap", "Presets", "Rotation X", "Rotation Y", "Rotation Z", "Perspective"],
-    ),
-    dialog("effect:threeD.inflate", &["Depth", "Twist", "Taper", "Cap", "Volume", "Both sides"]),
-    dialog("effect:threeD.rotate", &["Presets", "Rotation X", "Rotation Y", "Rotation Z", "Perspective"]),
-    dialog("effect:threeD.classicExtrude", &["Depth", "Cap", "Bevel Shape", "Height", "Bevel Inside"]),
-    dialog("effect:threeD.classicRevolve", &["Angle", "Cap", "Offset", "Axis side"]),
-    dialog("effect:threeD.classicRotate", &["Presets", "Track cube", "Rotation X", "Rotation Y", "Rotation Z", "Perspective"]),
 ];
 
 /// Generic dialogs with values supplied when a bare command opens them, given as (command, heading, parameters).
@@ -540,11 +527,8 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         found.add(&format!("panel:{panel}"), None, PANEL_ORDER, names);
     }
     for dialog in DIALOGS {
-        // The 3D effects translate their labels in a context of their own: a solid's cap is not a stroke's.
-        let (order, context) = if dialog.command.starts_with("effect:") { (EFFECT_ORDER, "3d") } else { (DIALOG_ORDER, "") };
-        let labels = dialog.labels.iter().filter(|label| setting_shown(app, dialog.command, label));
-        let names = labels.map(|label| (label.to_string(), tr_ctx(lang, context, label).to_string()));
-        found.add(dialog.command, dialog.title.map(|title| in_both(lang, title)), order, names);
+        let names = dialog.labels.iter().filter(|label| setting_shown(app, dialog.command, label)).map(|label| in_both(lang, label));
+        found.add(dialog.command, dialog.title.map(|title| in_both(lang, title)), DIALOG_ORDER, names);
     }
     for (command, title, keys) in PARAMETERS {
         let names = keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key));
@@ -555,7 +539,12 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let Some(id) = window.ids().first() else { continue };
         if let Some(effect) = id.strip_prefix("effect:") {
             if window.command().id == "effect.dialog" {
-                found.add(id, None, EFFECT_ORDER, effects.of(lang, effect));
+                let names = if vectorcraft_effects::is_three_d(effect) {
+                    crate::dialogs::three_d::setting_names(app, lang, effect)
+                } else {
+                    effects.of(lang, effect)
+                };
+                found.add(id, None, EFFECT_ORDER, names);
             }
         } else if let Some((target, params)) = crate::shortcut_editor::menu_target(id)
             && target == "ui.paramDialog"

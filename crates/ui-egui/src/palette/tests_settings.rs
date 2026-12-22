@@ -236,6 +236,22 @@ fn brightness_contrast_lists_its_brightness_slider() {
     assert_eq!(label(&built, "effect:adjust.brightnessContrast#Brightness"), "Brightness, in Brightness/Contrast");
 }
 
+/// A 3D effect lists the settings of each page of its dialog and those of a light, but no heading and no setting the
+/// dialog lacks: the lights of the classic effects have no color.
+#[test]
+fn a_3d_effect_lists_the_settings_of_every_page() {
+    let built = built_for(&listing());
+    let has = |id: &str| built.entries.iter().any(|e| id_of(e) == id);
+    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color"] {
+        assert!(has(&format!("effect:threeD.extrude#{setting}")), "{setting}");
+    }
+    assert!(!has("effect:threeD.extrude#Bevel"), "a heading is no setting");
+    assert!(!has("effect:threeD.extrude#Shadow Bounds"), "shown only while Shadows is on");
+    assert!(has("effect:threeD.classicExtrude#Highlight Size"));
+    assert!(has("effect:threeD.classicExtrude#Light behind the object"));
+    assert!(!has("effect:threeD.classicExtrude#Color"));
+}
+
 /// Recent Commands and a toolbar's command buttons show the first result of a command, which stays the window's own.
 #[test]
 fn a_window_stays_the_first_result_of_its_command_and_toolbars_get_no_settings() {

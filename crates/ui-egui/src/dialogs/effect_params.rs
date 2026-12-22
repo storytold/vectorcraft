@@ -141,8 +141,8 @@ impl RowNames {
     }
 
     /// The labels of effect `id`'s dialog in English and in `lang`, including individual adjustment sliders.
-    /// The palette's dialog table supplies labels for 3D effects. SVG filters and effects with no default values
-    /// return an empty list here.
+    /// [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
+    /// values return an empty list here.
     pub(crate) fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
         if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
             return Vec::new();

@@ -291,6 +291,28 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     out
 }
 
+/// The labels, in the current language, of the settings on every page of `data.effect`'s dialog while it holds
+/// `values`: the pages' rows and the settings of a light. Headings, the page tabs and Map Art are left out.
+pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value>) -> Vec<String> {
+    let Some(effect) = data.effect.as_deref() else { return vec![] };
+    let mut fields = super::form::fields_of(&params(data, &DialogFields::new(), Place::Dialog), values);
+    let mut labels = vec![];
+    for (page, _) in pages(effect, Place::Dialog) {
+        fields.set("__page", page.to_string());
+        for row in params(data, &fields, Place::Dialog) {
+            let heading = matches!(row.kind, ParamKind::Section) || row.key == BEVEL_HEADING;
+            if !row.shown || heading || row.label.as_str().is_empty() {
+                continue;
+            }
+            labels.push(row.label.as_str().to_string());
+            if row.key == LIGHTS_ROW {
+                labels.extend(light_rows(vectorcraft_effects::is_classic_three_d(effect)).iter().map(|r| r.label.as_str().to_string()));
+            }
+        }
+    }
+    labels
+}
+
 /// The Object page of `effect`.
 fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     match effect {
@@ -336,12 +358,15 @@ fn pressed(ui: &mut egui::Ui, label: &str, enabled: bool, tip: Option<&str>) -> 
     clicked(&button.show(ui))
 }
 
+/// The key of the [`bevel_heading`] row.
+const BEVEL_HEADING: &str = "__bevelHeading";
+
 /// The Bevel heading with its Reset button, which puts every bevel setting back to its default and leaves the other
 /// settings as they are. The button is off while every bevel setting is at its default.
 fn bevel_heading() -> Param {
     let defaults = bevel_defaults();
     let keys: Vec<String> = defaults.keys().cloned().collect();
-    Param::custom("__bevelHeading", c3("Bevel"), move |ui, fields, _| {
+    Param::custom(BEVEL_HEADING, c3("Bevel"), move |ui, fields, _| {
         let mut reset = false;
         let changed = differs_from(fields, &defaults);
         let shown = crate::panels::section(c3("Bevel"))
@@ -749,9 +774,8 @@ fn light_color_row() -> Param {
     .opens_with("#ffffff")
 }
 
-/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
-/// lights with the rings on the artboard) and the selected light's six settings.
-pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+/// The rows of one light's settings. The classic effects' lights have no color.
+fn light_rows(classic: bool) -> Vec<Param> {
     let settings = [
         light_color_row(),
         Param::new("lightIntensity", tl!("Intensity"), ParamKind::range(0.0, 100.0, 100.0, SliderScale::Linear))
@@ -772,9 +796,17 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
             .resettable(),
         Param::new("lightBehind", tl!("Light behind the object"), ParamKind::bool(false)).resettable(),
     ];
-    // The classic effects' lights have no colour.
-    let settings: Vec<Param> = settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect();
-    Param::custom("lights", tl!("Lights"), move |ui, fields, cx| {
+    settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect()
+}
+
+/// The key of the [`light_editor`] row.
+const LIGHTS_ROW: &str = "lights";
+
+/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
+/// lights with the rings on the artboard) and the selected light's six settings.
+pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+    let settings = light_rows(classic);
+    Param::custom(LIGHTS_ROW, tl!("Lights"), move |ui, fields, cx| {
         if let Some(Value::String(hex)) = fields.color("__lightPick").map(|c| json!(Srgba::from_rgb_array(c).to_hex())) {
             fields.remove("__lightPick");
             set_light_value(fields, "lightColor", json!(hex));
