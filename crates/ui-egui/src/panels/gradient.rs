@@ -1455,8 +1455,8 @@ enum PresetKey {
 fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPaint>) {
     let shown = g.and_then(|g| app.session.gradient_preset_name(&g.gradient)).map(PresetKey::Preset);
     let enabled = crate::menus::enabled(app, "gradient.presets.apply");
-    let rows = preset_rows(app);
-    let source = PresetSource::listed(&rows);
+    let rows = preset_rows(app, ui.ctx());
+    let source = PresetSource::listed(&rows.rows);
     let mut picked = None;
     Row::new().enabled(enabled).show(ui, |ui, _| {
         Text::new(tl!("Presets:")).shade(Shade::Muted).show(ui);
@@ -1467,10 +1467,26 @@ fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPain
     }
 }
 
+struct CachedPresetRows {
+    key: (crate::i18n::Lang, bool, u64),
+    saved: Vec<vectorcraft_engine::cmd::GradientPreset>,
+    rows: Vec<PresetRow<PresetKey>>,
+}
+
 /// The Presets picker's rows: each library's heading over its presets, then the saved presets
-/// under Saved. Each preset's preview shows its gradient as [`indicator_gradient`] gives it.
-fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
+/// under Saved. The rows and their preview faces stay current across gradient edits; they only depend on
+/// the saved presets, language and color settings.
+fn preset_rows(app: &VectorcraftApp, ctx: &egui::Context) -> Arc<CachedPresetRows> {
     let (cmyk, colors) = (super::color::cmyk_document(app), super::color_key());
+    let key = (crate::i18n::current(), cmyk, colors);
+    let saved = &app.session.prefs.gradient_presets;
+    let id = egui::Id::unique(("gradient-preset-rows", ctx.viewport_id()));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedPresetRows>>(id))
+        && cached.key == key
+        && &cached.saved == saved
+    {
+        return cached;
+    }
     let mut rows = Vec::new();
     // The library of the rows added last (`Some(None)`: the saved presets).
     let mut library: Option<Option<&'static str>> = None;
@@ -1483,7 +1499,9 @@ fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
         let face = printable_rect_face(cmyk, colors, &paint);
         rows.push(PresetRow::item(PresetKey::Preset(e.name.clone()), e.name, 1).preview_face(ThumbAspect::SQUARE, face));
     }
-    rows
+    let cached = Arc::new(CachedPresetRows { key, saved: saved.clone(), rows });
+    ctx.data_mut(|data| data.insert_temp(id, cached.clone()));
+    cached
 }
 
 /// The freeform points shown: the gradient's own, else (unplaced) as many as it places, coloured

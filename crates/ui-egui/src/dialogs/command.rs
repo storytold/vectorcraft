@@ -39,6 +39,11 @@ pub(crate) struct CommandDialog {
 }
 
 impl CommandDialog {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let open = self.open.as_ref()?;
+        open.doc.map(|(uid, _)| (open.id, uid))
+    }
+
     /// The open dialog's heading, in English, as the menu item gave it.
     #[cfg(test)]
     pub(crate) fn label(&self) -> Option<&str> {

@@ -2,6 +2,8 @@ use super::*;
 use crate::testutil::*;
 use vectorcraft_doc::{Document, NodeKind, Selection};
 
+mod turned;
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.
@@ -2519,6 +2521,36 @@ fn a_click_on_a_selected_object_makes_it_the_key() {
     assert!(click(&one, 150.0, 150.0).is_empty());
     one.guides = vec![vectorcraft_doc::NodeId(999)];
     assert_eq!(click(&one, 150.0, 150.0), vec![Action::Exec("select.key".into(), json!({"id": rect.0}))]);
+}
+
+#[test]
+fn alt_click_sets_the_key_but_alt_drag_still_copies() {
+    let (mut doc, text) = doc_with_area_type();
+    let rect = doc.layers[0].children().and_then(|children| children.first()).map(|node| node.id).unwrap();
+    doc.node_mut(rect).unwrap().edit_attrs(|attrs| attrs.show_center = Some(true));
+    let paint = paint();
+    let mut selection = Selection::default();
+    selection.add(rect);
+    selection.add(text);
+    for (x, y, center) in [(150.0, 150.0, Some(rect)), (125.0, 125.0, None)] {
+        let context = cx(&doc, &selection, &paint);
+        assert_eq!(hit_center(&context, Point::new(x, y), context.point_tol()).map(|(id, _)| id), center);
+        let mut tool = SelectionTool::default();
+        assert!(tool.pointer(&context, &alt(PointerKind::Down, x, y)).is_empty());
+        assert_eq!(tool.pointer(&context, &alt(PointerKind::Up, x, y)), vec![Action::Exec("select.key".into(), json!({"id": rect.0}))]);
+    }
+    selection.key = Some(rect);
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = SelectionTool::default();
+    tool.pointer(&context, &alt(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(tool.pointer(&context, &alt(PointerKind::Up, 150.0, 150.0)), vec![Action::Exec("select.key".into(), json!({}))]);
+    tool.pointer(&context, &alt(PointerKind::Down, 150.0, 150.0));
+    let drag = tool.pointer(&context, &alt(PointerKind::Drag, 170.0, 150.0));
+    assert!(
+        drag.iter()
+            .any(|action| matches!(action, Action::Preview(command, params) if command == "object.transform" && params["copy"] == json!(true)))
+    );
+    assert_eq!(tool.pointer(&context, &alt(PointerKind::Up, 170.0, 150.0)), vec![Action::Commit]);
 }
 
 /// In isolation mode a click makes only a selected top-level object the key, as `select.key`

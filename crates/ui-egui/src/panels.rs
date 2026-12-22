@@ -588,6 +588,7 @@ pub(crate) fn set_part_hidden(app: &mut VectorcraftApp, key: &'static str, on: b
 
 pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match id {
+        properties::QUICK_ACTIONS_ID => properties::show_quick_actions(app, ui),
         "swatches" => swatches::show(app, ui),
         swatch_strip::ID => swatch_strip::show(app, ui),
         "color" => color::show(app, ui),

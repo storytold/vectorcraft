@@ -2324,6 +2324,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
     let for_tool = tool_color_params(s, p, "paint.default", false)?;
     let p = for_tool.as_ref().unwrap_or(p);
+    let defaults = super::newart::default_paints(s.doc()?.doc.color_mode);
+    let black = defaults.stroke.clone();
+    let basic = Appearance::basic(defaults.fill, black.clone(), defaults.stroke_width);
     // Selected type paths take the default fill and stroke of other art (a redefined Default
     // Graphic Style's, placed on each type path); the defaults reset as below.
     let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
@@ -2334,7 +2337,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
         let changed = super::typepath::edit(s, &type_paths, "Default Fill and Stroke", |ap, id, _| {
             *ap = match (&style, shapes.get(&id)) {
                 (Some(g), Some(n)) => g.appearance_on(n).into_owned(),
-                _ => Appearance::default_art(),
+                _ => basic.clone(),
             };
             Ok(())
         })?;
@@ -2363,7 +2366,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             for (_, faces, edges) in &groups {
                 let face = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::None))], ..Appearance::default() };
                 let edge = Appearance {
-                    items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), LIVE_PAINT_DEFAULT_WEIGHT))],
+                    items: vec![AppearanceItem::Stroke(StrokeLayer::new(black.clone(), LIVE_PAINT_DEFAULT_WEIGHT))],
                     ..Appearance::default()
                 };
                 for (ids, look) in [(faces, &face), (edges, &edge)] {
@@ -2380,14 +2383,14 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                 match &mut n.kind {
                     NodeKind::Text(t) => {
                         for r in &mut t.runs {
-                            r.style.fill = Paint::solid(Color::BLACK);
+                            r.style.fill = black.clone();
                             r.style.stroke = Paint::None;
                         }
                     }
                     _ => {
                         n.appearance = match &style {
                             Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => Appearance::default_art().into(),
+                            None => basic.clone().into(),
                         }
                     }
                 }
@@ -2397,7 +2400,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             // for every line of a kind it reached, also when one already showed them; the object opacity a line kind keeps
             // stays.
             let labels = super::graph::capture_label_styles(d, &ids, &|st| {
-                st.fill = Paint::solid(Color::BLACK);
+                st.fill = black.clone();
                 st.stroke = Paint::None;
             });
             let lines = super::graph::capture_line_fill_stroke_rows(d, &ids);
@@ -2410,7 +2413,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint = vectorcraft_tools::PaintDefaults {
             patterns: std::mem::take(&mut s.paint.patterns),
             fill: Paint::None,
-            stroke: Paint::solid(Color::BLACK),
+            stroke: black,
             stroke_width: LIVE_PAINT_DEFAULT_WEIGHT,
             ..Default::default()
         };
