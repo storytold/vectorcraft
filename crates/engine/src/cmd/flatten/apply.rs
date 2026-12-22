@@ -2146,16 +2146,7 @@ pub(crate) fn mask_drops_on<'a>(
             if let Err(e) = vectorcraft_doc::cancel::check() {
                 return Break(Err(e.into()));
             }
-            let Some((mut art, _)) = placed else { return Continue(None) };
-            // The placed file draws its unlinked masks in the same coordinate space as its art.
-            // The outer group carries the placement's own mask in the parent document's space.
-            if let Some(xf) = p.art_xf(read.frame) {
-                for child in art.children_mut().into_iter().flatten() {
-                    if let Err(e) = place_unlinked_masks(Arc::make_mut(child), xf) {
-                        return Break(Err(e));
-                    }
-                }
-            }
+            let Some((art, _)) = placed else { return Continue(None) };
             return match children_have_image_mask(&art, &symbols, &mut image_masks) {
                 Ok(true) => Continue(Some(art)),
                 Ok(false) => Continue(None),

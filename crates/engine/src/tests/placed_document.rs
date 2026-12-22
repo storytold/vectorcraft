@@ -2933,6 +2933,93 @@ fn changed(a: &[u8], b: &[u8]) -> f64 {
     a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count() as f64 / a.len() as f64
 }
 
+/// A document at `path`: a red rectangle over the 100×50 artboard with an unlinked opacity mask
+/// that shows its left half, drawn as an instance of a symbol when `symbol`.
+fn unlinked_mask_source(path: &str, symbol: bool) {
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+    let white = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look([255; 3]));
+    let mut mask = vectorcraft_doc::OpacityMask::new(white, true);
+    mask.linked = false;
+    art.extras_mut().mask = Some(Box::new(mask));
+    if symbol {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: craft_geom::Affine::IDENTITY });
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// The red, green and blue of `picture` at (`x`, `y`).
+fn picture_at(picture: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let i = (y * 400 + x) * 4;
+    [picture[i], picture[i + 1], picture[i + 2]]
+}
+
+/// Flattening draws the art of a moved and scaled placed document through its unlinked opacity
+/// masks where the canvas does, those in the art of its symbols and of a document placed in it
+/// included.
+#[test]
+fn flattening_places_a_placed_documents_unlinked_opacity_masks_with_its_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-placed-unlinked-masks");
+    for (symbol, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut src = dir.file(&format!("masked-{symbol}.vectorcraft"));
+        unlinked_mask_source(&src, symbol);
+        if nested {
+            let mut outer = session();
+            place(&mut outer, &src);
+            src = dir.file(&format!("outer-{symbol}.vectorcraft"));
+            write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
+        }
+        for balance in [0, 100] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": 160})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "opacity": 80})).unwrap();
+            let before = picture(&s);
+            // The placed art is 160 wide around x 200, so the mask shows it from x 120 to 200.
+            let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
+            assert!(shown[1] < 100 && near(masked, [255; 3]), "symbol {symbol}, nested {nested}: {shown:?}, {masked:?}");
+            s.execute("object.flattenTransparency", &json!({"ids": [group], "balance": balance, "preserveAlpha": false, "antiAlias": false}))
+                .unwrap();
+            let after = picture(&s);
+            assert!(!s.doc().unwrap().doc.has_placed());
+            let share = changed(&before, &after);
+            assert!(share < 0.005, "symbol {symbol}, nested {nested}, balance {balance}: {share} of the picture changed");
+        }
+    }
+}
+
+/// Expand, Embed and placing without Link keep the unlinked opacity masks of a file's art over the art.
+#[test]
+fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_art() {
+    let dir = Folder::new("placed-expand-unlinked-mask");
+    let src = dir.file("masked.vectorcraft");
+    unlinked_mask_source(&src, false);
+    for command in ["object.expand", "links.embed"] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let before = picture(&s);
+        let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
+        assert!(near(shown, RED) && near(masked, [255; 3]), "{command}: {shown:?}, {masked:?}");
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        assert!(!s.doc().unwrap().doc.has_placed());
+        let share = changed(&before, &picture(&s));
+        assert!(share < 0.005, "{command}: {share} of the picture changed");
+    }
+    let mut s = session();
+    s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
+    assert!(!s.doc().unwrap().doc.has_placed());
+    let after = picture(&s);
+    let (shown, masked) = (picture_at(&after, 170, 150), picture_at(&after, 230, 150));
+    assert!(near(shown, RED) && near(masked, [255; 3]), "placing without Link: {shown:?}, {masked:?}");
+}
+
 /// The images, paths and placed documents of `doc`.
 fn counts(doc: &Document) -> (usize, usize, usize) {
     let (mut images, mut paths, mut placed) = (0, 0, 0);

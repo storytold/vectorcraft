@@ -885,9 +885,11 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
-/// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
+/// `node` moved and scaled by `m` as a whole: strokes, effects, pattern tiles and opacity masks,
+/// unlinked ones included, go along.
 pub(crate) fn transformed(mut node: Node, m: Affine) -> Node {
-    node.transform(m, Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() });
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() };
+    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
     adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
     node
 }
