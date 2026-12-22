@@ -287,9 +287,13 @@ private editing data. VectorCraft:
   `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
   scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
-  app sets in those fonts; characters outside Windows-1252, vertical type, ruby, inline
-  graphics and gradient or pattern fills make that type outlines, and so do rotated characters (Character Rotation,
-  which a version 7 text object can't hold: the outlines keep the rotation, and the type is no longer editable text
+  app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
+  §15.4.12), without its mojikumi, kinsoku and burasagari settings; an installed font must have kana and the type's
+  Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
+  or full-width characters in that family (Greek or Cyrillic alone becomes outlines). Characters outside
+  Windows-1252 and that encoding, vertical type, ruby, warichu (except on a path), inline graphics and gradient or pattern fills make that
+  type outlines, and so do rotated characters (Character Rotation, which a version 7 text object can't hold:
+  the outlines keep the rotation, and the type is no longer editable text
   in the file), and Text: Outlines (`outlineText: true`) writes
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).

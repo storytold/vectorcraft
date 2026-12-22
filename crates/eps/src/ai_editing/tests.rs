@@ -6922,14 +6922,17 @@ fn type_that_keeps_a_postscript_name_is_written_under_it() {
     let kept: Vec<(&str, &str, Option<&str>)> =
         t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
     assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
-    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    // A kept name in a family that isn't installed is kept again when the family and style don't give
+    // it back; one that they do, which the reader doesn't keep, is reported lost.
     let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
     let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
     assert!(!lossy(&lost), "without a kept name");
-    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
-    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
-    assert!(lossy(&lost), "with a kept name the reader drops");
+    for (name, dropped) in [("KeptlostInk-Regular", false), ("KeptlostInk", true)] {
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.font_postscript = Some(name.into());
+        assert_eq!(lossy(&lost), dropped, "with the kept name {name}");
+    }
     // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
     // reported lost.
     let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
