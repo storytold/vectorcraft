@@ -417,12 +417,28 @@ struct PathFrame {
     /// from the start of its range.
     flip: bool,
     /// Key 4, or key 18 where key 4 is left out (files that keep both keep the same number there),
-    /// in the text document's units, held to ±1000; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
-    /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
-    /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
-    /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
-    /// known.
+    /// in the text document's units, held to ±[`MAX_SPACING_NUMBER`]; 0 where the frame leaves both out.
+    /// It is the height over the path, towards the glyphs' tops, that the file spaces type on a path
+    /// round curves by ([`spacing_share`]). In the files read so far it is a whole number that is
+    /// mostly the far edge of the line: its ascent at baseline alignment (its layout's key 14,
+    /// rounded), and below 0 its descent at ascender alignment, though not always (a line set larger
+    /// since keeps its number). Whether it is Type on a Path Options › Spacing isn't known.
     spacing: f64,
+}
+
+/// The largest spacing number a frame's options keep ([`PathFrame::spacing`]), either side of 0.
+pub(crate) const MAX_SPACING_NUMBER: f64 = 1000.0;
+
+/// The share of a frame's spacing number ([`PathFrame::spacing`]) that spaces its type
+/// (`TextObject::path_spacing`): a fifth where it closes the glyphs up, and half where it opens them
+/// up. It `closes` them where the number and the path's turn have the same sign: a height over the
+/// path where the path turns away from the glyphs' tops, or one below it where the path turns towards
+/// them. Measured from where files put the glyphs of Rainbow type, either way the path turns: with a
+/// number above 0 aligned by the baseline, and below 0 aligned by the ascender (one file so far where
+/// such a number opens them up). On a path that bends both ways, each stretch takes its own share.
+/// That a number below 0 does the same at the baseline is inferred.
+pub(crate) fn spacing_share(closes: bool) -> f64 {
+    if closes { 0.2 } else { 0.5 }
 }
 
 impl PathFrame {
@@ -446,8 +462,8 @@ impl PathFrame {
             Some(2.0) => PathAlign::Center,
             _ => PathAlign::Baseline,
         };
-        // Held to ±1000, as a spacing fitted from the layout is (`path_spacing`).
-        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-1000.0, 1000.0));
+        // Held as a spacing fitted from the layout is (`path_spacing`).
+        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-MAX_SPACING_NUMBER, MAX_SPACING_NUMBER));
         PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))), spacing }
     }
 }
@@ -2363,12 +2379,10 @@ impl Story {
 
     /// Spaces type on a path (`node`, made from frame `frame` and placed on the path it ends up with,
     /// flipped or not) whose first frame's layout keeps no glyph positions, by the number its frame's
-    /// options keep at key 4 ([`PathFrame::spacing`]). Files that keep the positions show how that
-    /// number spaces the glyphs: their fitted spacing is a fifth of it where the path turns away from
-    /// the glyphs' tops (type round the outside of a curve), and half of it where the path turns
-    /// towards them (type hanging under an arc or round the inside of a circle), for Rainbow type
-    /// aligned by its baseline. The side is how the path turns under the stretch between its
-    /// brackets. Other effects and alignments, vertical type, a frame without the number, a path that
+    /// options keep at key 4 ([`PathFrame::spacing`]), at its share of it ([`spacing_share`]), for
+    /// Rainbow type aligned by its baseline, or by its ascender with a number below 0. The side is how
+    /// the path turns under the stretch between its brackets. Other effects and alignments, a number
+    /// above 0 aligned by the ascender (no file read so far has one), vertical type, a frame without the number, a path that
     /// doesn't turn there, and a layout with positions (its fit is already the spacing) are left as
     /// they are.
     pub(super) fn space_on_path(&self, node: &mut Node, frame: usize, to_doc: Affine) {
@@ -2376,20 +2390,18 @@ impl Story {
         if frame > 0 || self.path_spacing.is_some() || self.vertical {
             return;
         }
-        if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
+        let aligned = options.align == PathAlign::Baseline || (options.align == PathAlign::Ascender && options.spacing < 0.0);
+        if options.effect != PathEffect::Rainbow || !aligned || options.spacing == 0.0 {
             return;
         }
         let NodeKind::Text(t) = &mut node.kind else { return };
         let (TextKind::OnPath { path, .. }, Some((from, to))) = (&t.kind, t.kind.path_span()) else { return };
         let turn = turn_under(&path.to_bezpath(), from, to);
         // Less than a tenth of a degree is a straight stretch, where spacing changes nothing.
-        let share = if turn > 1e-3 {
-            0.2
-        } else if turn < -1e-3 {
-            0.5
-        } else {
+        if turn.abs() <= 1e-3 {
             return;
-        };
+        }
+        let share = spacing_share(turn * options.spacing > 0.0);
         // The number is in the frame's own space, as its layout is (it is mostly the layout's
         // ascent, key 14): the frame's matrix and the art scale it as they scale the type and a
         // fitted spacing (`Self::made_node`).

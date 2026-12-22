@@ -10,8 +10,8 @@
 //! characters (paragraphs end in `\r`, a forced line break is `\x03`), its paragraph and character
 //! runs (each a length in characters and its attributes) and the frames it flows through: point type
 //! (a point on the canvas and, when it is turned, a matrix), area type (the frame's cubic segments,
-//! rows, columns, gutters, first baseline) or type on a path (the path's cubic segments and where
-//! the type starts and ends on it). Coordinates are the canvas's (y down, 16383 points a side, its
+//! rows, columns, gutters, first baseline) or type on a path (the path's cubic segments, where the
+//! type starts and ends on it, and its effect, alignment and spacing). Coordinates are the canvas's (y down, 16383 points a side, its
 //! center the center of `%AI3_TemplateBox`). The stories carry no composed lines: the app that
 //! opens the file lays them out.
 
@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point};
+use craft_geom::{Affine, ArcPath, PathData, Point};
 use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning turned off (0) or optical, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and type on a path's effect, alignment and its spacing where the path bends one way (for example underline, other kerning values, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type or where the path is straight or bends both ways, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -456,6 +456,88 @@ fn end_read_as_none(t: &TextObject) -> bool {
     !closed(&segs) && end < 1.0 - 1e-9 && place_on(&segs, end) >= segs.len() as f64 - 0.02
 }
 
+/// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
+/// (document points to a unit of the text document), as the reader's `Story::space_on_path` reads
+/// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point. 0
+/// for no spacing. `None` where the text document can't be known to hold the spacing: other than in
+/// the horizontal Rainbow type files show the number for, above 0 aligned by the baseline and below
+/// 0 aligned by the ascender; where the number would round to 0 or pass the largest the reader takes;
+/// and where the path is straight or bends both ways between the brackets, as the
+/// number would space each bend by another share of it ([`crate::import::spacing_share`]).
+fn spacing_number(t: &TextObject, scale: f64) -> Option<i64> {
+    let spacing = t.path_spacing / scale;
+    // Below what makes a whole number (an imported file's spacing is measured to a few hundredths),
+    // and what the layout takes as none.
+    if !spacing.is_finite() || (spacing / crate::import::spacing_share(true)).abs() < 0.5 {
+        return Some(0);
+    }
+    let shown = match t.path_align {
+        PathAlign::Baseline => spacing > 0.0,
+        PathAlign::Ascender => spacing < 0.0,
+        PathAlign::Descender | PathAlign::Center => false,
+    };
+    if t.path_effect != PathEffect::Rainbow || !shown || t.vertical {
+        return None;
+    }
+    let closes = bend(t)? == (spacing > 0.0);
+    let number = (spacing / crate::import::spacing_share(closes)).round();
+    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
+}
+
+/// Whether the path of type on a path `t` bends away from the glyphs' tops between its brackets
+/// (else towards them). `None` where it is all but straight there, or bends the other way too by more than
+/// a twentieth as much.
+fn bend(t: &TextObject) -> Option<bool> {
+    /// How many steps the stretch between the brackets is measured in.
+    const STEPS: u32 = 256;
+    let (path, (from, to)) = (ArcPath::new(&shape(t)?), t.kind.path_span()?);
+    let direction = |i: u32| path.at((from + (to - from) * f64::from(i) / f64::from(STEPS)) * path.len()).1;
+    let (mut away, mut towards) = (0.0, 0.0);
+    let mut last = direction(0);
+    for i in 1..=STEPS {
+        let next = direction(i);
+        let turn = last.cross(next).atan2(last.dot(next));
+        if turn > 0.0 {
+            away += turn
+        } else {
+            towards -= turn
+        }
+        last = next;
+    }
+    let (more, less) = if away > towards { (away, towards) } else { (towards, away) };
+    (more > 2e-3 && less <= more / 20.0).then_some(away > towards)
+}
+
+/// The Type on a Path Options of `t` (key 11 of its frame) at `scale`, as the reader's
+/// `PathFrame::read` reads them, each default left out: the effect (key 1), Align to Path (key 2)
+/// and the spacing number ([`spacing_number`], keys 4 and 18). `None` when every option is at its
+/// default. Flip needs no key: flipped type keeps its path running the other way.
+fn path_options(t: &TextObject, scale: f64) -> Option<V> {
+    let effect = match t.path_effect {
+        PathEffect::Rainbow => None,
+        PathEffect::Skew => Some(1),
+        PathEffect::Ribbon3d => Some(2),
+        PathEffect::StairStep => Some(3),
+        PathEffect::Gravity => Some(4),
+    };
+    let align = match t.path_align {
+        PathAlign::Ascender => Some(0),
+        PathAlign::Descender => Some(1),
+        PathAlign::Center => Some(2),
+        PathAlign::Baseline => None,
+    };
+    let mut d: Vec<(u32, V)> = [(1, effect), (2, align)].into_iter().filter_map(|(k, code)| Some((k, V::Int(code?)))).collect();
+    if let Some(number) = spacing_number(t, scale).filter(|n| *n != 0) {
+        d.extend([(4, V::Int(number)), (18, V::Real(number as f64))]);
+    }
+    if d.is_empty() {
+        return None;
+    }
+    // Key 6 is false wherever files keep options; with it true the reader takes none of them.
+    d.push((6, V::Bool(false)));
+    Some(dict(d))
+}
+
 /// Insert Aki Left or Right `v` as the text document holds it: 0 to [`MAX_AKI`] in 1/1000 em, and 0
 /// for a value that is not a number.
 fn held_aki(v: f64) -> f64 {
@@ -598,9 +680,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
                 // The text document holds the Ascent first baseline by leaving it out, without a minimum.
                 || (t.area.first_baseline == FirstBaseline::Ascent && t.area.first_baseline_min != 0.0)))
         || (matches!(t.kind, TextKind::OnPath { .. })
-            && (t.path_effect != PathEffect::default()
-                || t.path_align != PathAlign::default()
-                || t.path_spacing != 0.0
+            && (spacing_number(t, story_scale(t)).is_none()
                 || end_read_as_none(t)
                 // The writer writes type that starts before its open path starting at the
                 // path's start.
@@ -1306,6 +1386,7 @@ impl TextDoc {
                     place_on(&doc_segs, end)
                 };
                 data.push((6, reals(&[s, e])));
+                data.extend(path_options(t, scale).map(|o| (11, o)));
             }
         }
         f.push((2, dict(data)));
