@@ -366,7 +366,7 @@ pub struct Renderer {
     band_pixels: fx::BandPixels,
     /// Shared draw charges in the draw being recorded ([`Self::record_band_pixels`]), keyed by
     /// the unique number of each pattern tile or shared Rasterize image draw.
-    band_shared: std::collections::BTreeMap<u64, u64>,
+    band_shared: fx::SharedCharges,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).

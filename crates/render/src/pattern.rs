@@ -40,7 +40,8 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
 /// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
-/// neutral mark reference and visibility probe.
+/// neutral mark reference and visibility probe. A tile whose Rasterize images depended on the frame's band work also has
+/// the number of transparent Bitmap passes that hold it, so it never replaces a tile with all its bands.
 type TileKey = (
     String,
     u64,
@@ -50,6 +51,7 @@ type TileKey = (
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
+    Option<u8>,
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
@@ -119,8 +121,9 @@ struct TileEntry {
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
-    /// The page pass that draws this tile when its bands fall back.
-    band_work_fallback: Option<u64>,
+    /// Whether the tile's Rasterize images depended on the frame's band work. Such a tile is reused
+    /// only in a pass that holds its charge.
+    band_work_fallback: bool,
     /// Pixels planned for Rasterize bands in this tile and in the tiles its art shows.
     band_pixels: BandPixels,
     contour_fallbacks: usize,
@@ -521,7 +524,7 @@ impl Drop for TileFrame {
                 let mut c = c.borrow_mut();
                 if c.frame_has_fallbacks.take() == Some(true) {
                     for tiles in &mut c.tiles {
-                        tiles.retain(|entry| entry.band_work_fallback.is_none());
+                        tiles.retain(|entry| !entry.band_work_fallback);
                     }
                 }
             });
@@ -549,7 +552,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let params = (def.tile, def.tile_type, def.overlap);
     let plate_generation = f.plates.map(|plates| plates.generation);
     let rasterize_bands = crate::fx::draws_in_bands(f.opts);
-    let key_for = |draft: bool| {
+    let key_for = |draft: bool, bitmap_depth: Option<u8>| {
         (
             name.to_string(),
             scale.to_bits(),
@@ -569,6 +572,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
+            bitmap_depth,
         )
     };
     let cms = vectorcraft_color::cms::active();
@@ -591,8 +595,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && e.params == params
                         && same_art(&e.art, &def.art)
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
-                        && charged.admits(&e.band_pixels)
-                        && e.band_work_fallback.is_none_or(|pass| pass == charged.pass)
+                        && if e.band_work_fallback { charged.holds(&e.band_pixels) } else { charged.admits(&e.band_pixels) }
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
                 })
                 .map(|e| {
@@ -600,7 +603,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback.is_some(), e.band_pixels.clone()),
+                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, e.band_pixels.clone()),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -609,10 +612,14 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 })
         })
     };
+    // The tile with all its bands when they fit, else the one this pass has drawn without some.
+    let bitmap_depth = charged.bitmap_depth();
+    let find =
+        |draft: bool| lookup(&key_for(draft, None)).or_else(|| if rasterize_bands { lookup(&key_for(draft, Some(bitmap_depth))) } else { None });
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
     // only the others are drawn and kept apart for them.
-    let still = lookup(&key_for(false));
-    let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { lookup(&key_for(true)) } else { still.clone() };
+    let still = find(false);
+    let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { find(true) } else { still.clone() };
     let keep_marks = |editor_marks| {
         // The tile can contain blend groups of its own, even in a Normal outer frame.
         if editor_marks && let Some(marks) = f.blended_editor_marks {
@@ -645,7 +652,6 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
             let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
-            let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
@@ -675,8 +681,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             keep_marks(editor_marks);
             r.stats.contour_fallbacks += fallbacks;
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
-            let fallback_pass = band_work_fallback.then_some(r.band_pixels.pass);
-            let band_pixels = r.charge_shared_draw(band_pixels);
+            let key = key_for(images.3, band_work_fallback.then_some(bitmap_depth));
+            let band_pixels = r.charge_shared_draw(band_pixels, band_work_fallback);
             let failed = crate::paint::decode_failures() - before;
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
@@ -712,7 +718,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     failed,
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
-                    band_work_fallback: fallback_pass,
+                    band_work_fallback,
                     band_pixels,
                     contour_fallbacks: fallbacks,
                     image_left_out,

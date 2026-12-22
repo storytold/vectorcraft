@@ -138,38 +138,73 @@ pub(super) fn frame_banded_pixel_budget() -> u64 {
     }
 }
 
+/// The two passes in which a transparent Bitmap draws its content.
+#[derive(Clone, Copy)]
+pub(super) enum BitmapPasses {
+    /// The CMY and K planes ([`Renderer::paint_in_inks`]).
+    Inks = 1,
+    /// The live and coverage draws ([`Renderer::bitmap_passes`]).
+    Coverage = 2,
+}
+
+/// The charge of one shared draw.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedCharge {
+    pixels: u64,
+    /// The kinds of [`BitmapPasses`] that charged this draw together with the other pass's own
+    /// draws, as a bit set. A later Bitmap with the same kind of passes reuses it free in both.
+    paired: u8,
+}
+
+/// The charges of shared draws (pattern tiles and Rasterize images), keyed by unique draw number.
+pub(crate) type SharedCharges = BTreeMap<u64, SharedCharge>;
+
+/// Add `charges` to `to`, counting each shared draw once.
+fn add_shared(to: &mut SharedCharges, charges: &SharedCharges) {
+    for (draw, charge) in charges {
+        to.entry(*draw).or_insert(*charge).paired |= charge.paired;
+    }
+}
+
 /// Source pixels planned for Rasterize bands by a frame, ink pass, raster or pattern tile.
 /// Each shared draw has a unique charge that cache reuses carry.
 #[derive(Clone, Default)]
 pub(crate) struct BandPixels {
-    /// The frame or page ink pass these charges belong to.
-    pub(crate) pass: u64,
     /// Pixels planned outside the shared draw charges in `shared`.
     own: u64,
-    /// Pixels planned by each shared draw (a pattern tile or Rasterize image), keyed by its
-    /// unique draw number. Each reuse carries the same charges. Draws that plan no pixels of
-    /// their own have no entry of their own.
-    shared: BTreeMap<u64, u64>,
+    /// The shared draws, each free to reuse in this pass. A draw that plans no pixels of its own has
+    /// an entry of its own only when it depends on the pixels that were left.
+    shared: SharedCharges,
+    /// How many transparent Bitmap passes hold what is being drawn.
+    bitmap_depth: u8,
 }
 
 impl BandPixels {
-    /// Give this page pass a unique number across renderers that share the tile cache.
-    pub(crate) fn begin_pass(&mut self) {
-        static NEXT_PASS: AtomicU64 = AtomicU64::new(1);
-        self.pass = NEXT_PASS.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Pixels a frame or ink pass with these charges has left for more bands.
     pub(super) fn left(&self) -> u64 {
-        let charged = self.shared.values().fold(self.own, |sum, pixels| sum.saturating_add(*pixels));
+        let charged = self.shared.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
         frame_banded_pixel_budget().saturating_sub(charged)
     }
 
     /// Whether a pass with these charges has room for `charge`.
     pub(crate) fn admits(&self, charge: &Self) -> bool {
-        let pixels =
-            charge.shared.iter().filter(|(id, _)| !self.shared.contains_key(*id)).fold(charge.own, |sum, (_, pixels)| sum.saturating_add(*pixels));
+        let pixels = charge
+            .shared
+            .iter()
+            .filter(|(draw, _)| !self.shared.contains_key(*draw))
+            .fold(charge.own, |sum, (_, draw)| sum.saturating_add(draw.pixels));
         pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether this pass can reuse every shared draw in `charge` free.
+    pub(crate) fn holds(&self, charge: &Self) -> bool {
+        charge.shared.keys().all(|draw| self.shared.contains_key(draw))
+    }
+
+    /// How many transparent Bitmap passes hold what is being drawn. Pattern tiles that depend on the
+    /// pixels left are kept apart for each depth.
+    pub(crate) fn bitmap_depth(&self) -> u8 {
+        self.bitmap_depth
     }
 
     /// Charge `pixels` planned outside shared draws.
@@ -180,12 +215,15 @@ impl BandPixels {
     /// Add `charge`, counting each shared draw once.
     fn add(&mut self, charge: &Self) {
         self.reserve(charge.own);
-        self.shared.extend(&charge.shared);
+        add_shared(&mut self.shared, &charge.shared);
     }
 
-    /// Add the charges of another pass that started from `start`, as this one did.
-    pub(super) fn add_pass(&mut self, start: &Self, pass: Self) {
-        self.add(&Self { pass: pass.pass, own: pass.own.saturating_sub(start.own), shared: pass.shared });
+    /// The charges each of a transparent Bitmap's `passes` starts with: the same pixels are left, and
+    /// the only shared draws free to reuse are those an earlier Bitmap charged in both its passes.
+    fn bitmap_start(&self, passes: BitmapPasses) -> Self {
+        let (shared, charged): (SharedCharges, SharedCharges) = self.shared.iter().partition(|(_, draw)| draw.paired & passes as u8 != 0);
+        let own = charged.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
+        Self { own, shared, bitmap_depth: self.bitmap_depth.saturating_add(1) }
     }
 }
 
@@ -197,23 +235,42 @@ impl Renderer {
         let outer = std::mem::take(&mut self.band_shared);
         let out = draw(self);
         let shared = std::mem::replace(&mut self.band_shared, outer);
-        self.band_shared.extend(&shared);
-        (out, BandPixels { pass: self.band_pixels.pass, own: self.band_pixels.own.saturating_sub(before), shared })
+        add_shared(&mut self.band_shared, &shared);
+        (out, BandPixels { own: self.band_pixels.own.saturating_sub(before), shared, ..Default::default() })
+    }
+
+    /// Run one of a transparent Bitmap's `passes`, starting from the charges in `start`, and return
+    /// the band pixels it charges.
+    pub(super) fn bitmap_band_pass<T>(&mut self, start: &BandPixels, passes: BitmapPasses, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        self.band_pixels = start.bitmap_start(passes);
+        self.record_band_pixels(draw)
+    }
+
+    /// Restore the charges in `start` and add those of both `passes` of a transparent Bitmap.
+    pub(super) fn charge_bitmap_passes(&mut self, start: BandPixels, passes: BitmapPasses, drawn: [BandPixels; 2]) {
+        self.band_pixels = start;
+        for mut charge in drawn {
+            for draw in charge.shared.values_mut() {
+                draw.paired |= passes as u8;
+            }
+            self.replay_band_pixels(&charge);
+        }
     }
 
     /// Charge the band pixels of a reused raster, shared Rasterize image or pattern tile.
     pub(crate) fn replay_band_pixels(&mut self, charge: &BandPixels) {
         self.band_pixels.add(charge);
-        self.band_shared.extend(&charge.shared);
+        add_shared(&mut self.band_shared, &charge.shared);
     }
 
     /// Charge a shared draw's band pixels and return the charge for reuse.
     /// Each draw gets a new number for its own pixels and carries the charges of nested shared draws.
-    pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels) -> BandPixels {
-        let mut charge = BandPixels { pass: drawn.pass, own: 0, shared: drawn.shared };
-        if drawn.own > 0 {
+    /// A draw that `depends_on_left` pixels gets a number even when it plans none of its own.
+    pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels, depends_on_left: bool) -> BandPixels {
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if drawn.own > 0 || depends_on_left {
             static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
-            charge.shared.insert(NEXT_DRAW.fetch_add(1, Ordering::Relaxed), drawn.own);
+            charge.shared.insert(NEXT_DRAW.fetch_add(1, Ordering::Relaxed), SharedCharge { pixels: drawn.own, paired: 0 });
         }
         self.replay_band_pixels(&charge);
         charge
@@ -222,7 +279,7 @@ impl Renderer {
     /// Convert a recorded draw's own pixels into a shared charge without charging them twice.
     pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels) -> BandPixels {
         self.band_pixels.own = self.band_pixels.own.saturating_sub(drawn.own);
-        self.charge_shared_draw(drawn)
+        self.charge_shared_draw(drawn, false)
     }
 }
 

@@ -171,17 +171,36 @@ fn transparent_bitmap_planes_in_a_rasterize_band_give_pattern_tiles_the_same_all
 /// Render `d` in bands of at most 40,000 pixels with `frame_budget` band pixels for the frame, and
 /// count the Rasterize images drawn without their bands.
 fn render_with_band_budgets(r: &mut Renderer, d: &Document, frame_budget: u64) -> (Rendered, u64) {
+    with_band_budgets(frame_budget, |opts| r.render(d, 200, 200, Affine::IDENTITY, opts))
+}
+
+/// Draw with the budgets and count of [`render_with_band_budgets`].
+fn with_band_budgets<T>(frame_budget: u64, draw: impl FnOnce(&RenderOptions) -> T) -> (T, u64) {
     use crate::fx::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
 
     let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
     let budget = RASTERIZE_BUDGET.replace(40_000.0);
     let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
     let before = crate::rasterize_band_fallbacks();
-    let image = r.render(d, 200, 200, Affine::IDENTITY, &opts);
+    let drawn = draw(&opts);
     let fallbacks = crate::rasterize_band_fallbacks() - before;
     FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
     RASTERIZE_BUDGET.set(budget);
-    (image, fallbacks)
+    (drawn, fallbacks)
+}
+
+/// Put the document's object `index` into a group with a transparent Bitmap Rasterize at 72 ppi,
+/// after the `effects` before it. Below the object, the group holds 40% black over the same box.
+fn put_in_transparent_bitmap(d: &mut Document, index: usize, rect: Rect, mut effects: Vec<vectorcraft_doc::Effect>) {
+    let layer = Some(d.layers[0].id);
+    let filled = d.children_mut(layer).unwrap().remove(index);
+    let mut under = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    under.opacity = 0.4;
+    let mut bitmap = Node::group(d.alloc_id(), vec![Arc::new(under), filled]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+    effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    bitmap.appearance.effects = effects;
+    d.insert(layer, index, bitmap).unwrap();
 }
 
 /// Rectangles over the boxes in `fills`, bottom first, each filled with the pattern named beside it.
@@ -301,18 +320,20 @@ fn a_cached_raster_of_a_whole_tile_is_not_reused_after_a_partly_banded_one() {
     assert!(warm.pixels == fresh.pixels, "both renderers draw the same tile");
 }
 
-/// A new page ink pass redraws a fallback tile, whether the Bitmap uses "Checks" directly or
-/// inside "Outer". A charge for "Checks" also leaves room for an additional image in "Outer"
-/// when the overall allowance is the same.
+/// Both ink passes of a transparent Bitmap draw the same images of a tile in bands when an earlier
+/// object has painted the tile in the page's ink plane, so both page planes hold the same Bitmap.
+/// The Bitmap uses "Checks" directly or inside "Outer".
 #[test]
-fn a_fallback_tile_is_redrawn_in_an_ink_pass_with_more_band_pixels() {
-    for (pattern, outer, second_bitmap, budget) in
-        [("Checks", false, false, 260_000), ("Outer", true, false, 260_000), ("Outer", true, true, 370_000)]
+fn transparent_bitmap_ink_passes_make_the_same_choice_for_a_tile_painted_earlier() {
+    for (pattern, outer, second_bitmap, budget, at) in
+        [("Checks", false, false, 260_000, 105), ("Outer", true, false, 260_000, 105), ("Outer", true, true, 370_000, 115)]
     {
+        let bitmap = Rect::new(100.0, 100.0, 200.0, 200.0);
         let mut d = doc_with_two_rasterized_patterns(&[
             ("Checks", Rect::new(0.0, 0.0, 100.0, 100.0)),
             ("Other", Rect::new(0.0, 100.0, 100.0, 200.0)),
-            (pattern, Rect::new(100.0, 100.0, 200.0, 200.0)),
+            (pattern, bitmap),
+            ("Checks", Rect::new(100.0, 0.0, 200.0, 100.0)),
         ]);
         if outer {
             add_outer_pattern(&mut d);
@@ -321,21 +342,57 @@ fn a_fallback_tile_is_redrawn_in_an_ink_pass_with_more_band_pixels() {
             add_second_bitmap(&mut d, 2, Rect::new(11.0, 11.0, 19.0, 19.0));
         }
         d.color_mode = ColorMode::Cmyk;
-        let layer = Some(d.layers[0].id);
-        let filled = d.children_mut(layer).unwrap().remove(2);
-        let mut bitmap = Node::group(d.alloc_id(), vec![filled]);
-        let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
-        bitmap.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
-        d.insert(layer, 2, bitmap).unwrap();
+        put_in_transparent_bitmap(&mut d, 2, bitmap, vec![]);
 
-        // The K pass reuses the charged "Checks" K tile directly or inside "Outer". With the second
-        // image, both passes have about 146,000 pixels left at the Bitmap. In the CMY pass the K
-        // tile spends about 112,000 on "Checks" and cannot fit its own image of about 71,000 pixels.
-        // In the K pass "Checks" is already charged, so the second image fits.
-        let (image, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, budget);
-        assert_eq!(fallbacks, 2, "{pattern} at {budget}: only the Bitmap's other plane falls back in each pass");
-        assert_eq!(image.pixel(5, 5), [0; 4], "{pattern} at {budget}: the first rectangle's K tile applies the Bitmap cutoff on its own grid");
+        // "Checks" and "Other" leave about 36,000 or 146,000 pixels. Each pass has to fit "Checks", of
+        // about 112,000, again. With the second image it does, and leaves too little for that image's
+        // 71,000.
+        let mut r = Renderer::new();
+        let (image, fallbacks) = render_with_band_budgets(&mut r, &d, budget);
+        assert_eq!(fallbacks, 4, "{pattern} at {budget}: one image falls back in each pass of the Bitmap, in each page plane");
+        // The image that falls back keeps its 40% black, and with the 40% black under it reaches
+        // the Bitmap's cutoff. Drawn in bands it is clear, and the black under it alone is not enough.
+        assert_eq!(image.pixel(at, at)[3], 255, "{pattern} at {budget}: the page's CMY plane has the pixel");
+        let (inks, _) = with_band_budgets(budget, |opts| r.render_region_inks(&d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, opts));
+        let k = inks[(at as usize * 200 + at as usize) * 4 + 3];
+        assert!(k > 0, "{pattern} at {budget}: the page's K plane has the pixel too");
+        for (x, y) in [(5, 5), (105, 5)] {
+            assert_eq!(image.pixel(x, y), [0; 4], "{pattern} at {budget}: the tile outside the Bitmap at ({x}, {y}) keeps all its bands");
+        }
     }
+}
+
+/// The live and coverage draws of a transparent Bitmap make the same choice for a tile that an
+/// earlier object has painted at full coverage.
+#[test]
+fn bitmap_live_and_coverage_draws_make_the_same_choice_for_a_tile_painted_earlier() {
+    let bitmap = Rect::new(100.0, 0.0, 200.0, 200.0);
+    let mut d = doc_with_two_rasterized_patterns(&[("Checks", Rect::new(0.0, 0.0, 100.0, 200.0)), ("Checks", bitmap)]);
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    put_in_transparent_bitmap(&mut d, 1, bitmap, vec![blur]);
+
+    // The first object's tile takes about 112,000 pixels, and each draw of the Bitmap as many again.
+    for (budget, expected) in [(150_000, 2), (350_000, 0)] {
+        let (_, fallbacks) = with_band_budgets(budget, |opts| {
+            let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
+            Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+        });
+        assert_eq!(fallbacks, expected, "with {budget} pixels, the tile falls back in both draws or in neither");
+    }
+}
+
+/// A transparent Bitmap reuses the tiles that an earlier one charged in both ink planes, so two
+/// Bitmaps of the same pattern look the same when the allowance holds one tile of each plane.
+#[test]
+fn transparent_bitmaps_with_the_same_pattern_share_its_tiles() {
+    let (first, second) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 100.0, 200.0, 200.0));
+    let mut d = doc_with_two_rasterized_patterns(&[("Checks", first), ("Checks", second)]);
+    d.color_mode = ColorMode::Cmyk;
+    put_in_transparent_bitmap(&mut d, 0, first, vec![]);
+    put_in_transparent_bitmap(&mut d, 1, second, vec![]);
+    let (image, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 260_000);
+    assert_eq!(fallbacks, 0, "the second Bitmap reuses the tiles of both planes");
+    assert_eq!(image.pixel(105, 105), image.pixel(5, 5));
 }
 
 /// A partly banded tile keeps its pixels when an unrelated pattern spends more of the allowance.

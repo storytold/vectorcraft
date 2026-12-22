@@ -675,7 +675,6 @@ impl Renderer {
     /// under them. The art blends only with itself, as it does on the canvas, where the paper is
     /// drawn apart from it: a Screen glow on the bare page stays visible on a white background (#6125).
     fn draw_frame<P: FramePixels>(&mut self, f: &Frame, w: u16, h: u16) -> P {
-        self.band_pixels.begin_pass();
         #[cfg(test)]
         FRAME_DRAWS.set(FRAME_DRAWS.get().saturating_add(1));
         let (threads, opts) = (self.threads, f.opts);
@@ -994,7 +993,6 @@ impl Renderer {
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
         let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
         let mut draw = |r: &mut Self, ink| {
-            r.band_pixels.begin_pass();
             ctx.reset();
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
             (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);

@@ -3379,32 +3379,41 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
     });
 }
 
+/// Both passes of a transparent Bitmap have to fit a tile that only one of them could reuse. The
+/// tiles they charge are free in both passes of a later Bitmap with the same kind of passes.
 #[test]
-fn tile_draw_charges_across_passes() {
-    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET};
+fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET};
 
-    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
-    let start = BandPixels::default();
-    let mut drawn = BandPixels::default();
-    drawn.reserve(20);
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
     let mut r = Renderer::new();
-    let kept = r.charge_shared_draw(drawn.clone());
-    let first = r.band_pixels.clone();
+    let kept = r.charge_shared_draw(tile.clone(), false);
 
-    r.band_pixels = start.clone();
-    r.charge_shared_draw(drawn);
-    let mut separate = first.clone();
-    separate.add_pass(&start, r.band_pixels.clone());
+    let start = r.band_pixels.clone();
+    let (reused_left, reused) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
+        r.replay_band_pixels(&kept);
+        r.band_pixels.left()
+    });
+    let (drawn_left, drawn) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
+        r.charge_shared_draw(tile, false);
+        r.band_pixels.left()
+    });
+    r.charge_bitmap_passes(start, BitmapPasses::Inks, [reused, drawn]);
+    let left = r.band_pixels.left();
 
-    r.band_pixels = start.clone();
-    r.replay_band_pixels(&kept);
-    let mut reused = first;
-    reused.add_pass(&start, r.band_pixels);
-
-    let (separate_left, reused_left) = (separate.left(), reused.left());
+    // Leave less than the tile's 20 pixels.
+    r.band_pixels.reserve(40);
+    let start = r.band_pixels.clone();
+    let [inks, coverage] =
+        [BitmapPasses::Inks, BitmapPasses::Coverage].map(|passes| r.bitmap_band_pass(&start, passes, |r| r.band_pixels.admits(&kept)).0);
     FRAME_BANDED_PIXEL_BUDGET.set(budget);
-    assert_eq!(separate_left, 60, "each independent tile draw charges its own pixels");
-    assert_eq!(reused_left, 80, "both passes share the charge of a kept tile");
+
+    assert_eq!([reused_left, drawn_left], [50, 50], "both passes have the same pixels left after the tile");
+    assert_eq!(left, 50, "the kept tile is charged once and the tile drawn again is charged again");
+    assert!(inks, "a later Bitmap reuses the tiles of both ink planes");
+    assert!(!coverage, "live and coverage passes have not both charged the tile");
 }
 
 /// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy
