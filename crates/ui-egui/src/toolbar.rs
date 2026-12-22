@@ -1200,6 +1200,18 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, stacked: bool) {
     if let Some(value) = picked.filter(|value| *value != float) {
         app.run("tool.setOption", json!({"key":"float","value":value})).ok();
     }
+    // Only an elbow turns, so only an elbow can pass around a shape.
+    let around = opts["around"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(around))
+        .label(tl!("Route Around Shapes"))
+        .id_salt("connectorAround")
+        .enabled(matches!(route, "elbow" | "rounded"))
+        .show(ui)
+        .value()
+        .copied();
+    if let Some(value) = picked.filter(|value| *value != around) {
+        app.run("tool.setOption", json!({"key":"around","value":value})).ok();
+    }
 }
 
 /// The Circle tool's Control bar: From Center (the first point is the circle's center and the

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::connector::{Attachment, Binding, Connector, MAX_WAYPOINTS, Route, attach};
+use vectorcraft_doc::connector::{Attachment, Binding, Connector, MAX_WAYPOINTS, Route, attach, waypoints_around};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded, arrow?: bool, select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded, arrow?: bool, around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -99,6 +99,12 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
     let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
     let arrow = switch_or(p, "arrow", false, CREATE)?;
+    // The way around shapes is looked for once, here: after this the connector keeps the waypoints it was given.
+    let waypoints = if switch_or(p, "around", false, CREATE)? {
+        waypoints_around(&st.doc, &st.doc.symbol_boxes(), route, from, to, [start.map(|b| b.object), end.map(|b| b.object)])
+    } else {
+        Vec::new()
+    };
     if let Some(stroke) = appearance.stroke_mut() {
         // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
         stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
@@ -108,8 +114,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
-        let mut node = Node::path(id, route.path_between(from, to), appearance);
+        let mut node = Node::path(id, route.path_through(from, to, &waypoints, None), appearance);
         node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius: None });
+        node.extras_mut().connector_waypoints = waypoints;
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
         Ok(id)
@@ -598,6 +605,30 @@ mod tests {
             session.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(session.execute("connector.get", &query).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_connector_drawn_around_a_shape_keeps_that_way_as_waypoints_when_a_shape_moves() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let bounds = |session: &Session, id: &Value| {
+            let doc = &session.active().unwrap().doc;
+            vectorcraft_doc::connector::target_bounds(doc, doc.node(NodeId(id.as_u64().unwrap())).unwrap(), &doc.symbol_boxes()).unwrap()
+        };
+        let (a, b) = (bounds(&session, &left), bounds(&session, &right));
+        // A shape in the gap between the two, on the line the plain elbow takes.
+        let gap = json!({"x": a.x1 + (b.x0 - a.x1) * 0.4, "y": a.y0.min(b.y0) - 5.0, "width": (b.x0 - a.x1) * 0.2, "height": a.y1.max(b.y1) - a.y0.min(b.y0) + 10.0});
+        session.execute("shape.rectangle", &gap).unwrap();
+        let ends = |around: bool| json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow", "around": around});
+        let waypoints = |session: &mut Session, id: &Value| session.execute("connector.get", &json!({"id": id})).unwrap()["waypoints"].clone();
+        let plain = session.execute("connector.create", &ends(false)).unwrap()["id"].clone();
+        assert_eq!(waypoints(&mut session, &plain), json!([]), "without `around` the elbow crosses the shape");
+        let id = session.execute("connector.create", &ends(true)).unwrap()["id"].clone();
+        let drawn = waypoints(&mut session, &id);
+        assert!(!drawn.as_array().unwrap().is_empty(), "the way around is kept as waypoints");
+        // Moving a connected shape reroutes through the same waypoints: no new way around is looked for.
+        session.execute("object.move", &json!({"ids": [right], "dx": 0.0, "dy": 80.0})).unwrap();
+        assert_eq!(waypoints(&mut session, &id), drawn);
     }
 
     #[test]

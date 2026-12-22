@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
+mod around;
 mod sides;
 
 pub use sides::CORNER_RADIUS;
@@ -512,15 +513,26 @@ impl Route {
 fn elbow_corners(a: Point, b: Point, a_dir: Vec2, b_dir: Vec2) -> Vec<Point> {
     let a_vertical = a_dir.y.abs() > a_dir.x.abs();
     let b_vertical = b_dir.y.abs() > b_dir.x.abs();
+    // Ends that face the same way are joined past both of them, not along the line they share.
+    let past = 2.0 * sides::LEAD;
     if a_vertical && b_vertical {
-        let y = (a.y + b.y) / 2.0;
+        let y = if a_dir.y * b_dir.y > 0.0 && a.x != b.x {
+            if a_dir.y > 0.0 { a.y.max(b.y) + past } else { a.y.min(b.y) - past }
+        } else {
+            (a.y + b.y) / 2.0
+        };
         vec![Point::new(a.x, y), Point::new(b.x, y)]
     } else if a_vertical {
         vec![Point::new(a.x, b.y)]
     } else if b_vertical {
         vec![Point::new(b.x, a.y)]
     } else {
-        let x = (a.x + b.x) / 2.0;
+        let level = |v: Vec2| v.x != 0.0 && v.x.abs() >= v.y.abs();
+        let x = if level(a_dir) && level(b_dir) && a_dir.x * b_dir.x > 0.0 && a.y != b.y {
+            if a_dir.x > 0.0 { a.x.max(b.x) + past } else { a.x.min(b.x) - past }
+        } else {
+            (a.x + b.x) / 2.0
+        };
         vec![Point::new(x, a.y), Point::new(x, b.y)]
     }
 }
@@ -569,6 +581,65 @@ pub fn attach(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding>, Po
     }
     let Some((_, a, b)) = best else { return [None, None] };
     [(!first.is_empty()).then_some(a), (!second.is_empty()).then_some(b)]
+}
+
+/// The waypoints that take a new `route` from `from` to `to` around shapes: around the objects `ends` names,
+/// which it is attached to, and around the other objects in its way. None when the route is not an elbow, when
+/// the plain elbow already crosses nothing, and when there is no way around. The waypoints are found once, for a
+/// connector that is being drawn: a connector keeps them when its objects move, as it keeps any waypoints.
+pub fn waypoints_around(
+    doc: &Document,
+    symbols: &SymbolBoxes,
+    route: Route,
+    from: Attachment,
+    to: Attachment,
+    ends: [Option<NodeId>; 2],
+) -> Vec<Point> {
+    if !matches!(route, Route::Elbow | Route::Rounded) {
+        return Vec::new();
+    }
+    let bounds = |id: NodeId| doc.node(id).and_then(|node| target_bounds(doc, node, symbols));
+    // An end with no direction, such as a center, starts inside its object: there is no going around that one.
+    let own = [(ends[0], from), (ends[1], to)].map(|(end, at)| end.filter(|_| at.direction != Vec2::ZERO).and_then(bounds));
+    // What is inside an object the route is attached to is part of that object.
+    let mut inside_an_end = std::collections::HashSet::new();
+    for end in ends.into_iter().flatten().filter_map(|id| doc.node(id)) {
+        end.walk(&mut |node| {
+            inside_an_end.insert(node.id);
+        });
+    }
+    let mut others = Vec::new();
+    doc.walk(|node| {
+        if node.children().is_none_or(|children| children.is_empty())
+            && doc.is_visible(node.id)
+            && !inside_an_end.contains(&node.id)
+            && let Some(r) = target_bounds(doc, node, symbols)
+            && r.width() > 0.0
+            && r.height() > 0.0
+        {
+            others.push(r);
+        }
+    });
+    let corners = |waypoints: &[Point]| -> Vec<Point> {
+        let path = Route::Elbow.path_through(from, to, waypoints, None).to_bezpath();
+        around::simplify(path.elements().iter().filter_map(|el| el.end_point()).collect())
+    };
+    let plain = corners(&[]);
+    if !own.iter().flatten().chain(&others).any(|r| around::crosses(&plain, r)) {
+        return Vec::new();
+    }
+    let wanted = around::corners(from, to, own, &others);
+    // A way around that crosses as much as the plain elbow is no better than it.
+    let crossed = |points: &[Point]| own.iter().flatten().chain(&others).filter(|r| around::crosses(points, r)).count();
+    if wanted.len() < 3 || crossed(&wanted) >= crossed(&plain) {
+        return Vec::new();
+    }
+    // An elbow turns once on its way to a waypoint, so every other corner is enough where the legs fall that way.
+    let inner = &wanted[1..wanted.len() - 1];
+    let same = |got: &[Point]| got.len() == wanted.len() && got.iter().zip(&wanted).all(|(p, q)| p.distance(*q) <= 1e-6);
+    let every_other = |skip: usize| inner.iter().copied().skip(skip).step_by(2).collect::<Vec<_>>();
+    let waypoints = [every_other(1), every_other(0)].into_iter().find(|picked| same(&corners(picked))).unwrap_or_else(|| inner.to_vec());
+    if waypoints.len() > MAX_WAYPOINTS { Vec::new() } else { waypoints }
 }
 
 /// The object's extent in document coordinates if a connector can attach to it.
@@ -831,6 +902,51 @@ mod tests {
         assert_eq!(Route::Rounded.path(a, Point::new(300.0, 100.0), Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0)).subpaths[0].anchors.len(), 2);
         assert_eq!(serde_json::from_str::<Route>("\"orthogonal\"").unwrap(), Route::Elbow);
         assert_eq!(serde_json::to_string(&Route::Rounded).unwrap(), "\"rounded\"");
+    }
+
+    #[test]
+    fn a_new_elbow_goes_around_a_shape_in_its_way_and_stays_plain_where_nothing_is() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let (a, b) = (insert_box(&mut doc, 100.0, 400.0), insert_box(&mut doc, 700.0, 400.0));
+        let auto = |object| Some(Binding { object, port: Port::Auto });
+        let around = |doc: &Document, route: Route| {
+            let symbols = doc.symbol_boxes();
+            let [from, to] = attach(doc, &symbols, [(auto(a), Point::ZERO), (auto(b), Point::ZERO)], true).map(Option::unwrap);
+            let waypoints = waypoints_around(doc, &symbols, route, from, to, [Some(a), Some(b)]);
+            let corners: Vec<Point> =
+                Route::Elbow.path_through(from, to, &waypoints, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+            (waypoints, corners)
+        };
+        assert!(around(&doc, Route::Elbow).0.is_empty(), "nothing is in the way of the plain elbow");
+        let blocker = insert_box(&mut doc, 400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let wall = target_bounds(&doc, doc.node(blocker).unwrap(), &symbols).unwrap();
+        let (waypoints, corners) = around(&doc, Route::Elbow);
+        assert!(!waypoints.is_empty() && !around::crosses(&corners, &wall), "{corners:?} passes around {wall:?}");
+        assert_eq!(around(&doc, Route::Rounded).0, waypoints, "a rounded elbow takes the same way");
+        assert!(around(&doc, Route::Straight).0.is_empty() && around(&doc, Route::Curved).0.is_empty(), "the other routes stay direct");
+        // Ends on the centers of their shapes go around the shape between them too.
+        let center = |object| Some(Binding { object, port: Port::Center });
+        let [from, to] = attach(&doc, &symbols, [(center(a), Point::ZERO), (center(b), Point::ZERO)], true).map(Option::unwrap);
+        let through = waypoints_around(&doc, &symbols, Route::Elbow, from, to, [Some(a), Some(b)]);
+        let corners: Vec<Point> =
+            Route::Elbow.path_through(from, to, &through, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+        assert!(!through.is_empty() && !around::crosses(&corners, &wall), "{corners:?}");
+        // A hidden shape is not in the way.
+        doc.node_mut(blocker).unwrap().visible = false;
+        assert!(around(&doc, Route::Elbow).0.is_empty());
+    }
+
+    #[test]
+    fn an_elbow_between_ends_that_face_the_same_way_passes_beyond_both() {
+        let down = Vec2::new(0.0, 1.0);
+        let (a, b) = (Point::new(100.0, 200.0), Point::new(400.0, 180.0));
+        let corners: Vec<Point> = Route::Elbow.path(a, b, down, down).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+        assert_eq!(corners.len(), 4);
+        assert!(corners[1].y > a.y.max(b.y) && corners[1].y == corners[2].y, "the level leg is below both ends: {corners:?}");
+        let right = Vec2::new(1.0, 0.0);
+        let corners: Vec<Point> = Route::Elbow.path(a, b, right, right).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+        assert!(corners[1].x > a.x.max(b.x) && corners[1].x == corners[2].x, "the upright leg is right of both ends: {corners:?}");
     }
 
     #[test]

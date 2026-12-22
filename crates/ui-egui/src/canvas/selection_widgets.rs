@@ -119,7 +119,7 @@ struct ConnectorMarks {
     waypoints: Vec<Pos2>,
     /// The waypoint the keyboard acts on.
     active: Option<Pos2>,
-    /// Where a new waypoint is offered.
+    /// The middles of an elbow's legs, and where another route offers a new waypoint.
     middles: Vec<Pos2>,
     /// Lines of the route a dragged end would give and of the signs where it would attach.
     lines: Vec<Vec<Pos2>>,
@@ -387,6 +387,7 @@ impl Layout {
                         connector_edit::Part::End(false) => tl!("Smart Connector Start").to_string(),
                         connector_edit::Part::End(true) => tl!("Smart Connector End").to_string(),
                         connector_edit::Part::Waypoint(i) => format!("{} {}", tl!("Smart Connector Waypoint"), i + 1),
+                        _ if handles.legs.is_some() => format!("{} {}", tl!("Smart Connector Segment"), marks.middles.len()),
                         _ => format!("{} {}", tl!("Add Smart Connector Waypoint"), marks.middles.len()),
                     };
                     if let Some(item) = self.items.last_mut() {
@@ -588,26 +589,24 @@ impl Component for SelectionWidgets {
                 for at in &m.dots {
                     draw.data_fill(&PaintShape::Circle(*at, r * 0.6), m.color);
                 }
-                // An end is a ring, a waypoint a filled square, and a place for a new waypoint a small plus sign.
+                // An end is a filled square, a waypoint a ring, and the middle of a leg or of a piece a filled dot.
                 for at in &m.ends {
-                    let ring = PaintShape::Circle(*at, r);
-                    draw.fill(&ring, style.halo);
-                    draw.stroke(&ring, StrokeWidth::Medium, m.color);
-                }
-                for at in &m.waypoints {
                     let square = PaintShape::Rect(Rect::from_center_size(*at, Vec2::splat(style.handle)), CornerRadius::same(1));
                     draw.data_fill(&square, m.color);
                     draw.stroke(&square, StrokeWidth::Thin, style.halo);
+                }
+                for at in &m.waypoints {
+                    let ring = PaintShape::Circle(*at, r);
+                    draw.fill(&ring, style.halo);
+                    draw.stroke(&ring, StrokeWidth::Medium, m.color);
                 }
                 if let Some(at) = m.active {
                     draw.stroke(&PaintShape::Circle(at, r * 1.6), StrokeWidth::Medium, m.color);
                 }
                 for at in &m.middles {
-                    for arm in [Vec2::new(r, 0.0), Vec2::new(0.0, r)] {
-                        let bar = PaintShape::Path(vec![*at - arm, *at + arm]);
-                        draw.stroke(&bar, StrokeWidth::Thick, style.halo);
-                        draw.stroke(&bar, StrokeWidth::Medium, m.color);
-                    }
+                    let dot = PaintShape::Circle(*at, r * 0.8);
+                    draw.data_fill(&dot, m.color);
+                    draw.stroke(&dot, StrokeWidth::Thin, style.halo);
                 }
             }
         });

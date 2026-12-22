@@ -1,13 +1,16 @@
-//! The handles a selected smart connector shows on the canvas in place of a bounding box and anchor points: its two
-//! ends, its waypoints, the middle of each piece of its route, where a new waypoint is offered, and its legs.
+//! The handles a selected smart connector shows on the canvas in place of a bounding box and anchor points.
 //!
-//! Dragging an end attaches it somewhere else. Dragging a waypoint moves it, and dragging a middle adds a waypoint
-//! there. A press with Cmd held adds a waypoint on a leg, or removes the waypoint pressed when it does not move.
+//! Dragging an end attaches it somewhere else. An elbow, sharp or rounded, shows a handle in the middle of each of
+//! its legs: dragging it moves the leg across its length, and the legs beside it grow or shrink to follow. A leg
+//! that ends on the connector's end cannot leave it, so it keeps a lead out of the end and a new leg joins the lead
+//! to the moved part. A straight or curved route shows its waypoints and the middle of each piece, where a new
+//! waypoint is offered: dragging a waypoint moves it, dragging a middle adds one, and a press with Cmd held adds a
+//! waypoint on the line or removes the waypoint pressed when it does not move.
 
 use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::connector::{MAX_WAYPOINTS, Port};
+use vectorcraft_doc::connector::{MAX_WAYPOINTS, Port, Route};
 use vectorcraft_doc::{Document, NodeId, Selection};
 
 use crate::connector::{End, Snap, connector_ends, end_marks, route_ends};
@@ -38,7 +41,8 @@ pub enum Part {
     /// An end: the path's last point when true.
     End(bool),
     Waypoint(usize),
-    /// The middle of the piece of the route that a new waypoint at this index would split.
+    /// The middle of a leg of an elbow, by the leg's index, or of the piece of another route that a new waypoint at
+    /// this index would split.
     Middle(usize),
     /// Anywhere else on the route.
     Leg,
@@ -60,9 +64,15 @@ pub fn part_key(ordinal: usize, part: Part) -> u64 {
 pub struct Handles {
     pub id: NodeId,
     pub ends: [Point; 2],
+    /// The waypoints that show a handle: none on an elbow, whose legs carry the handles.
     pub waypoints: Vec<Point>,
-    /// Where a new waypoint is offered, with the index it would take. A middle crowded by its neighbours is left out.
+    /// The middle of each leg of an elbow with the leg's index, or where another route offers a new waypoint with the
+    /// index it would take. A middle crowded by its neighbours is left out.
     pub middles: Vec<(usize, Point)>,
+    /// The corners of an elbow from end to end, both included. None for another route.
+    pub legs: Option<Vec<Point>>,
+    /// The waypoints the connector keeps.
+    stored: Vec<Point>,
     /// The route as drawn.
     pub path: BezPath,
     spans: Vec<BezPath>,
@@ -81,8 +91,22 @@ impl Handles {
         let node = cx.doc.node(id).filter(|node| cx.doc.is_editable(node.id))?;
         let connector = node.extras().connector?;
         let ends = connector_ends(node)?;
-        let waypoints = node.extras().connector_waypoints.clone();
+        let stored = node.extras().connector_waypoints.clone();
         let [from, to] = route_ends(cx, End { at: ends[0], binding: connector.start }, End { at: ends[1], binding: connector.end });
+        let path = node.path_data()?.to_bezpath();
+        if matches!(connector.route, Route::Elbow | Route::Rounded) {
+            let sharp = Route::Elbow.path_through(from, to, &stored, None).to_bezpath();
+            let corners = tidy(sharp.elements().iter().filter_map(|el| el.end_point()).collect());
+            let room = cx.tol(3.0 * REACH);
+            let middles = corners
+                .windows(2)
+                .enumerate()
+                .filter(|(_, leg)| leg[0].distance(leg[1]) >= room)
+                .map(|(i, leg)| (i, leg[0].midpoint(leg[1])))
+                .collect();
+            return Some(Self { id, ends, waypoints: vec![], middles, legs: Some(corners), stored, path, spans: vec![] });
+        }
+        let waypoints = stored.clone();
         let spans = connector.route.spans(from, to, &waypoints);
         let stops: Vec<Point> = std::iter::once(ends[0]).chain(waypoints.iter().copied()).chain(std::iter::once(ends[1])).collect();
         let room = cx.tol(2.5 * REACH);
@@ -93,7 +117,7 @@ impl Handles {
             .enumerate()
             .filter(|&(i, middle)| waypoints.len() < MAX_WAYPOINTS && stops[i].distance(middle) >= room && stops[i + 1].distance(middle) >= room)
             .collect();
-        Some(Self { id, ends, waypoints, middles, path: node.path_data()?.to_bezpath(), spans })
+        Some(Self { id, ends, waypoints, middles, legs: None, stored, path, spans })
     }
 
     /// The handles with their places, the ones a press prefers first.
@@ -124,6 +148,62 @@ impl Handles {
     }
 }
 
+/// `points` without repeated points and without points on a straight run or at the tip of a leg that runs out and
+/// straight back. The first and last stay.
+fn tidy(points: Vec<Point>) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        let last = i + 1 == points.len();
+        if out.last().is_some_and(|before| before.distance(p) <= 1e-6) {
+            if last && out.len() > 1 {
+                out.pop();
+                out.push(p);
+            }
+            continue;
+        }
+        while let [.., before, corner] = out.as_slice() {
+            let (u, v) = (*corner - *before, p - *corner);
+            if u.cross(v).abs() <= 1e-6 * (1.0 + u.hypot() * v.hypot()) {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        if out.last().is_none_or(|before| before.distance(p) > 1e-6) || last {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The corners of an elbow after leg `i` of `corners` is moved across its length to the coordinate `to`: its `y` for
+/// a level leg, its `x` for an upright one. A leg that ends on an end of the route keeps a lead out of that end, half
+/// the leg long, and a new leg joins the lead to the moved part.
+fn moved_leg(corners: &[Point], i: usize, to: f64) -> Vec<Point> {
+    let (a, b) = (corners[i], corners[i + 1]);
+    let level = (a.y - b.y).abs() <= (a.x - b.x).abs();
+    let shift = |p: Point| if level { Point::new(p.x, to) } else { Point::new(to, p.y) };
+    let (first, last) = (i == 0, i + 2 == corners.len());
+    let mut out = corners[..i].to_vec();
+    match (first, last) {
+        (true, true) => {
+            let (lead, tail) = (a.lerp(b, 0.25), a.lerp(b, 0.75));
+            out.extend([a, lead, shift(lead), shift(tail), tail, b]);
+        }
+        (true, false) => {
+            let lead = a.midpoint(b);
+            out.extend([a, lead, shift(lead), shift(b)]);
+        }
+        (false, true) => {
+            let tail = a.midpoint(b);
+            out.extend([shift(a), shift(tail), tail, b]);
+        }
+        (false, false) => out.extend([shift(a), shift(b)]),
+    }
+    out.extend_from_slice(&corners[i + 2..]);
+    tidy(out)
+}
+
 /// `p` moved onto the nearest line through `from` at a multiple of 45°.
 fn constrained(from: Point, p: Point) -> Point {
     let v = p - from;
@@ -145,6 +225,8 @@ pub struct ConnectorDrag {
     cmd: bool,
     moved: bool,
     began: bool,
+    /// The corners of the elbow at the press, when the press is on one.
+    legs: Option<Vec<Point>>,
     /// The waypoints while the drag runs, with the one being dragged at `index`.
     waypoints: Vec<Point>,
     index: usize,
@@ -162,8 +244,10 @@ impl ConnectorDrag {
         if part == Part::Leg && !mods.cmd {
             return None;
         }
-        let mut waypoints = handles.waypoints.clone();
+        let mut waypoints = handles.stored.clone();
         match part {
+            // The middle of an elbow's leg moves the leg: it adds no waypoint of its own.
+            Part::Middle(_) if handles.legs.is_some() => {}
             Part::Middle(i) => waypoints.insert(i, handles.middles.iter().find(|m| m.0 == i).map_or(p, |m| m.1)),
             Part::Leg => waypoints.insert(index, p),
             _ => {}
@@ -177,6 +261,7 @@ impl ConnectorDrag {
             cmd: mods.cmd,
             moved: false,
             began: false,
+            legs: handles.legs.clone(),
             waypoints,
             index,
             snap: Snap::default(),
@@ -191,7 +276,7 @@ impl ConnectorDrag {
 
     /// The connector pressed and the waypoint the press holds, which the keyboard then acts on. An end holds none.
     pub fn waypoint(&self) -> Option<(NodeId, usize)> {
-        (!matches!(self.part, Part::End(_))).then_some((self.id, self.index))
+        (!matches!(self.part, Part::End(_)) && self.legs.is_none()).then_some((self.id, self.index))
     }
 
     /// The connector whose line, not an end or a waypoint, the press is on.
@@ -230,6 +315,30 @@ impl ConnectorDrag {
                 other.binding.zip(end.binding).is_some_and(|(a, b)| a.object == b.object && (a.port == Port::Auto || b.port == Port::Auto));
             self.target = (!same_object && from.at.distance(to.at) >= cx.tol(2.0)).then_some(end);
             return vec![];
+        }
+        if let (Some(corners), Part::Middle(i)) = (&self.legs, self.part) {
+            let Some((a, b)) = corners.get(i).copied().zip(corners.get(i + 1).copied()) else { return vec![] };
+            let level = (a.y - b.y).abs() <= (a.x - b.x).abs();
+            let across = |q: Point| if level { q.y } else { q.x };
+            let mut to = across(a) + across(p) - across(self.pressed);
+            if !mods.alt {
+                // The leg is drawn into line with the corners and ends beside it, where the route is then simpler.
+                let pull = cx.tol(MAGNET);
+                let others = corners.iter().enumerate().filter(|&(at, _)| at != i && at != i + 1).map(|(_, q)| across(*q));
+                to = others.filter(|c| (c - to).abs() <= pull).min_by(|c, d| (c - to).abs().total_cmp(&(d - to).abs())).unwrap_or(to);
+            }
+            let moved = moved_leg(corners, i, to);
+            if moved.len() > MAX_WAYPOINTS + 2 {
+                return vec![];
+            }
+            let mut out = vec![];
+            if !self.began {
+                self.began = true;
+                out.push(Action::Begin("Smart Connector Segment".into()));
+            }
+            let list: Vec<[f64; 2]> = moved[1..moved.len() - 1].iter().map(|w| [w.x, w.y]).collect();
+            out.push(Action::Preview("connector.set".into(), json!({"id": self.id, "waypoints": list})));
+            return out;
         }
         let stops: Vec<Point> = std::iter::once(ends[0]).chain(self.waypoints.iter().copied()).chain(std::iter::once(ends[1])).collect();
         let (before, after) = (stops[self.index], stops[self.index + 2]);
@@ -293,7 +402,7 @@ impl ConnectorDrag {
         if let (Part::End(last), true, Some(end)) = (self.part, self.moved, self.target) {
             return vec![Action::Exec("connector.set".into(), json!({"id": self.id, if last { "end" } else { "start" }: end.params()}))];
         }
-        if self.moved || !self.cmd {
+        if self.moved || !self.cmd || self.legs.is_some() {
             return vec![];
         }
         let mut waypoints = self.waypoints;
@@ -339,6 +448,10 @@ mod tests {
 
     /// Two squares joined by an elbow connector from the first's right side to the second's left side, selected.
     fn joined() -> (Document, Selection, NodeId, [NodeId; 2]) {
+        joined_by(Route::Elbow)
+    }
+
+    fn joined_by(route: Route) -> (Document, Selection, NodeId, [NodeId; 2]) {
         let mut doc = Document::new(600.0, 400.0);
         let layer = doc.layers[0].id;
         let mut boxes = [NodeId(0); 2];
@@ -351,10 +464,9 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let (a, a_dir) = start.resolve(&doc, &symbols).unwrap();
         let (b, b_dir) = end.resolve(&doc, &symbols).unwrap();
-        let path = Route::Elbow.path_between(Attachment { at: a, direction: a_dir }, Attachment { at: b, direction: b_dir });
+        let path = route.path_between(Attachment { at: a, direction: a_dir }, Attachment { at: b, direction: b_dir });
         let mut node = Node::path(doc.alloc_id(), path, Appearance::default_art());
-        node.extras_mut().connector =
-            Some(Connector { route: Route::Elbow, start: Some(start), end: Some(end), keep_copied_route: false, radius: None });
+        node.extras_mut().connector = Some(Connector { route, start: Some(start), end: Some(end), keep_copied_route: false, radius: None });
         let id = doc.insert(Some(layer), usize::MAX, node).unwrap();
         let mut selection = Selection::default();
         selection.set([id]);
@@ -375,7 +487,7 @@ mod tests {
         assert_eq!(handles.len(), 1);
         let parts = handles[0].parts();
         assert_eq!(parts.iter().filter(|(part, _)| matches!(part, Part::End(_))).count(), 2);
-        assert_eq!(parts.iter().filter(|(part, _)| matches!(part, Part::Middle(_))).count(), 1, "one piece, so one new waypoint");
+        assert_eq!(parts.iter().filter(|(part, _)| matches!(part, Part::Middle(_))).count(), 1, "one leg, so one handle in its middle");
         assert!(only_connectors(&doc, &selection));
         selection.set([id, boxes[0]]);
         assert!(!only_connectors(&doc, &selection));
@@ -383,8 +495,46 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_middle_adds_a_waypoint_as_one_step_and_a_cmd_press_adds_or_removes_one() {
+    fn dragging_the_middle_of_an_elbows_leg_moves_the_leg_and_a_leg_on_an_end_keeps_a_lead_out_of_it() {
         let (mut doc, selection, id, _) = joined();
+        let paint = paint();
+        // The elbow is one level leg from (160, 130) to (400, 130), and both its ends are fixed: moved down, it keeps
+        // a lead out of each end and two new legs join the leads to the moved part.
+        let ctx = cx(&doc, &selection, &paint);
+        let middle = Handles::of(&ctx)[0].middles[0].1;
+        assert!(ConnectorDrag::hit(&ctx, middle, Mods::default()).unwrap().finish().is_empty(), "a press without a move changes nothing");
+        assert!(
+            ConnectorDrag::hit(&ctx, Point::new(170.0, 130.0), Mods { cmd: true, ..Mods::default() }).is_none(),
+            "an elbow's line takes no waypoint"
+        );
+        let mut drag = ConnectorDrag::hit(&ctx, middle, Mods::default()).unwrap();
+        let first = drag.drag(&ctx, middle + Vec2::new(9.0, 50.0), Mods::default());
+        assert!(matches!(&first[0], Action::Begin(_)));
+        let moved = waypoints(&first[1]);
+        assert_eq!(moved, [[220.0, 130.0], [220.0, 180.0], [340.0, 180.0], [340.0, 130.0]], "only the leg's level follows the pointer");
+        assert_eq!(drag.drag(&ctx, middle + Vec2::new(9.0, 55.0), Mods::default()).len(), 1, "one step holds the whole drag");
+        assert!(drag.waypoint().is_none(), "a leg is not a waypoint for the keyboard");
+        assert!(matches!(drag.finish()[..], [Action::Commit]));
+
+        // The leg in the middle has a leg on each side, so it moves and they stretch: no leg is added.
+        doc.node_mut(id).unwrap().extras_mut().connector_waypoints = moved.iter().map(|w| Point::new(w[0], w[1])).collect();
+        let ctx = cx(&doc, &selection, &paint);
+        let handles = &Handles::of(&ctx)[0];
+        assert_eq!((handles.middles.len(), handles.waypoints.len()), (5, 0), "a handle on each leg and none on the waypoints");
+        let low = Point::new(280.0, 180.0);
+        let mut drag = ConnectorDrag::hit(&ctx, low, Mods::default()).unwrap();
+        let down = drag.drag(&ctx, low + Vec2::new(0.0, 40.0), Mods::default());
+        assert_eq!(waypoints(down.last().unwrap()), [[220.0, 130.0], [220.0, 220.0], [340.0, 220.0], [340.0, 130.0]]);
+        // Near the level of the ends it is drawn onto it, and the route is the single leg again. Alt leaves it be.
+        let free = drag.drag(&ctx, Point::new(280.0, 133.0), Mods { alt: true, ..Mods::default() });
+        assert_eq!(waypoints(free.last().unwrap()).len(), 4);
+        let flat = drag.drag(&ctx, Point::new(280.0, 133.0), Mods::default());
+        assert!(waypoints(flat.last().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn dragging_a_middle_adds_a_waypoint_as_one_step_and_a_cmd_press_adds_or_removes_one() {
+        let (mut doc, selection, id, _) = joined_by(Route::Straight);
         let paint = paint();
         let middle = Handles::of(&cx(&doc, &selection, &paint))[0].middles[0].1;
         let ctx = cx(&doc, &selection, &paint);
@@ -420,22 +570,20 @@ mod tests {
 
     #[test]
     fn a_dragged_waypoint_is_drawn_into_line_and_a_waypoint_the_route_does_not_need_is_dropped() {
-        let (mut doc, selection, id, _) = joined();
+        let (mut doc, selection, id, _) = joined_by(Route::Straight);
         let paint = paint();
-        // The elbow runs right from (160, 130) to (400, 130). Two waypoints push a leg out above it.
+        // The line runs from (160, 130) to (400, 130) through two waypoints above it.
         doc.node_mut(id).unwrap().extras_mut().connector_waypoints = vec![Point::new(200.0, 60.0), Point::new(340.0, 60.0)];
         let ctx = cx(&doc, &selection, &paint);
         let mut drag = ConnectorDrag::hit(&ctx, Point::new(340.0, 60.0), Mods::default()).unwrap();
-        // With Alt it goes where the pointer is.
+        // With Alt it goes where the pointer is; without, it is drawn onto its neighbour's level.
         let free = drag.drag(&ctx, Point::new(330.0, 65.0), Mods { alt: true, ..Mods::default() });
         assert_eq!(waypoints(free.last().unwrap()), [[200.0, 60.0], [330.0, 65.0]]);
-        // Without, it is drawn onto its neighbour's level from further than a waypoint is dropped at, and there the
-        // route passes through it anyway.
         let near = drag.drag(&ctx, Point::new(330.0, 65.0), Mods::default());
-        assert_eq!(waypoints(near.last().unwrap()), [[200.0, 60.0]]);
-        // The other one, dragged down to the level both ends share, is not needed either: only its neighbour is left.
+        assert_eq!(waypoints(near.last().unwrap()), [[200.0, 60.0], [330.0, 60.0]]);
+        // The other one, dragged onto the line between its neighbours, is not needed: only its neighbour is left.
         let mut down = ConnectorDrag::hit(&ctx, Point::new(200.0, 60.0), Mods::default()).unwrap();
-        let flat = down.drag(&ctx, Point::new(200.0, 133.0), Mods::default());
+        let flat = down.drag(&ctx, Point::new(250.0, 95.0), Mods::default());
         assert_eq!(waypoints(flat.last().unwrap()), [[340.0, 60.0]]);
     }
 

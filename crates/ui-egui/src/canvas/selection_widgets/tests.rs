@@ -682,10 +682,12 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
     };
     let shown = connectors(&mut app, None);
     let marks = shown.connector.clone().unwrap();
-    assert_eq!((marks.ends.len(), marks.waypoints.len(), marks.middles.len()), (2, 0, 1));
-    assert!(widgets(&shown, Widget::Connector) >= 3, "the ends, the middle and the legs take a press");
+    assert_eq!((marks.ends.len(), marks.waypoints.len()), (2, 0));
+    assert!(!marks.middles.is_empty(), "each leg long enough has a handle in its middle");
+    assert!(widgets(&shown, Widget::Connector) >= 3, "the ends, the middles and the line take a press");
 
-    // Dragging the middle off its leg adds a waypoint (along the leg, the route would not need one); the press keeps its part while the route changes under it.
+    // Dragging the middle of the leg on the start moves it across its length, which leaves a lead out of the start
+    // and so more legs; the press keeps its part while the route changes under it.
     let (v, from) = (view(&app), marks.middles[0]);
     let mut held = None;
     advance(&mut app, &mut held, Widget::Connector, Gesture::Press(v.to_doc(from)), Mods::default());
@@ -695,8 +697,9 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
     assert_eq!(during.items.iter().map(|item| item.index).collect::<Vec<_>>(), [drag.key()], "only the held part is declared");
     advance(&mut app, &mut held, Widget::Connector, Gesture::Release(v.to_doc(from + Vec2::new(0.0, 40.0))), Mods::default());
     let waypoints = |app: &mut VectorcraftApp| app.run("connector.get", json!({"id": id})).unwrap()["waypoints"].as_array().unwrap().len();
-    assert_eq!(waypoints(&mut app), 1);
-    assert_eq!(connectors(&mut app, None).connector.unwrap().waypoints.len(), 1);
+    assert!(waypoints(&mut app) > 0, "the moved leg is kept as waypoints");
+    let after = connectors(&mut app, None).connector.unwrap();
+    assert!(after.waypoints.is_empty() && after.middles.len() >= marks.middles.len(), "an elbow shows its legs' middles, not its waypoints");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(waypoints(&mut app), 0, "one undo takes the whole drag back");
 
@@ -711,7 +714,7 @@ fn the_waypoint_pressed_last_takes_delete_and_the_arrow_keys_and_the_line_takes_
     let mut app = app();
     let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
     let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
-    let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
+    let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "straight"});
     let id = app.run("connector.create", ends).unwrap()["id"].clone();
     let node_id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
     app.run("connector.set", json!({"id": id, "waypoints": [[150.0, 30.0]]})).unwrap();

@@ -1,7 +1,7 @@
 use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
 use craft_geom::{ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, target_bounds};
+use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, target_bounds, waypoints_around};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
@@ -162,6 +162,8 @@ pub(crate) struct ConnectorTool {
     arrow: bool,
     rewire: Option<Rewire>,
     snap: Snap,
+    /// A new elbow takes the plain route, not the way around the shapes in it.
+    direct: bool,
 }
 
 /// The places along an outline segment that the pointer sticks to.
@@ -316,7 +318,7 @@ impl Tool for ConnectorTool {
     }
 
     fn options(&self) -> Value {
-        json!({"route":self.route,"arrow":self.arrow,"float":self.snap.float})
+        json!({"route":self.route,"arrow":self.arrow,"float":self.snap.float,"around":!self.direct})
     }
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
@@ -327,6 +329,8 @@ impl Tool for ConnectorTool {
             ("arrow", _) => Err("Arrow must be on or off".into()),
             ("float", Value::Bool(_)) => Ok(()),
             ("float", _) => Err("Attach to Whole Shapes must be on or off".into()),
+            ("around", Value::Bool(_)) => Ok(()),
+            ("around", _) => Err("Route Around Shapes must be on or off".into()),
             _ => Err(format!("Unknown Smart Connector option `{key}`")),
         }
     }
@@ -346,6 +350,11 @@ impl Tool for ConnectorTool {
             "float" => {
                 if let Some(float) = value.as_bool() {
                     self.snap.float = float;
+                }
+            }
+            "around" => {
+                if let Some(around) = value.as_bool() {
+                    self.direct = !around;
                 }
             }
             _ => {}
@@ -396,7 +405,7 @@ impl Tool for ConnectorTool {
                     }
                     None => vec![Action::Exec(
                         "connector.create".into(),
-                        json!({"start":start.params(),"end":end.params(),"route":self.route,"arrow":self.arrow}),
+                        json!({"start":start.params(),"end":end.params(),"route":self.route,"arrow":self.arrow,"around":!self.direct}),
                     )],
                 };
             }
@@ -430,7 +439,14 @@ impl Tool for ConnectorTool {
         let ends = match shown {
             Some((route, [first, last])) => {
                 let [from, to] = route_ends(cx, first, last);
-                overlays.push(Overlay::Path { path: route.path_between(from, to).to_bezpath(), color, width: 1.0, dashed: false });
+                // A new connector shows the way around shapes it will take; a moved end keeps the connector's waypoints.
+                let waypoints = if self.rewire.is_none() && !self.direct {
+                    let ends = [first.binding.map(|b| b.object), last.binding.map(|b| b.object)];
+                    waypoints_around(cx.doc, &cx.doc.symbol_boxes(), route, from, to, ends)
+                } else {
+                    Vec::new()
+                };
+                overlays.push(Overlay::Path { path: route.path_through(from, to, &waypoints, None).to_bezpath(), color, width: 1.0, dashed: false });
                 vec![(first, from.at), (last, to.at)]
             }
             None => vec![(end, end.at)],
@@ -555,6 +571,7 @@ mod tests {
                         "end": [240.0, 240.0],
                         "route": Route::Straight,
                         "arrow": false,
+                        "around": true,
                     })
                 )],
                 "the hollow center binds in both views"
@@ -616,7 +633,10 @@ mod tests {
         let auto = |object| json!(Binding { object, port: Port::Auto });
         assert_eq!(
             tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 430.0, 120.0)),
-            vec![Action::Exec("connector.create".into(), json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false}))]
+            vec![Action::Exec(
+                "connector.create".into(),
+                json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false, "around": true})
+            )]
         );
         // A drag that ends inside the shape it began in draws nothing.
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 120.0, 180.0));
