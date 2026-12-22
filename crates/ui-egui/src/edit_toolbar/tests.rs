@@ -208,6 +208,7 @@ fn toggling_draw_mode_controls_keeps_the_drawer_open() {
                     nodes = frame_in(&mut app, &ctx, size, time + 0.05 * f64::from(k), vec![]);
                 }
                 time += 0.5;
+                assert_eq!(app.ui.toolbar_show.draw_mode, n % 2 == 1, "click {} on {label} should toggle the row", n + 1);
                 assert!(app.ui.tools_drawer, "click {} on {label} closed the drawer (two columns {double}, window {size:?})", n + 1);
             }
             assert!(app.ui.toolbar_show.draw_mode, "four clicks on {label} leave it on (two columns {double}, window {size:?})");
@@ -239,15 +240,21 @@ fn scrolling_the_tools_panel_keeps_the_drawer_open() {
         frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
     }
     assert!(app.ui.tools_drawer, "premise: scrolled to the foot, the drawer is open");
+    let nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
+    let rail_button = |nodes: &Nodes| named(nodes, EDIT).into_iter().find(|rect| rect.width() <= opener.width() + 1.0);
+    let foot = rail_button(&nodes).expect("the rail's Edit Toolbar button");
+    let mut moved = false;
     for step in 0..30 {
         time += 0.05;
         frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(2.0)]);
         for _ in 0..3 {
             time += 0.05;
-            frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+            let nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+            moved |= rail_button(&nodes).is_some_and(|rect| (rect.center().y - foot.center().y).abs() > 1.0);
         }
         assert!(app.ui.tools_drawer, "a scroll up by {} points closed the drawer", 2 * (step + 1));
     }
+    assert!(moved, "the wheel moved the Tools rail’s Edit Toolbar button");
 }
 
 #[test]
