@@ -717,11 +717,11 @@ pub(super) fn rows_changed() -> String {
     tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
-/// Whether the parent asks for a screen or web color.
-fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> bool {
+/// Whether the parent previews swatches for CMYK artwork or CMYK export output.
+fn draws_printable_swatches(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str, cmyk_document: bool) -> bool {
     dialogs.with(|h| {
         let open = h.open_dialogs();
-        let Some(dialog) = open.iter().find(|d| d.id == parent) else { return false };
+        let Some(dialog) = open.iter().find(|d| d.id == parent) else { return cmyk_document };
         // The shared dialogs use framework keys of their own or have no key.
         let kind = if h.get_by_id::<craft::ui::patterns::form_dialogs::HostedSaveForWeb>(parent).is_some() {
             Some(super::save_for_web::KIND)
@@ -746,12 +746,12 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
                 | super::live_paint_gaps::KIND
                 | super::shape_builder_options::KIND
                 | super::tile_edge_color::KIND,
-            ) => true,
+            ) => false,
             Some("jpgOptions" | "tiffOptions" | "psdOptions" | "bmpOptions" | "tgaOptions") => h
                 .get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(parent)
-                .is_some_and(|dialog| dialog.fields().text("colorModel") != Some("cmyk")),
-            Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
-            _ => false,
+                .is_some_and(|dialog| dialog.fields().text("colorModel") == Some("cmyk")),
+            Some(super::artboard_options::KIND) => cmyk_document && key != super::artboard_options::GUIDE_LABEL,
+            _ => cmyk_document,
         }
     })
 }
@@ -775,7 +775,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
         let (swatches, listed) = swatch_view_of(app, over_recolor);
-        let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
+        let printed = draws_printable_swatches(&dialogs, parent, &key, cmyk);
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
