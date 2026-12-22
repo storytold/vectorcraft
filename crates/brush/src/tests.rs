@@ -357,7 +357,7 @@ fn bent_line(turn: f64, before: f64, after: f64) -> BezPath {
 }
 
 /// At a corner of the path the outer edges of the art run on until they meet, to either side,
-/// also where the art has anchors of its own at the corner; past the sharpest turn that gets a
+/// also where the art has anchors of its own at the corner or lies far from the origin; past the sharpest turn that gets a
 /// point they are joined straight (#13733).
 #[test]
 fn art_brush_runs_to_a_point_at_a_corner() {
@@ -368,7 +368,7 @@ fn art_brush_runs_to_a_point_at_a_corner() {
         Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
     };
     let half = 2.0;
-    for art in [bar(&[0.0, 10.0]), bar(&[0.0, 5.0, 10.0])] {
+    for art in [bar(&[0.0, 10.0]), bar(&[0.0, 5.0, 10.0]), bar(&[1e6, 1e6 + 10.0])] {
         let brush = art_brush(art, ArtScale::Stretch);
         let reach = |turn: f64, before: f64, after: f64| {
             reach_outside(&stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(turn, before, after), &stroke(1.0)), turn)

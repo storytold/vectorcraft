@@ -197,7 +197,7 @@ fn miter((a, ta): (Point, Vec2), (b, tb): (Point, Vec2)) -> Option<Point> {
 
 /// Whether two art x are the same but for rounding.
 fn same_x(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9 * a.abs().max(1.0)
+    (a - b).abs() <= 1e-11 * a.abs().max(1.0)
 }
 
 /// The part ([`Bend`]) of a piece of an outline whose middle is at art x `x`. A piece that runs

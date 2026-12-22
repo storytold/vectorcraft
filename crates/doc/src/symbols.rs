@@ -2694,13 +2694,15 @@ mod tests {
         symbol(&mut d, "Angle", vec![angle]);
         let inner = instance(&mut d, "Angle", Affine::IDENTITY);
         symbol(&mut d, "Holder", vec![inner]);
+        let placed = ["Angle", "Holder"].map(|name| {
+            let turned = instance(&mut d, name, Affine::rotate(0.4) * Affine::scale(0.5));
+            (name, turned, instance(&mut d, name, Affine::scale_non_uniform(1.0, 0.1)))
+        });
         let (plain, brushed) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
         let pad = |n: &Node| n.visual_bounds_with(&plain).unwrap().x0 - n.visual_bounds_with(&brushed).unwrap().x0;
-        for name in ["Angle", "Holder"] {
-            let turned = instance(&mut d, name, Affine::rotate(0.4) * Affine::scale(0.5));
-            assert!((pad(&turned) - 24.0 * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(&turned));
-            let squeezed = instance(&mut d, name, Affine::scale_non_uniform(1.0, 0.1));
-            assert!(pad(&squeezed) > 24.0 / (84f64).to_radians().cos(), "{name}, squeezed: {}", pad(&squeezed));
+        for (name, turned, squeezed) in &placed {
+            assert!((pad(turned) - 24.0 * 2f64.sqrt()).abs() < 1e-6, "{name}: {}", pad(turned));
+            assert!(pad(squeezed) > 24.0 / (84f64).to_radians().cos(), "{name}, squeezed: {}", pad(squeezed));
         }
     }
 
