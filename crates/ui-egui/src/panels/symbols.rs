@@ -939,11 +939,19 @@ fn marked(app: &VectorcraftApp) -> Vec<String> {
     if *of != st.uid {
         return vec![];
     }
-    if picks.len() <= 1 {
+    // A few names are often found near the start of the list, without allocating an index.
+    if picks.len() <= 8 {
         return picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect();
     }
-    let names: HashSet<&str> = st.doc.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
-    picks.iter().filter(|name| names.contains(name.as_str())).cloned().collect()
+    // Index the picks rather than the document, and stop as soon as every picked name is found.
+    let mut missing: HashSet<&str> = picks.iter().map(String::as_str).collect();
+    for symbol in &st.doc.symbols {
+        missing.remove(symbol.name.as_str());
+        if missing.is_empty() {
+            return picks.clone();
+        }
+    }
+    picks.iter().filter(|name| !missing.contains(name.as_str())).cloned().collect()
 }
 
 /// Picks the symbols `names` of the active document, as Select All Unused does; none clears the
