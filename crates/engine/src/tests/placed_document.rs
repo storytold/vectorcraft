@@ -3392,6 +3392,86 @@ fn expanding_a_blend_of_placed_documents_keeps_its_symbol_instances() {
     assert_eq!(doc.symbols.len(), 1, "every copy uses one symbol");
 }
 
+/// The steps of an expanded blend between placed documents of two sizes draw the strokes and pattern
+/// tiles in the art of the file's symbols as the canvas draws them in the blend.
+#[test]
+fn expanding_a_blend_of_placed_documents_places_the_art_of_its_symbols_in_each_step() {
+    let dir = Folder::new("placed-expand-blend-symbol-art");
+    let src = dir.file("symbols.vectorcraft");
+    let mut d = Document::new(200.0, 100.0);
+    let mut rect = |r: Rect, look: Appearance| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), look));
+    let solid = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+    // The stroke covers x 20 to 40 at the left side of the frame.
+    let frame = rect(Rect::new(30.0, 30.0, 100.0, 70.0), Appearance::basic(solid(BLUE), solid(RED), 20.0));
+    let tiles = Paint::Pattern { pattern: "Stripes".into(), xf: craft_geom::Affine::IDENTITY };
+    let tiled = rect(Rect::new(130.0, 20.0, 190.0, 80.0), Appearance::basic(tiles, Paint::None, 0.0));
+    let mut stripes = vectorcraft_doc::PatternDef::new("Stripes", vec![rect(Rect::new(0.0, 0.0, 20.0, 40.0), look(BLUE))]);
+    stripes.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    d.patterns.push(stripes);
+    for (i, (name, art)) in [("Frame", frame), ("Tiled", tiled)].into_iter().enumerate() {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(Some(d.layers[0].id), i, shown).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let keys = [[50, 135, 60, 30], [240, 120, 120, 60]].map(|rect| {
+        let r = s.execute("file.place", &json!({"path": src, "rect": rect})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let r = s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let blend = NodeId(r["id"].as_u64().unwrap());
+    // How the canvas places the file in each step.
+    let mut placements = vec![];
+    for step in vectorcraft_render::expand_live(s.doc().unwrap().doc.node(blend).unwrap()) {
+        step.walk(&mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                placements.push(p.art_xf(Rect::new(0.0, 0.0, 200.0, 100.0)).unwrap());
+            }
+        });
+    }
+    let scales: Vec<f64> = placements.iter().map(|m| m.determinant().sqrt()).collect();
+    assert!(scales.len() == 3 && scales[0] < scales[1] && scales[1] < scales[2], "{scales:?}");
+    let before = picture(&s);
+    s.select(|_, sel| sel.set([blend])).unwrap();
+    s.execute("object.expand", &json!({})).unwrap();
+    let after = picture(&s);
+
+    let doc = &s.doc().unwrap().doc;
+    let steps = doc.node(blend).unwrap().children().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (i, (step, m)) in steps.iter().zip(&placements).enumerate() {
+        let mut shown = vec![];
+        step.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                shown.push((symbol.clone(), n.art_stroke_scale()));
+            }
+        });
+        assert_eq!(shown.len(), 2, "step {i}: {shown:?}");
+        assert_eq!(shown[0].0, "Frame", "step {i}");
+        assert!((shown[0].1 - scales[i]).abs() < 1e-9, "step {i}: {shown:?}, {scales:?}");
+        let tiled = doc.symbols.iter().find(|s| s.name == shown[1].0).unwrap();
+        let Paint::Pattern { xf, .. } = &tiled.art.appearance.fill().unwrap().paint else { panic!("step {i}: the tiles stay tiles") };
+        for (a, b) in xf.as_coeffs().into_iter().zip(m.as_coeffs()) {
+            assert!((a - b).abs() < 1e-9, "step {i}: {xf:?}, {m:?}");
+        }
+        // Inside the stroke, and inside the frame next to it.
+        for (x, want) in [(36.0, RED), (44.0, BLUE)] {
+            let at = *m * craft_geom::Point::new(x, 50.0);
+            for (what, picture) in [("the blend", &before), ("the steps", &after)] {
+                let color = picture_at(picture, at.x as usize, at.y as usize);
+                assert!(near(color, want), "step {i}, {what} at {at:?}: {color:?}");
+            }
+        }
+    }
+    let mut names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Frame", "Tiled", "Tiled 2", "Tiled 3"], "the steps share the frame");
+    let share = changed(&before, &after);
+    assert!(share < 0.005, "{share} of the picture changed");
+}
+
 /// The copies that Expand makes for the steps of a blend count against its limit together. The copy
 /// of a placed document outside a blend does not.
 #[test]

@@ -17,7 +17,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -941,57 +940,82 @@ fn verified_placed_file(
 /// The copy replaces the placed document where it is stored, including in opacity-mask art and
 /// in the art of a symbol, graph design or pattern.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
-    expand_with(d, id, cmd, &mut EditableArt::default())
+    expand_all(d, &[id], cmd, |_, _| Ok(()))
 }
 
-/// The art of the placed files that one command has expanded in a document, by the key and the path
-/// of each file. Another copy of a file is made from it, so the file is read, and its resources
-/// join the document, once.
-#[derive(Default)]
-pub(crate) struct EditableArt(BTreeMap<(String, String), AdoptedArt>);
-
-/// The art of a [`DocumentArt`] whose resources have joined a document.
-struct AdoptedArt {
-    nodes: Vec<Node>,
-    clip: Option<Rect>,
-    frame: Rect,
-    dimensions: bool,
-}
-
-/// [`expand`], with the files already in `art` not read again.
-pub(crate) fn expand_with(d: &mut Document, id: NodeId, cmd: &str, art: &mut EditableArt) -> Result<()> {
-    vectorcraft_doc::cancel::check()?;
-    let n = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
-    let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
-    let a = match art.0.entry((p.key.clone(), p.link.path.clone())) {
-        Entry::Occupied(read) => read.into_mut(),
-        Entry::Vacant(unread) => {
-            let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", id.0)))?;
-            let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
-                .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-            let DocumentArt { mut doc, mut nodes, clip, frame, .. } =
-                document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
-            let m = p.art_xf(frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
-            super::symbols::fit(&mut doc, &mut nodes, m, cmd)?;
-            super::adopt::adopt(d, &doc, &mut nodes, cmd)?;
-            let mut dimensions = false;
-            for node in &nodes {
-                node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
-            }
-            unread.insert(AdoptedArt { nodes, clip, frame, dimensions })
+/// [`expand`] for each of `ids`. A file they show is read once, its symbols are fitted to all of
+/// its copies together ([`super::symbols::fit_all`]), and its resources join `d` once. Before the
+/// symbols of a file are fitted and its copies are made, `charge` gets each object that shows the
+/// file and the number of objects its copy adds, and an error it returns ends the command.
+pub(crate) fn expand_all(d: &mut Document, ids: &[NodeId], cmd: &str, mut charge: impl FnMut(NodeId, usize) -> Result<()>) -> Result<()> {
+    // The objects that show each file, by its key and path, in the order of the first of them.
+    let mut files: Vec<Vec<NodeId>> = vec![];
+    let mut known = BTreeMap::new();
+    for &id in ids {
+        let p = placed_document(d, id, cmd)?;
+        let file = *known.entry((p.key.clone(), p.link.path.clone())).or_insert(files.len());
+        if file == files.len() {
+            files.push(vec![]);
         }
-    };
-    let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
-    let mut children: Vec<Arc<Node>> = a.nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
-    // A clipping path clips by the frame, not by the shapes of the art.
-    let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
-    if let Some(r) = clip {
-        children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
+        files[file].push(id);
     }
-    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m);
-    let mut out = n.clone();
-    out.kind = art.kind;
-    replace_placed(d, out, a.dimensions)
+    files.iter().try_for_each(|copies| expand_copies(d, copies, cmd, &mut charge))
+}
+
+fn placed_document<'d>(d: &'d Document, id: NodeId, cmd: &str) -> Result<&'d PlacedDocument> {
+    match &d.stored_node(id).ok_or(EngineError::NoNode(id))?.0.kind {
+        NodeKind::PlacedDocument(p) => Ok(p),
+        _ => Err(bad(cmd, format!("object {} is not a placed document", id.0))),
+    }
+}
+
+/// [`expand_all`] for `ids` that show one file.
+fn expand_copies(d: &mut Document, ids: &[NodeId], cmd: &str, charge: &mut impl FnMut(NodeId, usize) -> Result<()>) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
+    let Some(&first) = ids.first() else { return Ok(()) };
+    let p = placed_document(d, first, cmd)?;
+    let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", first.0)))?;
+    let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
+        .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
+    let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
+        document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
+    drop(bytes);
+    // The transforms the copies are placed by, and the one of each copy.
+    let mut placements: Vec<Affine> = vec![];
+    let mut known = BTreeMap::new();
+    let mut copies = vec![];
+    let objects: usize = nodes.iter().map(Node::count_with_masks).sum();
+    for &id in ids {
+        let m = placed_document(d, id, cmd)?.art_xf(frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
+        let at = *known.entry(m.as_coeffs().map(f64::to_bits)).or_insert(placements.len());
+        if at == placements.len() {
+            placements.push(m);
+        }
+        // A clipping path clips by the frame, not by the shapes of the art.
+        let clip = clip.or_else(|| d.stored_in_clipping_path(id).then_some(frame));
+        charge(id, objects + usize::from(clip.is_some()))?;
+        copies.push((id, at, clip));
+    }
+    let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, cmd)?;
+    fitted.adopt(d, &src, &mut nodes, cmd)?;
+    let mut dimensions = false;
+    for node in &nodes {
+        node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
+    }
+    for (id, at, clip) in copies {
+        vectorcraft_doc::cancel::check()?;
+        let mut art: Vec<Node> = nodes.iter().map(|n| d.reid(n)).collect();
+        fitted.show(at, &mut art);
+        let mut children: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
+        if let Some(r) = clip {
+            children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
+        }
+        let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
+        let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        out.kind = art.kind;
+        replace_placed(d, out, dimensions)?;
+    }
+    Ok(())
 }
 
 /// Replace the art in its existing slot, preserving the positions of its siblings.

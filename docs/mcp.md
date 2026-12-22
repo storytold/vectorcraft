@@ -16986,6 +16986,14 @@ file, when those extra definitions hold more objects or path anchors than a file
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
 
+`object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
+included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
+each step without another definition. Effect distances and the size of a symbol with 9-slice guides need a definition
+for each scale, and pattern tiles and unlinked opacity masks one for each place, turn or size. The limits
+above are then for all those copies together, with up to 4,096 definitions besides one for each symbol of the file, and
+the turns and sizes counted for each copy. Past a limit, Expand returns an error and leaves the artwork as it was:
+expand fewer copies at once, or a blend with fewer steps.
+
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
 and it omits file status, paths, and file timestamps. This mode accepts placed documents only.
