@@ -166,7 +166,7 @@ fn select_row(key: &str, label: &'static str, options: Vec<(Value, String)>, def
 
 /// The Cap row of a solid: Solid or Hollow, kept as the JSON Boolean the effect stores.
 pub(super) fn cap_row() -> Param {
-    select_row("cap", c3("Cap"), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
+    select_row("cap", c3(tl_later!("Cap")), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
         |fields, key, value| {
             let solid = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
             fields.set(key, solid);
@@ -321,7 +321,7 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
     out.push(sized(rows.length("bevelWidth", tl!("Width"), (0.0, 1000.0))));
     out.push(sized(rows.length("bevelHeight", tl!("Height"), (0.0, 1000.0))));
     out.push(sized(rows.plain("bevelRepeat", tl!("Repeat"), (1.0, 32.0), 0)));
-    out.push(sized(rows.percent("bevelSpace", c3("Space"), (0.0, 90.0))));
+    out.push(sized(rows.percent("bevelSpace", c3(tl_later!("Space")), (0.0, 90.0))));
     out.push(sized(rows.flag("bevelInside", tl!("Bevel Inside"))));
     out.push(sized(rows.flag("bevelBothSides", tl!("Bevel both sides"))));
     out
@@ -401,7 +401,8 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
     let options = data.bevels.clone();
     let file = data.bevels_file;
     let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get("bevel").cloned()).unwrap_or(Value::Null);
-    Param::custom("bevel", c3("Bevel Shape"), move |ui, fields, _| {
+    let label = c3(tl_later!("Bevel Shape"));
+    Param::custom("bevel", label, move |ui, fields, _| {
         // Marked by index, not label: a custom bevel's name can match another entry's label.
         let builtin = options.iter().take_while(|(_, _, c)| c.is_none()).count();
         let name = fields.text(BEVEL_NAME).unwrap_or_default().to_owned();
@@ -422,7 +423,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         // The row's body may run more than once in a pass: it reports the pick and the press, which apply after it.
         let (mut picked, mut edit) = (None, false);
         let row = Row::new().show(ui, |ui, _| {
-            picked = pick(ui, c3("Bevel Shape"), &titles, current, default_at);
+            picked = pick(ui, label, &titles, current, default_at);
             edit = place == Place::Panel && pressed(ui, tl!("Edit Bevels…"), file, None);
         });
         if let Some((_, v, c)) = picked.and_then(|i| options.get(i)) {
@@ -473,7 +474,8 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let keep = rows.flag("expandVisibleOnly", tl!("Keep visible surfaces only when expanding")).tooltip(tl!(
         "Trim covered geometry on Expand Appearance. Live preview keeps the full surface. Transparent paints and surfaces exceeding visibility limits retain all faces."
     ));
-    let cap = rows.flag("cap", tl!("Cap")).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
+    let cap =
+        rows.flag("cap", c3(tl_later!("Cap"))).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
     let mut out = vec![
         Param::section(tl!("Shape")),
         rows.degrees("angle", tl!("Revolve angle"), (0.0, 360.0), 1),

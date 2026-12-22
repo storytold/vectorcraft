@@ -17,6 +17,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("usePreciseCursors", "Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on."),
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
+    (
+        "searchFindsSettings",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+    ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
         "runStartupScripts",

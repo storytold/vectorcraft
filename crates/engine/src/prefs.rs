@@ -99,6 +99,8 @@ pub struct Prefs {
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
     /// tool does and its keys, for tools that have a description.
     pub show_tool_cards: bool,
+    /// Help › Search Commands… also finds the settings inside panels, dialogs and Preferences pages.
+    pub search_finds_settings: bool,
     /// Other Script… warns before it runs a chosen script.
     pub show_external_script_warning: bool,
     /// General › Run Startup Scripts: the `.jsx` files of the Startup Scripts folder run when the
@@ -828,6 +830,7 @@ impl Default for Prefs {
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
+            search_finds_settings: false,
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
