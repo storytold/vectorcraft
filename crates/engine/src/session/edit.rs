@@ -348,19 +348,22 @@ fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
 }
 
 /// Save the matches worked out for keys changed since `before`, so that the edit enters history
-/// with them. Returns whether any blend's matches changed.
+/// with them, and keep keys on their points of the spine when others were added, removed or
+/// restacked ([`vectorcraft_doc::blend::rekeyed_spec`]). Returns whether any blend changed.
 fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
-    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, Vec<vectorcraft_doc::BlendPairMatches>)>) {
+    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, vectorcraft_doc::live::BlendSpec)>) {
         for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
             let Some(children) = node.children() else { continue };
             let old_children = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
             collect(old_children, children, updates);
-            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { .. })) = (&node.kind, old.map(|n| &n.kind))
+            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { spec: old_spec, .. })) = (&node.kind, old.map(|n| &n.kind))
                 && (old_children.len() != children.len() || old_children.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b)))
             {
-                let matches = vectorcraft_doc::blend::blend_matches(children, spec);
-                if matches != spec.matches {
-                    updates.push((node.id, matches));
+                let rekeyed = vectorcraft_doc::blend::rekeyed_spec(old_children, old_spec, children, spec);
+                let matches = vectorcraft_doc::blend::blend_matches(children, rekeyed.as_ref().unwrap_or(spec));
+                if rekeyed.is_some() || matches != spec.matches {
+                    let spec = rekeyed.unwrap_or_else(|| (**spec).clone());
+                    updates.push((node.id, vectorcraft_doc::live::BlendSpec { matches, ..spec }));
                 }
             }
         }
@@ -372,9 +375,9 @@ fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
         return false;
     }
     let doc = Arc::make_mut(doc);
-    for (id, matches) in updates {
+    for (id, updated) in updates {
         if let Some(NodeKind::Blend { spec, .. }) = doc.node_mut(id).map(|node| &mut node.kind) {
-            spec.matches = matches;
+            **spec = updated;
         }
     }
     true
