@@ -1546,6 +1546,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
@@ -1859,6 +1860,7 @@ impl Session {
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
+            repeater_last: None,
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
@@ -1964,6 +1966,7 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
+            it.repeater_last = None;
             // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
             it.suppress_subject = false;
@@ -2222,6 +2225,7 @@ impl Session {
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
+        let repeater_last = it.repeater_last.take();
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
         // Alt pressed or released during a move drag turns it into a copy or back: name it for
         // what it did in the end.
@@ -2275,6 +2279,9 @@ impl Session {
         let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
             crate::history::TransformAgain::record(st, changed, transform, perspective_again);
+        }
+        if changed && repeater_last.is_some() {
+            self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
