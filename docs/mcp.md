@@ -764,8 +764,10 @@ once those metrics are saved. Unpaired glyphs stay
 fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
 CFF2 cubic outlines and requires matching cubic commands in its weight masters.
 Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
-font units and reports detected changes in fill or winding. Rounding can
-change small gaps and overlaps. Ligature carets follow changes in advance
+font units and reports detected changes in fill or winding, including a thin
+contour whose direction reverses. All four formats refuse a weight master
+whose rounded contour winds the other way from the regular glyph's. Rounding
+can change small gaps and overlaps. Ligature carets follow changes in advance
 across the weight and width axes.
 All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
@@ -7643,8 +7645,10 @@ command whose item ends in … opens its dialog, and the button is dimmed while 
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
-with the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
-own.
+with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
+that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
+one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -8706,9 +8710,9 @@ already walks Image Trace. Short agent entry points:
   Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
   name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
   the format it writes, including `svgz` for an SVG export to a
-  `.svgz` name. Export As, Export Selection, and Save for Office Documents keep the effective `richBlack` value
-  when they record a raster export. An explicit `richBlack` value overrides the `blackOutput` preference for RGB
-  raster output. The recorded step leaves out `acknowledgeLoss`.
+  `.svgz` name. Export As, Export Selection, Save for Office Documents, and Save for Web keep the effective
+  `richBlack` value when they record a raster export. An explicit `richBlack` value overrides the `blackOutput`
+  preference for RGB raster output. The recorded step leaves out `acknowledgeLoss`.
   The status bar explains when a file is written and the action skips its step. This applies to a save or export
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
   settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
@@ -11023,7 +11027,13 @@ or with visible effects on their own fills or strokes stay linked. Both commands
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
-The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
+shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
+the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
+the pointer's move along the grid axis it moved further along (across in a tie), rounded to 0.01 pt, and each axis stops
+at its own shortest step. With Real-time Drawing on, pressing or releasing Shift updates the live preview while the
+pointer stays still. With Real-time Drawing off, the queued change applies when you release the button. These are
+VectorCraft's own rules.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.
@@ -13955,26 +13965,45 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `stroke.set`, `layer.setProps`, `object.align`, `object.distribute`, `swatch.delete`, `swatch.move`,
   `swatch.spotOptions`, `edit.colors.adjustBalance`, `swatch.library.load`, `graphicStyle.loadLibrary`,
   `symbol.loadLibrary`, `brush.loadLibrary`, `dataset.import`, `variable.loadLibrary`, `charStyle.load`,
-  `paraStyle.load`, `textStyle.loadAll` and `svgFilter.import`;
+  `paraStyle.load`, `textStyle.loadAll`, `svgFilter.import`, `swatch.library.save`, `graphicStyle.saveLibrary`,
+  `brush.saveLibrary` and `symbol.saveLibrary`;
+- `document.exportForScreens`, which without a param writes no file and replaces the export settings the document
+  remembers with empty ones, a change that is not an undo step;
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
-  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `artboard.align`,
-  `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-  `attributes.set`, `brush.move`, `css.export`, `dimension.create`, `document.export`, `document.exportDxf`,
-  `document.exportEps`, `document.exportForWeb`, `document.exportPdf`, `document.save`, `document.setup`,
-  `edit.undoGroup.begin`, `edit.undoGroup.end`, `eyedropper.setOptions`, `file.package`, `library.createGroup`,
+  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
+  `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `dimension.create`, `document.export`,
+  `document.exportDxf`, `document.exportEps`, `document.exportForWeb`, `document.exportForWeb.saveColorTable`,
+  `document.exportPdf`, `document.save`, `document.setup`, `edit.undoGroup.begin`, `edit.undoGroup.end`,
+  `eyedropper.setOptions`, `file.info.saveTemplate`, `file.package`, `library.createGroup`,
   `links.placementOptions`, `links.unembed`, `livePaint.gapOptions`, `object.blend.createSpine`,
   `object.blend.setEasing`, `object.intertwine.arrange`, `object.objectsOnPath.options`, `object.puppetWarp.pins`,
-  `object.setBounds`, `object.setLiveShape`, `object.setOverprint`, `object.setProps`, `object.slice.select`,
-  `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`, `paint.setStroke`, `perspective.grid.define`,
-  `perspective.grid.set`, `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`,
-  `stroke.setAdvanced`, `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle` and `type.ruby`;
+  `object.repeater.geometry.apply`, `object.setBounds`, `object.setLiveShape`, `object.setOverprint`,
+  `object.setProps`, `object.slice.select`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`,
+  `paint.setStroke`, `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
+  `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`, `stroke.setAdvanced`,
+  `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle`, `threeD.mapArt` and `type.ruby`;
 - `symbol.new`, which the Symbols panel's New Symbol button and its New Symbol… menu item run through the Symbol
   Options dialog.
 
 They list such a command while the user has changed its shortcut (`overridden: true` in `shortcuts.list`), and
 `shortcuts.set` can change or clear it. When every menu bar item that runs a command gives it the same params, a
 shortcut for that command runs what a click on the item runs: Object › Path › Clean Up…, Print Ink Fixes… and Edit ›
-Find and Replace… open their dialogs.
+Find and Replace… open their dialogs. When another command asks for the values that such a command needs, a shortcut on
+the command that needs them runs the one that asks: `swatch.library.save` opens Save Swatch Library,
+`swatch.library.load` asks for a file, `document.exportPdf` opens Save PDF, `document.exportDxf` opens Export As on
+DXF, `document.save` runs File › Save, and `links.unembed` asks where to write the selected embedded images (the web
+downloads them). When the command that asks is not available, nothing opens and the status bar says why. While the
+Home screen covers the document, a shortcut on a command that acts on the document does nothing. A shortcut on any
+other command that these two lists name, such as `object.align`, runs nothing, and the status bar says that the
+command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+`edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
+`perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
+
+`ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
+The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
+asks before an extension added to the name typed for one image replaces a file. On the web it downloads copies, and the
+images stay embedded.
 
 A command without a menu path of its own is listed when an item of the menu bar runs it with no params, or when every
 item that runs it gives it the same params. It is listed in the group named by the first part of its id. These
@@ -14427,6 +14456,34 @@ and shears by its tangent, so 120 slants as -60. An angle of 0 or ±180 (within 
 VectorCraft's own rule, for ±90 and ±270 (within 1e-9 degrees), which have no finite shear; nothing moves and no undo
 step is recorded.
 
+## Path length
+
+`object.setLength {length: 500}` scales the selection evenly and answers `{ids, length}` with the measured outline
+length. It reaches the requested length within one millionth of it or 0.00001 pt, whichever is greater.
+Document Info uses the same outline measure for selected objects. The total counts compound paths' pieces and the
+paths in groups, blends, envelopes and repeats, including hidden, locked and clipping paths. Guides, type, images,
+symbols, strokes and effects add no length. A selected layer adds no length and stays in place. A path selected inside
+a compound path or group is measured and scaled on its own.
+
+`origin` is the page point the selection scales about. By default, the bounding box center stays in place, with
+selected ruler guides that scale with the objects included in the box. `copy`, `strokes`, `corners`, `patterns`,
+`symbolArtStrokes` and `drawn` work as in `object.scale`. With `corners` false, absolute radii stay and relative radii
+scale with the shape. With `copy`, a matching length still makes copies and adds an undo step. Without `copy`,
+paths that already have the length stay as they are, without an undo step.
+
+The command returns an error and changes nothing for a length under 0.01 pt, a selection without a measurable path,
+a path with only some anchors or segments selected, or a length the scale search cannot reach within tolerance, as when
+edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
+
+Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
+Transform panel's reference point. A refused value is reported in the status bar. The field is disabled, with the
+reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}
+{"name":"run_command","arguments":{"command":"window.panel","params":{"panel":"pathLength"}}}
+```
+
 ## Glyph bounds for type
 
 The bounding box normally measures point type by its em box, which leaves room above and below the letters for
@@ -14467,6 +14524,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
   inside the area elsewhere hits nothing.
+- `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
+  default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
+  in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
+  the spaces between them. The unfilled inside of a key or of the art is not hit, also with
+  `selectInsideUnfilledShapes` on. When off, a click anywhere in the bounds of a blend or an envelope hits it, except with
+  `objectSelectionByPathOnly` on and in Outline view.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. A click inside an unselected object's closed path, on the center point the object shows (a
@@ -14805,10 +14868,10 @@ stroke paints up to half its width along the curve's normals. `blackOnScreen`
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
 Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
-`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`), for the
-artboard renders of `screenshot`, `render_preview` and `document.compare`, which draw as a PNG export does, and for
-Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink exports and the document's
-colours stay as they are. `antiAliasedBitmaps` (off by default;
+`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
+`document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
+draw as a PNG export does, and for Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
+exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
@@ -14977,6 +15040,16 @@ Guides change where a snapped point lands:
   points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
+- `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
+  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document and
+  returns them as `{width, height}`; `select.clearSizeReference` clears them. When a corner dragged without keeping
+  the proportions lands on only one of the two, the other side still snaps to the art while Smart Guides or Snap to
+  Point is on. In a proportional resize, landing on one of the two sets both sides. The mark is not saved with the file and is not an undo step. It has no effect with `allowSnapping` off, with Pixel Preview on,
+  while Snap to Pixel applies to scaling, or with Snap to Grid on and `preferSnapTargetsOverGrid` off. With both of
+  those on, the grid applies only when neither the marked size nor the art is in reach. With Use Preview Bounds on, a resize
+  that flips the selection skips it too, and Free Transform skips a dimension in which strokes or effects make the
+  visual box differ from the geometric one, except in a proportional resize in which they scale with the box. Strokes
+  in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
@@ -16526,12 +16599,12 @@ Repeated and discarded band work, including the extra ink pass for a transparent
 one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
 Exports, print jobs, Flatten Transparency, Expand Appearance, and Object › Rasterize report a warning when the band
 planner hits a limit, an opacity mask is incomplete, or a work allowance forces the image to use the surrounding drawing's resolution.
-An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for art over the artboards or areas it writes or
-prints, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers and
-sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them, or the appearance of a layer above
-them draws them into its image. A PDF or EPS that flattens transparency also counts the art that overlaps the art over
-each page, and counts the whole document when that overlap keeps growing after 16 rounds.
-This includes art within one flattener pixel of that art.
+An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for the images it writes or prints for its
+artboards or areas, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers
+and sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them. PDF pages and vector print pages
+write the objects within 1 pt of their area, and so do EPS pages when stroke trimming is off, so an image that starts
+less than 1 pt past the edge counts there unless stroke trimming leaves its art out of the PDF first. A PDF or EPS that flattens transparency counts the flattened images on its
+pages, not the art outside a page that the flattener prepares with them.
 A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
@@ -17523,9 +17596,14 @@ visible type that fits its frame or path, on the layers `printLayers` picks, on 
 that print, and the type in the symbols, patterns, scatter brushes, opacity masks and placed documents of the art that
 prints. The warnings also give the ids of the area type and type on a path that print and whose text doesn't fit
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
-see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
-and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). Both commands say once when an
+image that prints can't be decoded or isn't in the document. `file.print` doesn't say it of a JPEG whose data the
+PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
+doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
+pattern tiles, without working out which images the flattener draws. When memory is too short to decode an image while
+a raster effect is rendered, `file.print` can leave the image out of the effect without a warning. The warnings of
+`file.print` and `print.preview` list what the job leaves out of the document or prints differently first (art outside
+the imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
 Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
 fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
@@ -18258,6 +18336,13 @@ couldn't be decoded and is missing from the image; the files are written all the
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
 `document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
 key and keeps the remembered value (`webExport.settings`).
+
+Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
+dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
+`document.exportForWeb`, `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` or
+`webExport.optimizeToFileSize`; it is not one of the settings that `webExport.settings` and the presets keep.
+A recorded `document.exportForWeb` or `document.exportForWeb.saveColorTable` step holds the `richBlack` value the call
+used, so it writes the same black after the preference changes.
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
@@ -22247,9 +22332,9 @@ selects every object it touches (`select.set`), a click selects the front-most o
 toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
 Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
 or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
-the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
-drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
-change nothing).
+the Ignore Fill Areas checkbox in the Control bar and, with nothing selected, in the Properties panel's Tool Options
+section set `ignoreFillAreas` (off by default, saved with the preferences): when on, drags and clicks hit
+outlines and painted strokes and ignore filled interiors (non-boolean values return an error and change nothing).
 
 ## Perspective grid
 
@@ -22575,7 +22660,8 @@ difference of its own. When the compared colors and opacities show no difference
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
+keys without bounds make 1 step. Print separations use the counts of the composite artwork on every plate.
+A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
 gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
@@ -23360,23 +23446,29 @@ the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
 Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
 A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
-at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
-insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
-source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
-a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
-when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
+at a straight, constant-width seam; this requires a visible, opaque solid fill. Insufficient room for a safe seam
+refuses the command, as does a square cap opposite an unclassified end on a uniform-width stroke. Recovered ends are
+placed so that the stroke ends at the source's faces at the width it uses. Corners need separated straight runs and
+enough samples to distinguish a point from rounding. Width is the mean recovered diameter. With `variableWidth` true,
+an open stroke instead keeps a width profile measured from its path to the source outline, separately on each side, so
+the stroke follows bends, corners and junctions that the mask samples within about the tolerance. A side with no
+outline within 2.5 inscribed radii plus two mask cells, as where another arm begins, uses the inscribed radius. A free
+end with no recovered square or round face then runs on to the outline and its profile closes there. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
-200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. End and corner recovery also has
-a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)). Clipping boundaries and
-components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
-is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
+200,000 fitted anchors. The command permits 50,000,000 mask cells, 4,000,000 straight pieces of outline, and
+200,000,000 crossings of outline edges with rows of cells in total. End and corner recovery also has
+a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)), and measuring a shape's width profiles has one of
+max(32,768, 16 × mask cells), shared by all its branches. Widths are measured at most one mask cell apart.
+Clipping boundaries and components too small to produce a center path are refused. A contour with no interior sample,
+including a tiny hole, is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
-does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour. Unsupported input,
+does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour, and a notch or spike
+narrower than one mask cell (half the tolerance) can pass between the sample points and be left out. Unsupported input,
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
-limit is exceeded. This is an approximation; the stroked skeleton does not exactly reconstruct arbitrary filled outlines.
+limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
 The command is always available through automation. Its desktop menu entry, Object › Plug-ins › Path Precision Tools ›
 Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks › Plug-ins › Show Centerline Command

@@ -504,7 +504,10 @@ impl Scratch {
                     self.placed_swatches.insert(alias.clone(), swatch);
                 }
             }
+            // The placement's own opacity mask names the swatches of the document that holds it.
+            let own_mask = g.extras_mut().mask.take();
             vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
+            g.extras_mut().mask = own_mask;
             if prepare {
                 // The symbols its art places are the document's under this prefix.
                 for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
@@ -644,7 +647,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
     }
     let empty = BTreeSet::new();
     let keys = o.no_transparency.as_ref().unwrap_or(&empty);
-    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n))
+    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n), true)
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
@@ -769,16 +772,31 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
     }
     let failed = std::cell::Cell::new(None);
     let seeded = |d: &mut Document, n: &Node| {
-        if (on_plane && matches!(n.kind, NodeKind::Text(_))) || !crate::cmd::expand::has_seeded(n) {
+        if !crate::cmd::expand::has_seeded(n) {
             return None;
         }
         let mut painted = n.clone();
-        clear_nonpainting_row_effects(&mut painted);
-        if !crate::cmd::expand::has_seeded(&painted) {
-            return None;
+        let masks = match bake_seeded_masks(d, &mut painted) {
+            Ok(changed) => changed,
+            Err(error) => {
+                failed.set(Some(error));
+                return None;
+            }
+        };
+        // Projected text is still laid out and reshaped through the plane-specific path.
+        if on_plane && matches!(n.kind, NodeKind::Text(_)) {
+            return masks.then_some(painted);
         }
-        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &painted))) {
-            Ok(Ok(baked)) => baked,
+        if !crate::cmd::expand::has_seeded(&painted) {
+            return masks.then_some(painted);
+        }
+        let mut for_bake = painted.clone();
+        clear_nonpainting_row_effects(&mut for_bake);
+        if !crate::cmd::expand::has_seeded(&for_bake) {
+            return masks.then_some(painted);
+        }
+        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &for_bake))) {
+            Ok(Ok(baked)) => baked.or_else(|| masks.then_some(painted)),
             _ => {
                 failed.set(Some(effects::IncompleteEffect));
                 None
@@ -797,6 +815,34 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
     failed.into_inner().map_or(Ok(outlines), Err)
 }
 
+/// Bake the seed-sensitive art of enabled masks before separating paint gives it new IDs.
+/// Disabled masks stay live, including those nested in art that needs evaluation.
+fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::IncompleteEffect> {
+    fn visit(d: &mut Document, n: &mut Node, masking: bool) -> Result<bool, effects::IncompleteEffect> {
+        use crate::cmd::expand::seeded;
+
+        let mut changed = false;
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+            changed |= visit(d, Arc::make_mut(&mut mask.art), true)?;
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            changed |= visit(d, Arc::make_mut(child), masking)?;
+        }
+        let seeded_here = n.appearance.effects.iter().any(seeded)
+            || n.appearance.items.iter().any(|row| row.visible() && !row.paint().is_none() && row.effects().iter().any(seeded));
+        if !masking || !seeded_here {
+            return Ok(changed);
+        }
+        clear_nonpainting_row_effects(n);
+        let evaluated =
+            effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, n))).map_err(|_| effects::IncompleteEffect)??;
+        *n = evaluated.ok_or(effects::IncompleteEffect)?;
+        Ok(true)
+    }
+
+    visit(d, n, false)
+}
+
 /// Clear effects on rows that cannot draw while preserving appearance order and row identities.
 fn clear_nonpainting_row_effects(n: &mut Node) {
     let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
@@ -807,7 +853,7 @@ fn clear_nonpainting_row_effects(n: &mut Node) {
         clear_nonpainting_row_effects(Arc::make_mut(child));
     }
     if n.extras().mask.is_some()
-        && let Some(mask) = n.extras_mut().mask.as_mut()
+        && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
     {
         clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
     }
@@ -1771,6 +1817,67 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// The opacity mask on a placed document keeps its links to the swatches of the document that
+    /// holds it, while the placed file's art and its masks follow the file's definitions.
+    #[test]
+    fn a_placed_documents_own_opacity_mask_keeps_its_swatch_links() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::{Paint, Swatch};
+        use vectorcraft_doc::{Appearance, OpacityMask, swatches::walk_with_masks};
+
+        fn links(n: &Node) -> Vec<Option<String>> {
+            let mut out = vec![];
+            walk_with_masks(n, &mut |n| {
+                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                    Paint::Solid { swatch, .. } => Some(swatch.clone()),
+                    _ => None,
+                }));
+            });
+            out
+        }
+        let red = Color::rgb8(255, 0, 0);
+        let spot = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let filled = |d: &mut Document, name: &str| {
+            Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+                Appearance::basic(Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+            )
+        };
+        let dir = Folder::new("flatten-placement-mask-swatches");
+        let path = dir.file("source.vectorcraft");
+        let mut source = Document::new(100.0, 50.0);
+        source.swatches.extend([spot("Shared", red), spot("File only", red)]);
+        let mut art = filled(&mut source, "Shared");
+        let mask = filled(&mut source, "Shared");
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut host = s.doc().unwrap().doc.as_ref().clone();
+        host.swatches.extend([spot("Shared", Color::BLACK), spot("Host only", Color::BLACK)]);
+        // No swatch of the document is named "File only": the mask's link to it stays unresolved.
+        let names = ["Shared", "Host only", "File only"];
+        let members: Vec<_> = names.iter().map(|name| Arc::new(filled(&mut host, name))).collect();
+        let mask = Node::group(host.alloc_id(), members);
+        host.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut d = host.with_placed_art().into_owned();
+        d.swatches = host.swatches.clone();
+        let n = d.node(id).unwrap().clone();
+        for alias in [false, true] {
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.alias_swatches = alias;
+            let plain = sc.plain(&n);
+            assert!(plain.is_container(), "the placed document gives its art");
+            let mask = &plain.extras().mask.as_ref().unwrap().art;
+            assert_eq!(links(mask), names.map(|name| Some(name.to_string())), "alias {alias}");
+            let art: Vec<_> = plain.children().into_iter().flatten().flat_map(|c| links(c)).collect();
+            assert_eq!(art, [None, None], "alias {alias}: the file's fill and its mask's fill are unlinked");
+        }
     }
 
     /// A symbol instance in a scaled placed document gives the art that the same object outside a

@@ -515,9 +515,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let db = FontDb::global();
     let marked = marked_cell(app);
     // The grid scrolls to the marked cell only in the pass it moves to another cell, so it still
-    // scrolls freely meanwhile.
+    // scrolls freely meanwhile. A measuring run scrolls nothing and leaves the move to the run that shows the grid.
     let reveal = (marked != app.ui.glyphs_marked).then_some(marked).flatten();
-    app.ui.glyphs_marked = marked;
+    if !super::measuring(ui) {
+        app.ui.glyphs_marked = marked;
+    }
     let source = VcGlyphs::of(app);
     let (mut family, mut style) = {
         let (family, style) = source.font();
