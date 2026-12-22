@@ -17756,9 +17756,11 @@ its line: a filled shape is its closed outline and a stroked path is its center 
 left out. Clipping masks, opacity masks, live effects and compound shapes are not applied: a clip group's art and
 its clipping path are cut whole, masked art is cut whole, a path with effects is cut along its own line, and each
 path of a compound shape is cut along its own line, each with a warning. Editable text contributes glyph
-outlines, ruby, decoration bars and painted frames in place. Overflow text, colour glyphs, inline graphics,
-placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents are left out with a
-warning. Curves become straight moves no further
+outlines, ruby and decoration bars in place, including their perspective projection. A text frame is cut
+only when a visible fill or stroke has paint. If no cuttable paths remain, the command returns a
+`nothing to cut` error. Otherwise the job warns about omitted ruby readings, overflow text, colour glyphs,
+inline graphics, placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents
+that it leaves out. Curves become straight moves no further
 than `tolerance` mm from the curve on the media (default 0.05, from 0.005 to 1), measured after `scale`. Neither
 command changes the document or records an undo step.
 

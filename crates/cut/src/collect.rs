@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use craft_geom::{BezPath, PathData};
 use kurbo::common::solve_quadratic;
-use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
+use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez, Shape};
 use vectorcraft_doc::{Node, NodeKind};
 
 use crate::Error;
@@ -88,6 +88,7 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
             NodeKind::Text(t) => {
                 // Only a painted frame is artwork. A bare baseline or text box is a layout aid.
                 if let Some(frame) = n.type_path_shape()
+                    && frame.appearance.items.iter().any(|item| item.visible() && !item.paint().is_none())
                     && let Some(path) = frame.path_data()
                 {
                     for warning in ignored_appearance(&frame) {
@@ -100,16 +101,29 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
                 if layout.overflow {
                     warn("overflow text is left out: only visible characters are cut", &mut design);
                 }
+                if layout.ruby_omitted {
+                    warn("ruby readings are left out: the text exceeded the ruby layout limit", &mut design);
+                }
                 if !layout.inlines.is_empty() || layout.glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some()) {
                     warn(TEXT_ART, &mut design);
                 }
-                // Follow Create Outlines in document space, once per contour regardless of paint.
-                let mut outline = |bp: &BezPath| trace(&PathData::from_bezpath(bp).transformed(t.xf), &mut design);
-                for glyph in layout.glyphs.iter().chain(&layout.ruby) {
-                    outline(&glyph.outline)?;
-                }
-                for (_, bar) in vectorcraft_text::decorations(&layout, db, t) {
-                    outline(&bar)?;
+                let bars = vectorcraft_text::decorations(&layout, db, t);
+                let glyphs = layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline);
+                let outlines = glyphs.chain(bars.iter().map(|(_, bar)| bar));
+                // Match Create Outlines: subdivide relative to the whole flat artwork, then
+                // project each contour before applying the cut tolerance in document space.
+                let projection = n.projection().map(|h| {
+                    let bounds =
+                        outlines.clone().filter(|bp| !bp.elements().is_empty()).map(|bp| (t.xf * bp).bounding_box()).reduce(|a, b| a.union(b));
+                    let piece = bounds.map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
+                    (h, piece)
+                });
+                for bp in outlines {
+                    let mut path = PathData::from_bezpath(bp).transformed(t.xf);
+                    if let Some((h, piece)) = projection {
+                        path = vectorcraft_doc::live::map_nonlinear(&path, piece, |p| h.apply(p).unwrap_or(p));
+                    }
+                    trace(&path, &mut design)?;
                 }
             }
             NodeKind::Image(_) => warn(IMAGES, &mut design),
