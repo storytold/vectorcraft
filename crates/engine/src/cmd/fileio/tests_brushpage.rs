@@ -159,7 +159,8 @@ fn object_crops_match_the_crop_of_an_isolated_object() {
     transformed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true });
     doc.insert(Some(layer), 3, transformed).unwrap();
 
-    let crops = ObjectCrops::new(&doc);
+    let drawn = doc.without_template_sublayers();
+    let crops = ObjectCrops::new(&doc, &drawn);
     for id in [top, nested_id, member_id, clip_id, hidden_id, layer, group, moved_id] {
         let expected = export_crop(&doc, &[id]);
         assert!(expected.is_some(), "{id:?}");

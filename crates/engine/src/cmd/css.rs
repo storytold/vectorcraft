@@ -46,7 +46,8 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet> {
     let opts = options(p, cmd)?;
     let d = &s.doc()?.doc;
-    let crops = ObjectCrops::new(d);
+    let drawn = d.without_template_sublayers();
+    let crops = ObjectCrops::new(d, &drawn);
     Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id)))
 }
 

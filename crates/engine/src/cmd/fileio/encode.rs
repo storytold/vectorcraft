@@ -495,7 +495,9 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused. The bounds hold brush art unless the format measures its page by paths ([`page_bounds`]).
+/// other visible art is refused. The bounds hold brush art unless the format measures its page by
+/// paths ([`page_bounds`]). A format that draws no template sublayers passes `doc` without them
+/// ([`Document::without_template_sublayers`]).
 pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
@@ -516,6 +518,7 @@ pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_
 /// when there is none, which such an export refuses.
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
+    let doc = &*doc.without_template_sublayers();
     bounds_without(doc, format, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
@@ -525,9 +528,10 @@ pub(super) fn page_uses_paths(format: &str) -> bool {
     matches!(format, "hpgl" | "dxf" | "dwg")
 }
 
-/// The bounds of the art of `doc` for a `format` file, including brush art unless the page uses paths.
+/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
+/// page uses paths.
 fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
-    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds(doc) } else { vectorcraft_render::encode::output_bounds(doc) }
+    if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
 }
 
 /// The bounds ([`page_bounds`]) of the visible art of `doc` with the objects that `left_out` picks hidden
@@ -1258,6 +1262,10 @@ mod seconds_tests {
 /// [`encode_all`] without the font substitution warning.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
+    // Formats that only draw the art leave out template sublayers before any layer's own fills,
+    // strokes and effects read them. EPS and SVG do so after taking their editing data.
+    let drawn = f.raster || matches!(f.id, "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx");
+    let doc = &*if drawn { doc.without_template_sublayers() } else { Cow::Borrowed(doc) };
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
     let use_artboards =

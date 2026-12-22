@@ -191,6 +191,11 @@ impl IccProfile {
         if self.source.is_empty() { self.bytes().is_ok_and(|encoded| encoded == bytes) } else { self.source == bytes }
     }
 
+    /// Whether this is the file written for the built-in RGB space `name`.
+    pub(super) fn is_file_of_builtin(&self, name: &str) -> bool {
+        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.matches_source_bytes(&file))
+    }
+
     pub(super) fn identity(&self) -> &str {
         self.identity.get_or_init(|| {
             let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
