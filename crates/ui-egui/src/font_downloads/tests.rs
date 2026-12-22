@@ -30,12 +30,21 @@ fn test_index() -> Index {
         { "name": "SemiBold", "coordinates": { "wght": 600.0 } },
         { "name": "Bold", "coordinates": { "wght": 700.0 } },
     ]);
+    let mut proto_nl = file("ofl/proto/Proto-Bold-NL.ttf", 22, "normal", 700, &["0xProtoBoldNL"]);
+    proto_nl["width"] = json!(87.5);
     let index = json!({
         "schema": 1, "version": "1.0", "source": "google/fonts", "commit": COMMIT,
         "base_url": format!("https://cdn.jsdelivr.net/gh/google/fonts@{COMMIT}/"),
         "fallback_base_url": format!("https://raw.githubusercontent.com/google/fonts/{COMMIT}/"),
         "languages": [], "scripts": [],
         "families": [
+            { "family": "0xProto", "license": "OFL", "license_path": null,
+              "files": [
+                proto_nl,
+                file("ofl/proto/Proto-Regular.ttf", 23, "normal", 400, &["0xProto-Regular"]),
+              ] },
+            { "family": "0xProto Other", "license": "OFL", "license_path": null,
+              "files": [file("ofl/protoother/Proto-Light.ttf", 24, "normal", 300, &["0xProto-Light"])] },
             one_file_family("Arrival Sans3", "arrival", 5),
             one_file_family("Closing Sans3", "closing", 6),
             { "family": "Dosis-v2007", "license": "OFL", "license_path": null,
@@ -203,6 +212,7 @@ fn only_the_exact_family_and_style_is_offered() {
     for family in ["Zz One", "Zz-One"] {
         assert_eq!(path(family, "Regular").as_deref(), Some("ofl/one/One.ttf"), "{family}: One is in the family's name");
     }
+    assert_eq!(path("0xProto", "Bold-NL").as_deref(), Some("ofl/proto/Proto-Bold-NL.ttf"));
     assert_eq!(path("Dosis-v2007", "Medium").as_deref(), Some("ofl/dosis/Dosis-v2007-Medium.ttf"));
     assert_eq!(path("Zz Variable", "SemiBold").as_deref(), Some("ofl/variable/Variable[wght].ttf"));
     assert_eq!(path("ZzStatic-Bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "a family that is a PostScript name");
@@ -223,6 +233,8 @@ fn only_the_exact_family_and_style_is_offered() {
         ("Zz One", "One", "a part of the family's name"),
         ("Zz Static", "Book", "another name for the weight"),
         ("Zz Book", "Regular", "the weight is 400 but the PostScript style is Book"),
+        ("0xProto", "Light", "a joined PostScript name belonging to a different family"),
+        ("0xProto", "Bold", "a whole PostScript name does not authorize an abbreviated style"),
         ("Dosis-v2007", "v2007-Medium", "the family's version is not part of the style"),
         ("Zz Variable", "Medium", "a weight on the axis with no name in the font"),
         ("Zz Static", "—", "no letters"),

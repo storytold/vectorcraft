@@ -924,7 +924,8 @@ Find Font opens (dialog `findFont`) with the first missing font selected. `ui.di
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
 `searchFolder`, also when the search doesn't start. The fields change as frames draw the dialog; `text.findFontFiles
 {}` reports the search directly. `ui.dialog.confirm` without `discard`, `searchFolder` or one of the download's fields
-below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. `ui.dialog.cancel`
+below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. Add Fonts is refused
+while a font download runs. `ui.dialog.cancel`
 (Close) closes it and stops its search and its download. After Find Fonts or Close, the dialog doesn't open again for
 that open.
 
@@ -934,13 +935,15 @@ its PostScript name, and offers no similar family. The lookup makes no network r
 lists `[{family, style, source, license, size}]`, with `size` in bytes. `downloadAccess` is `on`, `notChosen` or `off`.
 It is empty only where there is no font store. `downloadState` is empty, `reading`, `downloading` or `stopping`.
 `downloadProgress` reports `{done, total}` in bytes while a download runs. `downloadErrors` lists the fonts the last
-download failed for as `[{family, style, error}]`. `downloadError` says why the last download could not start or why
-the font list could not be read.
+download failed for as `[{family, style, error}]`. `downloadError` reports a refusal returned by the dialog's download
+action or a font list read error. A confirm rejected before the dialog runs the action reports its reason in the
+command reply.
 
 `download` and `stopDownload` read `false` when unset. Setting one to request an action clears the other.
 A refused confirm clears `download` and `stopDownload`.
 `ui.dialog.set {field: "download", value}` then `ui.dialog.confirm` requests every font in `downloadable`
-(`value: true`) or the named fonts (`value: [{family, style}]`). Naming a font outside `downloadable` returns an error.
+(`value: true`) or the named fonts (`value: [{family, style}]`). Setting `download` to `true` with no downloadable fonts
+or naming a font outside `downloadable` returns an error.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
 returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open

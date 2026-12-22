@@ -475,6 +475,7 @@ fn reopening_an_open_document_does_not_ask_about_its_fonts_again() {
 /// once for both.
 #[test]
 fn the_frame_after_an_open_works_out_the_missing_fonts_once() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let root = folder("once");
     let mut app = app_for(&root);
     let doc = root.join("doc.vectorcraft");
