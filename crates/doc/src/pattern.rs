@@ -23,7 +23,7 @@ use crate::appearance::AppearanceItem;
 use crate::node::{Node, NodeId, NodeKind};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
-use crate::repeater_template::{NamedTile, template_name};
+use crate::repeater_template::{NamedTile, positive, template_name};
 use crate::{Document, SymbolBoxes};
 
 fn half() -> f64 {
@@ -1747,13 +1747,12 @@ impl RepeatSpec {
     }
 
     /// Whether this is a Template Repeater with a source that one of its areas can place: art with
-    /// the area's name and positive width and height along the Repeater's own axes, as the layout
-    /// measures it. Also true when the measurement runs out of layout work, which
-    /// [`Self::repeater_fit_valid_with_doc`] refuses.
+    /// the area's name and finite, positive width and height along the Repeater's own axes, as the
+    /// layout measures it. Also true when the measurement is interrupted, so the sources are not
+    /// known.
     pub fn has_template_source(&self, symbols: &SymbolBoxes<'_>) -> bool {
         let count = NestedCount::new(None).with_template_symbols(Some(symbols));
-        self.template_sources(&count)
-            .is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| tile.bounds.width() > 0.0 && tile.bounds.height() > 0.0))
+        self.template_sources(&count).is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| positive(tile.bounds)))
     }
 
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {

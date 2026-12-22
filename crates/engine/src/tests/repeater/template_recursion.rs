@@ -209,6 +209,24 @@ fn wrapping_a_templates_only_source_is_refused() {
 }
 
 #[test]
+fn grouping_checks_every_template_that_had_a_source() {
+    let mut s = session();
+    let sources = [0.0, 20.0, 40.0].map(|x| {
+        let id = rect(&mut s, 200.0 + x, 0.0, 10.0, 10.0);
+        name(&mut s, id, "Tile");
+        id
+    });
+    let [first, second, third] = sources;
+    let inner = tile_repeater(&mut s, &[first, second]);
+    tile_repeater(&mut s, &[inner, third]);
+    // The inner Repeater keeps `second`, and the outer one loses its only source.
+    refused_by_template(&mut s, "object.group", &json!({"ids": [first.0, third.0]}));
+    // A Repeater that already had no source does not stop the group.
+    name(&mut s, third, "Other");
+    s.execute("object.group", &json!({"ids": [first.0, third.0]})).unwrap();
+}
+
+#[test]
 fn a_nested_repeater_that_empties_a_named_source_is_refused() {
     let mut s = session();
     let boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
