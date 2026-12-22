@@ -486,6 +486,54 @@ pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=
 /// (clipping, not inverted): `noclip`, `invert`.
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
+/// The masks one object with an opacity mask, or one knockout group, was written with.
+struct WrittenMasks {
+    of: Masked,
+    /// The mask ids: the object's one, or one per element of the group (`None` for an element
+    /// with nothing over it).
+    ids: Vec<Option<String>>,
+    /// The symbol art that defining them placed ([`Writer::symbol_nodes`]), charged again for
+    /// each use, so that the art after them is written as it was the first time.
+    nodes: u64,
+}
+
+/// What [`WrittenMasks`] were written for, enough to tell the same object written again.
+#[derive(PartialEq)]
+enum Masked {
+    Opacity { art: vectorcraft_doc::NodeId, clip: bool, invert: bool, region: String },
+    Knockout { elements: usize, region: String },
+}
+
+/// The masks written with the art of the picture being written, in order. An element of a
+/// knockout group is written twice, as itself and as its knockout shape: the shape takes the masks
+/// written with the element instead of defining them again, which would double the file with each
+/// knockout group nested in another.
+#[derive(Default)]
+pub(super) struct MaskLog {
+    written: Vec<std::sync::Arc<WrittenMasks>>,
+    /// While a knockout shape is written: the masks its element was written with that the shape
+    /// has not come to yet.
+    again: VecDeque<std::sync::Arc<WrittenMasks>>,
+}
+
+impl MaskLog {
+    /// The masks of `of`, from the element being written again, or as `define` writes them.
+    fn masks(w: &mut Writer, of: Masked, define: impl FnOnce(&mut Writer) -> Vec<Option<String>>) -> std::sync::Arc<WrittenMasks> {
+        let masks = if let Some(known) = w.masks.again.pop_front().filter(|k| k.of == of) {
+            w.symbol_nodes = w.symbol_nodes.saturating_add(known.nodes);
+            known
+        } else {
+            // Out of step with the element: the rest of the shape defines its own masks.
+            w.masks.again.clear();
+            let before = w.symbol_nodes;
+            let ids = define(w);
+            std::sync::Arc::new(WrittenMasks { of, ids, nodes: w.symbol_nodes.saturating_sub(before) })
+        };
+        w.masks.written.push(masks.clone());
+        masks
+    }
+}
+
 struct ShapePaint {
     rule: FillRule,
     bounds: Option<Rect>,
@@ -894,12 +942,25 @@ impl Writer<'_> {
             bare.extras_mut().mask = None;
             return self.node_body(&bare);
         }
-        let mid = self.fresh_id("mask");
         let mut bare = n.clone();
         bare.extras_mut().mask = None;
         // The region covers what the object and the mask art paint: readers draw the mask into an
         // image of the region's size.
         let region = self.region_attrs(&[&bare, &m.art]);
+        let of = Masked::Opacity { art: m.art.id, clip: m.clip, invert: m.invert, region: region.clone() };
+        let masks = MaskLog::masks(self, of, |w| vec![Some(w.mask_def(m, &region))]);
+        let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
+        self.line(&format!("<g mask=\"url(#{mid})\">"));
+        self.depth += 1;
+        self.spanning_rect(&bare, &region);
+        self.node_body(&bare);
+        self.depth -= 1;
+        self.line("</g>");
+    }
+
+    /// The `<mask>` of opacity mask `m` over `region` ([`Self::region_attrs`]). Returns its id.
+    fn mask_def(&mut self, m: &vectorcraft_doc::OpacityMask, region: &str) -> String {
+        let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         let art = self.detached_picture(2, |w| w.node(&m.art));
@@ -927,12 +988,7 @@ impl Writer<'_> {
             self.def(1, "</g>");
         }
         self.def(1, "</mask>");
-        self.line(&format!("<g mask=\"url(#{mid})\">"));
-        self.depth += 1;
-        self.spanning_rect(&bare, &region);
-        self.node_body(&bare);
-        self.depth -= 1;
-        self.line("</g>");
+        mid
     }
 
     /// Some readers draw a masked group only inside the bounding box of its shapes, which leaves
@@ -1023,10 +1079,12 @@ impl Writer<'_> {
         std::mem::replace(&mut self.body, body)
     }
 
-    /// Independent pictures, such as masks, start outside the body's filters.
+    /// Independent pictures, such as masks, start outside the body's filters and with no masks.
     fn detached_picture(&mut self, depth: usize, write: impl FnOnce(&mut Self)) -> String {
         let enclosing_filter = std::mem::take(&mut self.filter_context);
+        let masks = std::mem::take(&mut self.masks);
         let art = self.detached(depth, write);
+        self.masks = masks;
         self.filter_context = enclosing_filter;
         art
     }
@@ -1238,27 +1296,35 @@ impl Writer<'_> {
         let depth = self.depth;
         let mut written = Vec::with_capacity(elements.len());
         for (c, above) in elements.iter().zip(&above) {
-            let before = self.symbol_nodes;
-            written.push((before, self.detached(depth + usize::from(!above.is_empty()), |w| w.node(c))));
+            let (before, masks) = (self.symbol_nodes, self.masks.written.len());
+            let body = self.detached(depth + usize::from(!above.is_empty()), |w| w.node(c));
+            written.push((before, body, masks..self.masks.written.len()));
         }
-        let after = self.symbol_nodes;
         // Each mask covers what the group's elements paint.
         let region = self.region_attrs(&all);
-        let mut shapes: Vec<Option<String>> = vec![None; elements.len()];
-        for &j in above.iter().flatten() {
-            if shapes[j].is_none() {
-                self.symbol_nodes = written[j].0;
-                shapes[j] = Some(self.knockout_shape(elements[j]));
+        let masks = MaskLog::masks(self, Masked::Knockout { elements: elements.len(), region: region.clone() }, |w| {
+            let after = w.symbol_nodes;
+            let mut shapes: Vec<Option<String>> = vec![None; elements.len()];
+            for &j in above.iter().flatten() {
+                if shapes[j].is_none() {
+                    let (before, _, masks) = &written[j];
+                    w.symbol_nodes = *before;
+                    let masks = w.masks.written.get(masks.clone()).unwrap_or_default().iter().cloned().collect();
+                    shapes[j] = Some(w.knockout_shape(elements[j], masks));
+                }
             }
-        }
-        self.symbol_nodes = after;
-        for ((c, above), (_, body)) in elements.iter().zip(&above).zip(written) {
-            if above.is_empty() {
+            w.symbol_nodes = after;
+            let mask = |above: &Vec<usize>| {
+                let ids: Vec<&str> = above.iter().filter_map(|&j| shapes[j].as_deref()).collect();
+                (!ids.is_empty()).then(|| w.knockout_mask(&ids, &region))
+            };
+            above.iter().map(mask).collect()
+        });
+        for ((c, mid), (_, body, _)) in elements.iter().zip(&masks.ids).zip(written) {
+            let Some(mid) = mid else {
                 self.body.push_str(&body);
                 continue;
-            }
-            let ids: Vec<&str> = above.iter().filter_map(|&j| shapes[j].as_deref()).collect();
-            let mid = self.knockout_mask(&ids, &region);
+            };
             self.line(&format!("<g mask=\"url(#{mid})\">"));
             // An element that paints past its shapes starts its mask group with a spanning
             // rectangle (`Self::spanning_rect`).
@@ -1300,8 +1366,15 @@ impl Writer<'_> {
     }
 
     /// One copy of the knockout shape of `c` in the definitions: `c` at full object opacity
-    /// without its own mask, unless those define its shape. Returns its id.
-    fn knockout_shape(&mut self, c: &Node) -> String {
+    /// without its own mask, unless those define its shape. `masks` are the ones `c` itself was
+    /// written with, which the shape uses again ([`MaskLog`]). Returns its id.
+    fn knockout_shape(&mut self, c: &Node, mut masks: VecDeque<std::sync::Arc<WrittenMasks>>) -> String {
+        if !c.knockout_shape && c.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
+            // The object's own mask comes before those of the art in it and still counts toward the symbol budget.
+            if let Some(mask) = masks.pop_front() {
+                self.symbol_nodes = self.symbol_nodes.saturating_add(mask.nodes);
+            }
+        }
         let shape = if c.knockout_shape {
             c.clone()
         } else {
@@ -1310,7 +1383,10 @@ impl Writer<'_> {
             s
         };
         let anonymous = std::mem::replace(&mut self.anonymous, true);
-        let art = self.detached_picture(2, |w| w.node(&shape));
+        let art = self.detached_picture(2, |w| {
+            w.masks.again = masks;
+            w.node(&shape);
+        });
         self.anonymous = anonymous;
         let id = self.fresh_id("knockout-art");
         self.def(1, &format!("<g id=\"{id}\">"));
@@ -1774,7 +1850,9 @@ impl Writer<'_> {
         let before = self.symbol_nodes;
         let painted = painted.or_else(modified_art);
         let enclosing_filter = std::mem::replace(&mut self.filter_context, FilterContext { active, symbol_depends_on_filter: Some(false) });
+        let masks = std::mem::take(&mut self.masks);
         let art = self.detached(3, |w| w.node(painted.as_ref().unwrap_or(&sym.art)));
+        self.masks = masks;
         let filter_dependent = self.filter_context.symbol_depends_on_filter == Some(true);
         self.filter_context = enclosing_filter;
         if filter_dependent {
