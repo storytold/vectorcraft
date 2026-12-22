@@ -43,11 +43,19 @@ pub struct Hit {
 pub struct View {
     pub query: String,
     pub results: Vec<Hit>,
+    rows: ResultRows,
     pub selected: Option<usize>,
     pub focus: bool,
     /// The menu state ([`menus::model::state_key`]: commands run, shortcuts, the language,
     /// recent files and more) the results were last brought up to date for.
     current_for: Option<u64>,
+}
+
+impl View {
+    fn replace_results(&mut self, results: Vec<Hit>) {
+        self.rows = ResultRows::of(&results);
+        self.results = results;
+    }
 }
 
 /// The text of a tool's shortcut in the window's keymap, empty when it has none.
@@ -107,7 +115,7 @@ fn refresh(app: &mut VectorcraftApp) {
         }
         kept.push(hit);
     }
-    app.ui.discover.results = kept;
+    app.ui.discover.replace_results(kept);
     app.ui.discover.current_for = Some(stamp);
 }
 
@@ -213,7 +221,8 @@ fn results(app: &VectorcraftApp) -> Value {
 
 fn set_query(app: &mut VectorcraftApp, query: &str) {
     app.ui.discover.current_for = Some(menus::model::state_key(app, None));
-    app.ui.discover.results = search(app, query);
+    let results = search(app, query);
+    app.ui.discover.replace_results(results);
     app.ui.discover.query = query.into();
     app.ui.discover.selected = None;
 }
@@ -279,13 +288,14 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
 }
 
 /// One row of the results list: a section heading, or a result by its position in `View::results`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ResultRow {
     Heading(&'static str),
     Hit(usize),
 }
 
 /// The results list's rows: each section that has results, under its heading.
+#[derive(Clone, Debug, Default)]
 struct ResultRows(Vec<ResultRow>);
 
 impl ResultRows {
@@ -386,14 +396,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if app.ui.discover.results.is_empty() && !query.trim().is_empty() {
             Text::new(tl!("No results").to_string()).show(ui);
         }
-        let rows = ResultRows::of(&app.ui.discover.results);
+        let rows = &app.ui.discover.rows;
         let hits = &app.ui.discover.results;
         let mut selection = Selection::default();
         List::new(tl!("Search").to_string())
             .id_salt("discover-results")
             .select(SelectMode::Single)
             .selection(Bind::bound(&mut selection))
-            .show_items(ui, &rows, &mut |at, _| match rows.0.get(*at) {
+            .show_items(ui, rows, &mut |at, _| match rows.0.get(*at) {
                 Some(ResultRow::Heading(kind)) => ListRow::new(section_title(kind)).section_heading(),
                 Some(ResultRow::Hit(index)) => match hits.get(*index) {
                     Some(hit) => ListRow::new(hit.label.clone()).tooltip(hit.path.join(" › ")),
