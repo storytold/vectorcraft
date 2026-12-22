@@ -11,14 +11,14 @@
 //! Shift+F10 on the focused row) selects the row and holds Apply Font, which sets that font as a
 //! click does, then the panel menu's sample sizes and Reset Retype Panel.
 
-use craft::behavior::{EditEvent, Mixed, keyed};
+use craft::behavior::{EditEvent, IconId, Mixed, keyed};
 use craft::keymap::CommandRef;
-use craft::ui::buttons::{Button, Link};
+use craft::ui::buttons::{Button, Link, ToggleButton};
 use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
+use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::primitives::ContentPainterCx;
+use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::style::Variant;
 use craft::ui::text::TextField;
@@ -37,6 +37,7 @@ const MORE: usize = 5;
 const MAX: usize = 96;
 /// The longest sample text, in characters.
 const MAX_TEXT: usize = 100;
+const FAVORITE: TrailingPart = TrailingPart::new(0);
 
 /// How large the samples are drawn (the panel menu's three sizes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +79,8 @@ pub struct View {
     pub size: Size,
     /// The samples' text (empty: a generic sample).
     pub text: String,
+    /// Show only the matching families the user marked as favorites.
+    pub favorites_only: bool,
 }
 
 fn size_name(size: Size) -> &'static str {
@@ -101,6 +104,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(text) = typed.events.value().filter(|text| **text != app.ui.retype.text) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
+    if app.ui.retype.searched {
+        ToggleButton::new(tl!("Show Favorites"), Bind::bound(&mut app.ui.retype.favorites_only)).show(ui);
+    }
     Divider::horizontal().show(ui);
     let view = &app.ui.retype;
     if view.searched && view.truncated {
@@ -120,21 +126,34 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // A click activates a row, so the same row chosen again sets its font again. A secondary
         // click selects its row and asks for the row's menu; it does not activate the row.
         let list = {
-            let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
+            let indexed: Vec<(usize, &Found)> =
+                view.fonts.iter().enumerate().filter(|(_, f)| !view.favorites_only || app.ui.favorite_fonts.contains(&f.family)).collect();
+            if indexed.is_empty() {
+                Text::new(tl!("No favorite matching fonts.")).shade(Shade::Muted).show(ui);
+            }
             let source = keyed(&indexed, |(at, _)| *at);
             List::<usize>::new(tl!("Matching fonts"))
-                .id(ui.scope_id().with(("matching-fonts", document, &view.fonts)))
+                .id(ui.scope_id().with(("matching-fonts", document, &view.fonts, view.favorites_only)))
                 .select(SelectMode::Single)
                 .activate(ActivateOn::Click)
                 .row_menu()
                 .show_items(ui, &source, &mut |key, row| {
-                    let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
+                    let (family, style) = view.fonts.get(*key).map_or(("", ""), |f| (f.family.as_str(), f.style.as_str()));
                     let sample = crate::font_menu::covered_sample(row, family, style, sample);
-                    ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
-                        crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
-                    })
+                    let row = ListRow::new(format!("{family} {style}")).thumb_aspect(
+                        size,
+                        ThumbAspect::new(8, 1),
+                        move |cx: &ContentPainterCx, rect: Rect| {
+                            crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
+                        },
+                    );
+                    favorite_part(row, family, app.ui.favorite_fonts.iter().any(|f| f == family))
                 })
         };
+        let toggled = list.events.iter().find_map(|event| match event {
+            CollectionEvent::Item(at, RowEvent::Trailing { part, .. }) if *part == FAVORITE => view.fonts.get(*at).map(|f| f.family.clone()),
+            _ => None,
+        });
         let mut chosen = list.events.iter().find_map(|e| match e {
             CollectionEvent::Activate(at) => view.fonts.get(*at),
             _ => None,
@@ -168,6 +187,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let event = EditEvent::set(Mixed::Mixed, f.family.clone(), f.family.as_str().into(), None);
             crate::font_menu::apply_family(app, event, Some(f.style.clone()));
         }
+        if let Some(family) = toggled {
+            toggle_favorite(app, family);
+        }
         if has_more && Link::new(tl!("Find more font matches")).show(ui).clicked() {
             run = Some(("retype.find", json!({ "more": true })));
         }
@@ -177,6 +199,24 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         app.status(e);
     }
+}
+
+fn favorite_part<'a>(row: ListRow<'a>, family: &str, favorite: bool) -> ListRow<'a> {
+    let face = TrailingFace::toggle_icons(IconSpec::svg(IconId::new("star")), IconSpec::svg(IconId::new("star_filled")), favorite);
+    let name = if favorite { tl!("Remove from Favorites") } else { tl!("Add to Favorites") };
+    let label = format!("{name}: {family}");
+    if favorite { row.trailing_part(FAVORITE, face, label) } else { row.trailing_part_revealed(FAVORITE, face, label) }
+}
+
+fn toggle_favorite(app: &mut VectorcraftApp, family: String) {
+    let mut after = crate::font_menu::picker_settings(app);
+    let before = after.clone();
+    if after.favorites.contains(&family) {
+        after.favorites.retain(|f| f != &family);
+    } else {
+        after.favorites.push(family);
+    }
+    crate::font_menu::store_picker_settings(app, &before, after);
 }
 
 /// Live type is selected, inside a selected group too, or being edited: what choosing a font sets

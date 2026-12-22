@@ -59,6 +59,36 @@ fn families(list: &Value) -> Vec<(String, String)> {
 }
 
 #[test]
+fn matching_font_stars_share_favorites_and_filter_the_results() {
+    let mut app = app();
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![
+        Found { family: "Inter".into(), style: "Regular".into(), matched: 4 },
+        Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 3 },
+    ];
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], show);
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    let row = center(&nodes, "Inter Regular").expect("matching Inter row");
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(row)], show);
+    let before = app.session.active().unwrap().doc.clone();
+    click(&mut app, &ctx, "Add to Favorites: Inter");
+    assert_eq!(crate::font_menu::picker_settings(&app).favorites, ["Inter"]);
+    assert_eq!(app.session.active().unwrap().doc, before, "marking a favorite does not apply the font");
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_none());
+    click(&mut app, &ctx, "Remove from Favorites: Inter");
+    assert!(crate::font_menu::picker_settings(&app).favorites.is_empty());
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_some());
+    assert_eq!(app.ui.retype.fonts.len(), 2, "filtering keeps the result list");
+}
+
+#[test]
 fn find_lists_the_matching_fonts_and_shows_the_panel() {
     let mut app = app();
     let g = outlined(&mut app, json!({"x": 40, "y": 100, "text": "Find me", "size": 30, "font": "Source Sans 3", "style": "Bold"}));
