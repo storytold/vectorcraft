@@ -79,7 +79,7 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
             profile
                 .to_srgb_pixels(&device, srgb, Intent::RelativeColorimetric)
                 .ok_or("the JPEG 2000 file has an unsupported color space or JPX content")?;
-            for (sample, rgb) in run.chunks_exact(stride).zip(srgb.chunks_exact(3)) {
+            for (sample, rgb) in run.chunks_exact(stride).zip(srgb.as_chunks::<3>().0) {
                 rgba.extend(rgb.iter().map(|v| (v * 255.0).round() as u8));
                 rgba.push(if has_alpha { sample.get(channels).copied().unwrap_or(0) } else { 255 });
             }
