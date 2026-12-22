@@ -707,6 +707,37 @@ fn a_batch_preview_uses_the_scaled_session_repeaters_spacing() {
     assert_eq!(made["spaceX"], json!(14.0), "the second Repeater inherits the scaled spacing");
 }
 
+/// In a previewed batch that scales the Repeater remembered before it and then deletes it, a make
+/// uses the scaled spacing. Canceling the preview drops that spacing, and committing it keeps it.
+#[test]
+fn a_batch_preview_keeps_the_scaled_spacing_of_a_deleted_session_repeater() {
+    for commit in [false, true] {
+        let mut s = session();
+        last_settings(&mut s, true);
+        shapes(&mut s);
+        let first = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+        let (b, sq) = other_shapes(&mut s);
+        select(&mut s, &[first]);
+        let scale = json!({"command": "object.transform", "params": {"matrix": [2, 0, 0, 2, 0, 0]}});
+        let clear = json!({"command": "edit.clear", "params": {"ids": [first.0]}});
+        let make = json!({"command": "object.repeater.make", "params": {"ids": [b.0, sq.0]}});
+        s.begin_interaction("Scale and Delete").unwrap();
+        s.preview("command.batch", &json!({"commands": [&scale, &clear, &make]})).unwrap();
+        assert_eq!(info(&mut s)["spaceX"], json!(14.0), "the make after the deletion");
+
+        // The next preview replaces that one, its make included.
+        s.preview("command.batch", &json!({"commands": [&scale, &clear]})).unwrap();
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+            s.execute("edit.clear", &clear["params"]).unwrap();
+        }
+        s.execute("object.repeater.make", &make["params"]).unwrap();
+        assert_eq!(info(&mut s)["spaceX"], json!(if commit { 14.0 } else { 7.0 }), "committed: {commit}");
+    }
+}
+
 /// In a previewed batch, a make takes the settings of the Repeater an earlier step made, and the
 /// journal records them as the make's `data`.
 #[test]

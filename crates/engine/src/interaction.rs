@@ -112,7 +112,8 @@ pub struct Interaction {
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
     /// The last Repeater made, changed or released by a preview or a command run directly in this
-    /// interaction. Its settings are available within the interaction and are remembered for the
+    /// interaction, or else the session's last Repeater once another command in it (a scale)
+    /// changed it. Its settings are available within the interaction and are remembered for the
     /// session on commit ([`crate::Prefs::repeater_last_settings`]).
     pub(crate) repeater_last: Option<crate::cmd::repeater::last::LastRepeater>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here

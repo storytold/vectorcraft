@@ -14537,14 +14537,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   or when it is a step of a `command.batch` with `discard: true`. While the last Repeater is still a Repeater, its
   current settings are used, so an Undo counts too.
   Canceling an undo group counts as undoing its steps. Once a command or a batch step deletes the Repeater, undoes
-  its make, or closes or reverts its document, the settings it had before that command or step are used. When an
-  open preview or drag deletes it after changing it only with commands that do not count, the settings it had
-  before the preview or drag are used. When the preference supplies the starting settings, the journal records them
-  as `data`. A plug-in panel runs its commands as a `command.batch`, so a make in that batch follows the preference
-  and records `data` when it uses the last settings. Given `data` always takes precedence. Without `data`, saved steps
-  and calls from a running filter plug-in use defaults. Other calls use defaults with the preference off.
-  Call options apply over any starting settings. A failed `command.batch`, script or plug-in run puts back the
-  Repeater the settings come from. The settings are not saved.
+  its make, or closes or reverts its document, the settings it had before that command or step are used, also within
+  an open preview or drag. When that is canceled, the settings from before the preview or drag are used again.
+  When the preference supplies the starting settings, the journal records them as `data`. A plug-in panel runs its
+  commands as a `command.batch`, so a make in that batch follows the preference and records `data` when it
+  uses the last settings. Given `data` always takes precedence. Without `data`, saved steps and calls
+  from a running filter plug-in use defaults. Other calls use defaults with the preference off. Call options
+  apply over any starting settings. A failed `command.batch`, script or plug-in run puts back the Repeater the
+  settings come from. The settings are not saved.
 - `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,
   Repeat Options for a radial or mirror repeat has a Preview checkbox, as Grid Repeat Options does: while it is on the
   repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo

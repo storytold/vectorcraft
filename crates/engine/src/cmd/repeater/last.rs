@@ -9,6 +9,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
 use super::super::{Result, Session, given};
 use super::stores::{copied, packet_geometry};
+use crate::DocState;
 
 /// The Repeater made, changed or released last ([`crate::Prefs::repeater_last_settings`]).
 /// During a preview, and for a command run directly inside an open interaction other than a
@@ -46,18 +47,21 @@ fn settings(node: &Node) -> Option<RepeaterGrid> {
     }
 }
 
+/// The Repeater `id` in the document `st` shows, with its settings now.
+fn shown(st: &DocState, id: NodeId) -> Option<LastRepeater> {
+    let node = st.doc.node_arc(id)?;
+    Some(LastRepeater {
+        node: Some((st.uid, st.reverts, id)),
+        geometry: Arc::new(settings(node)?),
+        settings_node: Arc::downgrade(node),
+        missing_in: Weak::new(),
+    })
+}
+
 /// The last Repeater of `ids` in the active document, with its settings now.
 pub(crate) fn of(s: &Session, ids: &[NodeId]) -> Option<LastRepeater> {
     let st = s.active()?;
-    ids.iter().rev().find_map(|id| {
-        let node = st.doc.node_arc(*id)?;
-        Some(LastRepeater {
-            node: Some((st.uid, st.reverts, *id)),
-            geometry: Arc::new(settings(node)?),
-            settings_node: Arc::downgrade(node),
-            missing_in: Weak::new(),
-        })
-    })
+    ids.iter().rev().find_map(|id| shown(st, *id))
 }
 
 /// Remember `last`, the Repeater a command made, changed or released. A preview, or a command run
@@ -102,7 +106,9 @@ fn follow(last: &mut LastRepeater, doc: &Arc<Document>) {
 /// Update the session's remembered settings from the current history row of the document holding
 /// the Repeater. In a batch that is not a preview, read that document as the earlier steps left it.
 /// For the active interaction's remembered Repeater, read the document the interaction shows,
-/// including its preview. This runs before each command and before a document is closed or
+/// including its preview. An interaction with none of its own takes the session's once it shows
+/// that Repeater changed, so a later deletion in the interaction keeps the changed settings and a
+/// cancel drops them. This runs before each command and before a document is closed or
 /// reverted, so a later deletion, close or revert keeps the latest settings. A close, a revert,
 /// or an Undo that frees the id for reuse ends the binding.
 pub(crate) fn refresh(s: &mut Session) {
@@ -116,10 +122,20 @@ pub(crate) fn refresh(s: &mut Session) {
             last.node = None;
         }
     }
-    if let Some(st) = s.active_mut()
-        && let Some(last) = st.interaction.as_mut().and_then(|it| it.repeater_last.as_mut())
-    {
+    let tentative = s.previewing || s.batch_stash.is_none();
+    let session = s.repeater_last.as_ref().filter(|_| tentative).and_then(|last| Some((last.node?, last.settings_node.clone())));
+    let Some(st) = s.active_mut() else { return };
+    if let Some(last) = st.interaction.as_mut().and_then(|it| it.repeater_last.as_mut()) {
         follow(last, &st.doc);
+    } else if st.interaction.is_some()
+        && let Some(((uid, reverts, id), settings_node)) = session
+        && (st.uid, st.reverts) == (uid, reverts)
+        && st.doc.node_arc(id).is_some_and(|node| !std::ptr::eq(settings_node.as_ptr(), Arc::as_ptr(node)))
+    {
+        let changed = shown(st, id);
+        if let Some(it) = &mut st.interaction {
+            it.repeater_last = changed;
+        }
     }
 }
 
