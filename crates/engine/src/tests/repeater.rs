@@ -1478,6 +1478,29 @@ fn transform_again_after_a_pattern_only_preview_matches_the_direct_command() {
 }
 
 #[test]
+fn transform_again_after_a_grid_repeater_preview_keeps_the_resolved_extent_option() {
+    let mut s = session();
+    let (boundary, _) = shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"geometry": "grid", "boundary": boundary.0})).unwrap();
+    let boundary_width = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+    let start_width = boundary_width(&s);
+    let (cell_width, cell_height, _) = cells_and_copies(&mut s);
+
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.transformEach", &json!({"scaleH": 200})).unwrap();
+    s.commit_interaction().unwrap();
+
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": false})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+
+    let (width, height, _) = cells_and_copies(&mut s);
+    assert_eq!((width, height), (cell_width, cell_height));
+    let final_width = boundary_width(&s);
+    assert!((final_width - 4.0 * start_width).abs() < 1e-6, "The boundary width changed from {start_width} to {final_width}.");
+}
+
+#[test]
 fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     let mut s = session();
     shapes(&mut s);
