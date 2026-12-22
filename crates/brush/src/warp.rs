@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
-use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -553,10 +553,17 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
     )
 }
 
+/// Outline geometry is independent of tile placement. Keys refer to nodes in the oriented
+/// source tree, which stays alive and unchanged for this cache's lifetime.
+#[derive(Default)]
+struct ProfileOutlines(std::cell::RefCell<std::collections::HashMap<(*const Node, usize), Option<PathData>>>);
+
 /// Width factors at both sides of the path, with arc-length positions to sample explicitly.
 struct WidthVariation<'a> {
     sides: &'a dyn Fn(f64) -> (f64, f64),
+    outlines: Option<&'a ProfileOutlines>,
     marks: &'a [f64],
+    seam_marks: [Option<f64>; 4],
     profile: bool,
     constant: bool,
     extensions: [Option<(f64, Point, Vec2)>; 2],
@@ -642,6 +649,95 @@ fn profile_height(art: &Node, bounds: Rect, profile: bool) -> f64 {
     height.max(painted_width(art))
 }
 
+/// Prepare supported source stroke rows before warping. Keep the source node's compositing
+/// properties on the wrapper; the children paint in the original appearance order.
+fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &ProfileOutlines) -> Node {
+    // Splitting an appearance into child paths can change object effects and knockout coverage.
+    if !node.appearance.effects.is_empty() || node.knockout != vectorcraft_doc::Knockout::Neutral || node.knockout_shape {
+        return widen_strokes(node, fallback);
+    }
+    let mut out = node.clone();
+    if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut out.kind {
+        let clipped = *clip;
+        for child in children.iter_mut() {
+            if !clipped || !child.is_clipping_path() {
+                *child = Arc::new(outline_profile_art(child, fallback, cache));
+            }
+        }
+        out.appearance.scale_strokes(fallback(node));
+        return out;
+    }
+
+    let rule = match &node.kind {
+        NodeKind::Path { rule, clipping: false, .. } | NodeKind::Compound { rule, .. } => *rule,
+        _ => return widen_strokes(node, fallback),
+    };
+    let can_outline = |row: &StrokeLayer| {
+        row.visible
+            && row.width.is_finite()
+            && row.width > 0.0
+            && !row.paint.is_none()
+            && row.brush.is_none()
+            && !matches!(row.paint, vectorcraft_color::Paint::Gradient(_))
+            && row.effects.is_empty()
+    };
+    // Keep an advanced row on its original object so its paint coordinates and row
+    // compositing stay intact. Group-owned rows also stay on their original group.
+    if !node.appearance.painted_strokes().any(can_outline)
+        || node.appearance.painted_strokes().any(|st| !can_outline(st))
+        || node.appearance.items.iter().any(|item| !item.effects().is_empty())
+    {
+        return widen_strokes(node, fallback);
+    }
+    let Some(path) = node.stroke_path().map(|p| PathData::from_bezpath(&p)) else { return widen_strokes(node, fallback) };
+    out.pin_gradients();
+    let mut children = Vec::new();
+    for (index, item) in out.appearance.items.iter().enumerate() {
+        let outlined = if let AppearanceItem::Stroke(st) = item
+            && can_outline(st)
+        {
+            cache
+                .0
+                .borrow_mut()
+                .entry((std::ptr::from_ref(node), index))
+                .or_insert_with(|| vectorcraft_doc::stroke_geometry::try_outline_region(&path, rule, st).ok())
+                .clone()
+        } else {
+            None
+        };
+        let child = if let Some(region) = outlined {
+            if region.is_empty() {
+                continue;
+            }
+            let AppearanceItem::Stroke(st) = item else { continue };
+            let fill = FillLayer {
+                paint: st.paint.clone(),
+                plate_source: st.plate_source.clone(),
+                source_inks: st.source_inks.clone(),
+                opacity: st.opacity,
+                blend: st.blend,
+                visible: st.visible,
+                effects: vec![],
+                overprint: st.overprint,
+            };
+            Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
+        } else {
+            let mut appearance = Appearance { items: vec![item.clone()], ..Appearance::default() };
+            appearance.scale_strokes(fallback(node));
+            let mut n = Node::path(NodeId(0), path.clone(), appearance);
+            if let NodeKind::Path { rule: r, .. } = &mut n.kind {
+                *r = rule;
+            }
+            n
+        };
+        children.push(Arc::new(child));
+    }
+    out.appearance.items.clear();
+    out.appearance.contents_index = None;
+    out.kind = NodeKind::Group { children, clip: false };
+    out
+}
+
 /// Bend brush art with separate width factors for each side of the path.
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
     let cy = b.center().y;
@@ -671,7 +767,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         return affine_node(art, transform, cross.abs() * width.mean(span.0));
     }
     let factor = |n: &Node| n.geometric_bounds().map_or(1.0, |r| width.mean(along.at(r.center().x - x0)));
-    let art = widen_strokes(art, &factor);
+    let art = if let Some(cache) = width.outlines { outline_profile_art(art, &factor, cache) } else { widen_strokes(art, &factor) };
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
     let marks = if width.profile {
@@ -680,6 +776,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         pen_breaks(width.marks, span, &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
     };
     let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
+    breaks.extend(width.seam_marks.iter().flatten().filter_map(|at| along.x_at(*at)).map(|x| x + x0));
     breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + x0));
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
@@ -801,6 +898,7 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
 pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
     let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
     let profile = active_profile(stroke);
+    let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
     let (light, heavy) = a.width_range();
     let width = light.max(heavy);
     let cross = weight * if profile.is_some() { a.width } else { width } / 100.0;
@@ -830,7 +928,9 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let variation = WidthVariation {
             sides: &sides,
+            outlines: outlines.as_ref(),
             marks: &marks,
+            seam_marks: [None; 4],
             profile: profile.is_some(),
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
             extensions: [None; 2],
@@ -1025,7 +1125,15 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
         let factor = k(s) / mid;
         (factor, factor)
     };
-    let width = WidthVariation { sides: &sides, marks: marks.unwrap_or_default(), profile: false, constant: false, extensions: [None; 2] };
+    let width = WidthVariation {
+        sides: &sides,
+        outlines: None,
+        marks: marks.unwrap_or_default(),
+        seam_marks: [None; 4],
+        profile: false,
+        constant: false,
+        extensions: [None; 2],
+    };
     bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &width)
 }
 
@@ -1356,6 +1464,9 @@ fn auto_corner(
     }
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
+    let outlined = width.and_then(|w| w.outlines).map(|cache| outline_profile_art(art, &|_| mean, cache));
+    let corner_art = outlined.as_ref().unwrap_or(art);
+    let stroke_scale = if outlined.is_some() { k } else { k * mean };
     // The diagonal moves each transverse slice by a different amount. Track the width breaks
     // at the source centerline and both edges, and let adaptive fitting follow the rest.
     let warp = |f: &dyn Fn(Point) -> Point, track_span: (f64, f64), split: Option<f64>| {
@@ -1391,7 +1502,11 @@ fn auto_corner(
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
         }
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k * mean, breaks: &breaks, source_origin: t.source_origin })
+        warp_node(
+            corner_art,
+            f,
+            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: stroke_scale, breaks: &breaks, source_origin: t.source_origin },
+        )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1516,6 +1631,56 @@ fn corner_room(corners: &[(usize, f64)], ci: usize, length: f64, closed: bool) -
     before.min(after)
 }
 
+type WidthCollar = (f64, f64, (f64, f64));
+
+/// Rigid corner art carries its vertex width on both arms. Blend from that width at the seam
+/// back to the authored width within a fraction of the tile and at most half the shortened run.
+fn width_collar(
+    corner: Option<(f64, (f64, f64))>,
+    (seam, sign): (f64, f64),
+    (run_length, track_length): (f64, f64),
+    sides: impl Fn(f64) -> (f64, f64),
+) -> Option<WidthCollar> {
+    let (half, width) = corner?;
+    let length = (half / 4.0).min(run_length / 2.0);
+    // The profile value at a step can match the corner while its limit from inside the run differs.
+    let inside = seam + sign * (track_length * 1e-8).min(length / 2.0);
+    let (left, right) = sides(inside);
+    let step = (left - width.0).abs().max((right - width.1).abs()) > 1e-6;
+    (length > 1e-9 && (width != sides(seam) || step)).then_some((seam, sign * length, width))
+}
+
+fn blend_collar_width(at: f64, (left, right): (f64, f64), collars: &[Option<WidthCollar>; 2]) -> (f64, f64) {
+    for &(seam, length, (corner_left, corner_right)) in collars.iter().flatten() {
+        let f = (at - seam) / length;
+        if f < 1.0 {
+            let f = f.max(0.0);
+            return (corner_left + (left - corner_left) * f, corner_right + (right - corner_right) * f);
+        }
+    }
+    (left, right)
+}
+
+type PatternRun = (f64, f64, Option<usize>, Option<usize>);
+
+/// Runs between corners with their adjacent corner indices. Closed tracks wrap past the end.
+fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<PatternRun> {
+    let mut bounds: Vec<_> = corners.iter().map(|corner| corner.1).collect();
+    let count = bounds.len();
+    if bounds.is_empty() {
+        vec![(0.0, length, None, None)]
+    } else if closed {
+        let first = bounds[0];
+        bounds.push(first + length);
+        bounds.windows(2).enumerate().map(|(i, pair)| (pair[0], pair[1], Some(i), Some((i + 1) % count))).collect()
+    } else {
+        let mut edges = vec![0.0];
+        edges.extend(bounds);
+        edges.push(length);
+        edges.windows(2).enumerate().map(|(i, pair)| (pair[0], pair[1], i.checked_sub(1), (i < count).then_some(i))).collect()
+    }
+}
+
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
@@ -1528,6 +1693,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let Some(side) = orient(&pb.side, pb.side_frame) else { return vec![] };
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let profile = active_profile(stroke);
+    let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
     let (k, varies) = if profile.is_some() { (weight * pb.scale.max(1.0) / 100.0, false) } else { pattern_scale(pb, weight, stroke) };
     let trim_individual_corners = varies || profile.is_some();
     let outer = oriented_pattern_corner(pb, true);
@@ -1563,7 +1729,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
         let sides = |s| profile.map_or((1.0, 1.0), |p| profile_sides(stroke, &t, p, s));
         let profile_width = profile_marks.as_ref().map(|marks| WidthVariation {
             sides: &sides,
+            outlines: outlines.as_ref(),
             marks,
+            seam_marks: [None; 4],
             profile: true,
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
             extensions: [None; 2],
@@ -1573,6 +1741,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
         // a corner is shortened by `trims` (`None`: half the widest corner tile art).
         let mut corner_half = 0.0_f64;
         let mut trims: Vec<Option<(f64, f64)>> = Vec::with_capacity(corners.len());
+        let mut custom_widths = vec![None; corners.len()];
         // The path a tile made at corner `ci` may cover on each side: up to the ends of an open
         // track, and half the way to the next corner.
         for (ci, &(i, at)) in corners.iter().enumerate() {
@@ -1603,6 +1772,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                 }
             };
             let half = bb.width() * kc / 2.0;
+            if profile_width.as_ref().is_some_and(|width| !width.constant) {
+                custom_widths[ci] = Some((half, (left, right)));
+            }
             corner_half = corner_half.max(half);
             let sides = b - a;
             let angle = sides.y.atan2(sides.x) - arm_angle;
@@ -1626,22 +1798,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             out.take(Some(n));
         }
         let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or((0.0, 0.0), |t| t.unwrap_or((corner_half, corner_half)));
-        // Runs between corners (closed tracks wrap past the end), with the corners they start and
-        // end at.
-        let mut bounds: Vec<f64> = corners.iter().map(|c| c.1).collect();
-        let nc = bounds.len();
-        let runs: Vec<(f64, f64, Option<usize>, Option<usize>)> = if bounds.is_empty() {
-            vec![(0.0, l, None, None)]
-        } else if t.closed {
-            let first = bounds[0];
-            bounds.push(first + l);
-            bounds.windows(2).enumerate().map(|(i, w)| (w[0], w[1], Some(i), Some((i + 1) % nc))).collect()
-        } else {
-            let mut v = vec![0.0];
-            v.extend(bounds);
-            v.push(l);
-            v.windows(2).enumerate().map(|(i, w)| (w[0], w[1], i.checked_sub(1), (i < nc).then_some(i))).collect()
-        };
+        let runs = pattern_runs(&corners, l, t.closed);
         let nruns = runs.len();
         for (ri, (mut a, mut b, ca, cb)) in runs.into_iter().enumerate() {
             if out.full() {
@@ -1654,7 +1811,16 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             };
             let start_trim = trim(ca).1;
             let end_trim = trim(cb).0;
+            let (run_start, run_end) = (a + start_trim, b - end_trim);
+            let collar = |corner: Option<usize>, seam, sign| {
+                width_collar(corner.and_then(|ci| custom_widths[ci]), (seam, sign), (run_end - run_start, t.len()), sides)
+            };
+            let collars = [collar(ca, run_start, 1.0), collar(cb, run_end, -1.0)];
+            let [start_marks, end_marks] = collars.map(|collar| collar.map_or([None; 2], |(seam, length, _)| [Some(seam), Some(seam + length)]));
+            let run_sides = |at| blend_collar_width(at, sides(at), &collars);
             let run_profile = profile_width.as_ref().map(|width| WidthVariation {
+                sides: &run_sides,
+                seam_marks: [start_marks[0], start_marks[1], end_marks[0], end_marks[1]],
                 extensions: [
                     (start_trim < 0.0).then(|| extension(ca, a, true)).flatten(),
                     (end_trim < 0.0).then(|| extension(cb, b, false)).flatten(),
@@ -1976,7 +2142,15 @@ mod tests {
                 b,
                 along,
                 2.0,
-                &WidthVariation { sides: &|_| (0.5, 0.5), marks: &[], profile: false, constant: false, extensions: [None; 2] },
+                &WidthVariation {
+                    sides: &|_| (0.5, 0.5),
+                    outlines: None,
+                    marks: &[],
+                    seam_marks: [None; 4],
+                    profile: false,
+                    constant: false,
+                    extensions: [None; 2],
+                },
             )
             .expect("the art is drawn");
             let mask = out.extras().mask.as_ref().expect("the mask is kept");
