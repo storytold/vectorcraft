@@ -15794,8 +15794,9 @@ with `link: false` or from `dataBase64` it is one group. A placed document's art
 every output, without the template sublayers inside a layer or group with a fill, stroke or effect of its own. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
 the file can't be read; a preview saved by a version that drew these sublayers still shows them. Break Link and Object ›
-Expand give an editable copy that keeps the sublayers, and so does a native save with `version: 3` or older, which writes
-each placed document as a group of its art. `at` centres it, `rect` fits it, `replace`
+Expand give an editable copy that keeps the sublayers, and fail when the file can't be read. A native save with
+`version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
+preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
