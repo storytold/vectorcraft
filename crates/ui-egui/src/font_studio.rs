@@ -1646,10 +1646,15 @@ fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
     }
 }
 
+// The document and sequence stay fixed while the kerning and coverage sections draw.
+// Keep their shared mapping lazy so collapsed sections do no mapping work.
+type FrameGlyphMapping = std::cell::OnceCell<Result<Vec<(char, usize)>, String>>;
+
 fn coverage_ui(
     ui: &mut egui::Ui,
     studio: &mut Studio,
     doc: &vectorcraft_doc::Document,
+    mapping: &FrameGlyphMapping,
     ui_language: crate::i18n::Lang,
 ) -> (Option<usize>, Option<char>) {
     let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
@@ -1663,16 +1668,16 @@ fn coverage_ui(
             studio.missing_page = 0;
         }
         character_sets_ui(ui, studio, ui_language, coverage_input.id);
-        let glyphs = match glyph_artboards(doc, &studio.sequence) {
+        let glyphs = match mapping.get_or_init(|| glyph_artboards(doc, &studio.sequence)) {
             Ok(glyphs) => glyphs,
             Err(error) => {
-                let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
+                let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
                 ui.label(format!("{} {detail}", crate::i18n::tr(ui_language, message)));
                 return;
             }
         };
         let required = if studio.coverage.is_empty() { &studio.sample } else { &studio.coverage };
-        let coverage = glyph_coverage(&glyphs, required);
+        let coverage = glyph_coverage(glyphs, required);
         let missing = coverage.missing;
         if !required.is_empty() {
             let message =
@@ -1719,7 +1724,7 @@ fn coverage_ui(
                 });
             });
         }
-        let matching = filtered_glyphs_ui(ui, studio, &glyphs, ui_language);
+        let matching = filtered_glyphs_ui(ui, studio, glyphs, ui_language);
         ui.push_id("font-glyphs", |ui| {
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
@@ -1730,7 +1735,7 @@ fn coverage_ui(
                 }
             });
         });
-        show_set_coverage(ui, &glyphs, &studio.character_sets, ui_language);
+        show_set_coverage(ui, glyphs, &studio.character_sets, ui_language);
     });
     (jump, add)
 }
@@ -1961,7 +1966,7 @@ fn matches_glyph(ch: char, filter: &str) -> bool {
     !code.is_empty() && format!("{:04X}", u32::from(ch)).starts_with(code)
 }
 
-fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
+fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, mapping: &FrameGlyphMapping, lang: crate::i18n::Lang) -> bool {
     let tr = |message: &'static str| crate::i18n::tr(lang, message);
     let mut changed = false;
     ui.collapsing(tr("Edit kerning pairs"), |ui| {
@@ -1975,7 +1980,7 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
             return;
         }
         if pairs.len() < MAX_KERNING_PAIRS
-            && let Ok(mapped) = glyph_artboards(doc, &studio.sequence)
+            && let Ok(mapped) = mapping.get_or_init(|| glyph_artboards(doc, &studio.sequence))
         {
             let valid = |ch: char| !ch.is_whitespace() && !ch.is_control() && mapped.binary_search_by_key(&ch, |(key, _)| *key).is_ok();
             choices.extend(
@@ -2444,7 +2449,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 }
             });
             changed |= linked_metrics_ui(ui, &mut s, &mut action, lang);
-            changed |= kerning_ui(ui, &mut s, &st.doc, lang);
+            let mapping = FrameGlyphMapping::new();
+            changed |= kerning_ui(ui, &mut s, &st.doc, &mapping, lang);
             ui.collapsing(tr("Apply kerning to groups"), |ui| {
                 let left = ui.label(tr("Left characters"));
                 ui.text_edit_singleline(&mut s.kern_left).labelled_by(left.id);
@@ -2459,7 +2465,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             if changed {
                 s.audit = None;
             }
-            (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
+            (jump, add) = coverage_ui(ui, &mut s, &st.doc, &mapping, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
                 ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
                 ui.horizontal(|ui| {
@@ -3765,7 +3771,7 @@ mod tests {
             }
             let mut studio = Studio { coverage: "AB".into(), ..Default::default() };
             let mut harness = Harness::builder().build_ui(|ui| {
-                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+                coverage_ui(ui, &mut studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
             });
             harness.get_by_label("Glyph coverage").click();
             harness.run();
@@ -3866,7 +3872,7 @@ mod tests {
         let studio = Studio { coverage: "xyz".into(), character_set_name: "Mine ".into(), ..Default::default() };
         let mut harness = Harness::builder().with_size(egui::vec2(640., 2400.)).build_ui_state(
             |ui, studio: &mut Studio| {
-                coverage_ui(ui, studio, &doc, crate::i18n::Lang::EN);
+                coverage_ui(ui, studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
             },
             studio,
         );
@@ -3928,7 +3934,7 @@ mod tests {
         let doc = Document::new(275., 275.);
         let mut panel = Panel::showing(app, move |app, ui| {
             if let Some(studio) = app.ui.font_studio.as_mut() {
-                coverage_ui(ui, studio, &doc, crate::i18n::Lang::EN);
+                coverage_ui(ui, studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
             }
         });
         panel.click("Glyph coverage");
@@ -4070,7 +4076,7 @@ mod tests {
         let mut harness = Harness::builder().build_ui_state(
             |ui, app: &mut VectorcraftApp| {
                 let doc = &app.session.active().unwrap().doc;
-                let next = coverage_ui(ui, &mut studio, doc, crate::i18n::Lang::EN);
+                let next = coverage_ui(ui, &mut studio, doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
                 if next != (None, None) {
                     action.set(next);
                 }
@@ -4156,7 +4162,7 @@ mod tests {
             }
             let mut studio = Studio { coverage: "!".into(), coverage_filter: "A".into(), ..Default::default() };
             let mut harness = Harness::builder().build_ui(|ui| {
-                coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+                coverage_ui(ui, &mut studio, &doc, &FrameGlyphMapping::new(), crate::i18n::Lang::EN);
             });
             harness.get_by_label("Glyph coverage").click();
             harness.run();
