@@ -14,8 +14,13 @@ use crate::*;
 pub(crate) struct Folder(pub(crate) PathBuf);
 
 impl Folder {
+    /// A new empty folder `vectorcraft-links-<name>-<process id>-<n>` in the system temporary
+    /// folder, `n` counting this process's folders so two tests running at once under one name
+    /// don't remove each other's.
     pub(crate) fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vectorcraft-links-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -138,6 +143,15 @@ pub(crate) fn save(s: &mut Session, path: &str) {
 
 pub(crate) fn open(s: &mut Session, path: &str) -> Value {
     s.execute("document.open", &json!({"path": path})).unwrap()
+}
+
+#[test]
+fn two_folders_under_one_name_are_apart() {
+    let a = Folder::new("folder-twice");
+    let b = Folder::new("folder-twice");
+    write(&a.file("a.txt"), b"a");
+    drop(b);
+    assert!(a.0.join("a.txt").is_file(), "dropping one folder removed the other");
 }
 
 #[test]
