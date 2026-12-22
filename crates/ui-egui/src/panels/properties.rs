@@ -354,14 +354,19 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
-    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke"]));
+    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke", "links.embed"]));
     let rtl = app.ui_direction().is_rtl();
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
-                if Button::new(action.label()).show(ui).clicked() {
+                let icon = match action {
+                    crate::place::LinkAction::Embed => "dc-embed-link",
+                    crate::place::LinkAction::Unembed => "link",
+                    crate::place::LinkAction::EditOriginal => "external-link",
+                };
+                if Button::new(action.label()).icon(IconId::new(icon)).show(ui).clicked() {
                     images.run(app, action);
                 }
             }
