@@ -192,8 +192,8 @@ impl Renderer {
         let (clip, opacity) = (c.clip, c.opacity);
         let before = self.draw_work();
         let art = Frame { neutral_editor_marks: true, ..*f };
-        let probes = self.probe_marks(ctx, f, r, value, before, draw);
-        self.set_draw_work(before);
+        let probes = self.probe_marks(ctx, f, r, value, &before, draw);
+        self.set_draw_work(&before);
         let isolated_art = c.isolated || !c.blends;
         if !isolated_art && probes.is_none() {
             return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
@@ -240,7 +240,7 @@ impl Renderer {
         } else {
             drop(content);
             self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
-            self.set_draw_work(before);
+            self.set_draw_work(&before);
             let isolated = !self.offscreen_fits(ctx, r, false);
             self.group(ctx, &art, Composite { editor_marks: false, mask, isolated, ..c }, draw);
         }
@@ -262,7 +262,7 @@ impl Renderer {
         f: &Frame,
         r: Region,
         value: u8,
-        before: (u64, u64, u64, u64, u64, u32),
+        before: &crate::fx::DrawWork,
         draw: &mut Content,
     ) -> Option<(Pixmap, Pixmap)> {
         let cost = self.begin_offscreen(ctx, r, false);

@@ -205,7 +205,7 @@ fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
         let reference = !stops.is_empty() && dither::set_dithered_paint(&mut old, &g, bounds, bounds, frame.ink, false);
 
         let mut new = crate::threads::single_threaded_context(96, 96);
-        let actual = paint::set_paint(&mut new, &Paint::Gradient(Box::new(g)), bounds, &frame, &mut 0);
+        let actual = paint::set_paint(&mut new, &Paint::Gradient(Box::new(g)), bounds, &frame, &mut Renderer::new());
         assert_eq!(actual, reference, "{count} stops paint result");
         assert_eq!(actual, count > 0);
         assert!(pixels(new, actual).data_as_u8_slice() == pixels(old, reference).data_as_u8_slice(), "{count} stops: exact reference pixels");
