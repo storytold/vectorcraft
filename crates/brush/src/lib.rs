@@ -1442,6 +1442,11 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// Whether any track can draw a pattern brush's start or end tile.
+pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
+    warp::pattern_has_open_tracks(bp)
+}
+
 /// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
 /// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
 /// interpolate between the two values using the pen at the start of the track, and Random uses
@@ -1742,8 +1747,8 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.
 type Named<'a> = (bool, &'a str);
 
-/// What [`draws_brushed`] found of each symbol and pattern so far.
-type Known = HashMap<(bool, String), bool>;
+/// What [`draws_brushed`] found of each symbol and pattern of the same document so far.
+pub type Known = HashMap<(bool, String), bool>;
 
 /// The symbol an instance draws and the patterns that paint `n` (not its children).
 fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
@@ -1758,9 +1763,10 @@ fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
     symbol.into_iter().chain(patterns)
 }
 
-/// Does drawing the symbol or pattern `def` of `doc` draw a brushed stroke: in its art, or in
-/// the art of the symbols and patterns that uses (and so on)? `known`: the answers so far.
-fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
+/// Whether drawing the named symbol (`false`) or pattern (`true`) of `doc` draws a brushed stroke
+/// in its art or in the art it draws by name. Brush expansion omits such instances and paints.
+/// Reuse `known` for queries of the same document.
+pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bool {
     let key = (def.0, def.1.to_string());
     if let Some(&answer) = known.get(&key) {
         return answer;

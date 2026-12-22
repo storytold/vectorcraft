@@ -43,7 +43,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
-use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource};
+use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetRowMenu};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::PopupKind;
@@ -63,6 +63,7 @@ use vectorcraft_tools::params::stops_json;
 
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
 use super::color::{indicator_color, indicator_gradient};
+use super::rename_key::fixed_presets;
 use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
@@ -1105,14 +1106,14 @@ fn save_to_swatches(app: &mut VectorcraftApp, g: &GradientPaint) -> Result<(), S
 }
 
 /// The document's gradient swatches (groups included): name and gradient.
-fn gradient_swatches(app: &VectorcraftApp) -> Vec<(String, GradientPaint)> {
+fn gradient_swatches(app: &VectorcraftApp) -> Vec<(&str, &GradientPaint)> {
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     d.swatches
         .iter()
         .chain(d.swatch_groups.iter().flat_map(|g| g.swatches.iter()))
         .filter_map(|s| match &s.paint {
-            Paint::Gradient(g) => Some((s.name.clone(), (**g).clone())),
+            Paint::Gradient(g) => Some((s.name.as_str(), g.as_ref())),
             _ => None,
         })
         .collect()
@@ -1455,22 +1456,38 @@ enum PresetKey {
 fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPaint>) {
     let shown = g.and_then(|g| app.session.gradient_preset_name(&g.gradient)).map(PresetKey::Preset);
     let enabled = crate::menus::enabled(app, "gradient.presets.apply");
-    let rows = preset_rows(app);
-    let source = PresetSource::listed(&rows);
+    let rows = preset_rows(app, ui.ctx());
+    let source = fixed_presets(&rows.rows);
     let mut picked = None;
     Row::new().enabled(enabled).show(ui, |ui, _| {
         Text::new(tl!("Presets:")).shade(Shade::Muted).show(ui);
-        picked = PresetPicker::new(tl!("Presets"), Bind::given(shown.clone()), &source, Bind::kept()).show(ui).picked;
+        picked = PresetPicker::new(tl!("Presets"), Bind::given(shown.clone()), &source, Bind::kept()).row_menu(PresetRowMenu::Off).show(ui).picked;
     });
     if let Some(PresetKey::Preset(name)) = picked {
         app.run("gradient.presets.apply", json!({ "name": name, "stroke": !app.session.fill_active })).ok();
     }
 }
 
+struct CachedPresetRows {
+    key: (crate::i18n::Lang, bool, u64),
+    saved: Vec<vectorcraft_engine::cmd::GradientPreset>,
+    rows: Vec<PresetRow<PresetKey>>,
+}
+
 /// The Presets picker's rows: each library's heading over its presets, then the saved presets
-/// under Saved. Each preset's preview shows its gradient as [`indicator_gradient`] gives it.
-fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
+/// under Saved. The rows and their preview faces stay current across gradient edits; they only depend on
+/// the saved presets, language and color settings.
+fn preset_rows(app: &VectorcraftApp, ctx: &egui::Context) -> Arc<CachedPresetRows> {
     let (cmyk, colors) = (super::color::cmyk_document(app), super::color_key());
+    let key = (crate::i18n::current(), cmyk, colors);
+    let saved = &app.session.prefs.gradient_presets;
+    let id = egui::Id::unique(("gradient-preset-rows", ctx.viewport_id()));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedPresetRows>>(id))
+        && cached.key == key
+        && &cached.saved == saved
+    {
+        return cached;
+    }
     let mut rows = Vec::new();
     // The library of the rows added last (`Some(None)`: the saved presets).
     let mut library: Option<Option<&'static str>> = None;
@@ -1483,7 +1500,9 @@ fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
         let face = printable_rect_face(cmyk, colors, &paint);
         rows.push(PresetRow::item(PresetKey::Preset(e.name.clone()), e.name, 1).preview_face(ThumbAspect::SQUARE, face));
     }
-    rows
+    let cached = Arc::new(CachedPresetRows { key, saved: saved.clone(), rows });
+    ctx.data_mut(|data| data.insert_temp(id, cached.clone()));
+    cached
 }
 
 /// The freeform points shown: the gradient's own, else (unplaced) as many as it places, coloured
@@ -1617,7 +1636,6 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
             apply_fill_draft(app);
         }
     }
-    let swatches = gradient_swatches(app);
     let chevron = IconButton::new(IconId::new("chevron-down"))
         .label(tl!("Gradient swatches"))
         .tooltip(tl!("Gradient swatches"))
@@ -1626,15 +1644,16 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
     let mut chosen = None;
     let mut save = false;
     Menu::new(tl!("Gradient swatches")).opened_by(&chevron.response, Trigger::Press).show(ui, |ui, _| {
+        let swatches = gradient_swatches(app);
         if swatches.is_empty() {
             MenuItem::new(tl!("No gradient swatches")).enabled(false).show(ui);
         }
-        for (name, grad) in &swatches {
+        for (name, grad) in swatches {
             // The gradient swatch the gradient was applied from is checked.
             let face = paint_face(&indicator_gradient(app, grad));
-            let row = MenuItem::new(name.clone()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_ref() == Some(name));
+            let row = MenuItem::new(name.to_owned()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_deref() == Some(name));
             if row.show(ui).ran {
-                chosen = Some(name.clone());
+                chosen = Some(name.to_owned());
             }
         }
         Divider::horizontal().show(ui);

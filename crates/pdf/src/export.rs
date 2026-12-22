@@ -37,6 +37,7 @@ mod links;
 mod nodes;
 mod paint;
 mod text;
+mod transparency;
 mod writer;
 
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
@@ -108,8 +109,9 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer shows transparency (found out on the first page that asks).
-    transparent: Option<bool>,
+    /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
+    /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
+    see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).

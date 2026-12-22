@@ -798,9 +798,7 @@ fn main() -> std::process::ExitCode {
     // the log file is attached: a launch that hands its files over leaves the running app's log be.
     #[cfg(not(target_os = "macos"))]
     // A launch that sets the presentation runs as its own app: a running app keeps its own surface.
-    // The running app is handed paths only, so a launch that hands its files over reports the ones
-    // that are not valid Unicode on standard error (`read_command_line`) and not in a window.
-    match single_instance::start(control_port.is_some(), new_instance || presentation.is_set(), safe_mode_flag, &command_line_files) {
+    match single_instance::start(control_port.is_some(), new_instance || presentation.is_set(), safe_mode_flag, &command_line_files, &not_unicode) {
         single_instance::Start::Forwarded => return std::process::ExitCode::SUCCESS,
         single_instance::Start::Running(primary) => single_instance::hold(primary),
     }
@@ -822,6 +820,8 @@ fn main() -> std::process::ExitCode {
     // working while a pack downloads.
     prefs_dir::use_language_packs();
     vectorcraft_engine::packs::run_in_background(true);
+    // Missing Fonts offers downloads into the font store the Craft apps share.
+    vectorcraft_ui_egui::font_downloads::use_font_store();
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they

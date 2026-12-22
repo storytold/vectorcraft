@@ -11,6 +11,7 @@ use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, settings};
 
 use crate::interaction::MeshPickSnapshot;
+use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
 
 pub(crate) struct FreeformPointPick {
@@ -31,6 +32,7 @@ pub(crate) struct HoverKey {
     last_tools: (Option<&'static str>, Option<&'static str>),
     ctrl_click_selects_behind: bool,
     object_selection_by_path_only: bool,
+    select_blends_and_envelopes_by_art: bool,
     select_inside_unfilled_shapes: bool,
     type_selection_by_path_only: bool,
     selection_tolerance: f64,
@@ -54,6 +56,10 @@ pub(crate) struct BorrowedHandleHover {
 
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
+
+/// The error for text input whose story range falls outside the frame it can edit without the preview.
+pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
+    "Without the preview, the selected characters are not in one frame this input can edit. Select them again.";
 
 /// View state the tools need from the frontend.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,8 +156,7 @@ pub enum UiRequest {
     /// Show and select the panel with this id where it is (Window › Transform for `transform`).
     Panel(String),
     SwitchTool(String),
-    /// A message for the status bar: the `warning` of a command the tool ran (Liquify skipping
-    /// type under the brush).
+    /// A message for the status bar, including warnings and refused tool edits.
     Status(String),
     /// Clear the status bar when it still shows this message (the tool's [`Action::ClearStatus`]).
     ClearStatus(String),
@@ -461,6 +466,7 @@ impl Session {
             last_tools: (self.last_selection_tool, self.last_part_selection_tool),
             ctrl_click_selects_behind: p.ctrl_click_selects_behind,
             object_selection_by_path_only: p.object_selection_by_path_only,
+            select_blends_and_envelopes_by_art: p.select_blends_and_envelopes_by_art,
             select_inside_unfilled_shapes: p.select_inside_unfilled_shapes,
             type_selection_by_path_only: p.type_selection_by_path_only,
             selection_tolerance: p.selection_tolerance,
@@ -634,6 +640,9 @@ impl Session {
     pub(crate) fn make_tool(&self, id: &str) -> Box<dyn Tool> {
         let mut t = vectorcraft_tools::create(id);
         Self::restore_tool_settings(&self.prefs, t.as_mut());
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            t.set_option("style", &self.effective_dimension_style());
+        }
         // General › Corner Radius is the Rounded Rectangle tool's radius (#394).
         if id == ROUNDED_RECTANGLE {
             t.set_option("cornerRadius", &Value::from(self.prefs.corner_radius));
@@ -673,8 +682,39 @@ impl Session {
         }
     }
 
+    fn effective_dimension_style(&self) -> Value {
+        use vectorcraft_doc::dimension::DimensionOptions;
+
+        let saved = self.prefs.tool_settings.get("dimension").and_then(|settings| settings.get("style"));
+        let measurement =
+            self.active().and_then(|state| state.doc.dimension_measurement.as_ref()).filter(|_| self.prefs.dimension_options_per_document);
+        let with_measurement = |mut style: DimensionOptions| {
+            if let Some(measurement) = measurement {
+                measurement.apply_to(&mut style);
+            }
+            style
+        };
+        let saved = saved.and_then(|value| serde_json::from_value::<DimensionOptions>(value.clone()).ok()).unwrap_or_default();
+        // A style that is invalid after the document's measurement applies falls back to the defaults.
+        let style =
+            Some(with_measurement(saved)).filter(|style| style.validate().is_ok()).unwrap_or_else(|| with_measurement(DimensionOptions::default()));
+        serde_json::json!(style)
+    }
+
+    pub(crate) fn refresh_dimension_style(&mut self) {
+        if self.tool.id() != "dimension" && !self.lender.as_ref().is_some_and(|tool| tool.id() == "dimension") {
+            return;
+        }
+        let style = self.effective_dimension_style();
+        for tool in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+            if tool.id() == "dimension" {
+                tool.set_option("style", &style);
+            }
+        }
+    }
+
     /// Store the persistent options of `t` in `prefs` (so they are saved with them too).
-    fn store_tool_settings(prefs: &mut Prefs, t: &dyn Tool) {
+    fn store_tool_settings(prefs: &mut Prefs, t: &dyn Tool, preserve_dimension_measurement: bool) {
         let opts = t.options();
         // The radius ↑ and ↓ set while drawing a rounded rectangle (or `tool.setOption`) is the
         // Corner Radius preference from then on, as in the reference app
@@ -688,7 +728,15 @@ impl Session {
             let saved = prefs.tool_settings.entry(store.to_string()).or_default();
             for k in keys {
                 if let Some(v) = opts.get(*k) {
-                    saved.insert(k.to_string(), v.clone());
+                    let mut value = v.clone();
+                    if preserve_dimension_measurement && t.id() == "dimension" && *k == "style" {
+                        // Keep the application defaults when the tool shows document measurements.
+                        let defaults = serde_json::json!(vectorcraft_doc::dimension::DimensionOptions::default());
+                        for key in ["units", "precision", "scale"] {
+                            value[key] = saved.get("style").and_then(|style| style.get(key)).unwrap_or(&defaults[key]).clone();
+                        }
+                    }
+                    saved.insert(k.to_string(), value);
                 }
             }
         }
@@ -698,7 +746,8 @@ impl Session {
     /// Keep the active tool's persistent options for the next time it, or a tool sharing them, is
     /// made.
     pub(crate) fn keep_tool_settings(&mut self) {
-        Self::store_tool_settings(&mut self.prefs, self.tool.as_ref());
+        let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
+        Self::store_tool_settings(&mut self.prefs, self.tool.as_ref(), preserve_dimension_measurement);
     }
 
     pub(crate) fn with_tool_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn vectorcraft_tools::Tool, &ToolContext) -> R) -> R
@@ -708,15 +757,19 @@ impl Session {
         self.with_tool_cx_for(view, false, false, f)
     }
 
-    /// [`Self::with_tool_cx`] for an edit of the text the active tool edits. While a dialog previews, the tool reads the
-    /// document without the preview, which the edit cancels as it begins ([`Session::tool_leaves_dialog_preview`]), so
-    /// the edit takes none of the previewed formatting.
-    fn with_text_edit_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
-    where
-        R: Default,
-    {
+    /// Maps the tool's place and runs a text edit against the document without the dialog preview.
+    fn with_text_edit_cx(
+        &mut self,
+        view: ViewInfo,
+        affinity: TextAffinity,
+        stay_in_frame: bool,
+        f: impl FnOnce(&mut dyn Tool, &ToolContext) -> Vec<Action>,
+    ) -> Result<Vec<Action>> {
         let edits_text = self.tool.wants_text();
-        self.with_tool_cx_for(view, false, edits_text, f)
+        if edits_text && self.text_place_to_baseline(affinity, stay_in_frame) {
+            return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+        }
+        Ok(self.with_tool_cx_for(view, false, edits_text, f))
     }
 
     /// [`Self::with_tool_cx`] for the active tool, or for the tool behind a lent one (`lender`). With `confirmed`, the
@@ -733,7 +786,8 @@ impl Session {
         // The tools check their geometry against the document's coordinate limit.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
-        let smart_guides = view.smart_guides && !view.pixel_preview;
+        let allow_snapping = self.prefs.allow_snapping;
+        let smart_guides = allow_snapping && view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
         let menu = &self.menu;
         let cancel_selection = st.interaction.as_ref().map(|it| {
@@ -759,16 +813,21 @@ impl Session {
             paint: &self.paint,
             outline: view.outline,
             smart_guides,
+            snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
+                st.snap_size_reference
+            } else {
+                None
+            },
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,
-            snap_to_grid: view.snap_to_grid,
+            snap_to_grid: allow_snapping && view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
             // wins instead of pixels quietly rounding every drag to whole points (#1816).
-            snap_to_pixel: view.snap_to_pixel && !view.snap_to_grid,
+            snap_to_pixel: allow_snapping && view.snap_to_pixel && !view.snap_to_grid,
             pixel_snap: self.prefs.pixel_snap,
-            snap_to_point: view.snap_to_point,
+            snap_to_point: allow_snapping && view.snap_to_point,
             snap_tangent: self.prefs.snap_tangent,
             snap_perpendicular: self.prefs.snap_perpendicular,
             snap_to_glyph: view.snap_to_glyph && smart_guides && !view.snap_to_grid,
@@ -786,6 +845,7 @@ impl Session {
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,
+            scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
             preview_memo: Some(&self.preview_memo),
             unit,
@@ -797,6 +857,7 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
+            scissors_cut_width_profile: self.prefs.scissors_cut_width_profile,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
@@ -808,6 +869,7 @@ impl Session {
             anchor_size: self.prefs.anchor_size,
             theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
+            painted_live_art_only: self.prefs.select_blends_and_envelopes_by_art,
             unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
@@ -829,13 +891,28 @@ impl Session {
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
+            measure_curve_normals: self.prefs.measure_curve_normals,
+            measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
             drawing_spacing_guides: self.prefs.drawing_spacing_guides,
             distance_guides: self.prefs.distance_guides,
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
+            rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_scope: vectorcraft_tools::guides::SnapScope {
+                // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
+                // lie off every artboard: the artboard limit leaves them alone.
+                artboard: (self.prefs.snap_active_artboard_only
+                    && view.artboard < st.doc.artboards.len()
+                    && st.doc.pattern_edit.is_none()
+                    && st.doc.mask_edit.is_none()
+                    && st.doc.symbol_edit.is_none())
+                .then_some(view.artboard),
+                isolated: if self.prefs.snap_isolated_group_only { vectorcraft_tools::ordinary_isolation(&st.doc, st.isolation) } else { None },
+            },
             force_snap_to_grid: self.prefs.force_snap_to_grid,
+            prefer_snap_targets_over_grid: self.prefs.prefer_snap_targets_over_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
             construction_angles: if self.prefs.construction_guides {
                 vectorcraft_tools::guides::construction_angles(&self.prefs.construction_angles)
@@ -901,6 +978,9 @@ impl Session {
         let now = self.history_step();
         if self.tool_step.is_some_and(|seen| Some(seen) != now) {
             self.tool.history_moved();
+            if self.prefs.dimension_options_per_document {
+                self.refresh_dimension_style();
+            }
         }
         self.tool_step = now;
     }
@@ -1112,6 +1192,7 @@ impl Session {
             || self.tool_editing()
             || self.lender.is_some()
             || !self.prefs.anchor_path_labels
+            || !self.prefs.allow_snapping
             || !view.smart_guides
             || view.pixel_preview
             || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
@@ -1228,6 +1309,15 @@ impl Session {
                 if now.get(k) != Some(v) {
                     self.tool.set_option(k, v);
                 }
+            }
+            // The press-start style predates a Keep Dimension Tool Options change made during the press.
+            if id == "dimension" {
+                let stored = self.effective_dimension_style();
+                let mut style = self.tool.options()["style"].clone();
+                for key in ["units", "precision", "scale"] {
+                    style[key] = stored[key].clone();
+                }
+                self.tool.set_option("style", &style);
             }
             // An option set during the press stored every option the tool had then, the press's
             // changes included: those stored values are put back too.
@@ -1629,19 +1719,63 @@ impl Session {
             }
             return Ok(vec![]);
         }
-        // Keys that move the caret read the layout on show.
-        let acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) {
-            self.with_text_edit_cx(view, |t, cx| t.key(cx, key, mods))
+        // Read the tracked range before the tool clamps its offsets to the frame on show.
+        let step_place = (mods.alt
+            && matches!(key, ToolKey::Left | ToolKey::Right | ToolKey::Up | ToolKey::Down)
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+            && self.has_preview_text_place())
+        .then(|| {
+            self.tool_text_offsets().map(|shown| {
+                let baseline = self.preview_text_place().and_then(|story| {
+                    self.visible_text_place(story)?;
+                    Some((story, self.preview_text_offsets()?))
+                });
+                (shown, baseline)
+            })
+        })
+        .flatten();
+        // Keys that move the caret read the layout on show, and so does Cmd+Enter, which ends the edit.
+        let ends_edit = key == ToolKey::Enter && mods.cmd && !mods.shift && !mods.alt;
+        let mut acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) && !ends_edit {
+            let affinity = match key {
+                ToolKey::Delete => TextAffinity::After,
+                ToolKey::Backspace => TextAffinity::Before,
+                _ => TextAffinity::Current,
+            };
+            if matches!(key, ToolKey::Delete | ToolKey::Backspace) && !self.key_deletion_fits_baseline(affinity, mods.cmd || mods.alt) {
+                return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+            }
+            self.with_text_edit_cx(view, affinity, false, |t, cx| t.key(cx, key, mods))?
         } else {
             self.with_tool_cx(view, |t, cx| t.key(cx, key, mods))
         };
         self.take_tool_panic()?;
+        // Move the tool and the command's range to the document the step edits.
+        if let Some((shown, baseline)) = step_place {
+            for action in &mut acts {
+                if let Action::Exec(cmd, params) = action
+                    && cmd == "type.step"
+                    && params.get("id").is_some()
+                {
+                    let Some((story, place @ (frame, anchor, caret))) = baseline else {
+                        self.put_tool_text_place(shown);
+                        return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+                    };
+                    self.stage_baseline_text_place(story, shown.0, place);
+                    params["id"] = Value::from(frame.0);
+                    params["start"] = Value::from(anchor.min(caret));
+                    params["end"] = Value::from(anchor.max(caret));
+                }
+            }
+        }
         // A key that cancels a gesture may put back options the gesture changed (Escape on an
         // arc, spiral or grid drag): keep them.
         if acts.contains(&Action::Cancel) {
             self.keep_tool_settings();
         }
         let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        self.note_text_place_moved();
         if self.lender.is_none() {
             self.tool_step = self.history_step();
         }
@@ -1654,9 +1788,10 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.tell_tool_history_moved();
-        let acts = self.with_text_edit_cx(view, |t, cx| t.text_input(cx, text));
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, false, |t, cx| t.text_input(cx, text))?;
         self.take_tool_panic()?;
         let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
         if self.lender.is_none() {
             self.tool_step = self.history_step();
         }
@@ -1708,9 +1843,14 @@ impl Session {
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
     /// characters).
     pub fn tool_preedit(&mut self, text: &str, active_chars: Option<std::ops::Range<usize>>, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
+        if text.is_empty() && !self.tool_composing() {
+            return Ok(vec![]);
+        }
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, true, |t, cx| t.ime_preedit(cx, text, active_chars))?;
         self.take_tool_panic()?;
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        result
     }
 
     /// An IME replaces text around its composition before committing: delete `before`/`after`
@@ -1724,9 +1864,14 @@ impl Session {
         unit: vectorcraft_tools::SurroundingUnit,
         view: ViewInfo,
     ) -> Result<Vec<UiRequest>> {
-        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
+        if !self.surrounding_deletion_fits_baseline(before, after, unit) {
+            return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+        }
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, true, |t, cx| t.ime_delete_surrounding(cx, before, after, unit))?;
         self.take_tool_panic()?;
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        result
     }
 
     /// The active tool's stable IME owner `(document uid, target id, replacement epoch)`: the
@@ -1860,8 +2005,11 @@ impl Session {
             return None;
         }
         let measure = self.bounds_measure();
-        let start =
-            (*it.move_box.get_or_init(|| vectorcraft_render::effects::preview::oriented_bounds_with(&it.doc, &it.selection.objects, measure)))?;
+        let start = (*it.move_box.get_or_init(|| {
+            let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());
+            let shown = vectorcraft_doc::hit::drawn_document(&it.doc, objects.iter().copied());
+            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, &objects, measure)
+        }))?;
         let moved = start.to_local(Point::new(e, f)).to_vec2();
         Some(vectorcraft_doc::OrientedBox { rect: start.rect + moved, ..start })
     }
@@ -1910,6 +2058,7 @@ impl Session {
         self.tell_tool_history_moved();
         let mut v = self.with_tool_cx(view, |t, cx| t.overlays(cx));
         if let Some(hover) = self.borrowed_handle_hover
+            && self.prefs.allow_snapping
             && hover.key == self.hover_key(&hover.key.mods)
             && hover.view == view
             && hover.widget == self.prefs.perspective_widget
@@ -2007,7 +2156,7 @@ impl Session {
     }
 
     pub fn tool_options(&self) -> Value {
-        self.tool.options()
+        self.tool_options_of(self.tool.id())
     }
 
     /// The active tool's mesh point selection, when any points are picked.
@@ -2101,14 +2250,18 @@ impl Session {
 
     /// The options of tool `id`: the active tool's, or those it would have if chosen now.
     pub fn tool_options_of(&self, id: &str) -> Value {
-        if id == self.tool.id() {
+        let mut options = if id == self.tool.id() {
             self.tool.options()
         } else if let Some(lender) = self.lender.as_deref().filter(|l| l.id() == id) {
             // The tool that lent a selection tool for a Cmd-drag holds its options while it waits.
             lender.options()
         } else {
             self.make_tool(id).options()
+        };
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            options["style"] = self.effective_dimension_style();
         }
+        options
     }
 
     /// Set options of tool `id` (default: the active tool). Another tool's persistent options are
@@ -2131,14 +2284,18 @@ impl Session {
         // kind puts the shape's other numbers back to that kind's, and those given with it are its.
         let first = |k: &str| k == "queue" || k == "kind";
         let ordered = || values.iter().filter(|(k, _)| first(k)).chain(values.iter().filter(|(k, _)| !first(k)));
+        let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         let mut other = (!active).then(|| self.make_tool(id.unwrap_or_default()));
         let t = other.as_deref_mut().unwrap_or(self.tool.as_mut());
         for (k, v) in ordered() {
             t.set_option(k, v);
         }
-        Self::store_tool_settings(&mut self.prefs, t);
+        Self::store_tool_settings(&mut self.prefs, t, preserve_dimension_measurement);
         let mut out = t.options();
         if let Some(other) = other {
+            let lender_dimension_style = (self.prefs.dimension_options_per_document
+                && self.lender.as_ref().is_some_and(|lender| lender.id() == "dimension"))
+            .then(|| self.effective_dimension_style());
             // The tool that lent a selection tool for a Cmd-drag is kept aside, not made again when
             // it is back: when it is the tool set, it takes the writes too (the Rounded Rectangle's
             // radius stays the Corner Radius preference it just set) and what it shares, like the
@@ -2150,6 +2307,9 @@ impl Session {
                     }
                 }
                 Self::restore_tool_settings(&self.prefs, lender);
+                if let Some(style) = lender_dimension_style {
+                    lender.set_option("style", &style);
+                }
                 if lender.id() == other.id() {
                     out = lender.options();
                 }
@@ -2177,6 +2337,10 @@ impl Session {
             if eyedropper && let Some(v) = values.get("freeformPoint") {
                 self.note_freeform_point_pick(v);
             }
+        }
+        if preserve_dimension_measurement && id.unwrap_or(self.tool.id()) == "dimension" {
+            self.refresh_dimension_style();
+            return self.tool_options_of("dimension");
         }
         out
     }
@@ -2324,7 +2488,35 @@ impl Session {
         if active {
             self.finish_tool_edit_later().map_err(|e| e.to_string())?;
         }
-        Ok(self.set_tool_options(Some(id), &values))
+        if self.prefs.dimension_options_per_document
+            && self.active().is_some()
+            && id == "dimension"
+            && let Some(style) = values.get("style")
+        {
+            let options = vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
+            let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(&options);
+            // Match the document outside_interaction will edit for this command.
+            let can_detach = !crate::cmd::typing_in_progress(self);
+            let detaches_tool = self.tool.id() != vectorcraft_tools::quickpen::ID;
+            let changed = self.active().is_some_and(|st| {
+                let base = st.interaction.as_ref().filter(|it| can_detach && (it.dialog || (it.tool && detaches_tool))).map_or(&st.doc, |it| &it.doc);
+                base.dimension_measurement.as_ref() != Some(&measurement)
+            });
+            // An open tool gesture's cancel restores its snapshot, so the save stays out of it.
+            if changed {
+                self.outside_interaction("tool.setOption", p, |session| {
+                    session.save_dimension_measurement(&options)?;
+                    Ok(Value::Null)
+                })
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let result = self.set_tool_options(Some(id), &values);
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            self.refresh_dimension_style();
+            return Ok(self.tool_options_of("dimension"));
+        }
+        Ok(result)
     }
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
@@ -2545,10 +2737,12 @@ impl Session {
         let mut ui = vec![];
         // A preview of these actions failed: the tool's later status messages, and the clearing of
         // one, describe a drawing that did not happen, so they are not applied.
-        let mut failed = false;
+        let mut failure = None;
         for a in acts {
-            if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
-                failed |= !self.run_preview(&cmd, &p, &mut ui);
+            if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held))
+                && let Err(error) = self.run_preview(&cmd, &p, &mut ui)
+            {
+                failure = Some(error);
             }
             if self.skips_for_ended_drag(&a) {
                 continue;
@@ -2565,38 +2759,7 @@ impl Session {
                         && !matches!(cmd.as_str(), "guide.add" | "guide.move" | "text.editRange")
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
-                        self.clear_deferred_overlay_cache();
-                        self.journal_dropped_preview_commands();
-                        let menu = self.menu.clone();
-                        let st = self.doc_mut()?;
-                        if let Some(it) = &mut st.interaction {
-                            // A deferred preview replaces the shown preview and its direct edits,
-                            // just as an eager preview does. Commit applies the queued command once,
-                            // unless a direct edit replaces it before release.
-                            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
-                            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
-                                st.revision += 1;
-                            }
-                            if undone.peek_next_id() > st.doc.peek_next_id() {
-                                st.rollbacks += 1;
-                            }
-                            st.selection.clone_from(&it.selection);
-                            let isolation = it.isolation;
-                            let isolation_changes = it.isolation_changes;
-                            it.preview = Some((cmd, p));
-                            it.preview_warn_on_snap = false;
-                            it.preview_queued = true;
-                            it.clear_preview_commands();
-                            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
-                            st.restore_isolation(isolation, &undone, isolation_changes);
-                            crate::cmd::globaledit::follow_history(st);
-                            st.take_freed_svg_source_targets(undone.peek_next_id());
-                        }
-                        let uid = st.uid;
-                        self.restore_interaction_mesh_picks(uid);
-                        self.sync_front_profiles();
-                        crate::cmd::compositefonts::sync(self);
-                        self.preview_count += 1;
+                        self.queue_tool_preview(cmd, p)?;
                         continue;
                     }
                     if holds {
@@ -2606,7 +2769,9 @@ impl Session {
                     }
                     // This preview replaces a held preview of the same command.
                     self.sampled_preview = None;
-                    failed |= !self.run_preview(&cmd, &p, &mut ui);
+                    if let Err(error) = self.run_preview(&cmd, &p, &mut ui) {
+                        failure = Some(error);
+                    }
                 }
                 Action::Commit | Action::CommitMeshClick { .. } => {
                     let select = match a {
@@ -2626,7 +2791,7 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
-                                failed = true;
+                                failure = Some(e);
                                 self.cancel_interaction()?;
                                 continue;
                             }
@@ -2690,7 +2855,7 @@ impl Session {
                 Action::Dialog(k, p) => ui.push(UiRequest::Dialog(k, p)),
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
-                Action::Status(msg) if !failed => ui.push(UiRequest::Status(msg)),
+                Action::Status(msg) if failure.is_none() => ui.push(UiRequest::Status(msg)),
                 Action::Status(_) => {}
                 Action::Reselect(before) => {
                     let st = self.doc()?;
@@ -2698,7 +2863,7 @@ impl Session {
                     let selection = before.into_selection(&st.doc);
                     self.restore_tool_selection(uid, selection)?;
                 }
-                Action::ClearStatus(msg) if !failed => ui.push(UiRequest::ClearStatus(msg)),
+                Action::ClearStatus(msg) if failure.is_none() => ui.push(UiRequest::ClearStatus(msg)),
                 Action::ClearStatus(_) => {}
                 Action::Notify(what) => {
                     let view = self.last_view;
@@ -2706,7 +2871,52 @@ impl Session {
                 }
             }
         }
+        if let Some(error) = failure {
+            ui.push(UiRequest::Status(error.to_string()));
+        }
         Ok(ui)
+    }
+
+    /// Replaces the shown preview with a command to apply when the tool commits.
+    fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
+        self.clear_deferred_overlay_cache();
+        self.journal_dropped_preview_commands();
+        let menu = self.menu.clone();
+        let text_place = self.active().and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
+        let st = self.doc_mut()?;
+        if let Some(it) = &mut st.interaction {
+            it.text_place = None;
+            it.text_place_on_baseline = None;
+            // A deferred preview replaces the shown preview and its direct edits,
+            // just as an eager preview does. Commit applies the queued command once,
+            // unless a direct edit replaces it before release.
+            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
+                st.revision += 1;
+            }
+            if undone.peek_next_id() > st.doc.peek_next_id() {
+                st.rollbacks += 1;
+            }
+            st.selection.clone_from(&it.selection);
+            let isolation = it.isolation;
+            let isolation_changes = it.isolation_changes;
+            it.preview = Some((cmd, p));
+            it.preview_warn_on_snap = false;
+            it.preview_queued = true;
+            it.clear_preview_commands();
+            it.repeater_last = None;
+            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
+            st.restore_isolation(isolation, &undone, isolation_changes);
+            crate::cmd::globaledit::follow_history(st);
+            st.take_freed_svg_source_targets(undone.peek_next_id());
+        }
+        let uid = st.uid;
+        self.restore_baseline_text_place(text_place);
+        self.restore_interaction_mesh_picks(uid);
+        self.sync_front_profiles();
+        crate::cmd::compositefonts::sync(self);
+        self.preview_count += 1;
+        Ok(())
     }
 
     /// What still needs to run before a tool edit is kept. Shape previews select what they draw
@@ -2730,8 +2940,8 @@ impl Session {
     }
 
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
-    /// is logged and leaves the interaction open. Returns whether the preview applied.
-    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> bool {
+    /// is logged and returned to the caller while the interaction stays open.
+    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> Result<()> {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
             Ok(v) => {
@@ -2740,11 +2950,11 @@ impl Session {
                 {
                     ui.push(UiRequest::Status(w.to_string()));
                 }
-                true
+                Ok(())
             }
             Err(e) => {
                 log::warn!("preview {cmd}: {e}");
-                false
+                Err(e)
             }
         }
     }
@@ -2784,6 +2994,7 @@ impl Session {
     }
 
     fn measure_deferred_preview(&mut self, cmd: &str, p: &Value, trim: u64) -> Option<DeferredFeedback> {
+        let text_place = self.tool_text_offsets();
         let (snapshot, selection, isolation, revision, paint, interaction_fields) = {
             let st = self.active()?;
             let it = st.interaction.as_ref()?;
@@ -2799,6 +3010,9 @@ impl Session {
                 it.preview_queued,
                 it.preview_selection_changed,
                 it.preview_warn_on_snap,
+                it.text_place,
+                it.text_place_on_baseline.clone(),
+                it.repeater_last.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2809,7 +3023,7 @@ impl Session {
                 .active()
                 .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
                 .unwrap_or_default();
-            let transform_box = if self.measures_deferred_box() { self.transform_box(&objects).zip(color) } else { None };
+            let transform_box = if self.measures_deferred_box() { self.shown_box(&objects).zip(color) } else { None };
             (overlays, transform_box)
         } else {
             (vec![], None)
@@ -2831,9 +3045,15 @@ impl Session {
                 it.preview_queued = interaction_fields.5;
                 it.preview_selection_changed = interaction_fields.6;
                 it.preview_warn_on_snap = interaction_fields.7;
+                it.text_place = interaction_fields.8;
+                it.text_place_on_baseline = interaction_fields.9;
+                it.repeater_last = interaction_fields.10;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);
+        }
+        if let Some(place) = text_place {
+            self.put_tool_text_place(place);
         }
         self.pending_paint = paint;
         // A measurement for canvas feedback leaves the preview count as it was.

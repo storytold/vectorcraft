@@ -90,8 +90,9 @@ fn live_points<'a>(cx: &'a ToolContext, points: &'a MeshPointSelection) -> impl 
 /// The selected, editable gradient meshes in `cx` with one of `points` picked, in range, each once.
 fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = vec![];
+    // The point set is ordered by mesh ID, so its live points form contiguous runs.
     for (id, _) in live_points(cx, points) {
-        if !ids.contains(&id) {
+        if ids.last() != Some(&id) {
             ids.push(id);
         }
     }
@@ -765,14 +766,14 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
     // Type takes its paint from its characters, and a colorized object from its colorize paint.
-    let items: Vec<usize> = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).map(|(i, _)| i).collect();
-    if items.is_empty() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
+    let mut items = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).peekable();
+    if items.peek().is_none() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
         return proxy_color(s, levels, n, stroke, None, p);
     }
     // The visible fills (or strokes) from the top: where one leaves a gap, the next shows. Of a
     // path's strokes, only the ones that reach `p` count, when any does (a click within the hit
     // tolerance of a stroke may reach none).
-    let mut visible: Vec<usize> = items.into_iter().filter(|&i| n.appearance.items.get(i).is_some_and(|it| it.visible())).collect();
+    let mut visible: Vec<usize> = items.filter_map(|(i, it)| it.visible().then_some(i)).collect();
     // With at most one visible stroke, reach testing cannot change which paint is sampled.
     // Avoid rebuilding a long path just to keep that same stroke in the list.
     if stroke
@@ -1436,6 +1437,22 @@ mod tests {
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
         t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
         assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
+    }
+
+    #[test]
+    fn picked_meshes_follow_point_set_order_with_one_id_per_mesh() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let [a, b, c] = std::array::from_fn(|_| d.alloc_id());
+        for id in [a, b, c] {
+            let grid = GradientMesh::from_surface(1, 1, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
+            d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Mesh(grid))).unwrap();
+        }
+        let mut s = Selection::default();
+        s.set([c, b, a]);
+        let points = Arc::new([(c, 0), (a, 1), (a, 3), (b, 4), (c, 2)].into());
+        assert_eq!(picked_meshes(&cx(&d, &s, &paint()), &points), [a, c]);
     }
 
     /// On a clip group's mask edge, where the art it clips lies over it, the eyedropper copies the

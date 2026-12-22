@@ -85,8 +85,8 @@ use serde_json::{Value, json};
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
 pub(crate) use batch::{
-    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, RESTORED_SELECTION,
-    checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
+    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REPEAT_COMMITTED_TRANSFORM,
+    RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -186,6 +186,8 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
+#[cfg(any(unix, windows))]
+pub(crate) use access::naming_refused;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{

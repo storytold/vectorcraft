@@ -110,6 +110,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
+    (
+        "repeaterLastSettings",
+        "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
+    ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "holdToolKeys",
@@ -123,6 +127,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectNewlyDrawnObjects",
         "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
+    ),
+    (
+        "scissorsCutWidthProfile",
+        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
     ),
     (
         "selectWidthEditedPaths",
@@ -226,6 +234,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "marqueeSelection",
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
+    ("selectBlendsAndEnvelopesByArt", "Select blends and envelopes by clicking the artwork they draw."),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
         "selectInsideUnfilledShapes",
@@ -284,6 +293,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "unitsAsianType",
         "Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.",
     ),
+    ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
@@ -340,8 +350,20 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "rotationAngleTicks",
         "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    (
+        "rotationLevelGuides",
+        "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
+    ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
+    (
+        "measureCurveNormals",
+        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
+    ),
+    (
+        "measureCurveNormalDivisions",
+        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
+    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
         "drawingSpacingGuides",
@@ -356,6 +378,9 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
+    ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
@@ -363,6 +388,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
+    (
+        "snapActiveArtboardOnly",
+        "Points and moved art snap only to art whose bounds touch the active artboard, and to no other artboard; ruler guides and the grid still snap.",
+    ),
+    (
+        "snapIsolatedGroupOnly",
+        "In isolation mode, points and moved art snap only to art inside the isolated group; ruler guides and the grid still snap.",
+    ),
     // Slices
     ("showSliceNumbers", "Shows each slice's number in a box at its top left on the canvas; off, the slice outlines still show."),
     ("sliceLineColor", "The color of user and object slice outlines and their number boxes; auto slices use a dimmer shade of it."),
@@ -383,6 +416,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "pluginInstructionBudget",
         "The larger budget raises each object filter run's base instructions fivefold and keeps the same allowance per input byte; heavy filters, live effects, exporters and importers keep their own limits.",
+    ),
+    (
+        "pluginZipArchives",
+        "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
     ),
     ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
@@ -414,7 +451,12 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "toolStripsInRow",
         "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
     ),
+    (
+        "addToolSubmenus",
+        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
@@ -479,6 +521,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "backgroundExport",
         "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
     ),
+    ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",

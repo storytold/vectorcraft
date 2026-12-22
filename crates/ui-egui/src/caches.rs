@@ -106,9 +106,9 @@ pub struct CanvasCache {
     pub view_sized_bounds: Option<craft_geom::Rect>,
     /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
     pub(crate) patch_renderer: Option<PatchCache>,
-    /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
-    /// (seconds, egui's input time): it renders whole once it has been shown for
-    /// [`canvas::STILL_SECS`] with the view unmoved.
+    /// The frame shown holds pixels the worker copied from its last frame, or drew from a drag's
+    /// layers ([`canvas::render_job`]), and when it was shown (seconds, egui's input time): it
+    /// renders whole once it has been shown for [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
     /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
     pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
@@ -310,8 +310,10 @@ pub struct CanvasCache {
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information for document identity, revision, and full selection.
     pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
+    /// Whether Make Repeater can run or why it refuses, for the panel's key.
+    pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
-    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (vectorcraft_engine::cmd::AttributesInfo, bool))>,
+    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
     pub(crate) svg_info: Option<(crate::panels::svg_interactivity::SelKey, crate::panels::svg_interactivity::Info)>,
     /// The CSS Properties panel's code, for the panel's key.

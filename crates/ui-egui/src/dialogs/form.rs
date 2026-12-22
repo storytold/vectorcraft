@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, encode};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab, encode};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
@@ -150,7 +150,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
         .collect()
 }
 
-/// A colour as a JSON value holds it: `#rrggbb` is display sRGB as typed, a colour object is a colour of the working
+/// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
 /// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
@@ -386,6 +386,10 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
         }
         ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
     };
+    if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
+        let decimals = if matches!(&p.spec, ParamSpec::Int { .. }) { 0 } else { 12 };
+        row = row.popup_slider_under_thumb().popup_slider_close_on_enter().typed_decimals(decimals);
+    }
     if let Some(unit) = unit {
         row = row.unit(unit);
     }
@@ -398,7 +402,7 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
     row
 }
 
-/// A plug-in's parameter rows from its manifest (the filter, live effect and exporter dialogs): a row each, labelled
+/// A flat list of plug-in parameter rows from its manifest: a row each, labeled
 /// as the manifest says in the UI language (else from the parameter's name), with its help on the label and on a help
 /// button that opens its page ([`open_help`]). Parameters outside any group come first, then each group as a section
 /// that folds ([`Manifest::sections`]), headed by the group's text in the UI language.
@@ -410,7 +414,29 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
 // PLAN: the values are not read here (the rows hide themselves from the dialog's values); the contract's signature
 // keeps the parameter.
 pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -> Vec<Param> {
-    let mut conditions: HashMap<&str, Vec<(String, Vec<FieldValue>)>> = HashMap::new();
+    plugin_section_rows(manifest, manifest.sections(), &mut plugin_conditions(manifest), false)
+}
+
+/// Native shared rows and tab contents, with all conditional rows present so pair identities survive hiding.
+pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) {
+    let mut conditions = plugin_conditions(manifest);
+    let mut shared = Vec::new();
+    let mut tabs = Vec::new();
+    for (tab, sections) in manifest.tab_sections() {
+        let rows = plugin_section_rows(manifest, sections, &mut conditions, true);
+        if let Some(tab) = tab {
+            tabs.push(ParamTab::new(Label::from(plugin_text(manifest.tab_in(tab, plugin_lang()))), rows).key(tab));
+        } else {
+            shared = rows;
+        }
+    }
+    (shared, tabs)
+}
+
+type PluginConditions<'a> = HashMap<&'a str, Vec<(String, Vec<FieldValue>)>>;
+
+fn plugin_conditions(manifest: &Manifest) -> PluginConditions<'_> {
+    let mut conditions = PluginConditions::new();
     for (name, p) in &manifest.params {
         let mut own: Vec<(String, Vec<FieldValue>)> =
             p.ui.visible_when
@@ -418,18 +444,37 @@ pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -
                 .map(|(other, allowed)| (other.clone(), allowed.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()))
                 .collect();
         for other in p.ui.visible_when.keys() {
-            own.extend(conditions.get(other.as_str()).cloned().unwrap_or_default());
+            for (key, allowed) in conditions.get(other.as_str()).into_iter().flatten() {
+                if let Some((_, values)) = own.iter_mut().find(|(name, _)| name == key) {
+                    values.retain(|value| allowed.contains(value));
+                } else {
+                    own.push((key.clone(), allowed.clone()));
+                }
+            }
         }
         conditions.insert(name.as_str(), own);
     }
+    conditions
+}
+
+fn plugin_section_rows(
+    manifest: &Manifest,
+    sections: Vec<vectorcraft_plugins::dialog::Section<'_>>,
+    conditions: &mut PluginConditions<'_>,
+    pair_fields: bool,
+) -> Vec<Param> {
     let mut rows = Vec::new();
-    for (group, members) in manifest.sections() {
+    for (group, members) in sections {
         if let Some(group) = group {
-            rows.push(Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang())))));
+            let mut head = Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang()))));
+            head.key = format!("section:{group}");
+            rows.push(head);
         }
         for (key, p) in members {
             let when = conditions.remove(key.as_str()).unwrap_or_default();
-            rows.push(when.into_iter().fold(plugin_row(manifest, key, p), |row, (other, allowed)| row.visible_when_in(other, allowed)));
+            let row = plugin_row(manifest, key, p);
+            let row = if pair_fields && p.ui.beside_next { row.beside_next() } else { row };
+            rows.push(when.into_iter().fold(row, |row, (other, allowed)| row.visible_when_in(other, allowed)));
         }
     }
     rows

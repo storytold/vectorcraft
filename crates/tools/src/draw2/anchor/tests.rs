@@ -218,6 +218,23 @@ fn anchor_point_prefers_a_blend_spine_anchor_over_its_short_handle() {
     );
 }
 
+#[test]
+fn spine_hits_use_only_the_first_subpath_and_keep_its_order() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+    let anchor = |x| Anchor::smooth(Point::new(x, 100.0), Point::new(x + 30.0, 100.0));
+    let path = craft_geom::PathData::new(vec![SubPath::new(vec![anchor(100.0)], false), SubPath::new(vec![anchor(200.0)], false)]);
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(100.0, 100.0), 5.0), Some(0));
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(200.0, 100.0), 5.0), None);
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(130.0, 100.0), 5.0), Some((0, true)));
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(230.0, 100.0), 5.0), None);
+    let path = craft_geom::PathData::new(vec![SubPath::new(vec![anchor(100.0), anchor(120.0)], false), SubPath::new(vec![anchor(110.0)], false)]);
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(110.0, 100.0), 12.0), Some(0));
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(150.0, 100.0), 5.0), None);
+}
+
 /// P2-2: with Show handles when multiple anchors are selected off, spine handles hide
 /// and cannot intercept pointer input, as for ordinary paths.
 #[test]
@@ -1025,6 +1042,29 @@ fn anchor_point_space_mid_drag_moves_the_anchor() {
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 370.0));
     assert!(matches!(&a[..], [Action::Preview(c, _)] if c == "path.convertAnchor"), "{a:?}");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 370.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn anchor_point_space_moves_the_original_spine_anchor_after_pinning() {
+    let (began, id, sel) = blend_spine_doc(true);
+    let mut shown = began.clone();
+    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &mut shown.node_mut(id).unwrap().kind else {
+        panic!("expected a blend");
+    };
+    spec.spine.as_mut().unwrap().subpaths[0].anchors.insert(1, Anchor::corner(Point::new(145.0, 310.0)));
+    spec.key_anchors = vec![0, 3];
+    let paint = paint();
+    let initial = cx(&began, &sel, &paint);
+    let preview = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &sel, &paint) };
+    let space = Mods { space: true, ..Mods::default() };
+    for down in [Point::new(160.0, 310.0), Point::new(190.0, 330.0)] {
+        let mut tool = AnchorTool::new("anchorPoint");
+        tool.pointer(&initial, &PointerEvent::new(PointerKind::Down, down.x, down.y));
+        let drag = PointerEvent::new(PointerKind::Drag, down.x + 5.0, down.y + 15.0);
+        assert!(matches!(&tool.pointer(&initial, &drag)[..], [Action::Begin(_), Action::Preview(..)]));
+        let actions = tool.pointer(&preview, &drag.with_mods(space));
+        assert_eq!(actions, [Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": 1, "x": 160.0, "y": 310.0}))],);
+    }
 }
 
 /// Escape during a drag cancels it, whatever the drag does, and the release after it does

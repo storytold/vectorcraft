@@ -1212,19 +1212,19 @@ fn box_rows(src: &[Px16], dst: &mut [Px16], w: usize, r: usize) {
 /// by row with a running sum per column.
 fn box_cols(src: &[Px16], dst: &mut [Px16], w: usize, r: usize) {
     let n = 2 * r as u64 + 1;
-    let rows: Vec<&[Px16]> = src.chunks_exact(w).collect();
+    let rows = src.chunks_exact(w);
     let mut acc = vec![[0u64; 4]; w];
     let add_row = |acc: &mut [[u64; 4]], row: &[Px16]| acc.iter_mut().zip(row).for_each(|(a, p)| add(a, p));
-    rows.iter().take(r + 1).for_each(|row| add_row(&mut acc, row));
+    rows.clone().take(r + 1).for_each(|row| add_row(&mut acc, row));
     for (y, out) in dst.chunks_exact_mut(w).enumerate() {
         for (o, a) in out.iter_mut().zip(&acc) {
             *o = mean(a, n);
         }
-        if let Some(row) = rows.get(y + r + 1) {
+        if let Some(row) = rows.clone().nth(y + r + 1) {
             add_row(&mut acc, row);
         }
-        if let Some(row) = y.checked_sub(r).and_then(|i| rows.get(i)) {
-            acc.iter_mut().zip(*row).for_each(|(a, p)| sub(a, p));
+        if let Some(row) = y.checked_sub(r).and_then(|i| rows.clone().nth(i)) {
+            acc.iter_mut().zip(row).for_each(|(a, p)| sub(a, p));
         }
     }
 }
@@ -1246,14 +1246,46 @@ pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
         return;
     }
     let mut tmp = vec![[0u16; 4]; px.len()];
-    for r in gauss_boxes(sigma) {
-        box_rows(px, &mut tmp, w, r);
-        px.copy_from_slice(&tmp);
+    let [a, b, c] = gauss_boxes(sigma);
+    // Three horizontal then three vertical passes, alternating the two buffers.
+    box_rows(px, &mut tmp, w, a);
+    box_rows(&tmp, px, w, b);
+    box_rows(px, &mut tmp, w, c);
+    box_cols(&tmp, px, w, a);
+    box_cols(px, &mut tmp, w, b);
+    box_cols(&tmp, px, w, c);
+    // The passes visit only whole rows. The old scratch copies zeroed any partial tail.
+    let end = px.len() - px.len() % w;
+    px[end..].fill([0; 4]);
+}
+
+/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
+/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
+/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
+/// so the fade doesn't. `None` when the grid is too small or too large to measure.
+pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+    if coverage.len() != w.checked_mul(h)? {
+        return None;
     }
-    for r in gauss_boxes(sigma) {
-        box_cols(px, &mut tmp, w, r);
-        px.copy_from_slice(&tmp);
-    }
+    // Only a clear pixel is outside: a pixel the outline crosses is partly inside, however little
+    // it covers, so a silhouette thinner than a pixel keeps its ink.
+    let outside: Vec<bool> = coverage.iter().map(|&a| a == 0).collect();
+    let d2 = vectorcraft_trace::squared_distances(&outside, w, h)?;
+    let radius = radius.max(0.5);
+    Some(
+        coverage
+            .iter()
+            .zip(d2)
+            .map(|(&a, d2)| {
+                // The covered part of the pixel ends its coverage past the edge of the nearest clear
+                // pixel, whose centre is a pixel away; it fades as the middle of that part does.
+                let cover = f64::from(a) / 255.0;
+                let depth = f64::from(d2).sqrt() - 1.0 + cover / 2.0;
+                let t = (depth / radius).clamp(0.0, 1.0);
+                if a == 0 { 0 } else { (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8 }
+            })
+            .collect(),
+    )
 }
 
 /// Gaussian-blur `data`, `w` × `h` premultiplied RGBA8 pixels, in place (σ = `sigma` pixels). Does

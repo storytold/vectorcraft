@@ -223,6 +223,7 @@ enum State {
         id: NodeId,
         anchor: usize,
         out: bool,
+        origin: Point,
     },
     /// Dragging a mesh point or handle ([`MeshEdit`]).
     Mesh,
@@ -311,6 +312,8 @@ pub struct DirectSelectionTool {
     /// marquee picks those inside it); dragging
     /// a picked point moves them all (#5285).
     spine_more: Vec<usize>,
+    spine_pin: Option<(NodeId, vectorcraft_doc::blend::EditableSpine)>,
+    spine_pin_committed: bool,
     mesh: MeshEdit,
     /// Smart guides of the handle, anchors or objects being dragged.
     guides: Vec<Overlay>,
@@ -419,6 +422,8 @@ impl DirectSelectionTool {
             moved: None,
             spine: None,
             spine_more: vec![],
+            spine_pin: None,
+            spine_pin_committed: false,
             mesh: MeshEdit::default(),
             guides: vec![],
             anchor_snap: None,
@@ -613,12 +618,12 @@ fn spine_segment_in(spines: &[(NodeId, PathData)], p: Point, tol: f64) -> Option
 
 /// The spine point `sel` and whether `p` is on its outgoing handle's end (`Some(true)`) or its
 /// incoming one's.
-fn hit_spine_handle(cx: &ToolContext, sel: (NodeId, usize), p: Point, tol: f64) -> Option<bool> {
+fn hit_spine_handle(cx: &ToolContext, sel: (NodeId, usize), p: Point, tol: f64) -> Option<(bool, Point)> {
     let a = spine_anchor(cx, sel)?;
     if a.has_out() && a.h_out.distance(p) <= tol {
-        return Some(true);
+        return Some((true, a.p));
     }
-    (a.has_in() && a.h_in.distance(p) <= tol).then_some(false)
+    (a.has_in() && a.h_in.distance(p) <= tol).then_some((false, a.p))
 }
 
 /// Anchor `sel.1` of blend `sel.0`'s spine.
@@ -628,12 +633,14 @@ fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<craft_geo
 
 /// Preview a drag of the clicked blend-spine direction handle.
 /// `symmetric`: the opposite handle mirrors the dragged one ([`DirectSelectionTool::mirrors`]).
-fn drag_spine_handle(cx: &ToolContext, ev: &PointerEvent, (id, anchor, out): (NodeId, usize, bool), p: Point, symmetric: bool) -> Vec<Action> {
-    let q = if symmetric && ev.mods.shift {
-        spine_anchor(cx, (id, anchor)).map_or(p, |a| a.p + craft_geom::constrain_angle_from(p - a.p, 45.0, cx.constrain_angle))
-    } else {
-        p
-    };
+fn drag_spine_handle(
+    cx: &ToolContext,
+    ev: &PointerEvent,
+    (id, anchor, out, origin): (NodeId, usize, bool, Point),
+    p: Point,
+    symmetric: bool,
+) -> Vec<Action> {
+    let q = if symmetric && ev.mods.shift { origin + craft_geom::constrain_angle_from(p - origin, 45.0, cx.constrain_angle) } else { p };
     let mut params = json!({"id": id.0, "anchor": anchor, "handle": if out {"out"} else {"in"}, "x": q.x, "y": q.y, "independent": ev.mods.alt});
     if symmetric {
         params["symmetric"] = json!(true);
@@ -1240,21 +1247,7 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
 
 /// The box round the selected anchors and the objects selected whole, each where it is drawn.
 fn drawn_anchor_bounds(cx: &ToolContext) -> Option<Rect> {
-    use vectorcraft_effects::preview::{anchor_bounds_with, bounds_in_with};
-    if moving_objects(cx).into_iter().all(|id| drawn_transform(cx.doc, id) == Affine::IDENTITY) {
-        return anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure());
-    }
-    let symbols = cx.doc.symbol_boxes();
-    let whole = cx.selection.whole();
-    let objects = whole.iter().filter_map(|id| bounds_in_with(&symbols, cx.doc.node(*id)?, drawn_transform(cx.doc, *id), cx.bounds_measure()));
-    let anchors = cx.selection.anchors.iter().flat_map(|(id, set)| {
-        let path = drawn::path(cx.doc, *id);
-        set.iter().filter_map(move |&(si, ai)| {
-            let q = path.as_ref()?.subpaths.get(si)?.anchors.get(ai)?.p;
-            Some(Rect::from_points(q, q))
-        })
-    });
-    objects.chain(anchors).reduce(|a, b| a.union(b))
+    vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &drawn::shown_selection(cx.doc, cx.selection), cx.bounds_measure())
 }
 
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
@@ -1438,6 +1431,17 @@ impl Tool for DirectSelectionTool {
                 && (cx.selection.key_anchor.is_some() || !matches!(self.state, State::Idle) || !self.picked_handles(cx).is_empty()))
     }
     fn notify(&mut self, cx: &ToolContext, what: &str) {
+        if what == "blendSpinePinned"
+            && let Some((id, pin)) = self.spine_pin.take()
+            && spine_path(cx, id).and_then(|p| p.subpaths.first().map(|sp| sp.anchors.len())) == pin.path.subpaths.first().map(|sp| sp.anchors.len())
+            && let Some((_, anchor)) = self.spine.as_mut().filter(|(held, _)| *held == id)
+        {
+            self.spine_pin_committed = true;
+            *anchor = vectorcraft_doc::blend::pinned_anchor(*anchor, &pin.splits);
+            for point in &mut self.spine_more {
+                *point = vectorcraft_doc::blend::pinned_anchor(*point, &pin.splits);
+            }
+        }
         if what == FRAME_PICKED {
             self.frame_revision = cx.revision;
         }
@@ -1449,6 +1453,9 @@ impl Tool for DirectSelectionTool {
     /// may have moved the highlighted point: the highlight goes until the next hover.
     fn history_moved(&mut self) {
         self.hover = None;
+        if std::mem::take(&mut self.spine_pin_committed) {
+            (self.spine, self.spine_more) = (None, vec![]);
+        }
     }
     fn pointer_cmd_released(&mut self) {
         self.cmd.release();
@@ -1468,6 +1475,7 @@ impl Tool for DirectSelectionTool {
         let (tol, point) = (cx.pick_tol(), cx.point_tol());
         // A press may move the highlighted point: the next hover marks it again.
         self.hover = self.hover.filter(|_| ev.kind == PointerKind::Move);
+        self.spine_pin = self.spine_pin.take().filter(|_| ev.kind != PointerKind::Down);
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
@@ -1499,9 +1507,10 @@ impl Tool for DirectSelectionTool {
                     return vec![];
                 }
                 if let Some(sel) = self.spine.filter(|(id, _)| cx.selection.contains(*id))
-                    && let Some(out) = hit_spine_handle(cx, sel, p, point)
+                    && let Some((out, origin)) = hit_spine_handle(cx, sel, p, point)
                 {
-                    self.state = State::SpineHandle { id: sel.0, anchor: sel.1, out };
+                    self.state = State::SpineHandle { id: sel.0, anchor: sel.1, out, origin };
+                    self.remember_spine_pin(cx, sel.0);
                     return vec![Action::Begin("Reshape Spine".into())];
                 }
                 let held = self.spine.take().filter(|(id, _)| cx.selection.contains(*id));
@@ -1643,6 +1652,7 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpinePoint { id, anchor, from, start, began: true };
+                    self.remember_spine_pin(cx, id);
                 }
                 let q = from + move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let mut params = json!({"id": id.0, "anchor": anchor, "x": q.x, "y": q.y});
@@ -1663,6 +1673,7 @@ impl Tool for DirectSelectionTool {
                     }
                     out.push(Action::Begin("Reshape Spine".into()));
                     self.state = State::SpineSegment { id, seg, t, start, began: true };
+                    self.remember_spine_pin(cx, id);
                 }
                 let d = p - start;
                 out.push(Action::Preview(
@@ -1671,7 +1682,9 @@ impl Tool for DirectSelectionTool {
                 ));
                 out
             }
-            (PointerKind::Drag, State::SpineHandle { id, anchor, out }) => drag_spine_handle(cx, ev, (id, anchor, out), p, self.mirrors(ev)),
+            (PointerKind::Drag, State::SpineHandle { id, anchor, out, origin }) => {
+                drag_spine_handle(cx, ev, (id, anchor, out, origin), p, self.mirrors(ev))
+            }
             (PointerKind::Drag, State::Mesh) => self.mesh.drag_to(cx, p, ev.mods.alt).unwrap_or_default(),
             (PointerKind::Up, State::Mesh) => {
                 self.state = State::Idle;
@@ -1701,18 +1714,19 @@ impl Tool for DirectSelectionTool {
             }
             (
                 PointerKind::Up,
-                State::MoveAnchors { began, .. }
-                | State::MoveObject { began, .. }
-                | State::Segment { began, .. }
-                | State::SpinePoint { began, .. }
-                | State::SpineSegment { began, .. }
-                | State::TypeArea { began, .. },
+                State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
             ) => self.release_move(cx, began),
+            (PointerKind::Up, State::SpinePoint { began, .. } | State::SpineSegment { began, .. }) => {
+                let mut actions = self.release_move(cx, began);
+                actions.extend(self.spine_pin_notification());
+                actions
+            }
             (PointerKind::Up, State::Handle { .. } | State::SpineHandle { .. }) => {
                 self.state = State::Idle;
                 self.guides.clear();
                 let mut out = vec![Action::Commit];
                 out.extend(self.pick_clicked_handle());
+                out.extend(self.spine_pin_notification());
                 out
             }
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, whole, .. }) => self.release_marquee(cx, p, (start, toggle, enclosed, whole)),
@@ -2164,12 +2178,33 @@ impl DirectSelectionTool {
         }
     }
 
+    fn spine_pin_notification(&self) -> Option<Action> {
+        self.spine_pin.as_ref().map(|_| Action::Notify("blendSpinePinned".into()))
+    }
+
+    /// On the first drag sample, remember how a replacement spine will pin its selected points.
+    fn remember_spine_pin(&mut self, cx: &ToolContext, id: NodeId) {
+        if self.spine.is_some_and(|(held, _)| held == id)
+            && let Some(NodeKind::Blend { children, spec }) = cx.doc.node(id).map(|n| &n.kind)
+            && let Some(edit) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec)
+            && !edit.splits.is_empty()
+        {
+            self.spine_pin = Some((id, edit));
+        }
+    }
+
     /// The clicked spine point, filled, with its handles.
     fn spine_overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let Some(sel) = self.spine.filter(|(id, _)| cx.selection.contains(*id)) else { return vec![] };
         let Some(spine) = spine_path(cx, sel.0) else { return vec![] };
         let Some(points) = spine.subpaths.first().map(|sp| &sp.anchors) else { return vec![] };
-        let Some(a) = points.get(sel.1).copied() else { return vec![] };
+        let remap = |index| {
+            self.spine_pin
+                .as_ref()
+                .filter(|(id, pin)| *id == sel.0 && pin.path.subpaths.first().is_some_and(|p| p.anchors.len() == points.len()))
+                .map_or(index, |(_, pin)| vectorcraft_doc::blend::pinned_anchor(index, &pin.splits))
+        };
+        let Some(a) = points.get(remap(sel.1)).copied() else { return vec![] };
         let color = cx.doc.layer_color(sel.0);
         let mut out = vec![];
         for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
@@ -2177,7 +2212,7 @@ impl DirectSelectionTool {
             out.push(Overlay::Handle { p: h, color });
         }
         out.push(Overlay::Anchor { p: a.p, color, filled: true, size: 5.0 });
-        out.extend(self.spine_more.iter().filter_map(|i| points.get(*i)).map(|m| Overlay::Anchor { p: m.p, color, filled: true, size: 5.0 }));
+        out.extend(self.spine_more.iter().filter_map(|i| points.get(remap(*i))).map(|m| Overlay::Anchor { p: m.p, color, filled: true, size: 5.0 }));
         out
     }
 }
@@ -2322,7 +2357,7 @@ impl DirectSelectionTool {
             return vec![a];
         }
         // A double-click edits what is drawn: not a clipping path's outline.
-        let hit = hit_test(cx.doc, p, cx.hit_options());
+        let hit = hit_test(cx.doc, p, cx.double_click_hit_options());
         if hit.as_ref().and_then(|h| cx.doc.node(h.leaf)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
             return vec![Action::SwitchTool("type".into())];
         }
@@ -2699,7 +2734,7 @@ impl DirectSelectionTool {
             }
             out.push(Action::Begin("Move".into()));
             self.state = State::MoveAnchors { start, grab, began: true, segment };
-            self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.doc, cx.selection)));
+            self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
             self.line_end = line_end_leave(cx, grab);
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
@@ -2717,7 +2752,14 @@ impl DirectSelectionTool {
             && segment
             && let Some(grid) = &mut self.partial_grid
         {
-            (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
+            let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
+            if let Some((q, guides)) =
+                self.anchor_snap.as_ref().and_then(|snap| snap.preferred_target(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref())))
+            {
+                (d, self.guides) = (q - grab, guides);
+            } else {
+                (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
+            }
         } else if !free && let Some(snap) = &self.anchor_snap {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
             let (q, guides) = snap.snap_from(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref()));
@@ -2751,7 +2793,8 @@ impl DirectSelectionTool {
             // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
             // does, while Alt is up; the other anchors of a partly selected path stay in
             // place. The history names the move or the copy at the end.
-            self.partial_snap = (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.doc, cx.selection)));
+            self.partial_snap =
+                (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
             self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
             let copy = ev.mods.alt && self.partial_snap.is_none();
@@ -2759,10 +2802,10 @@ impl DirectSelectionTool {
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
             if grab.is_some() {
                 // Alt can go down or up at any time: gather both while nothing has moved.
-                self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.doc, cx.selection)));
-                self.copy_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.doc, &Selection::default())));
+                self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
+                self.copy_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), &Selection::default())));
                 // As a move with the Selection tool does ([`MoveSnap::new`]).
-                let back = cx.smart_guides && !cx.snap_to_grid && cx.snap_to_last_location;
+                let back = cx.smart_guides && !cx.grid_overrides_snap_targets() && cx.snap_to_last_location;
                 self.last_location = back.then(|| (Targets::last_location(cx), selection_bounds(cx)));
             } else {
                 self.move_snap = Some(if edge { MoveSnap::by_edge(cx) } else { MoveSnap::new(cx) });
@@ -2778,12 +2821,21 @@ impl DirectSelectionTool {
             && let Some(snap) = &self.partial_snap
         {
             let held = grab.unwrap_or(hold);
-            if !free && let Some(grid) = &mut self.partial_grid {
-                (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, held, d, false) } else { grid.snap(cx, held, d, false) };
-            } else if !free {
+            if !free {
                 let shift = ev.mods.shift.then(|| Leave::segment(cx, held, true));
-                let (q, guides) = snap.snap_from(cx, held + (p - start), shift.as_ref());
-                (d, self.guides) = (q - held, guides);
+                let raw = held + (p - start);
+                if let Some(grid) = &mut self.partial_grid {
+                    (d, self.guides) = if let Some((q, guides)) = snap.preferred_target(cx, raw, shift.as_ref()) {
+                        (q - held, guides)
+                    } else if ev.mods.shift {
+                        grid.snap_along(cx, held, d, false)
+                    } else {
+                        grid.snap(cx, held, d, false)
+                    };
+                } else {
+                    let (q, guides) = snap.snap_from(cx, raw, shift.as_ref());
+                    (d, self.guides) = (q - held, guides);
+                }
             }
             self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
             self.moved = Some(d);
@@ -2791,7 +2843,11 @@ impl DirectSelectionTool {
             return out;
         }
         let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };
-        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt && !free).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
+        let back = self
+            .last_location
+            .as_ref()
+            .filter(|_| cx.smart_guides && !cx.grid_overrides_snap_targets() && cx.snap_to_last_location && !ev.mods.alt && !free)
+            .and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
         if let (Some(_), Some(ov)) = (grab, back) {
             (d, self.guides) = (Vec2::ZERO, ov);
         } else if !free && let (Some(grab), Some(snap)) = (grab, snap) {
@@ -2808,7 +2864,7 @@ impl DirectSelectionTool {
         if ev.mods.alt {
             params["drawBehind"] = json!(true);
         }
-        out.push(Action::Preview("object.transform".into(), params));
+        out.push(Action::Preview("object.transform".into(), drawn::transform_on_canvas(cx, params)));
         out
     }
     /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.

@@ -76,6 +76,13 @@ fn drawer(nodes: &Nodes) -> Rect {
     named(nodes, EDIT).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the drawer is open")
 }
 
+/// The rail's Edit Toolbar button while the drawer is open: the node of that name outside the drawer, whose title has
+/// the name too. Its size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
+fn rail_button(nodes: &Nodes) -> Rect {
+    let open = drawer(nodes);
+    named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
+}
+
 /// The toolbar button of `tool`: the rail names a tool by its label (its shortcut is in its tip).
 fn button_name(tool: &str) -> String {
     tl!(tool_info(tool).unwrap().label).to_string()
@@ -157,6 +164,111 @@ fn the_drawer_labels_its_show_toggles() {
     });
     assert!(label.expand(0.5).contains_rect(first), "the Show field {label:?} holds the toggles {first:?}");
     assert!(label.left() < first.left(), "the Show label in {label:?} comes before the toggles {first:?}");
+}
+
+/// One whole app frame at `time` in a window of `size`; returns the named nodes it drew.
+fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, time: f64, events: Vec<Event>) -> Nodes {
+    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+    let out = crate::testing::app_frame(app, ctx, input);
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    nodes
+        .into_iter()
+        .filter_map(|(_, n)| {
+            let b = n.bounds()?;
+            Some((n.label()?.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+        })
+        .collect()
+}
+
+/// The drawer, opened with `window.editToolbar` in a window of `size`, after it settles; returns the last frame's
+/// nodes and the time of the next frame.
+fn open_drawer(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2) -> (Nodes, f64) {
+    frame_in(app, ctx, size, 0.0, vec![]);
+    app.run("window.editToolbar", json!({"open": true})).unwrap();
+    let mut time = 1.0;
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes = frame_in(app, ctx, size, time, vec![]);
+        time += 0.05;
+    }
+    assert!(app.ui.tools_drawer, "premise: the drawer is open");
+    (nodes, time)
+}
+
+/// Clicking the drawer's Draw Mode Controls toggle again and again leaves the drawer open, in one and two columns
+/// and in a window short enough that the Tools panel scrolls. The toggle adds or removes a whole row under the
+/// tools, above the Edit Toolbar button the drawer opened from.
+#[test]
+fn toggling_draw_mode_controls_keeps_the_drawer_open() {
+    let label = "Draw Mode Controls";
+    for double in [false, true] {
+        for size in [SCREEN, vec2(1000.0, 420.0)] {
+            let mut app = app();
+            let ctx = ctx();
+            app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
+            let (mut nodes, mut time) = open_drawer(&mut app, &ctx, size);
+            for n in 0..4 {
+                let at = inside(&nodes, label, drawer(&nodes)).center();
+                let before = rail_button(&nodes);
+                frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), button(at, true)]);
+                frame_in(&mut app, &ctx, size, time + 0.05, vec![button(at, false)]);
+                for k in 2..5 {
+                    nodes = frame_in(&mut app, &ctx, size, time + 0.05 * f64::from(k), vec![]);
+                }
+                time += 0.5;
+                assert_eq!(app.ui.toolbar_show.draw_mode, n % 2 == 1, "click {} on {label} should toggle the row", n + 1);
+                assert!(app.ui.tools_drawer, "click {} on {label} closed the drawer (two columns {double}, window {size:?})", n + 1);
+                // The tall window shows the whole rail; the short one clips the button's bounds to the rail's view.
+                if size == SCREEN {
+                    let after = rail_button(&nodes);
+                    assert!(
+                        (after.center().y - before.center().y).abs() > 1.0,
+                        "click {} on {label} should move the Edit Toolbar button: {before:?} to {after:?} (two columns {double})",
+                        n + 1
+                    );
+                }
+            }
+            assert!(app.ui.toolbar_show.draw_mode, "four clicks on {label} leave it on (two columns {double}, window {size:?})");
+        }
+    }
+}
+
+/// Scrolling the Tools panel a few points at a time, from its foot up, leaves the drawer open while the Edit Toolbar
+/// button passes out of the rail's view.
+#[test]
+fn scrolling_the_tools_panel_keeps_the_drawer_open() {
+    let size = vec2(1000.0, 420.0);
+    let wheel = |dy: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, dy),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let mut app = app();
+    let ctx = ctx();
+    let (nodes, mut time) = open_drawer(&mut app, &ctx, size);
+    let at = pos2(rail_button(&nodes).center().x, size.y / 2.0);
+    frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(-5000.0)]);
+    for _ in 0..4 {
+        time += 0.05;
+        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+    }
+    assert!(app.ui.tools_drawer, "premise: scrolled to the foot, the drawer is open");
+    let mut nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
+    let foot = rail_button(&nodes);
+    assert!(foot.is_positive(), "premise: scrolled to the foot, the rail shows its Edit Toolbar button: {foot:?}");
+    for step in 0..30 {
+        time += 0.05;
+        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(2.0)]);
+        for _ in 0..3 {
+            time += 0.05;
+            nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
+        }
+        assert!(app.ui.tools_drawer, "a scroll up by {} points closed the drawer", 2 * (step + 1));
+    }
+    let gone = rail_button(&nodes);
+    assert!(!gone.is_positive(), "the scroll took the rail's Edit Toolbar button out of view: {foot:?}, then {gone:?}");
 }
 
 #[test]
@@ -628,6 +740,42 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     click(&mut app, &ctx, 31.0, items(&nodes, "Lasso Tool")[0].center());
     assert_eq!(held(&app, "Mine"), [["magicWand"]]);
     assert_eq!(slots(&app), shipped);
+}
+
+/// The + menu of a toolbar made with New Toolbar opens beside the toolbar, level with the + button, without covering the
+/// toolbar. Escape closes it, and a tool picked there is added at the end.
+#[test]
+fn the_add_tool_menu_opens_beside_the_toolbar() {
+    let mut app = app();
+    let ctx = ctx();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    // The menu opened with a click on the + button at `time`, checked to be beside the toolbar: what is drawn, and the
+    // open menu, which is the Add Tool… node larger than the + button.
+    let open = |app: &mut VectorcraftApp, time: f64| -> (Nodes, Rect) {
+        let nodes = settle(app, &ctx, time);
+        let bar = one(&nodes, "Mine");
+        let plus = inside(&nodes, ADD, bar);
+        click(app, &ctx, time + 0.2, plus.center());
+        let nodes = settle(app, &ctx, time + 0.5);
+        let menu = named(&nodes, ADD).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the menu is open");
+        assert!(!craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "the Add Tool menu is open");
+        // The new toolbar floats with room after it in this tall, wide window; one point of slack is for rounding.
+        assert!(menu.left() >= bar.right() - 1.0, "the menu opens after the toolbar without covering it: {menu:?} {bar:?}");
+        assert!((menu.top() - plus.top()).abs() <= 1.0, "the menu's top is level with the + button's: {menu:?} {plus:?}");
+        (nodes, menu)
+    };
+    open(&mut app, 0.0);
+    let escape = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![escape(true)]);
+    frame(&mut app, &ctx, 1.05, vec![escape(false)]);
+    // The closing animation may leave a named menu node. Check the framework's open popup state.
+    settle(&mut app, &ctx, 1.5);
+    assert!(craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "Escape closes the Add Tool menu");
+
+    let (nodes, menu) = open(&mut app, 2.0);
+    let lasso = named(&nodes, "Lasso Tool").into_iter().find(|r| menu.contains(r.center())).expect("Lasso Tool in the menu");
+    click(&mut app, &ctx, 3.0, lasso.center());
+    assert_eq!(held(&app, "Mine"), [["lasso"]], "a tool picked in the menu is added");
 }
 
 /// A click on another toolbar's ••• button takes the drawer there, whichever was made first.

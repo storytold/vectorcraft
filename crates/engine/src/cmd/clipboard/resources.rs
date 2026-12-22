@@ -163,6 +163,10 @@ fn node_refs(n: &Node, f: Visit) {
                     if let Some(s) = &r.style.style_name {
                         f(Ref::Name(Res::CharStyle, s));
                     }
+                    // An inline graphic shows a symbol's art.
+                    if let Some(inline) = &r.inline {
+                        f(Ref::Name(Res::Symbol, &inline.symbol));
+                    }
                 }
                 for s in t.para_styles().filter_map(|pa| pa.style_name.as_ref()) {
                     f(Ref::Name(Res::ParaStyle, s));
@@ -887,6 +891,9 @@ impl Relink {
                     if let Some(s) = &mut r.style.style_name {
                         self.name(Res::CharStyle, s);
                     }
+                    if let Some(inline) = &mut r.inline {
+                        self.name(Res::Symbol, &mut inline.symbol);
+                    }
                 }
                 // Lines break anew when a paragraph's set takes other characters or Hard.
                 let mut relaid = false;
@@ -1342,6 +1349,16 @@ impl Clipboard {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
+        let mut frames = std::collections::HashSet::new();
+        if !src.text_threads.is_empty() {
+            for node in &nodes {
+                node.walk(&mut |node| {
+                    if matches!(node.kind, NodeKind::Text(_)) {
+                        frames.insert(node.id);
+                    }
+                });
+            }
+        }
         Self {
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
@@ -1360,6 +1377,7 @@ impl Clipboard {
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
         }

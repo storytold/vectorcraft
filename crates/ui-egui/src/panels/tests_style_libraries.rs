@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
 use vectorcraft_engine::Session;
 
-use super::graphic_styles::GraphicStyleLibraries;
+use super::graphic_styles::{GraphicStyleLibraries, library_thumbnail};
 use super::library_panel::tests::{click, confirm_save, context, menu_library_ids, save_to_tmp};
 use super::library_panel::{self, LibraryKind, last_open};
 use crate::VectorcraftApp;
@@ -114,6 +114,58 @@ fn a_loaded_library_adds_its_styles_by_click_and_footer_button() {
     click(&mut app, &ctx, GraphicStyleLibraries::ADD, Modifiers::NONE, 0.0);
     assert!(has(&app, "Third Look"));
     assert_eq!(app.run("appearance.newArt", json!({})).unwrap(), new_art);
+}
+
+/// A click on a library style whose brush is in neither the library nor the document adds the
+/// style and names the brush in the status bar.
+#[test]
+fn adding_a_style_without_its_brush_names_the_brush_in_the_status_bar() {
+    let mut app = app();
+    let ctx = context();
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    source.execute("brush.new", &json!({"type": "calligraphic", "name": "Wide Nib", "params": {"size": 28}})).unwrap();
+    let id = source.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    source.execute("brush.apply", &json!({"ids": [id], "name": "Wide Nib"})).unwrap();
+    source.execute("graphicStyle.new", &json!({"name": "Inked", "id": id})).unwrap();
+    let data = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Inked"]})).unwrap()["data"].clone();
+    let mut old: serde_json::Value = serde_json::from_str(data.as_str().unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("brushes");
+    for (file, data, missing) in [("old.vcstyles", old.to_string(), true), ("new.vcstyles", data.as_str().unwrap().to_string(), false)] {
+        let r = app.run("graphicStyle.loadLibrary", json!({"data": data, "name": file})).unwrap();
+        app.run("window.graphicStyleLibrary", json!({"library": r["library"]})).unwrap();
+        app.status("");
+        click(&mut app, &ctx, "Inked", Modifiers::NONE, 0.0);
+        assert!(app.session.doc().unwrap().doc.graphic_style("Inked").is_some());
+        assert_eq!(app.ui.status.contains("The brush `Wide Nib` is missing"), missing, "{file}: {}", app.ui.status);
+    }
+}
+
+#[test]
+fn a_library_thumbnail_with_no_brushes_does_not_draw_with_a_default_brush() {
+    use craft::ui::primitives::ThumbRender;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"color": "#ffffff", "ids": [id]})).unwrap();
+    app.run("brush.apply", json!({"ids": [id], "name": "3 pt. Round"})).unwrap();
+    app.run("stroke.set", json!({"ids": [id], "weight": 1})).unwrap();
+    app.run("graphicStyle.new", json!({"name": "Inked", "id": id})).unwrap();
+    let saved = app.run("graphicStyle.saveLibrary", json!({"names": ["Inked"]})).unwrap();
+    let data = saved["data"].as_str().unwrap();
+    let mut legacy: Value = serde_json::from_str(data).unwrap();
+    legacy.as_object_mut().unwrap().remove("brushes");
+
+    let ink = |app: &mut VectorcraftApp, name: &str, data: &str| {
+        let loaded = app.run("graphicStyle.loadLibrary", json!({"name": name, "data": data})).unwrap();
+        let (_, library) = GraphicStyleLibraries::get(app, loaded["library"].as_str().unwrap()).unwrap();
+        let ThumbRender::Ready(image) = library_thumbnail(app, &library[0]) else { panic!("expected a thumbnail") };
+        image.pixels.iter().filter(|pixel| pixel.r() < 128).count()
+    };
+    let with_brush = ink(&mut app, "with-brush.vcstyles", data);
+    let without_brush = ink(&mut app, "legacy.vcstyles", &legacy.to_string());
+    assert!(without_brush > 0, "the ordinary stroke still draws");
+    assert!(without_brush < with_brush, "only the library with the round brush draws the wider stroke");
 }
 
 #[test]

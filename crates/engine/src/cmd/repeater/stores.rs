@@ -8,7 +8,7 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param};
 use super::sources::{read, target};
-use super::{boundary_distortion, layouts_valid, replacing, sample_backdrop, validate_containing, validate_template_sources};
+use super::{boundary_distortion, last, layouts_valid, replacing, sample_backdrop, validate_containing, validate_template_sources};
 
 const COPY: &str = "object.repeater.geometry.copy";
 const PASTE: &str = "object.repeater.geometry.paste";
@@ -97,19 +97,28 @@ fn name<'a>(params: &'a Value, command: &str) -> Result<&'a str> {
 
 fn current(s: &Session, id: NodeId, command: &str) -> Result<RepeaterGrid> {
     match read(&s.doc()?.doc, id, command)?.kind {
-        RepeatKind::Repeater(mut geometry) => {
-            geometry.guide_art_angle = 0.0;
-            geometry.backdrop.sample = None;
-            geometry.boundary_distortion = None;
-            Ok(*geometry)
-        }
+        RepeatKind::Repeater(geometry) => Ok(copied(*geometry)),
         _ => Err(bad(command, "the Repeater no longer exists")),
     }
 }
 
+/// `geometry` as Copy Repeater Geometry copies it: without the turn of the Repeater's guide art,
+/// its backdrop sample and its boundary's distortion, which come from its own art.
+pub(super) fn copied(mut geometry: RepeaterGrid) -> RepeaterGrid {
+    geometry.guide_art_angle = 0.0;
+    geometry.backdrop.sample = None;
+    geometry.boundary_distortion = None;
+    geometry
+}
+
+/// The geometry packet that Copy Repeater Geometry returns and `data` takes.
+pub(super) fn geometry_packet(geometry: &RepeaterGrid) -> Value {
+    json!({ "format": FORMAT, "geometry": geometry })
+}
+
 fn copy(s: &mut Session, params: &Value) -> Result<Value> {
     let geometry = current(s, target(s, params, COPY)?, COPY)?;
-    let packet = json!({ "format": FORMAT, "geometry": geometry });
+    let packet = geometry_packet(&geometry);
     s.repeater_geometry_clipboard = Some(Box::new(geometry));
     Ok(packet)
 }
@@ -122,7 +131,15 @@ fn paste(s: &mut Session, params: &Value) -> Result<Value> {
     apply_geometry(s, params, geometry, PASTE)
 }
 
-fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
+impl Session {
+    /// Whether Copy Repeater Geometry has put geometry in the session clipboard for Paste Repeater Geometry.
+    pub fn has_repeater_geometry(&self) -> bool {
+        self.repeater_geometry_clipboard.is_some()
+    }
+}
+
+/// Check the copied geometry format and deserialize its geometry as a Repeater grid.
+pub(super) fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
     if packet["format"] != FORMAT {
         return Err(bad(command, "data must contain copied Repeater geometry"));
     }
@@ -130,7 +147,7 @@ fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
 }
 
 fn apply_geometry(s: &mut Session, params: &Value, geometry: RepeaterGrid, command: &str) -> Result<Value> {
-    let packet = json!({"format": FORMAT, "geometry": geometry});
+    let packet = geometry_packet(&geometry);
     let result = set_geometry(s, target(s, params, command)?, geometry, command)?;
     if params.get("data").is_none() {
         s.note_journal("data", packet);
@@ -198,9 +215,11 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     if !layouts_valid(&staged, &[id]) {
         return Err(bad(command, "the geometry exceeds the Repeater layout limits"));
     }
-    s.edit("Set Repeater Geometry", |doc, _| {
+    let changed = s.edit("Set Repeater Geometry", |doc, _| {
         let node = doc.node_mut(id).ok_or_else(|| bad(command, "the Repeater no longer exists"))?;
         node.kind = NodeKind::Repeat(spec);
         Ok(json!({ "changed": true }))
-    })
+    })?;
+    last::remember(s, last::of(s, &[id]));
+    Ok(changed)
 }
