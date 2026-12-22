@@ -734,13 +734,63 @@ pub(super) fn set_light_value(fields: &mut DialogFields, key: &str, value: Value
     store_selected(fields, &selected);
 }
 
-/// The light's colour: a swatch that asks the host's picker; the answer arrives in `__lightPick`.
+/// Picker request keys indexed by light, so the answer goes to the light the picker opened for.
+pub(crate) const LIGHT_PICKS: [&str; vectorcraft_three_d::MAX_LIGHTS] = [
+    "__lightPick0",
+    "__lightPick1",
+    "__lightPick2",
+    "__lightPick3",
+    "__lightPick4",
+    "__lightPick5",
+    "__lightPick6",
+    "__lightPick7",
+    "__lightPick8",
+    "__lightPick9",
+];
+
+/// The light list or single light's color for the light targeted by `key`. A missing target has no snapshot.
+pub(super) fn picked_lights(host: &craft::ui::dialog::DialogHost, parent: craft::ui::dialog::DialogId, key: &str) -> Option<Value> {
+    let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
+    let fields = host.get_by_id::<HostedParamDialog>(parent)?.fields();
+    if let Some(list) = explicit_lights(fields) {
+        list.get(index)?.as_object()?;
+        Some(Value::Array(list))
+    } else {
+        (index == 0).then(|| fields.text("lightColor").map_or(Value::Null, Value::from))
+    }
+}
+
+/// Writes the picker answer to the light it opened for, on any page, while the opening lights still match.
+pub(super) fn answer_light_color(
+    host: &mut craft::ui::dialog::DialogHost,
+    parent: craft::ui::dialog::DialogId,
+    key: &str,
+    opened: Option<&Value>,
+    color: Srgba,
+) -> Option<()> {
+    let lights = picked_lights(host, parent, key)?;
+    if Some(&lights) != opened {
+        return None;
+    }
+    let dialog = host.get_mut_by_id::<HostedParamDialog>(parent)?;
+    let hex = color.with_alpha(1.0).to_hex();
+    if let Value::Array(mut list) = lights {
+        let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
+        list.get_mut(index)?.as_object_mut()?.insert("color".into(), Value::String(hex));
+        dialog.set_field("lights", FieldValue::Json(Value::Array(list)));
+    } else {
+        dialog.set_field("lightColor", FieldValue::Text(hex));
+    }
+    Some(())
+}
+
+/// The light's color swatch asks for the picker, which [`light_editor`] passes on under the light's own key.
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
         let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
         let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
-            cx.pick_color("__lightPick", color);
+            cx.pick_color("lightColor", color);
         }
         swatch.response
     })
@@ -773,10 +823,6 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
     // The classic effects' lights have no colour.
     let settings: Vec<Param> = settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect();
     Param::custom("lights", tl!("Lights"), move |ui, fields, cx| {
-        if let Some(Value::String(hex)) = fields.color("__lightPick").map(|c| json!(Srgba::from_rgb_array(c).to_hex())) {
-            fields.remove("__lightPick");
-            set_light_value(fields, "lightColor", json!(hex));
-        }
         // The list with its buttons and sphere, then the selected light's settings, a stack gap apart.
         super::form::stacked(ui, fields, |ui, fields| {
             Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
@@ -792,13 +838,18 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 }
                 let out = rows.show(ui);
                 cx.gesture(&out.events);
+                // The nested rows report the swatch's press to this row, which passes it on to the host.
+                let index = light_index(fields, explicit_lights(fields).map_or(1, |list| list.len()));
+                if let (Some(request), Some(key)) = (out.pick_color, LIGHT_PICKS.get(index)) {
+                    cx.pick_color(key, request.color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)));
+                }
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);
                 }
             });
         })
     })
-    .companions(LIGHT_KEYS.iter().map(|(_, k)| *k).chain(["__light", "__lightPick"]))
+    .companions(LIGHT_KEYS.iter().map(|(_, k)| *k).chain(["__light"]))
     .on_set(set_light_field)
     .full_width()
 }

@@ -1220,6 +1220,77 @@ fn the_light_color_and_the_custom_shading_color_are_color_wells() {
     h.cancel();
 }
 
+/// Presses the color well named Color, which opens the Color Picker, and returns the picker.
+fn press_light_color(h: &mut ThreeD) -> craft::ui::dialog::DialogId {
+    use craft::ui::contract::Role;
+    let well = {
+        let tree = h.fixture.tree();
+        h.fixture.by_role(Role::COLOR_WELL).into_iter().find(|t| tree.name_of(t.node) == Some("Color"))
+    };
+    h.fixture.click(&well.expect("the light has a color well"));
+    h.settle();
+    let app = h.app();
+    app.color_dialogs.pickers.last().map(|open| open.id).expect("the Color Picker opens")
+}
+
+/// Answers `picker` with `hex`.
+fn answer_light_color(h: &mut ThreeD, picker: craft::ui::dialog::DialogId, hex: &str) {
+    let (dialogs, ctx) = (h.app().dialogs().unwrap(), h.fixture.ctx().clone());
+    dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)));
+    h.settle();
+    assert!(h.app().color_dialogs.pickers.is_empty(), "OK closes the picker");
+}
+
+/// The picker colors the light it opened for even after the selected light and page change. It refuses OK when the
+/// single light's color or the list changes. The parent dialog stores the lights in one undo step.
+#[test]
+fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
+    let mut h = drawn(SQUARE, REVOLVE);
+    h.set("__page", json!("lighting"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#ff8040"));
+    assert_eq!(color_well(&h).as_deref(), Some("#ff8040"));
+
+    let reason = "The lights changed while the Color Picker was open. Open it again to continue.";
+    let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId| {
+        let params = json!({"dialog": picker.value().to_string()});
+        let dialogs = h.app().dialogs().unwrap();
+        let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
+        assert_eq!(refused, Err(reason.to_owned()));
+        answer_light_color(h, picker, "#00ff00");
+        assert_eq!(h.app().ui.status.as_str(), reason);
+    };
+    let picker = press_light_color(&mut h);
+    h.set("lightColor", json!("#abcdef"));
+    refuses(&mut h, picker);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"));
+
+    h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    h.set("__light", json!(0));
+    h.set("__page", json!("object"));
+    answer_light_color(&mut h, picker, "#4080ff");
+    let colors = |lights: &Value| [lights[0]["color"].clone(), lights[1]["color"].clone()];
+    assert_eq!(h.fields().text("__page"), Some("object"));
+    let lights = Value::Array(super::explicit_lights(&h.fields()).unwrap());
+    assert_eq!(colors(&lights), [json!("#112233"), json!("#4080ff")], "the light the picker opened for takes the color");
+
+    h.set("__page", json!("lighting"));
+    let picker = press_light_color(&mut h);
+    let changed = json!([{"color": "#4080ff"}, {"color": "#112233"}]);
+    h.set("lights", changed.clone());
+    refuses(&mut h, picker);
+    assert_eq!(colors(&h.json("lights")), colors(&changed));
+    let before = source(&h);
+    h.ok();
+    assert_eq!(colors(&stored(&h, REVOLVE)["lights"]), colors(&changed));
+    undo(&h);
+    assert_eq!(doc(&h), before);
+}
+
 /// In Revolve and Revolve (Classic), the Axis side reset mark sits at least `space.gap.inline` to the right of the
 /// label's colon when Axis side is set to its default or to Right.
 #[test]

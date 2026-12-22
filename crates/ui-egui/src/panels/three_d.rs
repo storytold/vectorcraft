@@ -5,6 +5,7 @@
 //! panel's Materials page ([`materials`]); each change runs `effect.setParams` as one undo step,
 //! and a drag previews and commits once, when the gesture ends. While the Materials page is open,
 //! the artboard shows a handle on each mapped graphic ([`handles`]), which drags it over its face.
+//! A press of a color swatch opens the Color Picker, whose OK sets that color ([`answer_color`]).
 //! At the bottom, Export 3D Object adds the selected objects that have a 3D effect to Asset Export
 //! as 3D assets (`assets.add3D`) and shows that panel with their assets selected.
 
@@ -13,15 +14,17 @@ use std::sync::{Arc, RwLock};
 
 use craft::behavior::EditEvents;
 use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange, keyed};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Effect, MaterialPreset, Node, NodeId, NodeKind};
 use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, is_three_d};
 
 use super::{Live, live_run};
@@ -48,6 +51,8 @@ const PAGE: &str = "__page";
 const LIGHT: &str = "__light";
 /// The field that holds Bevel Shape's Edit Bevels… request.
 const EDIT_BEVELS: &str = "__editBevels";
+/// The setting that holds the single light's color.
+const LIGHT_COLOR: &str = "lightColor";
 
 /// The panel's view state and the edit in progress, kept on the app between passes.
 #[derive(Default)]
@@ -284,6 +289,106 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
     }
 }
 
+/// A color row of the panel that a Color Picker answers, as it was when the picker opened.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ColorRow {
+    /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
+    Setting { targets: Vec<(u64, Target)>, key: String },
+    /// Light `index` of the light list the selected objects' 3D effects share with the first.
+    Light { targets: Vec<(u64, Target)>, index: usize },
+    /// The base color of a document material.
+    Material(Box<MaterialPreset>),
+}
+
+impl ColorRow {
+    /// Reports an active edit, a change to the opening 3D effect target, or a change to the opening material's surface.
+    pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        if app.session.in_interaction() {
+            return Some(tl!("Finish the active edit first."));
+        }
+        let doc = app.session.active().map(|st| &st.doc)?;
+        let targets = match self {
+            Self::Setting { targets, .. } | Self::Light { targets, .. } => targets,
+            Self::Material(opened) => {
+                let kept = doc.material(&opened.name).is_some_and(|preset| preset.surface == opened.surface);
+                return (!kept).then_some(tl!("The material changed while the Color Picker was open. Open it again to continue."));
+            }
+        };
+        let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
+        (!kept).then_some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."))
+    }
+}
+
+/// The explicit lights in `params`; empty when the effect has its single light.
+fn light_list(params: &Value) -> &[Value] {
+    params.get("lights").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Opens the Color Picker on the first selected 3D effect's color for this row.
+/// OK gives every target the color shown in the picker, even when confirmed without a color edit.
+fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
+    // The settings as the pass's own edits left them.
+    finish(app);
+    let Some(st) = app.session.active() else { return };
+    let mut targets: Vec<(u64, Target)> = st.selection.objects.iter().filter_map(|id| Some((id.0, st.doc.node(*id).and_then(find)?))).collect();
+    let Some((_, first)) = targets.first() else { return };
+    let light = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key);
+    let lights = light_list(&first.params).to_vec();
+    if light.is_some() {
+        request.key = LIGHT_COLOR.into();
+    }
+    request.color = match light {
+        Some(index) if !lights.is_empty() => {
+            let color = lights.get(index).and_then(|light| light.get("color")).and_then(Value::as_str).and_then(Srgba::from_hex);
+            Some(color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)))
+        }
+        _ => vectorcraft_effects::merged_params(&first.effect, &first.params).get(&request.key).and_then(Value::as_str).and_then(Srgba::from_hex),
+    };
+    if light.is_some() {
+        targets.retain(|(_, t)| {
+            light_list(&t.params) == lights.as_slice()
+                && vectorcraft_effects::default_params(&t.effect).is_some_and(|defaults| defaults.get(LIGHT_COLOR).is_some())
+        });
+    }
+    let row = match light {
+        Some(index) if !lights.is_empty() => ColorRow::Light { targets, index },
+        _ => ColorRow::Setting { targets, key: request.key.clone() },
+    };
+    crate::dialogs::color_picker::open_for_panel(app, request, row);
+}
+
+/// Writes `color`, the Color Picker's answer, to the panel's color row `row` as one undo step; a color the row already
+/// has changes nothing. An error, and no change, when the row has a [`ColorRow::problem`].
+pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgba) -> Result<(), String> {
+    if let Some(problem) = row.problem(app) {
+        return Err(problem.to_owned());
+    }
+    let hex = color.with_alpha(1.0).to_hex();
+    let same = |stored: &str| stored.eq_ignore_ascii_case(&hex);
+    let ids = |targets: &[(u64, Target)]| targets.iter().map(|(id, _)| *id).collect::<Vec<u64>>();
+    match row {
+        ColorRow::Setting { targets, key } => {
+            // Objects with different colors all take the picked one, also when the first already has it.
+            let has = |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).and_then(Value::as_str).is_none_or(same);
+            if targets.iter().all(|(_, t)| has(t)) {
+                return Ok(());
+            }
+            send_to(app, Map::from_iter([(key.clone(), json!(hex))]), &ids(targets))
+        }
+        ColorRow::Light { targets, index } => {
+            let mut lights = targets.first().map(|(_, t)| light_list(&t.params).to_vec()).unwrap_or_default();
+            let Some(light) = lights.get_mut(*index).and_then(Value::as_object_mut) else { return Ok(()) };
+            // A light with no color of its own is white.
+            if same(light.get("color").and_then(Value::as_str).unwrap_or("#ffffff")) {
+                return Ok(());
+            }
+            light.insert("color".into(), json!(hex));
+            send_to(app, Map::from_iter([("lights".to_owned(), Value::Array(lights))]), &ids(targets))
+        }
+        ColorRow::Material(opened) => material_library::set_base_color(app, opened, color),
+    }
+}
+
 fn settings_steps(held: &Plan, pending: &Map<String, Value>) -> Vec<Value> {
     held.targets
         .iter()
@@ -487,6 +592,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(action) = action {
         run_action(app, action);
     }
+    if let Some(request) = out.pick_color {
+        pick_color(app, request);
+    }
     if app.three_d.page == "materials" {
         material_library::show(app, ui);
     }
@@ -499,6 +607,8 @@ fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
     let merged = vectorcraft_effects::merged_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
     let data = host::data(app, Some(&t.effect), &merged);
     let mut json = merged;
+    // The light rows read the settings a light leaves out from the effect's defaults.
+    json.insert("__effect".into(), json!(t.effect));
     json.insert(PAGE.into(), json!(app.three_d.page));
     json.insert(LIGHT.into(), json!(app.three_d.light));
     json.insert(materials::SELECTED.into(), json!(app.three_d.graphic));
