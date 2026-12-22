@@ -189,15 +189,16 @@ fn with_band_budgets<T>(frame_budget: u64, draw: impl FnOnce(&RenderOptions) -> 
     (drawn, fallbacks)
 }
 
-/// Put the document's object `index` into a group with a transparent Bitmap Rasterize at 72 ppi,
-/// after the `effects` before it. Below the object, the group holds 40% black over the same box.
-fn put_in_transparent_bitmap(d: &mut Document, index: usize, rect: Rect, mut effects: Vec<vectorcraft_doc::Effect>) {
+/// Put the document's object `index` into a group with a transparent Bitmap Rasterize at
+/// `resolution` ppi, after the `effects` before it. Below the object, the group holds 40% black
+/// over the same box.
+fn put_in_transparent_bitmap(d: &mut Document, index: usize, rect: Rect, resolution: u32, mut effects: Vec<vectorcraft_doc::Effect>) {
     let layer = Some(d.layers[0].id);
     let filled = d.children_mut(layer).unwrap().remove(index);
     let mut under = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     under.opacity = 0.4;
     let mut bitmap = Node::group(d.alloc_id(), vec![Arc::new(under), filled]);
-    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": resolution});
     effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
     bitmap.appearance.effects = effects;
     d.insert(layer, index, bitmap).unwrap();
@@ -342,7 +343,7 @@ fn transparent_bitmap_ink_passes_make_the_same_choice_for_a_tile_painted_earlier
             add_second_bitmap(&mut d, 2, Rect::new(11.0, 11.0, 19.0, 19.0));
         }
         d.color_mode = ColorMode::Cmyk;
-        put_in_transparent_bitmap(&mut d, 2, bitmap, vec![]);
+        put_in_transparent_bitmap(&mut d, 2, bitmap, 72, vec![]);
 
         // "Checks" and "Other" leave about 36,000 or 146,000 pixels. Each pass has to fit "Checks", of
         // about 112,000, again. With the second image it does, and leaves too little for that image's
@@ -362,22 +363,24 @@ fn transparent_bitmap_ink_passes_make_the_same_choice_for_a_tile_painted_earlier
     }
 }
 
-/// The live and coverage draws of a transparent Bitmap make the same choice for a tile that an
-/// earlier object has painted at full coverage.
+/// The live and coverage draws of a transparent Bitmap that falls back to the frame's resolution make
+/// the same choice for a tile that an earlier object has painted at full coverage.
 #[test]
 fn bitmap_live_and_coverage_draws_make_the_same_choice_for_a_tile_painted_earlier() {
     let bitmap = Rect::new(100.0, 0.0, 200.0, 200.0);
     let mut d = doc_with_two_rasterized_patterns(&[("Checks", Rect::new(0.0, 0.0, 100.0, 200.0)), ("Checks", bitmap)]);
     let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
-    put_in_transparent_bitmap(&mut d, 1, bitmap, vec![blur]);
+    put_in_transparent_bitmap(&mut d, 1, bitmap, 288, vec![blur]);
 
     // The first object's tile takes about 112,000 pixels, and each draw of the Bitmap as many again.
-    for (budget, expected) in [(150_000, 2), (350_000, 0)] {
+    // The Bitmap's own image needs about 320,000, more than either allowance has left, so it always
+    // falls back and both draws run.
+    for (budget, expected) in [(150_000, 3), (350_000, 1)] {
         let (_, fallbacks) = with_band_budgets(budget, |opts| {
             let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
             Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
         });
-        assert_eq!(fallbacks, expected, "with {budget} pixels, the tile falls back in both draws or in neither");
+        assert_eq!(fallbacks, expected, "with {budget} pixels, the Bitmap falls back, and its tile in both draws or in neither");
     }
 }
 
@@ -388,8 +391,8 @@ fn transparent_bitmaps_with_the_same_pattern_share_its_tiles() {
     let (first, second) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 100.0, 200.0, 200.0));
     let mut d = doc_with_two_rasterized_patterns(&[("Checks", first), ("Checks", second)]);
     d.color_mode = ColorMode::Cmyk;
-    put_in_transparent_bitmap(&mut d, 0, first, vec![]);
-    put_in_transparent_bitmap(&mut d, 1, second, vec![]);
+    put_in_transparent_bitmap(&mut d, 0, first, 72, vec![]);
+    put_in_transparent_bitmap(&mut d, 1, second, 72, vec![]);
     let (image, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 260_000);
     assert_eq!(fallbacks, 0, "the second Bitmap reuses the tiles of both planes");
     assert_eq!(image.pixel(105, 105), image.pixel(5, 5));
