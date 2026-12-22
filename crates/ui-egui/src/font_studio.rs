@@ -4915,9 +4915,14 @@ mod tests {
         panel.frame();
         assert!(panel.focused("Save Settings"));
         assert!(focused_shows_whole(&panel), "Save Settings fits inside the narrow scroll view");
-        panel.focus("Validate TTF");
+        for _ in 0..64 {
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            if panel.focused("Validate TTF") {
+                break;
+            }
+        }
         panel.frame();
-        assert!(panel.focused("Validate TTF"));
+        assert!(panel.focused("Validate TTF"), "Tab reaches Validate TTF");
         assert!(focused_shows_whole(&panel), "Validate TTF fits inside the narrow scroll view");
         assert!(panel.rect("Validate TTF").top() > panel.rect("Save Settings").top(), "the action row wraps");
     }
