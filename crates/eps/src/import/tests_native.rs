@@ -4440,6 +4440,34 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
 }
 
 #[test]
+fn editing_data_rejects_fractional_character_style_references() {
+    let stories = [("Child\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen(
+        "/0 << /1 ",
+        "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Parent) /5 0 /6 << /8 78 >> >> >> \
+             << /0 << /0 (Child) /5 1.5 /6 << /9 4 >> >> >> ] >> /1 ",
+        1,
+    );
+    let run = "/0 () /5 0 /6 << /0 0 /1 14.0";
+    let doc = doc.replacen(run, "/0 () /5 2 /6 << /0 0 /1 14.0", 1).replacen(run, "/0 () /5 1.5 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    let child = catalog.iter().find(|style| style.name == "Child").expect("the named child still imports");
+    assert_eq!(child.attrs["baseline_shift"], serde_json::json!(4.0));
+    assert!(!child.attrs.contains_key("tracking"), "the rejected parent adds no catalog attributes");
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    let child_run = &text[0].runs[0].style;
+    assert_eq!(child_run.style_name.as_deref(), Some("Child"));
+    assert_eq!((child_run.baseline_shift, child_run.tracking), (4.0, 21.0));
+    let invalid_run = &text[1].runs[0].style;
+    assert!(invalid_run.style_name.is_none());
+    assert_eq!(invalid_run.tracking, 21.0);
+}
+
+#[test]
 fn editing_data_resolves_direct_paragraph_sheet_references() {
     let stories = [("Heading\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories)
