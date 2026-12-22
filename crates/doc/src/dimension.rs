@@ -569,13 +569,13 @@ fn path_points(path: &PathData, handles: bool) -> impl Iterator<Item = PathPoint
 fn spanning(points: impl Iterator<Item = PathPoint> + Clone) -> Option<[PathPoint; 3]> {
     let first = points.clone().next()?;
     let o = first.3;
-    let second = points.clone().max_by(|x, y| x.3.distance(o).total_cmp(&y.3.distance(o)))?;
+    let (second, _) = points.clone().map(|p| (p, p.3.distance(o))).max_by(|a, b| a.1.total_cmp(&b.1))?;
     let u = second.3 - o;
     let span = u.hypot();
     if !span.is_finite() || span <= 1e-6 {
         return None;
     }
-    let third = points.max_by(|x, y| u.cross(x.3 - o).abs().total_cmp(&u.cross(y.3 - o).abs()))?;
+    let (third, _) = points.map(|p| (p, u.cross(p.3 - o).abs())).max_by(|a, b| a.1.total_cmp(&b.1))?;
     Some([first, second, third])
 }
 
