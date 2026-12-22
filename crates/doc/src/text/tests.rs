@@ -1225,16 +1225,26 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
         }
     }
 
-    // Copying scaled type preserves the distinct endpoints of a short gradient.
-    for x in [1000.0, 500000.0] {
+    // Copying scaled type preserves the length of a short gradient, however far from the origin.
+    for (x, length) in [(1000.0, 2e-7), (500000.0, 2e-7), (500000.0, 1.1e-9)] {
+        let (from, to) = (Point::new(x, 0.0), Point::new(x + length, 0.0));
         let mut short = gradient(GradientKind::Linear);
-        short.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 2e-7, 0.0), aspect: 1.0, focal: None });
+        short.geom = Some(GradientGeom { start: from, end: to, aspect: 1.0, focal: None });
+        let mut short_points = gradient(GradientKind::Freeform);
+        // The third point is far from the two that are close together.
+        let ends = [(from, Color::BLACK), (to, Color::WHITE), (Point::new(x + 1.0, 4.0), Color::BLACK)];
+        short_points.freeform = Some(Freeform { points: ends.map(|(at, color)| FreeformPoint::new(at, color)).to_vec(), ..Default::default() });
+        let [short, short_points] = [short, short_points].map(|g| Paint::Gradient(Box::new(g)));
         let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
         t.xf = Affine::scale(2.0);
-        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(short)), &pattern)], ..Default::default() });
-        let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
-        let geom = g.geom.as_ref().unwrap();
-        assert_ne!(geom.start, geom.end, "at {x}");
+        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&short, &short_points)], ..Default::default() });
+        let style = &shown.runs[0].style;
+        let (Paint::Gradient(linear), Paint::Gradient(freeform)) = (&style.fill, &style.stroke) else { panic!("expected gradients") };
+        let (geom, points) = (linear.geom.as_ref().unwrap(), &freeform.freeform.as_ref().unwrap().points);
+        // The coordinates near 1,000,000 are about 1.2e-10 apart.
+        for (what, drawn) in [("linear", geom.start.distance(geom.end)), ("freeform", points[0].at.distance(points[1].at))] {
+            assert!((drawn - 2.0 * from.distance(to)).abs() < 5e-10, "{what} gradient {length} long at {x} is drawn {drawn} long");
+        }
     }
 
     // Pasted back into the type it was copied from, the type has equal attributes: values that have

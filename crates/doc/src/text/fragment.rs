@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -115,20 +115,32 @@ impl TypeFragment {
 }
 
 /// Put every number that places `paint` (a pattern's matrix, a placed gradient's geometry and
-/// freeform points) through `f`.
+/// freeform points) through the rounding `f`. Far from the origin `f` could put points that are
+/// very close together on one point, so a gradient's geometry stays as it is when `f` would move a
+/// point by more than a millionth of the gradient's length, and freeform points stay as they are
+/// when `f` would merge two of them.
 fn map_placement(paint: &mut Paint, f: impl Fn(f64) -> f64) {
     let point = |p: Point| Point::new(f(p.x), f(p.y));
     match paint {
         Paint::Pattern { xf, .. } => *xf = Affine::new(xf.as_coeffs().map(&f)),
         Paint::Gradient(g) => {
             if let Some(geom) = &mut g.geom {
-                geom.start = point(geom.start);
-                geom.end = point(geom.end);
-                geom.focal = geom.focal.map(point);
+                let length = geom.start.distance(geom.end);
+                let negligible = |p: Point| length == 0.0 || point(p).distance(p) <= length * 1e-6;
+                if [Some(geom.start), Some(geom.end), geom.focal].into_iter().flatten().all(negligible) {
+                    geom.start = point(geom.start);
+                    geom.end = point(geom.end);
+                    geom.focal = geom.focal.map(point);
+                }
                 geom.aspect = f(geom.aspect);
             }
             if let Some(freeform) = &mut g.freeform {
-                freeform.map_points(point);
+                let bits = |p: Point| (p.x.to_bits(), p.y.to_bits());
+                let stored: HashSet<_> = freeform.points.iter().map(|p| bits(p.at)).collect();
+                let rounded: HashSet<_> = freeform.points.iter().map(|p| bits(point(p.at))).collect();
+                if rounded.len() == stored.len() {
+                    freeform.map_points(point);
+                }
             }
         }
         Paint::None | Paint::Solid { .. } => {}

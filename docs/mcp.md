@@ -10772,8 +10772,9 @@ points too. The 1 pt default of both commands is in the type's own units, so on 
 `baseline_shift`, `stroke_width`, the `stroke_dash` lengths, a contour gradient's distance and an inline graphic's
 `baseline_shift` are in document points, and pattern tiles and placed gradients are scaled with them. Under an uneven
 scale strokes, dashes and contour distances take the mean of the two scales. Characters with a collapsed transform are
-an error; a range without characters gives no runs. Without `effective` the runs are as stored, in the type's own units,
-which `text.editRange` takes as `runs`.
+an error; a range without characters gives no runs. A `stroke_width` over 1,000 pt is reported as drawn, but the
+`strokeWidth` and `weight` of `text.setRangeStyle` are limited to 0 to 1,000 pt, so giving it back makes the stroke 1,000 pt
+wide. Without `effective` the runs are as stored, in the type's own units, which `text.editRange` takes as `runs`.
 `align: "inside"|"outside"` keeps the characters' stroke on that side of the
 glyph outlines, drawn at twice the weight and clipped, while the type stays editable (beyond Illustrator); SVG export
 writes the text live and that stroke as glyph outlines over it. `inspect_document` reports each object's stroke as `strokeOptions` (type: its first
