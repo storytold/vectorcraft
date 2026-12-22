@@ -16428,12 +16428,12 @@ Repeated and discarded band work, including the extra ink pass for a transparent
 one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
 Exports, print jobs, Flatten Transparency, Expand Appearance, and Object › Rasterize report a warning when the band
 planner hits a limit, an opacity mask is incomplete, or a work allowance forces the image to use the surrounding drawing's resolution.
-An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for art over the artboards or areas it writes or
-prints, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers and
-sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them, or the appearance of a layer above
-them draws them into its image. A PDF or EPS that flattens transparency also counts the art that overlaps the art over
-each page, and counts the whole document when that overlap keeps growing after 16 rounds.
-This includes art within one flattener pixel of that art.
+An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for the images it writes or prints for its
+artboards or areas, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers
+and sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them. PDF pages and vector print pages
+write the objects within 1 pt of their area, and so do EPS pages when stroke trimming is off, so an image that starts
+less than 1 pt past the edge counts there unless stroke trimming leaves its art out of the PDF first. A PDF or EPS that flattens transparency counts the flattened images on its
+pages, not the art outside a page that the flattener prepares with them.
 A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
