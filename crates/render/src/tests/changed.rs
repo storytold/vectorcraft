@@ -72,7 +72,10 @@ fn redraw(old: &Document, new: &Document) -> Changed {
 }
 
 /// `before` with `new` drawn again by `r` with `opts` only where `change` says, checked against
-/// `after`.
+/// `after`. The part drawn again has its own origin, and the rasterizer's coordinates round
+/// differently there: that part is checked exactly against the whole drawn from the same origin,
+/// and against `after` to within one level where a pixel differs from its neighbors (an edge or a
+/// ramp), exactly elsewhere. The pixels around the part are those of `after` exactly.
 fn patched(r: &mut Renderer, before: &Rendered, new: &Document, change: Changed, after: &Rendered, opts: &RenderOptions) {
     let mut patched = Rendered { width: W, height: H, pixels: before.pixels.clone() };
     match change {
@@ -80,11 +83,25 @@ fn patched(r: &mut Renderer, before: &Rendered, new: &Document, change: Changed,
         Changed::Nothing => {}
         Changed::Area(area) => {
             if let Some([x0, y0, x1, y1]) = view_pixels(area, view(), W, H) {
-                let part = r.render(new, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))) * view(), opts);
+                let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0))) * view();
+                let part = r.render(new, x1 - x0, y1 - y0, from_corner, opts);
+                let whole = Renderer::new().render(new, W - x0, H - y0, from_corner, opts);
                 for y in 0..y1 - y0 {
                     let (from, to) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * W + x0) * 4) as usize);
                     let n = ((x1 - x0) * 4) as usize;
-                    patched.pixels[to..to + n].copy_from_slice(&part.pixels[from..from + n]);
+                    let drawn = &part.pixels[from..from + n];
+                    let expected = (y * (W - x0) * 4) as usize;
+                    assert!(drawn == &whole.pixels[expected..expected + n], "{change:?}: row {y} differs from the whole drawn from its corner");
+                    for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (x0 + i as u32, y0 + y);
+                        let at = |x: u32, y: u32| &after.pixels[((y * W + x) * 4) as usize..][..4];
+                        let want = at(x, y);
+                        let around = [(x.saturating_sub(1), y), ((x + 1).min(W - 1), y), (x, y.saturating_sub(1)), (x, (y + 1).min(H - 1))];
+                        let level = u8::from(around.iter().any(|&(x, y)| at(x, y) != want));
+                        let near = got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= level);
+                        assert!(near, "{change:?}: drawn again only there, ({x}, {y}) is {got:?} instead of {want:?}");
+                    }
+                    patched.pixels[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
                 }
             }
         }
