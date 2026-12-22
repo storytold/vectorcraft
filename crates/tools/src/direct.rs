@@ -2570,7 +2570,7 @@ impl DirectSelectionTool {
                 drag.handle = self.snap_handle(cx, (id, si, ai), p + drag.offset, ev.mods.shift, drag.pairing);
             }
         }
-        // Scaling takes the pointer, less `grab`, whatever snap the ordinary drag carries in `offset`
+        // Scaling takes the pointer, moved by `grab`, whatever snap the ordinary drag carries in `offset`
         // or `handle`. Space moves the anchor as far as the pointer, so the factor stays the same.
         let to = if drag.pairing == Some(Pairing::Scale) { p + grab } else { drag.handle };
         drag.last = p;

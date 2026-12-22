@@ -12226,7 +12226,7 @@ a corner anchor each handle keeps its own direction. An (x, y) past the anchor r
 handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
 ("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or
 `link` true ("`independent` and `proportional` cannot both be true", naming the param), or with an invalid `which`
-("`which` must be one of in, out"). A request that leaves both
+("`which` must be one of in, out"), or with an x or y of 1e9 pt or more in size ("x and y must be finite"). A request that leaves both
 handles as they are records no undo step. `text.setPathHandle` takes `proportional` in the same way for type on a path,
 measured on the page, and `object.blend.spine.moveAnchor` with `handle` for a blend's spine point; without `handle` it
 is refused. These rules are VectorCraft's own.
@@ -19038,7 +19038,8 @@ text reflows along it.
 `text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?, proportional?}` moves a direction handle
 of one of its anchors, as `path.setHandle` moves a path's (Direct Selection dragging a handle of the path, #3565), in
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
-the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. A call of `text.reshapeArea`,
+the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. With `proportional: true` both
+handles scale by one factor along their own lines, as in `path.setHandle`; it cannot go with either of the two. A call of `text.reshapeArea`,
 `text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0, or handles left where they
 already are) adds no undo step and keeps redo.
 
@@ -22481,7 +22482,8 @@ A blend's spine is the straight lines between its key centres until it is edited
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
 the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a point (a key on it moves along; with
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
-same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
+same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`; with
+`proportional: true` and `handle` both handles scale by one factor along their own lines, as in `path.setHandle`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
 so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
 {anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine. Release
 (`object.blend.release`) leaves the spine of a blend that has one as a path that paints nothing (`spines` in the result):

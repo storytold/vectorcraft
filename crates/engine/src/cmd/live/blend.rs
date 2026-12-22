@@ -274,7 +274,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if link && handle.is_none() {
         return Err(bad(C, "`link` places a handle: give `handle`"));
     }
-    let proportional = crate::cmd::path::is_proportional(p, C)?;
+    let proportional = crate::cmd::path::is_proportional(p, q, C)?;
     if proportional && handle.is_none() {
         return Err(bad(C, "`proportional` places a handle: give `handle`"));
     }

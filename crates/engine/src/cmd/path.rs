@@ -828,9 +828,10 @@ fn handle_at_param(p: &Value) -> Result<Option<Point>> {
 }
 
 /// The `proportional` param of a command that places a direction handle: scale both handles by one
-/// factor ([`vectorcraft_doc::handles::scale_handles`]). An error with another param that says where
-/// the other handle goes.
-pub(crate) fn is_proportional(p: &Value, cmd: &str) -> Result<bool> {
+/// factor ([`vectorcraft_doc::handles::scale_handles`]) that takes one of them toward `pos`. An error
+/// with another param that says where the other handle goes, and for a `pos` as far off as `link`
+/// refuses: one far across the handle's line would otherwise count as in place.
+pub(crate) fn is_proportional(p: &Value, pos: Point, cmd: &str) -> Result<bool> {
     if !switch_or(p, "proportional", false, cmd)? {
         return Ok(false);
     }
@@ -838,6 +839,9 @@ pub(crate) fn is_proportional(p: &Value, cmd: &str) -> Result<bool> {
         if switch_or(p, key, false, cmd)? {
             return Err(bad(cmd, format!("`{key}` and `proportional` cannot both be true")));
         }
+    }
+    if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
+        return Err(bad(cmd, "x and y must be finite"));
     }
     Ok(true)
 }
@@ -887,7 +891,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
-    if is_proportional(p, "path.setHandle")? {
+    if is_proportional(p, pos, "path.setHandle")? {
         let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
         return scale_handle_pair(s, p, id, si, ai, out, pos);
     }

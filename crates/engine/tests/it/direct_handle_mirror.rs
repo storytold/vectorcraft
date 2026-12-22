@@ -869,6 +869,8 @@ fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
             let both = with(there, json!({"proportional": true, other: true}));
             refused(&mut s, command, both, &format!("`{other}` and `proportional` cannot both be true"));
         }
+        // Far across the handle's line, the nearest point of the line is still an ordinary one.
+        refused(&mut s, command, with(there, json!({"proportional": true, "y": 1e12})), "x and y must be finite");
         let side = if there.get("handle").is_some() { "handle" } else { "which" };
         let unknown = with(there, json!({"proportional": true, side: "inn"}));
         let message = if side == "handle" { "handle must be in or out" } else { "`which` must be one of in, out" };
@@ -922,6 +924,19 @@ fn proportional_keeps_an_unselected_object_within_the_canvas() {
     assert!(probe.bounds().unwrap().x0 < -limit);
     let outside = json!({"id": text.0, "anchor": 1, "which": "out", "x": at.x, "y": at.y, "proportional": true});
     refused(&mut s, "text.setPathHandle", outside, "would reach past the canvas");
+}
+
+/// At an open end `symmetric` leaves the handle on the side without a segment alone; `proportional`
+/// scales it too.
+#[test]
+fn proportional_scales_both_handles_at_an_open_end() {
+    let mut s = session();
+    let anchors = json!([{"x": 100, "y": 100, "in": [50, 100], "out": [180, 100]}, {"x": 320, "y": 220}]);
+    let id = NodeId(run(&mut s, "path.create", json!({"anchors": anchors}))["id"].as_u64().unwrap());
+    let end = |s: &Session| node(s, id).path_data().unwrap().subpaths[0].anchors[0];
+    let from = end(&s);
+    run(&mut s, "path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 140, "y": 100, "proportional": true}));
+    assert_scaled(end(&s), from, 0.5);
 }
 
 /// `at` moves the anchor with both handles before they scale, in the same undo step.
