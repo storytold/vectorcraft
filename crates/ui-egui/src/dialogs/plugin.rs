@@ -427,10 +427,9 @@ pub(crate) enum Opened {
         /// Whether the last preview failed.
         refused: bool,
         params: Arc<[Param]>,
-        /// The objects a context menu opened a command's dialog for, which its runs are given.
+        /// The explicit objects this dialog was opened to filter.
         ids: Option<Value>,
-        /// The uid of the document a command's dialog opened on, the only one it runs on; `None`
-        /// for a filter's own dialog, which runs on the active document.
+        /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
     },
     /// A generator's parameters: for new generated art (`edit` is `None`), or for drawing the
@@ -789,8 +788,7 @@ pub(crate) fn last_filter_name(app: &VectorcraftApp) -> Option<String> {
 pub fn apply_last(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.active().ok_or("no document open")?;
     let (plugin, params) = last_filter(app).ok_or(NO_LAST_FILTER)?;
-    let ids = vectorcraft_engine::cmd::plugin::filter_selection_ids(&app.session).map_err(|error| error.to_string())?;
-    let ids: Vec<u64> = ids.into_iter().map(|id| id.0).collect();
+    let ids = repeat_selection(app)?;
     let p = json!({"id": plugin.id(), "params": params, "ids": ids});
     run(app, &plugin, p)
 }
@@ -798,14 +796,21 @@ pub fn apply_last(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// `plugin.lastFilter`: opens the dialog of the filter that ran last with the parameters it ran
 /// with; one without parameters runs at once, as its menu item runs it.
 pub fn open_last(app: &mut VectorcraftApp) -> Result<Value, String> {
-    app.session.active().ok_or("no document open")?;
+    let doc = app.session.active().ok_or("no document open")?.uid;
     let (plugin, params) = last_filter(app).ok_or(NO_LAST_FILTER)?;
+    let ids = repeat_selection(app)?;
     if plugin.manifest().params.is_empty() {
-        return run(app, &plugin, json!({"id": plugin.id(), "params": params}));
+        return run(app, &plugin, json!({"id": plugin.id(), "params": params, "ids": ids}));
     }
     let m = plugin.manifest();
-    open_filter(app, &plugin, m.clone(), None, m.name.trim_end_matches('…').to_string(), params)?;
+    let target = FilterTarget { command: None, ids: Some(json!(ids)), doc };
+    open_filter(app, &plugin, m.clone(), Some(target), m.name.trim_end_matches('…').to_string(), params)?;
     Ok(Value::Null)
+}
+
+fn repeat_selection(app: &VectorcraftApp) -> Result<Vec<u64>, String> {
+    let ids = vectorcraft_engine::cmd::plugin::filter_selection_ids(&app.session).map_err(|error| error.to_string())?;
+    Ok(ids.into_iter().map(|id| id.0).collect())
 }
 
 /// `plugin.dialog {id, params?}`: run filter or generator `id` at once when it takes no parameters
@@ -851,12 +856,12 @@ fn open_filter(
     app: &mut VectorcraftApp,
     plugin: &Plugin,
     m: Manifest,
-    command: Option<CommandRun>,
+    target: Option<FilterTarget>,
     heading: String,
     values: Map<String, Value>,
 ) -> Result<(), String> {
-    let (command, ids, doc) = match command {
-        Some(c) => (Some(c.id), c.ids, Some(c.doc)),
+    let (command, ids, doc) = match target {
+        Some(target) => (target.command, target.ids, Some(target.doc)),
         None => (None, None, None),
     };
     let own = plugin.manifest();
@@ -889,10 +894,8 @@ fn open_filter(
     Ok(())
 }
 
-/// The plug-in command a filter dialog runs: its id, the objects a context menu gave it, and the
-/// uid of the document the dialog opened on, the only one it runs on.
-struct CommandRun {
-    id: String,
+struct FilterTarget {
+    command: Option<String>,
     ids: Option<Value>,
     doc: u64,
 }
@@ -925,7 +928,7 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
     let ids = p.get("ids").filter(|v| !v.is_null()).cloned();
     let m = plugin.manifest().for_command(&c);
     let defaults = m.defaults();
-    let run = CommandRun { id: id.to_string(), ids, doc };
+    let run = FilterTarget { command: Some(id.to_string()), ids, doc };
     Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))
 }
 
@@ -933,7 +936,8 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
 /// its plug-in command, given objects `ids` when a context menu opened it.
 fn command(plugin: &str, command: Option<&str>, ids: Option<&Value>, values: Map<String, Value>) -> (String, Value) {
     match (command, ids) {
-        (None, _) => (CMD.to_string(), json!({"id": plugin, "params": values})),
+        (None, Some(ids)) => (CMD.to_string(), json!({"id": plugin, "ids": ids, "params": values})),
+        (None, None) => (CMD.to_string(), json!({"id": plugin, "params": values})),
         (Some(c), Some(ids)) => (c.to_string(), json!({"ids": ids, "params": values})),
         (Some(c), None) => (c.to_string(), json!({"params": values})),
     }

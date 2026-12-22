@@ -175,6 +175,35 @@ fn last_filter_opens_its_dialog_with_the_last_parameters() {
     assert_eq!(width(h.state(), &again), 30.0);
 }
 
+#[test]
+fn last_filter_confirms_on_the_selection_from_opening() {
+    let mut h = window(app());
+    let id = "test.ui.last.scope";
+    let manifest = json!({
+        "id": id, "name": "Scoped Filter", "kind": "filter", "api": 7,
+        "permissions": ["doc.read", "doc.write"], "inputScope": "document",
+        "params": serde_json::from_str::<Value>(N).unwrap(),
+    });
+    let wasm = wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    h.state_mut()
+        .run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}))
+        .unwrap();
+    h.state_mut().run("plugin.run", json!({"id": id, "ids": []})).unwrap();
+    let mut rect = |x| {
+        h.state_mut().run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        h.state().session.active().unwrap().selection.objects[0]
+    };
+    let (first, second) = (rect(0), rect(40));
+    h.state_mut().run("select.set", json!({"ids": [first.0]})).unwrap();
+    open(&mut h, LAST, json!({}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("select.set", json!({"ids": [second.0]})).unwrap();
+    answer(&mut h, true);
+    let doc = &h.state().session.active().unwrap().doc;
+    assert!(doc.node(first).is_none());
+    assert!(doc.node(second).is_some());
+}
+
 /// Each filter's own dialog opens with the parameters that filter last ran with, never another
 /// filter's; one that hasn't run opens with its defaults.
 #[test]
