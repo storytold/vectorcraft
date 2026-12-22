@@ -2730,6 +2730,11 @@ OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
 
+`file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
+that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
+a failed write changes neither. A `format` or `range` that is not a string and a `useArtboards` that is not true or
+false are errors. With `path`, no remembered choice applies.
+
 For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
 omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
 `document.export` steps apply `selectionOnly` to the selection at playback.
@@ -20810,8 +20815,7 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 
 `type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
-first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
 matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
 When two versions of a font are loaded,

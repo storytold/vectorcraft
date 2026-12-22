@@ -204,15 +204,19 @@ impl PartialEq for Metric {
     }
 }
 
-/// `f` of each character style in the selection, with its text object, the paragraph the
-/// characters are in (a run that spans paragraphs counts once for each) and whether the run is an
-/// inline graphic.
+/// The value of `f` shared by the character styles in the selection, with each text object,
+/// paragraph (a run that spans paragraphs counts once for each) and inline-graphic flag.
+/// Once the values differ, evaluating further styles cannot change the shared result.
 pub(super) fn shared_styles<T: PartialEq>(
     app: &VectorcraftApp,
     f: impl Fn(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool) -> Option<T>,
 ) -> Option<T> {
     let mut acc = Shared::None;
-    each_style(app, |t, para, style, inline| acc.add(f(t, para, style, inline)));
+    each_style(app, |t, para, style, inline| {
+        if !matches!(acc, Shared::Differ) {
+            acc.add(f(t, para, style, inline));
+        }
+    });
     acc.value().flatten()
 }
 

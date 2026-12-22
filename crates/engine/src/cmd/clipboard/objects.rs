@@ -171,8 +171,13 @@ pub fn requirement(name: &str) -> Option<Requirement> {
 }
 
 /// The copy as a craft-objects payload. What the format can't carry gets a per-node fallback.
-pub fn to_objects(clip: &Clipboard) -> Payload {
-    let writer = write::Writer::new(clip);
+#[cfg(test)]
+fn to_objects(clip: &Clipboard) -> Payload {
+    to_objects_with_limit(clip, usize::MAX).unwrap()
+}
+
+pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
+    let writer = write::Writer::new(clip, offer_limit);
     vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 
