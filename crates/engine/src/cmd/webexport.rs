@@ -1119,20 +1119,23 @@ pub struct WebFile {
     pub bytes: Vec<u8>,
 }
 
+/// The files of an export ([`export_files`]).
+pub struct WebFiles {
+    /// The page, when there is one, then the images.
+    pub files: Vec<WebFile>,
+    /// The size of the whole image.
+    pub size: (u32, u32),
+    /// The areas of the document that the images show.
+    pub shown: Vec<Rect>,
+}
+
 /// The images folder of HTML and sliced output.
 const IMAGES: &str = "images";
 
 /// The files of an export of `doc` named after `stem`: one image (`<stem>.<ext>`), or one per
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image in
-/// `images/`). The page comes first. `rich_black` is [`render`]'s. Returns the image size too, and the
-/// areas of `doc` that the images show.
-pub fn export_files(
-    doc: &Document,
-    selected: &[NodeId],
-    s: &WebSettings,
-    rich_black: bool,
-    stem: &str,
-) -> std::result::Result<(Vec<WebFile>, (u32, u32), Vec<Rect>), String> {
+/// `images/`). The page comes first. `rich_black` is [`render`]'s.
+pub fn export_files(doc: &Document, selected: &[NodeId], s: &WebSettings, rich_black: bool, stem: &str) -> std::result::Result<WebFiles, String> {
     let r = render(doc, s, rich_black)?;
     let areas = doc.slice_layout();
     let cells = cells(&areas, selected, s, &r)?;
@@ -1174,7 +1177,7 @@ pub fn export_files(
         files.push(WebFile { name: format!("{stem}.html"), bytes: page(doc, stem, (r.width, r.height), &placed, s).into_bytes() });
     }
     files.extend(images);
-    Ok((files, (r.width, r.height), written))
+    Ok(WebFiles { files, size: (r.width, r.height), shown: written })
 }
 
 /// The HTML page placing the image or the slices (absolutely positioned, so overlapping slices
@@ -1285,9 +1288,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
     let uncut_before = uncut_strokes();
-    let ((files, (width, height), written), mut warnings) =
+    let (WebFiles { files, size: (width, height), shown }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem)).map_err(|e| bad(C, e))?;
-    warnings.extend(written_strokes_warning(&st.doc, &written, uncut_before));
+    warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
     let Some(path) = path else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
