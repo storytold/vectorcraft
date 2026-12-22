@@ -286,6 +286,20 @@ impl Renderer {
         Node::children_blend(children, &mut |c| self.blends_of(c))
     }
 
+    /// Drop the answers of [`Self::blends_of`] unused for a few frames, however few they are: each
+    /// keeps its container alive. Called once a frame, never for each new answer: a frame can ask
+    /// about thousands of new containers (the copies of a Repeater that moved), and walking the
+    /// kept answers for each of them takes time that grows with the square of their number.
+    pub(crate) fn sweep_blends(&mut self) {
+        #[cfg(test)]
+        {
+            self.blends_swept += self.blends.len();
+        }
+        let g = self.stamp;
+        self.blends.retain(|_, e| g - e.2 <= 3);
+    }
+
+    /// [`Node::blends_through`] of `a`, kept for a container ([`Self::sweep_blends`]).
     fn blends_of(&mut self, a: &Arc<Node>) -> bool {
         if !a.is_container() {
             return a.blends_through();
@@ -298,10 +312,6 @@ impl Renderer {
             return e.1;
         }
         let v = a.blends_through_with(&mut |c| self.blends_of(c));
-        if self.blends.len() > 1024 {
-            let g = self.stamp;
-            self.blends.retain(|_, e| g - e.2 <= 3);
-        }
         self.blends.insert(key, (a.clone(), v, self.stamp));
         v
     }

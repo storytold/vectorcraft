@@ -34,6 +34,89 @@ fn geometry_from_measurement_only_frames_releases_old_node_versions() {
     assert!(oldest.upgrade().is_none(), "obsolete measured nodes must be released without a full draw");
 }
 
+/// Rectangle `r` filled with `color`, with no stroke.
+fn filled_rect(d: &mut Document, r: Rect, color: Color) -> Node {
+    Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+}
+
+/// Each frame of a moving clipped Repeater of 1,600 copies asks about each copy, a new group, while
+/// none of them blends with the art below. The frame looks once at the answers kept from earlier
+/// frames, not once for each new group. It draws what a new renderer draws, also after the source
+/// starts to blend, when the first copy settles the answer for them all.
+#[test]
+fn a_moved_repeater_looks_at_the_kept_blend_answers_once_a_frame() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let below = filled_rect(&mut d, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(0.2, 0.6, 0.9));
+    d.insert(Some(l), usize::MAX, below).unwrap();
+    let source = filled_rect(&mut d, Rect::new(0.0, 0.0, 3.0, 3.0), Color::rgb(0.9, 0.3, 0.1));
+    let boundary = filled_rect(&mut d, Rect::new(10.0, 10.0, 170.0, 170.0), Color::WHITE);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (3.0, 3.0, 1.0, 1.0);
+    assert!(grid.clipped, "a Repeater clips its copies by default");
+    let copies = spec.instances(Some(&d));
+    assert!(copies >= 1600, "{copies} copies");
+    let id = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    for step in 0..6 {
+        let (kept, swept) = (r.blends.len(), r.blends_swept);
+        let drawn = r.render(&d, 200, 200, Affine::IDENTITY, &opts).pixels;
+        assert!(drawn == Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts).pixels, "step {step}");
+        if step <= 3 {
+            let stamp = r.stamp;
+            let asked = r.blends.values().filter(|e| e.2 == stamp).count();
+            assert!(asked >= copies, "step {step}: asked about {asked} groups for {copies} copies");
+        }
+        let looked_at = r.blends_swept - swept;
+        assert!(looked_at <= kept, "step {step}: looked {looked_at} times at {kept} answers");
+        let n = d.node_mut(id).unwrap();
+        n.transform(Affine::translate((2.0, 1.0)), false);
+        if step == 3
+            && let NodeKind::Repeat(spec) = &mut n.kind
+        {
+            Arc::make_mut(&mut spec.source[0]).blend = vectorcraft_color::BlendMode::Multiply;
+        }
+    }
+}
+
+/// A group in a clip group, moved in each frame: the frames let go of the versions they no longer
+/// draw. A frame that is started and never ended, as those of pattern tiles are, lets go of the
+/// answers kept for them too.
+#[test]
+fn kept_blend_answers_release_old_group_versions() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let clip = filled_rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), Color::WHITE);
+    let art = filled_rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+    let inner = d.alloc_id();
+    let members = vec![Arc::new(clip), Arc::new(Node::group(inner, vec![Arc::new(art)]))];
+    let oldest = Arc::downgrade(&members[1]);
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
+    d.insert(Some(l), 0, clipped).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(r.blends.values().any(|(n, ..)| n.id == inner), "the frame keeps the group's answer");
+    for _ in 0..6 {
+        // A new version of the group each time, as an edit makes with the last one in the history.
+        let mut next = d.clone();
+        next.node_mut(inner).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        d = next;
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    }
+    assert!(oldest.upgrade().is_none(), "nothing keeps the version the first frame drew");
+    assert!(!r.blends.is_empty(), "the versions the last frames drew stay");
+    for _ in 0..4 {
+        r.begin_frame();
+    }
+    assert!(r.blends.is_empty(), "frames that never end let go of answers they do not use");
+}
+
 /// The canvas finishes a measurement in every frame that waits for another renderer's frame, also
 /// when it measured nothing (a zoom or a pan). Those frames keep the paths this renderer drew, so
 /// its next frame, the next step of a pan, does not build them all again.
