@@ -137,7 +137,7 @@ const EXTENTS: [&str; 2] = ["extentW", "extentH"];
 
 /// The values the Extent rows showed at the last pass, and the ones that were typed into them. The rows show the
 /// previewed cell, which a hex grid fits inside the typed values, and the typed values with Preview off. An edit made with a hex grid on sets the cell's size
-/// alone, so it drops the other typed value.
+/// alone, so it drops a typed value of the other row that did not change in the same pass.
 #[derive(Default)]
 struct Extents {
     seen: [Option<Value>; 2],
@@ -166,15 +166,12 @@ impl Preview {
         let hidden: &[&str] = if hex { &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"] } else { &["hexGap"] };
         let mut extents = self.extents.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Extents::of(&params);
+        if hex && now != extents.seen {
+            extents.typed = [None, None];
+        }
         for i in 0..EXTENTS.len() {
             if now[i] != extents.seen[i] {
-                if hex {
-                    extents.typed = [None, None];
-                }
                 extents.typed[i].clone_from(&now[i]);
-                if hex {
-                    break;
-                }
             }
         }
         extents.seen = now;
@@ -414,6 +411,21 @@ mod tests {
         set(&mut panel, "hexGrid", json!("auto"));
         ok(&mut panel);
         assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(20.0)));
+    }
+
+    /// Extents set in one pass with the hex grid both hold the cell: 40 by 15 fits a 2:1 source at 30 by 15.
+    #[test]
+    fn extents_set_together_with_a_hex_grid_both_hold_the_cell() {
+        let mut panel = adjusting(json!({}));
+        let ctx = panel.ctx().clone();
+        panel.app().dialogs().unwrap().with(|host| {
+            for (key, value) in [("extentW", json!(40.0)), ("extentH", json!(15.0)), ("hexGrid", json!("auto"))] {
+                host.set_json_field(&ctx, dialog_id(KEY), key, value).unwrap();
+            }
+        });
+        panel.frame();
+        panel.frame();
+        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(30.0), json!(15.0)));
     }
 
     /// With Preview off the rows show the extents that OK applies.
