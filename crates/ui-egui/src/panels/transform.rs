@@ -342,8 +342,8 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
-    let rects = app.ui.transform_panel.gesture_boards.clone();
-    if let Some(p) = artboard_props(app, index, refi, xywh, link, &rects) {
+    let rects = &app.ui.transform_panel.gesture_boards;
+    if let Some(p) = artboard_props(app, index, refi, xywh, link, rects) {
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
@@ -1002,12 +1002,21 @@ fn option_check(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key:
 /// or a compound path). `None` with nothing selected.
 fn pixel_aligned_state(app: &VectorcraftApp) -> Option<PixelAligned> {
     let st = app.session.active()?;
-    let nodes: Vec<&Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
-    let first = nodes.first()?.extras().pixel_aligned;
-    let value = nodes.iter().all(|n| n.extras().pixel_aligned == first).then_some(first);
+    let mut nodes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id));
+    let first = nodes.next()?;
+    let first_value = first.extras().pixel_aligned;
     let in_compound = |n: &Node| st.doc.parent_of(n.id).and_then(|p| st.doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    let alignable = nodes.iter().all(|n| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n));
-    Some((value, alignable))
+    let is_alignable = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n);
+    let mut same = true;
+    let mut alignable = is_alignable(first);
+    for node in nodes {
+        same = same && node.extras().pixel_aligned == first_value;
+        alignable = alignable && is_alignable(node);
+        if !same && !alignable {
+            break;
+        }
+    }
+    Some((same.then_some(first_value), alignable))
 }
 
 /// [`pixel_aligned_state`], measured once per (document uid, revision)

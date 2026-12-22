@@ -113,8 +113,10 @@ impl Document {
             image_preview_read_limit: _,
             placed_reads: _,
             brush_plate,
+            dimension_measurement,
         } = self;
-        *brush_plate == other.brush_plate
+        *dimension_measurement == other.dimension_measurement
+            && *brush_plate == other.brush_plate
             && *version == other.version
             && *title == other.title
             && *template == other.template
@@ -274,6 +276,7 @@ impl Document {
             title: "Untitled-1".into(),
             template: false,
             units: Unit::Points,
+            dimension_measurement: None,
             ruler_origin: Point::ZERO,
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
