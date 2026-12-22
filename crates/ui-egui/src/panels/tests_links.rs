@@ -338,7 +338,8 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     let path = dir.0.join("unembedded.png").to_string_lossy().into_owned();
     picker.answer_saved(&path, None);
     crate::tests::picks::poll(&mut h.app(), &crate::testing::ui_context());
-    assert_eq!(h.app().run("links.info", json!({"id": id})).unwrap()["path"], path.as_str());
+    let info = h.app().run("links.info", json!({"id": id})).unwrap();
+    assert_eq!(info["path"], path.as_str(), "{}", h.app().ui.status);
 }
 
 /// The tooltip of a row outside the layer tree says where the image is stored, so two rows of the
