@@ -1553,10 +1553,10 @@ fn keep_differing(
     reflow: bool,
 ) -> Option<(Document, Vec<String>)> {
     /// The top-level objects that show and print (the outermost objects under a layer or
-    /// sublayer), with the name of that layer or sublayer as the Layers panel shows it and their
-    /// bounds.
+    /// sublayer), none at 0% opacity or in a layer at 0% opacity, with the name of that layer or
+    /// sublayer as the Layers panel shows it and their bounds.
     fn top_level(nodes: &[Arc<Node>], layer: &str, include_non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
-        for n in nodes.iter().filter(|n| n.visible) {
+        for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0) {
             match &n.kind {
                 NodeKind::Layer { template: true, .. } if include_non_printing => {}
                 NodeKind::Layer { printable: false, .. } if !include_non_printing => {}
@@ -4269,6 +4269,42 @@ mod candidate_tests {
         assert!(typed, "the envelope got its drawn art back");
         assert!(kept.node(id).is_none());
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+    }
+
+    /// An object in a layer at 0% opacity draws nothing: a difference in its box is the visible
+    /// object's around it, which comes in as the page's art.
+    #[test]
+    fn objects_in_a_zero_opacity_layer_are_not_replaced_by_the_page_art() {
+        let black = vectorcraft_color::Color::BLACK;
+        let (a, b, dot, other) = (
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Rect::new(40.0, 10.0, 50.0, 20.0),
+            Rect::new(27.0, 12.0, 33.0, 18.0),
+            Rect::new(70.0, 70.0, 90.0, 90.0),
+        );
+        // The page draws a dot in the gap between the two rectangles of the group.
+        let page = black_page(&[a, b, dot, other]);
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let square = filled_rect(&mut doc, other, black);
+        doc.insert(Some(layer), 0, square).unwrap();
+        let children = vec![Arc::new(filled_rect(&mut doc, a, black)), Arc::new(filled_rect(&mut doc, b, black))];
+        let group = Node::group(doc.alloc_id(), children);
+        doc.insert(Some(layer), 0, group).unwrap();
+        let mut clear = Node::layer(doc.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(0));
+        clear.opacity = 0.0;
+        let clear = doc.insert(None, usize::MAX, clear).unwrap();
+        let unseen = filled_rect(&mut doc, dot.inflate(3.0, 3.0), black);
+        let unseen = doc.insert(Some(clear), 0, unseen).unwrap();
+
+        let frame = frame_of(&page, false);
+        let mut view = PageView::new(&frame);
+        assert!(compare(&frame, &mut view, &doc, false).is_err());
+        let Some((kept, notes)) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false) else {
+            panic!("the group comes in as the page's art");
+        };
+        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Clear")), "{notes:?}");
+        assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
     }
 
     /// The placed files' other placement is weighed on its own: an envelope of type that the layers
