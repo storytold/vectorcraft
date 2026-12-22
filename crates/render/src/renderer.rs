@@ -202,6 +202,7 @@ impl Renderer {
             stack_work: 0,
             stack_budget: u64::MAX,
             stack_spent: 0,
+            made_stacks_only: false,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -481,7 +482,8 @@ impl Renderer {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if display && !bytes.is_empty() {
+        // The visibility passes draw with new renderers, which make every stack in the frame.
+        if display && !bytes.is_empty() && !self.leaves_stacks_out() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
@@ -570,6 +572,19 @@ impl Renderer {
     /// [`Self::stack_work`] after each of them, and 0 before the next view.
     pub fn set_stack_spent(&mut self, spent: u64) {
         self.stack_spent = spent;
+    }
+
+    /// Whether the frames drawn from now on use only the stacks' pixels made already. The images of
+    /// any other stack are left out, not decoded for it, and counted in
+    /// [`FrameStats::stacks_deferred`], and nothing is spent of the budget: such a frame is only
+    /// for use when that count is 0.
+    pub fn set_made_stacks_only(&mut self, only: bool) {
+        self.made_stacks_only = only;
+    }
+
+    /// Whether this frame draws only the stacks made and has left an image of another out.
+    pub(crate) fn leaves_stacks_out(&self) -> bool {
+        self.made_stacks_only && self.stats.stacks_deferred > 0
     }
 
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
