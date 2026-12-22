@@ -33,6 +33,9 @@ pub(crate) const PREVIEW_OUTPUT_RECORDED: &str = "previewOutputRecorded";
 /// left.
 pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
+/// Journal metadata for a kept transform preview followed by commands run directly inside it.
+pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
+
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
     matches!(
@@ -294,6 +297,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             return Err(e);
         }
     };
+    let committed_transform = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true)
+        .then(|| cmds.first().filter(|step| step["command"] == "object.transform"))
+        .flatten()
+        .and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed_doc = active.and_then(|index| start.get(index)).map(|st| st.uid);
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
         let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
@@ -313,7 +321,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                     after.clone_from(&s.paint);
                     s.batch_paint_docs.push(st.uid);
                 }
+                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let perspective_again = it.perspective_again.take();
                 st.keep_interaction(it);
+                if Some(st.uid) == committed_doc
+                    && changed
+                    && let Some(transform) = &committed_transform
+                {
+                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
+                }
             }
         }
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
