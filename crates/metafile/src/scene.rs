@@ -290,10 +290,14 @@ impl<'a> Scene<'a> {
             }
             NodeKind::Text(_) => {
                 if let Some(o) = vectorcraft_effects::outline_text(n) {
-                    self.warn(TEXT_OUTLINES);
                     self.node(&o, true);
+                    if !off || self.painted_since(first) {
+                        self.warn(TEXT_OUTLINES);
+                    }
                 }
             }
+            // An image paints no brush art, so nothing of it reaches past its frame.
+            NodeKind::Image(_) if off => {}
             NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
                 // A format that clips writes a distorted image as the pieces of its mesh; one that
                 // doesn't, at the affine placement nearest its corners.
@@ -331,13 +335,13 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
-                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
+                if (!off || self.painted_since(first)) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             // Ruler guides draw on screen only.
@@ -393,13 +397,16 @@ impl<'a> Scene<'a> {
                     self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
                 }
                 self.ops.push(Op::Clip { path, rule });
-            } else {
-                self.warn(CLIPPING);
             }
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
+            let before = self.ops.len();
             rest.iter().for_each(|c| self.node(c, false));
+            // Clipped art off the region is left out, not written whole.
+            if !clipped && (!off || self.painted_since(before)) {
+                self.warn(CLIPPING);
+            }
             self.crop = outer_crop;
             if clipped {
                 self.ops.push(Op::Unclip);

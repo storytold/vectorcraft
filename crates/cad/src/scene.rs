@@ -745,6 +745,8 @@ impl<'a> Scene<'a> {
                 self.shape(n, &bp, *rule, off);
             }
             NodeKind::Text(t) => self.text(n, t),
+            // An image paints no brush art, so nothing of it reaches past its frame.
+            NodeKind::Image(_) if off => {}
             NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
                 // DXF clips nothing, so a distorted image is written at the affine placement nearest
                 // its corners, with the warning once it is written.
@@ -796,13 +798,13 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
-                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
+                if (!off || self.next > first) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             // Ruler guides draw on screen only.
@@ -862,11 +864,15 @@ impl<'a> Scene<'a> {
             self.node(background, false);
         }
         if !off || clip_reaches(first, self.o.region) {
-            self.warn(CLIPPING);
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
+            let before = self.next;
             rest.iter().for_each(|c| self.node(c, false));
+            // Clipped art off the region is left out, not written whole.
+            if !off || self.next > before {
+                self.warn(CLIPPING);
+            }
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);

@@ -469,8 +469,35 @@ fn type_whose_miter_spike_reaches_the_region_is_written() {
     }
 }
 
+/// Area type whose frame is right of the region and whose glyphs reach onto it clips a rectangle.
+/// Without clips, the note about clipping masks is given when the rectangle is written, and not when
+/// it is off the region and left out.
+#[test]
+fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
+    for (left, written) in [(150.0, true), (220.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan A", CharStyle { size: 20.0, fill: blue(), ..CharStyle::default() });
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+        t.para.left_indent = -60.0;
+        t.cached_bounds = None;
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let member = path(shapes::rectangle(Rect::new(left, 10.0, 290.0, 60.0)), red(), Paint::None, 0.0);
+        add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(text), Arc::new(member)], clip: true }));
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the glyphs' fill, from {left}, clipping={clipping}: {ops:?}");
+            assert_eq!(fills.iter().any(|(_, rgb)| *rgb == [255, 0, 0]), written, "from {left}, clipping={clipping}: {ops:?}");
+            let noted = warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written && !clipping, "from {left}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
-/// both alone and as a symbol's art.
+/// both alone and as a symbol's art. Where the nib stops short of the region it is left out, without
+/// the note that type is written as outlines.
 #[test]
 fn area_type_whose_brush_art_reaches_the_region_is_written() {
     let mut d = Document::new(200.0, 100.0);
@@ -490,8 +517,13 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
     n.appearance = Appearance::basic(Paint::None, red(), 1.0).into();
     add(&mut d, n);
     let id = d.layers[0].children().unwrap()[0].id;
-    for brushed in [true, false] {
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+    for (left, brushed, written) in [(260.0, true, true), (260.0, false, false), (272.0, true, false)] {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, 350.0, 60.0)) };
+            t.cached_bounds = None;
+        }
         for what in ["type", "symbol"] {
             let mut d = d.clone();
             if what == "symbol" {
@@ -500,8 +532,10 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
                 add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY }));
             }
             for clipping in [true, false] {
-                let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
-                assert_eq!(!fills(&ops).is_empty(), brushed, "{what}, brushed={brushed}, clipping={clipping}: {ops:?}");
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+                let case = format!("{what} at {left}, brushed={brushed}, clipping={clipping}");
+                assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+                assert_eq!(warnings.iter().any(|w| w.contains("type is written as outlines")), written, "{case}: {warnings:?}");
             }
         }
     }
@@ -512,7 +546,8 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
 /// as a compound path and as a symbol's art. Its blue fill, which is off the region, is left out. So
 /// is the whole path without its brush, and where the nib stops short of the region. As the clipping
 /// path of a clip group it is written the same way, without the art it clips, which shows inside it
-/// alone, off the region. An object left out gives no note about its blending mode.
+/// alone, off the region. An image with that stroke, which paints no brush art on it, is left out.
+/// An object left out gives no note about its blending mode.
 #[test]
 fn a_path_whose_brush_art_reaches_the_region_is_written() {
     let cases = [
@@ -527,6 +562,8 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         ("short symbol", -15.0, true, false),
         ("short instance", -15.0, true, false),
         ("short clip group", -15.0, true, false),
+        ("image", -7.0, true, false),
+        ("distorted image", -7.0, true, false),
     ];
     for (what, right, brushed, written) in cases {
         let mut d = Document::new(200.0, 100.0);
@@ -573,12 +610,29 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
                 let member = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
                 Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
             }
+            // An image with the path's fill and stroke, which paint nothing on it.
+            "image" | "distorted image" => {
+                let xf = Affine::translate((right - 20.0, 40.0)) * Affine::scale(5.0);
+                let mut im = image_node(&mut d, png(4, 4, [0, 0, 255, 255]), 4, 4, xf);
+                if what == "distorted image" {
+                    let q = [(right - 18.0, 40.0), (right - 2.0, 40.0), (right, 60.0), (right - 20.0, 60.0)].map(|(x, y)| Point::new(x, y));
+                    im.set_image_corners(q).unwrap();
+                }
+                (im.blend, im.appearance) = (n.blend, n.appearance.clone());
+                im
+            }
             _ => n,
         };
         add(&mut d, n);
+        let is_image = |op: &crate::scene::Op| matches!(op, crate::scene::Op::Image { .. });
+        if what.ends_with("image") {
+            let (ops, _) = crate::scene::Scene::new(&d, Rect::new(-50.0, 0.0, 200.0, 100.0), false).run();
+            assert!(ops.iter().any(is_image), "{what}, in a region that holds it: {ops:?}");
+        }
         for clipping in [true, false] {
             let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
             let fills = fills(&ops);
+            assert!(!ops.iter().any(is_image), "{what}, clipping={clipping}: {ops:?}");
             assert_eq!(!fills.is_empty(), written, "{what}, clipping={clipping}: {ops:?}");
             assert!(fills.iter().all(|(_, rgb)| *rgb == [255, 0, 0]), "{what}, clipping={clipping}: {fills:?}");
             assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. })), "{what}, clipping={clipping}: {ops:?}");

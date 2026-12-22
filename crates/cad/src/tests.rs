@@ -1620,6 +1620,33 @@ fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
     }
 }
 
+/// Area type whose frame is right of the region and whose glyphs reach onto it clips a rectangle. The
+/// note about clipping masks is given when the rectangle is written, and not when it is off the
+/// region and left out.
+#[test]
+fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
+    for (left, written) in [(150.0, true), (220.0, false)] {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut text = d.remove(id).unwrap();
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut text).kind {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = -60.0;
+            t.cached_bounds = None;
+        }
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let member = path(&mut d, shapes::rectangle(Rect::new(left, 10.0, 290.0, 60.0)), red, Paint::None, 0.0);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![text, Arc::new(member)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let red_entities = entities(&out).iter().filter(|e| get(e, 420).is_some_and(|c| c.trim() == "16711680")).count();
+        assert!(!entities(&out).is_empty(), "the glyphs' fill, from {left}");
+        assert_eq!(red_entities > 0, written, "from {left}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "from {left}: {:?}", out.warnings);
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
 /// both alone and as a symbol's art.
 #[test]
@@ -1661,8 +1688,8 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 /// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
 /// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
 /// brush art. As the clipping path of a clip group it is written the same way, without the art it
-/// clips, which shows inside it alone, off the region. An object left out gives no note about its
-/// blending mode.
+/// clips, which shows inside it alone, off the region. An image with that stroke, which paints no
+/// brush art on it, is left out. An object left out gives no note about its blending mode.
 #[test]
 fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
     let cases = [
@@ -1677,6 +1704,8 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         ("short symbol", -15.0, true, false),
         ("short instance", -15.0, true, false),
         ("short clip group", -15.0, true, false),
+        ("image", -7.0, true, false),
+        ("distorted image", -7.0, true, false),
     ];
     for (what, right, brushed, written) in cases {
         let mut d = Document::new(200.0, 100.0);
@@ -1724,10 +1753,28 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
                 let member = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
                 Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
             }
+            // An image with the path's fill and stroke, which paint nothing on it.
+            "image" | "distorted image" => {
+                let placed = image_and_fill_doc(Paint::None);
+                let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+                d.images = placed.images;
+                if let NodeKind::Image(im) = &mut im.kind {
+                    im.xf = Affine::translate((right - 20.0, 40.0)) * Affine::scale(5.0);
+                }
+                if what == "distorted image" {
+                    let q = [(right - 18.0, 40.0), (right - 2.0, 40.0), (right, 50.0), (right - 20.0, 50.0)].map(|(x, y)| Point::new(x, y));
+                    im.set_image_corners(q).unwrap();
+                }
+                (im.id, im.blend, im.appearance) = (d.alloc_id(), n.blend, n.appearance.clone());
+                im
+            }
             _ => n,
         };
         let layer = d.layers[0].id;
         d.insert(Some(layer), usize::MAX, n).unwrap();
+        if what.ends_with("image") {
+            assert_eq!(kinds(&export(&d, &opts(&d)).unwrap()), ["IMAGE"], "{what}, not cropped");
+        }
 
         let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
         let colors: std::collections::BTreeSet<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
