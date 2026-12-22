@@ -807,6 +807,11 @@ impl DecodeFailures {
         self.count > 0
     }
 
+    /// Whether there was no room to decode one of the images.
+    pub fn any_no_room(&self) -> bool {
+        !self.no_room.is_empty()
+    }
+
     /// Whether there was no room to decode `blob`.
     pub fn no_room_for(&self, blob: &ImageBlob) -> bool {
         !self.no_room.is_empty() && self.no_room.contains(&crate::images::blob_id(blob).content)

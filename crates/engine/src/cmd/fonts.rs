@@ -1011,7 +1011,10 @@ impl<'a> Printed<'a> {
             NodeKind::Text(t) => Some(drawn_run_paints(t, &ruby, r)),
             _ => None,
         });
-        let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
+        // A fill or stroke of an image prints only with an effect that gives it a shape.
+        let image = matches!(n.kind, NodeKind::Image(_));
+        let drawn = items.iter().filter(|i| !image || vectorcraft_doc::overprint::image_row_draws(i));
+        let patterns: Vec<&str> = drawn.map(|i| i.paint()).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
         let brushed = vectorcraft_brush::has_brush(n);
         if (mask.is_some() || !patterns.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
             if let Some(m) = mask {

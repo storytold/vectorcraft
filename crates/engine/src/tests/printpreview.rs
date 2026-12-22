@@ -465,6 +465,39 @@ fn a_damaged_image_in_a_hidden_pattern_root_is_named_by_vector_writers() {
     }
 }
 
+/// A fill of an image prints only with an effect that gives it a shape. A damaged image in the
+/// pattern of that fill is named only then.
+#[test]
+fn a_damaged_image_in_the_pattern_of_an_image_fill_is_named_when_the_fill_prints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    s.execute("select.set", &json!({"ids": [cut.0]})).unwrap();
+    s.execute("object.pattern.make", &json!({"name": "Tile", "width": 40, "height": 40, "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [cut.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let mut png = vec![];
+    image::RgbImage::from_pixel(24, 12, image::Rgb([37, 118, 201])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let r = s.execute("file.place", &json!({"name": "good.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    move_to(&mut s, id, board.x0 + 20.0, board.y0 + 20.0);
+    s.edit("fill", |d, _| {
+        let paint = vectorcraft_color::Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
+        d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() }.into();
+        Ok(())
+    })
+    .unwrap();
+    for job in print_jobs() {
+        assert_eq!(preview_and_print_notes(&mut s, &job, &json!({})), [0, 0], "{job} without a shape");
+    }
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "convertToShape.rectangle", "item": 0})).unwrap();
+    for job in print_jobs() {
+        assert_eq!(preview_and_print_notes(&mut s, &job, &json!({})), [1, 1], "{job} with a shape");
+    }
+}
+
 /// PDF separations leave out an overprinting colorized image that puts down none of the inks that
 /// print, so one that is damaged or missing is noted only when the plate of its ink prints.
 #[test]

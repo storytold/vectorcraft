@@ -635,10 +635,10 @@ impl LostImages {
     /// for later effects, or one outside `art`'s images. Count losses of objects that print and
     /// pieces that the flattening cannot attribute to an object of `art`.
     fn no_room(&self, art: &Document, printed: &ArtWarnings) -> bool {
-        if self.by_object.is_empty() {
-            return false;
-        }
-        self.by_object.iter().filter(|(id, _)| printed.objects.contains(id) || id.0 >= art.peek_next_id()).any(|(_, lost)| {
+        let first_new_id = art.peek_next_id();
+        // An object that lost only unreadable images doesn't need the search through the images.
+        let mut no_room = self.by_object.iter().filter(|(id, lost)| lost.any_no_room() && (printed.objects.contains(id) || id.0 >= first_new_id));
+        no_room.any(|(_, lost)| {
             printed.images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
                 || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
                 || lost.no_room_outside(art.images.values())
