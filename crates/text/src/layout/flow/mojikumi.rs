@@ -52,8 +52,8 @@ pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph) -> Option<f64> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PairSpacing {
     pub change: f64,
-    stretch: f64,
-    shrink: f64,
+    pub stretch: f64,
+    pub shrink: f64,
     priority: u8,
 }
 
@@ -85,19 +85,52 @@ pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bo
         let existing =
             trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
-        let delta = (desired - existing).max(-left.adv.max(0.0));
+        let rtl = left.level.is_rtl();
+        let available = if rtl { right.adv.min(left.adv) } else { left.adv }.max(0.0);
+        let delta = (desired - existing).max(-available);
         if delta.is_finite() {
             left.adv += delta;
             let actual = existing + delta;
             *pair = Some(PairSpacing {
                 change: delta,
                 stretch: (maximum - actual).max(0.0),
-                shrink: (actual - minimum).max(0.0).min(left.adv.max(0.0)),
+                shrink: (actual - minimum).max(0.0).min((available + delta).max(0.0)),
                 priority: spacing.priority(),
             });
         }
     }
     pairs
+}
+
+/// The logical gap between neighboring drawing clusters, stored on the last glyph of the
+/// logically earlier cluster.
+pub(super) fn drawn_pair_index(sg: &[SGlyph], drawn_first: usize, drawn_next: usize) -> Option<usize> {
+    if drawn_first.checked_add(1) == Some(drawn_next) {
+        return Some(drawn_first);
+    }
+    let left_byte = sg.get(drawn_next)?.byte;
+    let right_byte = sg.get(drawn_first)?.byte;
+    if left_byte >= right_byte || !sg[drawn_next].level.is_rtl() || sg[drawn_next].level != sg[drawn_first].level {
+        return None;
+    }
+    let left_end = drawn_next + sg[drawn_next..drawn_first].iter().take_while(|glyph| glyph.byte == left_byte).count();
+    (sg.get(left_end)?.byte == right_byte).then_some(left_end - 1)
+}
+
+/// During breaking a gap belongs to the glyph that ends it in logical order, so wrapping can
+/// remove it. Once the line has been broken, give a reversed gap to the glyph before it in
+/// drawing order. Gaps split by a line break remain on their logical glyph for the end trim.
+pub(super) fn relocate_rtl_pairs(sg: &mut [SGlyph], drawn: &[usize], pairs: &[Option<PairSpacing>]) {
+    for pair in drawn.windows(2) {
+        let [first, next] = [pair[0], pair[1]];
+        if first > next
+            && let Some(index) = drawn_pair_index(sg, first, next)
+            && let Some(spacing) = pairs.get(index).copied().flatten()
+        {
+            sg[index].adv -= spacing.change;
+            sg[first].adv += spacing.change;
+        }
+    }
 }
 
 /// Shares room among the line's controlled gaps in priority order. Gaps at the same priority

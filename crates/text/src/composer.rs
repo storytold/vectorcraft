@@ -162,6 +162,14 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
     })
 }
 
+/// Adjustment ranges for the glyph's custom internal and boundary gaps.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CustomSpacing {
+    pub pair: Option<(f64, f64)>,
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+}
+
 /// Compose the paragraph `g` into lines. `width(k)` is the available width of line `k`;
 /// `start_credit(i)` is the width a wrapped line starting at glyph `i` gives back (Mojikumi sets
 /// an opening bracket there flush with the line's start); `end_credit(t)` is the width a line whose
@@ -178,9 +186,10 @@ pub(crate) fn compose(
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
     flex: &[Flex],
+    custom: &[CustomSpacing],
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
-    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, flex, p)
+    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, flex, custom, p)
 }
 
 /// [`compose`] with each line's width from `measure`, which follows where the lines above it went.
@@ -191,6 +200,7 @@ pub(crate) fn compose_with<M: Measure>(
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
     flex: &[Flex],
+    custom: &[CustomSpacing],
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
     let n = g.len();
@@ -201,11 +211,17 @@ pub(crate) fn compose_with<M: Measure>(
     let mut w = vec![0.0; n + 1];
     let mut st = vec![0.0; n + 1];
     let mut sh = vec![0.0; n + 1];
+    let mut ordinary_shrink = vec![0.0; n + 1];
+    let mut uncontrolled_spaces = vec![0; n + 1];
     for (i, gl) in g.iter().enumerate() {
         let f = flex.get(i).copied().unwrap_or_default();
         w[i + 1] = w[i] + gl.adv;
-        st[i + 1] = st[i] + f.stretch();
-        sh[i + 1] = sh[i] + f.shrink();
+        let pair = custom.get(i).and_then(|gap| gap.pair);
+        let (stretch, shrink) = pair.map_or((f.stretch(), 0.0), |(grow, close)| (grow + f.glyph.0, close));
+        st[i + 1] = st[i] + stretch;
+        sh[i + 1] = sh[i] + shrink;
+        ordinary_shrink[i + 1] = ordinary_shrink[i] + if pair.is_none() { f.shrink() } else { f.glyph.1 };
+        uncontrolled_spaces[i + 1] = uncontrolled_spaces[i] + usize::from(pair.is_none() && crate::justify::is_word_space(gl));
     }
     if !w[n].is_finite() {
         return None;
@@ -220,8 +236,9 @@ pub(crate) fn compose_with<M: Measure>(
     let line_end_credit = |t: usize| {
         let credit = end_credit(t);
         let most = t.checked_sub(1).and_then(|k| g.get(k)).map_or(0.0, |gl| gl.adv.max(0.0));
-        if credit.is_finite() { credit.clamp(0.0, most) } else { 0.0 }
+        if credit.is_finite() { credit.min(most) } else { 0.0 }
     };
+    let max_end_shrink = custom.iter().map(|gap| gap.end.1).fold(0.0, f64::max);
     let mut all: Vec<Breakpoint> = cands.iter().copied().filter(|c| c.end > 0 && c.end < n).collect();
     all.push(Breakpoint { end: n, hyphen: 0.0 });
     let (adj_demerits, hyphen_penalty) =
@@ -240,9 +257,8 @@ pub(crate) fn compose_with<M: Measure>(
             crate::layout::count_layout_work(1);
             let Some(a) = nodes.get(ai) else { continue };
             let t = trim(bp.end, a.pos);
-            let credit = if a.pos > 0 { start_credit(a.pos) } else { 0.0 };
-            // A line that ends with a hyphen ends with it, not with its last character. At most the
-            // last glyph's advance, so a longer line from the same node is never narrower.
+            let credit = start_credit(a.pos);
+            // A hyphen ends the line in place of the boundary spacing after its last character.
             let end = if hyphen || t <= a.pos { 0.0 } else { line_end_credit(t) };
             let natural = w[t] - w[a.pos] - credit - end + bp.hyphen;
             // A line that can't be set (no room left in the frame) ends this node's reach, unless a
@@ -255,11 +271,41 @@ pub(crate) fn compose_with<M: Measure>(
                 continue;
             };
             // Adjustment ratio, badness and whether the line ends the active node's reach.
-            let ratio = adjustment_ratio(natural, lw, st[t] - st[a.pos], sh[t] - sh[a.pos], last, p);
+            let mut stretch = st[t] - st[a.pos];
+            let mut shrink = sh[t] - sh[a.pos];
+            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos];
+            // A controlled inter-character gap belongs to the line only when both characters
+            // are drawn on it. Boundary ranges replace that gap and ordinary shrink needs
+            // a word space, just as placement does.
+            if custom.is_empty() {
+                shrink += ordinary;
+            } else if t > a.pos {
+                let edge = custom[t - 1];
+                if let Some((grow, close)) = edge.pair {
+                    stretch -= grow;
+                    shrink -= close;
+                    let original = flex.get(t - 1).copied().unwrap_or_default();
+                    stretch += original.word.0 + original.letter.0;
+                    if uncontrolled_spaces[t] > uncontrolled_spaces[a.pos] {
+                        shrink += original.word.1 + original.letter.1;
+                    }
+                }
+                let first = custom[a.pos].start;
+                let end = if hyphen { (0.0, 0.0) } else { edge.end };
+                stretch += first.0 + end.0;
+                shrink += first.1 + end.1;
+                if uncontrolled_spaces[t] > uncontrolled_spaces[a.pos] {
+                    shrink += ordinary;
+                }
+            }
+            let ratio = adjustment_ratio(natural, lw, stretch, shrink, last, p);
             let Some(ratio) = ratio.filter(|&r| r >= -1.0 || r.is_nan()) else {
-                // Too long already; longer lines from this node only get worse, unless they may
-                // get more room (a taller line set lower down a shaped frame).
-                if measure.may_widen(&a.state, a.pos, bp.end) {
+                // A future break can drop its final advance entirely. Added boundary space
+                // and a hyphen count only against this candidate.
+                let full = w[t] - w[a.pos] - credit;
+                let minimum = full
+                    - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + custom.get(a.pos).map_or(0.0, |gap| gap.start.1) + max_end_shrink };
+                if minimum <= lw + EPS || measure.may_widen(&a.state, a.pos, bp.end) {
                     keep.push(ai);
                 }
                 continue;

@@ -1,7 +1,7 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
-    KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line, candidates, drawn_after_tab, drawn_width, hangs, leader_outline, optical_hangs,
-    optical_hangs_rtl, optical_punct, optical_share, roman_share, squeeze_em, tab_advance, word_width,
+    KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, drawn_after_tab, drawn_width, hangs, leader_outline,
+    optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, squeeze_em, tab_advance, word_width,
 };
 use super::region::Region;
 use super::vertical::{
@@ -65,6 +65,7 @@ fn compose_para(
     cx: &Ctx<'_>,
     sg: &[SGlyph],
     flex: &[Flex],
+    custom_pairs: Option<&[Option<mojikumi::PairSpacing>]>,
     line_end: &[f64],
     para: &ParaStyle,
     pen: &Pen<'_>,
@@ -80,7 +81,7 @@ fn compose_para(
     // So is a paragraph that may push characters kinsoku keeps off a line's ends in onto a line.
     let may_push_in = may_push_in(para, sg);
     // A tab's width depends on where it falls in its line, which the composer's fixed glyph widths
-    // can't follow: such a paragraph is broken line by line ([`break_line`] measures its tabs).
+    // can't follow: such a paragraph is broken line by line ([`break_line_with_mojikumi`] measures its tabs).
     // The tab of a list marker is on the first line, with the marker, and has a fixed width.
     let has_tab = sg.iter().any(|g| g.ch == '\t' && g.len > 0);
     let has_soft_break = sg.iter().any(|g| g.ch == '\u{2028}');
@@ -102,6 +103,11 @@ fn compose_para(
     // in line metrics (type size, font, leading, vertical scale, an inline graphic taller than
     // the text) can have a taller line move the lines below it to where the frame is narrower:
     // each line the composer tries is then placed after the lines it follows (`shaped::Shaped`).
+    // The every-line composer's prefix sums follow logical order. A custom RTL gap changes
+    // its visual owner, so use the measured line breaker for justified bidi custom sets.
+    if !ragged && custom_pairs.is_some() && sg.iter().any(|g| g.level.is_rtl()) {
+        return None;
+    }
     let shaped = !constant_width(pen.regions) && sg.iter().any(|g| Metrics::of(g) != m);
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
@@ -151,14 +157,27 @@ fn compose_para(
     let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it.
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
+    let capacity = custom_pairs.map(|pairs| {
+        let set = para.mojikumi_set.as_ref().expect("custom pairs have a set");
+        let mut values = Vec::with_capacity(sg.len());
+        for (j, glyph) in sg.iter().enumerate() {
+            let pair = pairs.get(j).copied().flatten();
+            let start = (!rtl).then(|| mojikumi::edge_spacing(set, glyph, true, glyph.adv - start_credit(j))).flatten();
+            let end = mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1));
+            let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
+            values.push(crate::composer::CustomSpacing { pair: pair.map(|gap| (gap.stretch, gap.shrink)), start: room(start), end: room(end) });
+        }
+        values
+    });
+    let custom = capacity.as_deref().unwrap_or_default();
     if shaped {
         // Both passes share the placements tried and one search budget.
         let mirror = mirrors_indents(para, rtl, cx.vertical);
         let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
-        let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, p);
+        let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, custom, p);
         return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
-    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, &params(tolerance)))
+    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, custom, &params(tolerance)))
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
@@ -383,7 +402,7 @@ fn prepare_paragraph<'a, 'text>(
     } else {
         vec![]
     };
-    let composed = compose_para(cx, &sg, &flex, &line_end, para, pen, rtl, continued);
+    let composed = compose_para(cx, &sg, &flex, custom_pairs.as_deref(), &line_end, para, pen, rtl, continued);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -423,6 +442,8 @@ struct PlacementContext<'a> {
     sg: &'a mut [SGlyph],
     /// [`ParagraphData::line_end`].
     line_end: &'a [f64],
+    custom_shrink: &'a [Option<f64>],
+    custom_pairs: Option<&'a [Option<mojikumi::PairSpacing>]>,
     continued: bool,
     rtl: bool,
     mirror: bool,
@@ -443,7 +464,7 @@ struct LinePosition {
     x1: f64,
     end: usize,
     hyph: bool,
-    /// Kinsoku Shori Type pushed characters in onto the line ([`break_line`]).
+    /// Kinsoku Shori Type pushed characters in onto the line ([`break_line_with_mojikumi`]).
     pushed_in: bool,
     m: Metrics,
     ind_l: f64,
@@ -457,6 +478,8 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
         bidi,
         sg,
         line_end,
+        custom_shrink,
+        custom_pairs,
         continued,
         rtl,
         mirror,
@@ -528,11 +551,19 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                     let hyphen = if hyphenated { end.checked_sub(1).and_then(|k| glyphs.get(k)).map_or(0.0, |g| hyphen_glyph(g).adv) } else { 0.0 };
                     // The last glyph's end trim comes off where it is drawn, before the tabs after it.
                     let credit = trimmed.checked_sub(1).filter(|&k| k >= start).and_then(|k| line_end.get(k).map(|&trim| (k, trim)));
-                    drawn_width(glyphs, &drawn, &para.tabs, para.tab_interval(), ind_l, credit) + hyphen <= width + EPS
+                    if let Some(pairs) = custom_pairs {
+                        let mut line = glyphs[start..end].to_vec();
+                        let drawn: Vec<_> = drawn.iter().map(|&j| j - start).collect();
+                        mojikumi::relocate_rtl_pairs(&mut line, &drawn, &pairs[start..end]);
+                        let credit = credit.map(|(j, trim)| (j - start, trim));
+                        drawn_width(&line, &drawn, &para.tabs, para.tab_interval(), ind_l, credit) + hyphen <= width + EPS
+                    } else {
+                        drawn_width(glyphs, &drawn, &para.tabs, para.tab_interval(), ind_l, credit) + hyphen <= width + EPS
+                    }
                 };
                 let fits: Option<&dyn Fn(usize, bool) -> bool> = (!cx.vertical && bidi.is_some_and(|b| b.has_rtl())).then_some(&drawn_fits);
                 let line = |ty| {
-                    break_line(
+                    break_line_with_mojikumi(
                         cx.text,
                         glyphs,
                         start,
@@ -550,6 +581,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                         cx.vertical,
                         line_end,
                         fits,
+                        custom_shrink,
                     )
                 };
                 let (end, hyph) = line(para.kinsoku_type);
@@ -702,6 +734,7 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
     let mut line_in_paragraph = 0;
     let mut index = 0;
     let mut emitted_empty_continuation = false;
+    let custom_shrink: Vec<_> = paragraph.custom_pairs.iter().flatten().map(|pair| pair.map(|pair| pair.shrink)).collect();
     loop {
         let pm = if index >= n
             && let Some(last) = paragraph.sg.last()
@@ -716,6 +749,8 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             bidi: paragraph.bidi.as_ref(),
             sg: &mut paragraph.sg,
             line_end: &paragraph.line_end,
+            custom_shrink: &custom_shrink,
+            custom_pairs: paragraph.custom_pairs.as_deref(),
             continued: paragraph.continued,
             rtl: paragraph.rtl,
             mirror: paragraph.mirror,
@@ -731,7 +766,7 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
         let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
         hyphen_run = if position.hyph && position.end > index { hyphen_run + 1 } else { 0 };
         pen.pending = 0.0;
-        let geometry = prepare_line_geometry(cx, t, &paragraph, position, index);
+        let geometry = prepare_line_geometry(cx, t, &mut paragraph, position, index);
         let justification = justify_flow_line(cx, &paragraph, &geometry);
         emit_flow_line(cx, pen, &paragraph, &geometry, &justification);
         line_in_paragraph += 1;
@@ -771,7 +806,7 @@ fn preset_end_trim(g: &SGlyph, lost: bool, wakan: f64, rules: MojikumiRules, adv
 /// The geometry of the line of `paragraph` from glyph `index`, placed at `position`: where it
 /// ends with its trailing spaces trimmed, its hyphen, its room and margins, the glyphs that hang or
 /// stay out of justification, and whether it is the paragraph's last line.
-fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData<'_, '_>, position: LinePosition, index: usize) -> LineGeometry {
+fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut ParagraphData<'_, '_>, position: LinePosition, index: usize) -> LineGeometry {
     let para = paragraph.para;
     let sg = &paragraph.sg;
     let n = sg.len();
@@ -800,6 +835,13 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
     // each tab up to its stop from where the glyphs drawn before it end, with the last glyph's end
     // trim taken off where it is drawn.
     let measured: Vec<usize> = order.iter().map(|&offset| index + offset).filter(|&j| j < trimmed).collect();
+    if !cx.vertical
+        && let (Some(pairs), Some(bidi)) = (&paragraph.custom_pairs, &paragraph.bidi)
+        && bidi.has_rtl()
+    {
+        mojikumi::relocate_rtl_pairs(&mut paragraph.sg, &measured, pairs);
+    }
+    let sg = &paragraph.sg;
     let trim_at = trimmed.checked_sub(1).filter(|&k| k >= index).map(|k| (k, end_trim));
     let measured_width =
         drawn_width(sg, &measured, &para.tabs, para.tab_interval(), position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
@@ -1216,11 +1258,12 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     let (custom_gaps, custom_start, custom_end) = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
         let mut eligible: Vec<_> = (line.index..line.body)
             .map(|j| {
-                if free(j) && !held.contains(&j) && after.get(j - line.index).copied().flatten() == Some(j + 1) {
-                    pairs.get(j).copied().flatten()
-                } else {
-                    None
+                if !free(j) || held.contains(&j) {
+                    return None;
                 }
+                let next = drawn_after(line.index, j, &after)?;
+                let logical = mojikumi::drawn_pair_index(sg, j, next)?;
+                pairs.get(logical).copied().flatten()
             })
             .collect();
         let edges = para.mojikumi_set.as_ref().map_or([None, None], |set| {
