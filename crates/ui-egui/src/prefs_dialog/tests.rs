@@ -2881,14 +2881,27 @@ fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::acce
 fn preferences_footer_steps_through_the_categories() {
     use egui::accesskit::{Action, Role};
 
+    // The whole-app tree also has an app-bar Next Artboard command. Match the footer's exact label.
+    let footer_step = |app: &mut VectorcraftApp, name: &str| {
+        let tree = settled_tree(app);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(buttons.len(), 1, "{name}: {:?}", names(&tree));
+        buttons[0]
+    };
     let mut a = app();
     open(&mut a, Some("General"));
-    let (next, _) = the_control(&mut a, "Next", Role::Button);
+    let next = footer_step(&mut a, "Next");
     act(&mut a, next, Action::Click);
     settled_tree(&mut a);
     assert_eq!(page(&a), Some("Selection & Anchor Display"));
 
-    let (previous, _) = the_control(&mut a, "Previous", Role::Button);
+    let previous = footer_step(&mut a, "Previous");
     act(&mut a, previous, Action::Click);
     settled_tree(&mut a);
     assert_eq!(page(&a), Some("General"));
