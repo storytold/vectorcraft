@@ -464,6 +464,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        template_layers_flagged: _,
         xml_ids,
         text_looks,
         bindings,
@@ -2540,13 +2541,16 @@ const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on th
 /// How much more of the page (0 to 1) the layers may differ without a text object and still look no worse.
 const UNSEEN_MARGIN: f64 = 5e-5;
 
-/// Clear the marks in `nodes` and say which marked objects show and print, by id.
+/// Clear the marks in `nodes` and say which marked objects show and print, by id. With
+/// `include_non_printing` the page is one VectorCraft exported ([`Page::ExportedArt`]): it has the
+/// layers that don't print, and neither template layers nor what is at 0% opacity, itself or by an
+/// object or layer around it.
 fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, include_non_printing: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
     for n in nodes {
-        let shown = shown && n.visible && (!include_non_printing || !n.is_template());
+        let shown = shown && n.visible && (!include_non_printing || !n.is_template() && n.opacity > 0.0);
         let prints = prints && (include_non_printing || !matches!(n.kind, NodeKind::Layer { printable: false, .. }));
         if let Some(name) = n.name.as_deref().and_then(|m| m.strip_prefix(MADE)) {
-            if shown && prints && (!include_non_printing || n.opacity > 0.0) {
+            if shown && prints {
                 found.push((n.id, n.visual_bounds()));
             }
             let name = (!name.is_empty()).then(|| name.to_string());
@@ -3963,6 +3967,36 @@ mod candidate_tests {
         unmark(&mut doc.layers, true, true, true, &mut found);
         assert!(found.is_empty(), "the EPS page cannot contain zero-opacity editable text");
         assert_eq!(doc.node(id).unwrap().name.as_deref(), Some("Hidden by opacity"));
+    }
+
+    #[test]
+    fn exported_art_does_not_weigh_editable_text_in_a_zero_opacity_container() {
+        let mut doc = Document::new(100.0, 100.0);
+        let marked = |doc: &mut Document, parent: NodeId, name: &str| {
+            let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 20.0), "Fixture", vectorcraft_doc::CharStyle::default());
+            let mut node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            node.name = Some(format!("{MADE}{name}"));
+            doc.insert(Some(parent), 0, node).unwrap()
+        };
+        let mut layer = Node::layer(doc.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { printable, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+        *printable = false;
+        layer.opacity = 0.0;
+        let layer = doc.insert(None, usize::MAX, layer).unwrap();
+        let in_layer = marked(&mut doc, layer, "In a clear layer");
+        let mut group = Node::group(doc.alloc_id(), vec![]);
+        group.opacity = 0.0;
+        let first = doc.layers[0].id;
+        let group = doc.insert(Some(first), 0, group).unwrap();
+        let in_group = marked(&mut doc, group, "In a clear group");
+        let drawn = marked(&mut doc, first, "Drawn");
+
+        let mut found = vec![];
+        unmark(&mut doc.layers, true, true, true, &mut found);
+        assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [drawn], "only the text the EPS page draws is weighed");
+        for (id, name) in [(in_layer, "In a clear layer"), (in_group, "In a clear group"), (drawn, "Drawn")] {
+            assert_eq!(doc.node(id).unwrap().name.as_deref(), Some(name));
+        }
     }
 
     /// A live envelope as [`drawn_or_trusted`] takes it: its id, what takes its place again, its note.

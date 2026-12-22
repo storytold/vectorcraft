@@ -55,7 +55,10 @@ pub(in super::super) fn layered(
     let (tree, result) = match data.as_deref() {
         Ok(d) => match read(d) {
             Ok(s) => {
-                let page = match (private, dsc.own_eps && s.symbols_own_size) {
+                // Data without the mark can have template layers, which its page doesn't draw, as
+                // dimmed layers that don't print: it is compared with the layers that print.
+                let knows_templates = s.template_layers_flagged || !has_dimmed_non_printing(&s.doc.layers);
+                let page = match (private, dsc.own_eps && s.symbols_own_size && knows_templates) {
                     (true, true) => Page::ExportedArt,
                     (true, false) => Page::Art,
                     (false, _) => program_page,
@@ -71,6 +74,15 @@ pub(in super::super) fn layered(
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
         Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, page_space, names)),
     }
+}
+
+/// Does a layer that shows in `nodes` have its images dimmed, not print, and lack the template flag?
+fn has_dimmed_non_printing(nodes: &[Arc<Node>]) -> bool {
+    nodes.iter().filter(|n| n.visible).any(|n| match &n.kind {
+        NodeKind::Layer { template: false, printable: false, dim_images: Some(_), .. } => true,
+        NodeKind::Layer { children, .. } => has_dimmed_non_printing(children),
+        _ => false,
+    })
 }
 
 /// The program `ps`, without layers, read with its art on one layer ([`one_layer`]) and compared

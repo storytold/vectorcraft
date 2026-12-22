@@ -2940,7 +2940,9 @@ frame (the frame's outline within half a point, with its fill or its stroke) is 
 compare with the frame is kept, with a warning. Where a layer's or group's drawn look draws a copy of art with type, the import puts the page's type that
 lies over that copy's other art into the copy's group, unless the file is past the import's text-object limits.
 A text object on a layer that shows and doesn't print keeps the type the text document makes for it, on that
-layer, even where the page doesn't draw it. A file whose editing data can't be decompressed or has symbols,
+layer, even where the page doesn't draw it. The layers are compared with the page as it was written: an EPS
+exported by VectorCraft with `editableEps` draws the visible layers, those that don't print too, and leaves out template
+layers, which come back as template layers; the page of any other EPS is compared with the layers that print. A file whose editing data can't be decompressed or has symbols,
 pattern fills, placed files or anything else the reader doesn't read on a layer that shows, or whose layers look
 different from its page, opens as before: an EPS as its printed page, a `.ai` file from its PDF content (where plain
 groups open ungrouped), with a warning saying why. Layers look different when they draw an object the page doesn't (or

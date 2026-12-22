@@ -152,6 +152,43 @@ fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
     assert!(template.visible && template.children().is_some_and(|children| children.len() == 1), "{:?}", read.warnings);
 }
 
+/// Editing data written before its template layers had the template flag has them as dimmed layers
+/// that don't print, which the page doesn't draw. With the mark, such a layer is an ordinary one,
+/// which the page draws.
+#[test]
+fn editable_eps_without_the_template_mark_keeps_its_dimmed_non_printing_layer() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut dimmed = Node::layer(doc.alloc_id(), "Dimmed", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, dim_images, .. } = &mut dimmed.kind else { panic!("the fixture must be a layer") };
+    *printable = false;
+    *dim_images = Some(50);
+    let dimmed = doc.insert(None, usize::MAX, dimmed).unwrap();
+    let area = Rect::new(100.0, 0.0, 200.0, 200.0);
+    let blue = path(&mut doc, shapes::rectangle(area), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    doc.insert(Some(dimmed), usize::MAX, blue).unwrap();
+    let mut as_template = doc.clone();
+    let NodeKind::Layer { template, .. } = &mut as_template.node_mut(dimmed).unwrap().kind else { panic!("the fixture must be a layer") };
+    *template = true;
+
+    let mark = format!("%{}\r\n", crate::ai_editing::TEMPLATE_LAYERS_FLAGGED);
+    for (page, marked) in [(&as_template, false), (&doc, true)] {
+        let options = opts(&doc);
+        let (mut editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+        assert!(editing.0.contains(&mark));
+        if !marked {
+            editing.0 = editing.0.replacen(&mark, "", 1);
+        }
+        let eps = export(page, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+        let read = import_with(&eps.bytes, true).unwrap();
+        let layer = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Dimmed")).unwrap();
+        assert!(matches!(layer.kind, NodeKind::Layer { template: false, printable: false, dim_images: Some(50), .. }), "marked: {marked}");
+        let [art] = layer.children().unwrap().as_slice() else { panic!("marked: {marked}: {:?}", read.warnings) };
+        assert!(matches!(art.kind, NodeKind::Path { .. }), "marked: {marked}: {:?}", read.warnings);
+        let bounds = art.visual_bounds().unwrap();
+        assert!((bounds.width() - area.width()).abs() < 0.01 && (bounds.height() - area.height()).abs() < 0.01, "marked: {marked}: {bounds:?}");
+    }
+}
+
 fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     use craft_geom::SubPath;
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};
