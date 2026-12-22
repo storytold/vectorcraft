@@ -23,7 +23,7 @@ pub mod dimension;
 pub mod direct;
 pub mod distort;
 pub mod draw2;
-mod drawn;
+pub mod drawn;
 pub mod extra;
 pub mod guides;
 pub mod intertwine;

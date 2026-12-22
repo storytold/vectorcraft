@@ -226,6 +226,7 @@ fn style_bytes(s: &CharStyle) -> usize {
     s.font_family.len()
         + s.font_style.len()
         + s.font_version.as_ref().map_or(0, String::len)
+        + s.font_postscript.as_ref().map_or(0, String::len)
         + s.style_name.as_ref().map_or(0, String::len)
         + s.language.as_ref().map_or(0, String::len)
         + size_of_val(s.features.as_slice())
