@@ -20755,6 +20755,11 @@ replacing that pair's automatic correction while tracking remains additive. Choo
 `"auto"` clears existing manual pair values in the text it applies to. New text and files without an Optical setting use Auto. The Character
 panel offers both automatic modes.
 
+A `tracking` below -20 or above 55 on a range drops standard ligatures from that range only, unless its `features`
+turn them on (`liga` or `clig`), and Auto kerning still applies between the range and the characters beside it. No
+ligature forms across a change of tracking, whatever the values and the `features`. The two limits are VectorCraft's
+own values.
+
 ## Small Caps, Superscript and Subscript
 `text.setFormat {smallCaps, position}` (the selected type, or `ids`) and `text.setRangeStyle {id, start, end, smallCaps,
 position}` (a range) set what the Character panel's Small Caps, Superscript and Subscript buttons and menu items set.
