@@ -14834,7 +14834,8 @@ Guides change where a snapped point lands:
   Point is on. In a proportional resize, landing on one of the two sets both sides. The mark is not saved with the file and is not an undo step. It has no effect with `allowSnapping` off, with Snap to Grid or Pixel Preview on,
   or while Snap to Pixel applies to scaling. With Use Preview Bounds on, a resize
   that flips the selection skips it too, and Free Transform skips a dimension in which strokes or effects make the
-  visual box differ from the geometric one, except in a proportional resize with Scale Strokes & Effects on.
+  visual box differ from the geometric one, except in a proportional resize in which they scale with the box. Strokes
+  in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.

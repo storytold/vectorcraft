@@ -52,8 +52,8 @@ use vectorcraft_doc::hit::{
     selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
-use vectorcraft_effects::preview::{Measure, bounds_of_with, oriented_bounds_with};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -956,6 +956,28 @@ fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
         });
     }
     ids
+}
+
+/// The width and height of [`selection_box`], in its frame `angle`, after `object.transform` scales
+/// the selection in proportion by `k`: the strokes and effects scale as the preferences say. `None`
+/// when the measurement had to stop at an estimate.
+pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f64; 2]> {
+    let doc = shown_selection(cx.doc, cx.selection);
+    let symbols = doc.symbol_boxes().with_exact_geometry();
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let scaling = Scaling {
+        strokes: cx.scale_strokes,
+        effects: cx.scale_strokes.then_some(vectorcraft_effects::scale_effect),
+        keep_type_strokes: !cx.scale_strokes,
+        symbol_art_strokes: cx.scale_strokes && cx.scale_symbol_art_strokes,
+        ..Scaling::default()
+    };
+    let size = measurement_ids(cx).iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
+        let mut n = n.clone();
+        n.transform(Affine::scale(k), scaling);
+        craft_geom::union_opt(acc, bounds_in_with(&symbols, &n, to_local, cx.bounds_measure()))
+    })?;
+    (!symbols.bounds_work_limit_hit()).then(|| [size.width(), size.height()])
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
