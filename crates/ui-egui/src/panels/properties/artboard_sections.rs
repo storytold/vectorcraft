@@ -63,7 +63,7 @@ pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
             artboard_fill_row(app, ui, i, ab.color);
             crate::dialogs::artboard_guide_label::row(app, ui, i, ab.guide_label);
-            artboard_options::properties_marks(app, ui, i, ab);
+            artboard_options::properties_marks(app, ui, i);
         }
         Grid::new(&HALVES).show(ui, |ui, _| {
             if Button::new(tl!("New Artboard")).sizing(Sizing::FillWidth).show(ui).clicked() {
@@ -110,7 +110,8 @@ const FITS: [&str; 2] = ["artboard.fitToArt", "artboard.fitToSelection"];
 /// bar. A preset sizes each selected artboard in its own orientation; an orientation swaps the
 /// width and height of each selected artboard that is not square and not already in it. Each
 /// top-left corner stays put. The menu's Fit to Artwork Bounds and Fit to Selected Art run the Object › Artboards
-/// commands: the first fits each selected artboard to the art on it, the second the active artboard to the selection.
+/// commands: the first fits each selected artboard that is not locked and has art to that art, the second the active
+/// artboard to the selection.
 pub(crate) fn artboard_size_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, w: f64, h: f64) {
     let fits = FITS.map(|id| crate::menus::control_enabled(app, id));
     let (choice, fit) = artboard_size_controls(ui, &artboard_presets(app), w, h, fits);
@@ -402,17 +403,29 @@ mod tests {
         assert_eq!(panel.toggled("Show Center Mark"), Some(Mixed::Same(false)), "the check box follows Undo");
     }
 
-    /// A mark sets only itself: the other selected artboards keep a ratio of their own.
+    /// Settings that differ between the selected artboards show as mixed. A click on a mixed mark turns it on for all of
+    /// them and changes no other setting; the active artboard's own ratio, typed, goes to all of them.
     #[test]
-    fn a_display_mark_leaves_the_other_artboards_ratio_alone() {
+    fn settings_that_differ_show_as_mixed_and_a_change_makes_them_agree() {
         let mut app = three_boards(&[0, 2]);
-        app.run("artboard.setProps", json!({"index": 2, "videoRulerPixelAspectRatio": 1.5})).unwrap();
+        app.run("artboard.setProps", json!({"index": 2, "showCrossHairs": true, "videoRulerPixelAspectRatio": 1.5})).unwrap();
         let mut panel = Panel::new(app, draw);
         panel.room(egui::vec2(800.0, 900.0));
+        assert_eq!(panel.toggled("Show Cross Hairs"), Some(Mixed::Mixed));
+        assert_eq!(panel.toggled("Show Center Mark"), Some(Mixed::Same(false)));
+        assert_eq!(panel.numeric_role(RATIO, Role::SPIN_BUTTON).and_then(|number| number.value), None, "the ratios differ");
         panel.click("Show Cross Hairs");
-        let boards = doc(&panel).artboards;
-        assert!(boards[2].show_cross_hairs && !boards[2].show_center_mark);
-        assert_eq!((boards[0].video_ruler_pixel_aspect_ratio, boards[2].video_ruler_pixel_aspect_ratio), (1.0, 1.5));
+        let settings = |panel: &Panel| {
+            doc(panel).artboards.iter().map(|a| (a.show_center_mark, a.show_cross_hairs, a.video_ruler_pixel_aspect_ratio)).collect::<Vec<_>>()
+        };
+        assert_eq!(settings(&panel), [(false, true, 1.0), (false, false, 1.0), (false, true, 1.5)]);
+        let undo = undo_steps(&panel);
+        panel.click_role(RATIO, Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("1");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(settings(&panel), [(false, true, 1.0), (false, false, 1.0), (false, true, 1.0)]);
+        assert_eq!(undo_steps(&panel), undo + 1);
     }
 
     /// The ratio waits for Enter, Escape drops it, and Enter on the value shown adds no undo step.
@@ -444,27 +457,46 @@ mod tests {
         assert_eq!(undo_steps(&panel), undo + 1, "the value shown adds no undo step");
     }
 
-    /// A ratio typed for the selected artboards is dropped when another becomes active or joins the selection.
+    /// A ratio typed for the selected artboards is dropped when another becomes active or joins the selection, or when
+    /// another document or the reverted one takes the panel.
     #[test]
     fn a_ratio_typed_before_the_selected_artboards_change_does_not_reach_another() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 2] = [
+        let changes: [(&str, Change); 4] = [
             ("another artboard became active", |app| artboards::select(app, 1)),
             ("another artboard was selected too", |app| {
                 app.session.set_tool_option("selected", &json!([0, 1]));
             }),
+            ("File Revert", |app| {
+                let uid = app.session.active().unwrap().uid;
+                app.session.document_mut(uid).unwrap().reverts += 1;
+            }),
+            ("another document became active", |app| {
+                app.run("document.activate", json!({"index": 0})).unwrap();
+            }),
         ];
+        let ratios = |panel: &Panel| -> Vec<f64> {
+            let app = panel.app();
+            app.session.documents().iter().flat_map(|st| st.doc.artboards.iter().map(|a| a.video_ruler_pixel_aspect_ratio)).collect()
+        };
+        let typed = crate::tests::regional_text("1.75");
         for (what, change) in changes {
-            let mut panel = Panel::new(three_boards(&[0]), draw);
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            for _ in 0..2 {
+                app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+            }
+            app.select_tool("artboard");
+            artboards::select(&mut app, 0);
+            let mut panel = Panel::new(app, draw);
             panel.room(egui::vec2(800.0, 900.0));
-            let original = doc(&panel);
             panel.click_role(RATIO, Role::SPIN_BUTTON);
             panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text(&crate::tests::regional_text("1.75"));
+            panel.type_text(&typed);
+            assert!(panel.shows_value(&typed), "the field holds the draft");
             change(&mut panel.app());
             panel.frame();
             panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            assert_eq!(doc(&panel), original, "{what}");
+            assert_eq!(ratios(&panel), [1.0; 4], "{what}");
         }
     }
 
@@ -517,28 +549,57 @@ mod tests {
         assert_eq!(undo_steps(&panel), undo + 1);
 
         panel.app().session.execute("select.all", &json!({})).unwrap();
+        artboards::select(&mut panel.app(), 1);
         panel.frame();
         panel.click("Custom");
         panel.click_menu_item("Fit to Selected Art");
-        assert_eq!(boards(&panel), [first.union(last), original.artboards[1].rect, last], "only the active artboard fits the selection");
+        assert_eq!(boards(&panel), [first, first.union(last), last], "only the active artboard fits the selection");
     }
 
-    /// With no artwork, Fit to Artwork Bounds changes nothing and the status bar says why.
+    /// The Control bar's Preset menu fits the active artboard too.
     #[test]
-    fn a_fit_with_no_artwork_reports_the_reason() {
-        let mut panel = Panel::new(three_boards(&[0]), draw);
-        panel.room(egui::vec2(800.0, 900.0));
-        let (original, undo) = (doc(&panel), undo_steps(&panel));
-        panel.app().ui.status.clear();
+    fn the_control_bar_preset_menu_fits_the_active_artboard() {
+        let mut app = three_boards(&[0]);
+        artboards::select(&mut app, 1);
+        app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| {
+            artboards::control_bar(app, ui, true, false);
+        });
+        panel.room(egui::vec2(1000.0, 500.0));
+        let original = doc(&panel);
         panel.click("Custom");
-        panel.click_menu_item("Fit to Artwork Bounds");
-        assert_eq!(doc(&panel), original);
-        assert_eq!(undo_steps(&panel), undo);
-        assert!(!panel.app().ui.status.is_empty(), "the refusal is in the status bar");
+        panel.click_menu_item("Fit to Selected Art");
+        let boards: Vec<_> = doc(&panel).artboards.iter().map(|a| a.rect).collect();
+        assert_eq!(boards, [original.artboards[0].rect, craft_geom::Rect::new(10.0, 10.0, 40.0, 30.0), original.artboards[2].rect]);
     }
 
-    /// At the narrowest panel, at interface scales 1 and 2, every label is whole, the controls stay in the panel and
-    /// the rows run down it in the dialog's order.
+    /// A fit the engine refuses changes nothing, and the status bar says why: no artwork for Fit to Artwork Bounds, and
+    /// a locked active artboard for Fit to Selected Art.
+    #[test]
+    fn a_refused_fit_reports_the_reason() {
+        for (item, reason) in [("Fit to Artwork Bounds", "no artwork"), ("Fit to Selected Art", "locked")] {
+            let mut app = three_boards(&[0]);
+            if reason == "locked" {
+                // On the second artboard: locking the first deselects the art on it.
+                let x = app.session.active().unwrap().doc.artboards[1].rect.x0 + 10.0;
+                app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap();
+                app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+            }
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(800.0, 900.0));
+            let (original, undo) = (doc(&panel), undo_steps(&panel));
+            panel.app().ui.status.clear();
+            panel.click("Custom");
+            panel.click_menu_item(item);
+            assert_eq!(doc(&panel), original, "{item}");
+            assert_eq!(undo_steps(&panel), undo, "{item}");
+            assert!(panel.app().ui.status.contains(reason), "{item}: {}", panel.app().ui.status);
+        }
+    }
+
+    /// At the narrowest panel, at 1 and 2 pixels per point (UI Scaling 100% and 200% on a standard display), every label
+    /// is whole, the controls stay in the panel and the rows run down it in the dialog's order.
     #[test]
     fn the_artboard_options_fit_the_narrowest_panel() {
         let width = crate::panel_docking::PANEL_MIN_WIDTH;

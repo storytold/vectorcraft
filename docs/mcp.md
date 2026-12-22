@@ -16184,8 +16184,9 @@ artboards draws darker. Presentation Mode, exports and print do not change. The 
 
 With the Artboard tool, the Properties panel has the same controls for these settings: Guide Label, the marks, Show Video
 Safe Areas and the Video Ruler Pixel Aspect Ratio change the active artboard and the other selected ones in one undo
-step, and the two Global checkboxes set the preferences. Its Preset menu, and the Control bar's, also has Fit to Artwork
-Bounds (`artboard.fitToArt` for the selected artboards, each fitted to the art on it) and Fit to Selected Art
+step, and the two Global checkboxes set the preferences. A mark or a ratio that differs between the selected artboards
+shows as mixed. The panel's Preset menu, and the Control bar's, also has Fit to Artwork Bounds (`artboard.fitToArt` for
+the selected artboards: each one that is not locked and has art fits that art) and Fit to Selected Art
 (`artboard.fitToSelection` for the active artboard).
 
 ```json
