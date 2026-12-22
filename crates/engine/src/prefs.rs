@@ -372,6 +372,8 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    pub snap_active_artboard_only: bool,
+    pub snap_isolated_group_only: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -978,6 +980,8 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_active_artboard_only: false,
+            snap_isolated_group_only: false,
             allow_snapping: true,
             snap_to_size_reference: false,
             force_snap_to_grid: true,
