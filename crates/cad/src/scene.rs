@@ -565,6 +565,8 @@ pub(crate) struct Scene<'a> {
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
+    /// How many objects above 0% opacity were left out off the region.
+    cropped: usize,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols and brush art being written inside one another.
@@ -604,6 +606,7 @@ impl<'a> Scene<'a> {
             brushes: None,
             extents: None,
             points: 0,
+            cropped: 0,
             opacity: 1.0,
             nest: 0,
             #[cfg(test)]
@@ -698,7 +701,10 @@ impl<'a> Scene<'a> {
         }
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.o.region) => return,
+                Some(b) if !overlaps(b, self.o.region) => {
+                    self.cropped += usize::from(!self.left_out(n.opacity));
+                    return;
+                }
                 None if !n.is_container() => return,
                 _ => {}
             }
@@ -711,7 +717,7 @@ impl<'a> Scene<'a> {
         if !left_out {
             stroke::note_baked_lobe_fallback(n);
         }
-        let points = self.points;
+        let (points, cropped) = (self.points, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
@@ -807,7 +813,7 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         if !left_out {
-            self.note_losses(n, self.points > points);
+            self.note_losses(n, self.points > points, self.cropped > cropped);
         }
     }
 
@@ -857,15 +863,16 @@ impl<'a> Scene<'a> {
     }
 
     /// Warn about what DXF can't hold in `n`'s look, `written` being whether its art wrote any
-    /// entity: a look changes nothing in the drawing without one.
-    fn note_losses(&mut self, n: &Node, written: bool) {
+    /// entity: a look changes nothing in the drawing without one, except a shadow or a glow that
+    /// reaches the region from art `cropped` off it.
+    fn note_losses(&mut self, n: &Node, written: bool, cropped: bool) {
         if written && n.blend != vectorcraft_color::BlendMode::Normal {
             self.warn("blending modes are left out");
         }
         if written && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn("opacity masks are left out");
         }
-        if vectorcraft_effects::raster_effects_draw(n, written, |st| self.brush(st).is_some_and(|b| b.has_art())) {
+        if vectorcraft_effects::raster_effects_draw(n, written || cropped, |st| self.brush(st).is_some_and(|b| b.has_art())) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
     }

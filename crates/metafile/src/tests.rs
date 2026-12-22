@@ -670,6 +670,27 @@ fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
     }
 }
 
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is off the page. The shadow of art at 0% opacity isn't.
+#[test]
+fn the_shadow_of_art_off_the_page_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let square = |x: f64| {
+            let mut n = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
+            n.opacity = opacity;
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(0), vec![square(-35.0), square(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(fills(&ops).is_empty(), "clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "opacity {opacity}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// PICT outlines the pen at write time and keeps only the trimmed band.
 #[test]
 fn pict_keeps_the_pen_for_a_trimmed_stroke() {

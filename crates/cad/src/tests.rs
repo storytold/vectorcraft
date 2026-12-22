@@ -1379,6 +1379,27 @@ fn brush_art_under_a_clear_gradient_is_written() {
     }
 }
 
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is cropped off the drawing. The shadow of art at 0% opacity isn't.
+#[test]
+fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let mut n = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                n.opacity = opacity;
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert!(entities(&out).is_empty(), "{:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "opacity {opacity}: {:?}", out.warnings);
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

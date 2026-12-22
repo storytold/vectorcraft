@@ -164,6 +164,8 @@ pub(crate) struct Scene<'a> {
     crop: Option<Option<Rect>>,
     /// How many fills, strokes and images were written: art that adds none draws nothing.
     painted: usize,
+    /// How many objects above 0% opacity were left out off the region.
+    cropped: usize,
 }
 
 impl<'a> Scene<'a> {
@@ -185,6 +187,7 @@ impl<'a> Scene<'a> {
             whole_tiles: false,
             crop: None,
             painted: 0,
+            cropped: 0,
         }
     }
 
@@ -258,7 +261,10 @@ impl<'a> Scene<'a> {
         }
         if !n.is_layer() && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => return,
+                Some(b) if !overlaps(b, self.region) => {
+                    self.cropped += usize::from(!self.is_clear(n.opacity));
+                    return;
+                }
                 None if !n.is_container() => return,
                 _ => {}
             }
@@ -267,7 +273,7 @@ impl<'a> Scene<'a> {
             return;
         }
         stroke::note_baked_lobe_fallback(n);
-        let painted = self.painted;
+        let (painted, cropped) = (self.painted, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
@@ -346,7 +352,7 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
-        self.note_losses(n, self.painted > painted);
+        self.note_losses(n, self.painted > painted, self.cropped > cropped);
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
@@ -394,15 +400,16 @@ impl<'a> Scene<'a> {
     }
 
     /// Warn about what a metafile can't hold in `n`'s look, `painted` being whether its art was
-    /// written as anything: a look changes nothing in the picture without it.
-    fn note_losses(&mut self, n: &Node, painted: bool) {
+    /// written as anything: a look changes nothing in the picture without it, except a shadow or a
+    /// glow that reaches the region from art `cropped` off it.
+    fn note_losses(&mut self, n: &Node, painted: bool, cropped: bool) {
         if painted && n.blend != BlendMode::Normal {
             self.warn(BLENDING);
         }
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        if vectorcraft_effects::raster_effects_draw(n, painted, |st| self.brush(st).is_some_and(|b| b.has_art())) {
+        if vectorcraft_effects::raster_effects_draw(n, painted || cropped, |st| self.brush(st).is_some_and(|b| b.has_art())) {
             self.warn(RASTER_FX);
         }
     }
