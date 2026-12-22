@@ -12,8 +12,8 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
 use vectorcraft_doc::overprint::{
-    DiscardWhite, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image,
-    refuses_colorize,
+    DiscardWhite, OverprintBlack, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink,
+    is_colorized_image, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::{
@@ -21,7 +21,7 @@ use vectorcraft_doc::{
     SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
-use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
+use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
 /// up, not searched for each ink.
@@ -182,6 +182,52 @@ pub(super) struct Separator<'a> {
     postscript: bool,
 }
 
+/// Finds the colorized images that a PDF separation hides on every plate it prints.
+pub struct InklessImages<'a> {
+    separator: Separator<'a>,
+    discard_white: DiscardWhite,
+    inks: Vec<String>,
+    /// With Overprint Black on, the swatches whose colors it doesn't take for black.
+    overprint_black_spots: Option<Vec<String>>,
+    brushes: BrushLookup,
+    /// The images that are a symbol's art or an object of a pattern's tile by themselves: the
+    /// writer draws those hidden too.
+    drawn_hidden: HashSet<*const Node>,
+}
+
+impl<'a> InklessImages<'a> {
+    pub fn new(doc: &'a Document, set: &PrintSettings) -> Self {
+        let separator = Separator::new(doc, set, false);
+        let discard_white = DiscardWhite::printing(doc, |n| !separator.colors.converts(n));
+        let inks = print_inks(doc, set).0.into_iter().filter(|ink| ink.print).map(|ink| ink.name).collect();
+        let overprint_black_spots = (set.output.mode == OutputMode::Separations && set.output.overprint_black).then(|| overprint_black_spots(doc));
+        let roots = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        let drawn_hidden = roots.filter(|n| is_colorized_image(n)).map(Arc::as_ptr).collect();
+        Self { separator, discard_white, inks, overprint_black_spots, brushes: BrushLookup::default(), drawn_hidden }
+    }
+
+    /// Whether image `n` of the document overprints as a whole, puts down none of the inks that
+    /// print and is not drawn hidden.
+    pub fn omits(&self, n: &Node) -> bool {
+        if self.drawn_hidden.contains(&std::ptr::from_ref(n)) {
+            return false;
+        }
+        let mut overprinted;
+        let n = if let Some(spots) = &self.overprint_black_spots
+            && is_colorized_image(n)
+        {
+            overprinted = n.clone();
+            OverprintBlack::default().apply(&mut overprinted, spots);
+            &overprinted
+        } else {
+            n
+        };
+        let defer_stroke = |st: &StrokeLayer| self.brushes.stroke(self.separator.doc, st).is_some();
+        image_overprints_whole(n, &self.discard_white, &self.separator.doc.images)
+            && self.inks.iter().all(|ink| self.separator.inkless_image(ink, n, &defer_stroke))
+    }
+}
+
 impl<'a> Separator<'a> {
     pub fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Self {
         let colors = PlateColors {
@@ -301,6 +347,16 @@ impl<'a> Separator<'a> {
         }
     }
 
+    /// Whether an image overprinting as a whole has no ink in its color or drawing rows on this plate.
+    fn inkless_image(&self, plate: &str, n: &Node, defer_stroke: &impl Fn(&StrokeLayer) -> bool) -> bool {
+        n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p))
+            && n.appearance
+                .items
+                .iter()
+                .filter(|i| image_row_draws(i))
+                .all(|i| !matches!(i, AppearanceItem::Stroke(st) if defer_stroke(st)) && self.no_ink(plate, i.paint()))
+    }
+
     /// Overprinting fills and strokes of `a`'s subtree with a Normal blending mode, and
     /// overprinting character fills and strokes, that put none of ink `plate` down leave its plate
     /// as it is: they are drawn as nothing on it. Paper white ones that `discard_white` knocks out
@@ -322,7 +378,7 @@ impl<'a> Separator<'a> {
         if n.colorize_overprints() && !whole {
             n.extras_mut().colorize_overprint = false;
         }
-        let image = whole && n.extras().colorize.as_deref().is_some_and(|p| self.no_ink(plate, p));
+        let image = whole && self.inkless_image(plate, n, defer_stroke);
         let frame = match &mut n.kind {
             NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
             _ => None,
@@ -348,7 +404,7 @@ impl<'a> Separator<'a> {
                 self.clear_inkless_stops(plate, it.paint_mut());
             }
         }
-        if image && !n.appearance.items.iter().any(image_row_draws) {
+        if image {
             n.visible = false;
         }
         if let NodeKind::Text(t) = &mut n.kind {
