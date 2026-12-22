@@ -7565,7 +7565,8 @@ installed again or removed. Buttons for unavailable commands and items that are 
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
 with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
 that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
-a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. Command buttons are VectorCraft's
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
+one, it takes the first of their labels. Command buttons are VectorCraft's
 own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
@@ -13811,7 +13812,9 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `swatch.spotOptions`, `edit.colors.adjustBalance`, `swatch.library.load`, `graphicStyle.loadLibrary`,
   `symbol.loadLibrary`, `brush.loadLibrary`, `dataset.import`, `variable.loadLibrary`, `charStyle.load`,
   `paraStyle.load`, `textStyle.loadAll`, `svgFilter.import`, `swatch.library.save`, `graphicStyle.saveLibrary`,
-  `brush.saveLibrary`, `symbol.saveLibrary` and `document.exportForScreens`;
+  `brush.saveLibrary` and `symbol.saveLibrary`;
+- `document.exportForScreens`, which without a param writes no file and replaces the export settings the document
+  remembers with empty ones, a change that is not an undo step;
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
   `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
   `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,

@@ -300,7 +300,7 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 /// icon set is registered when a kept toolbar holds one of its commands ([`icons::register_for`]).
 /// A button for a command that a click can't run without values becomes the button of the command
 /// that asks for them, when a toolbar can hold that one ([`items::saved_id`]), and keeps its own
-/// label.
+/// label. When several saved buttons become one, the first of their labels that can stay is its label.
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -311,24 +311,25 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         }
         b.slots.retain(|s| !s.is_empty());
         let labels = std::mem::take(&mut b.labels);
+        let label = |id: &String| labels.get(id).and_then(|label| check_label(label).ok()).filter(|label| !label.is_empty());
         let mut commands = BTreeSet::new();
         b.commands.retain_mut(|id| {
             let now = items::saved_id(id);
-            if now.trim().is_empty() || now.starts_with("tool:") || !commands.insert(now.clone()) {
+            if now.trim().is_empty() || now.starts_with("tool:") {
                 return false;
             }
-            if let Some(label) = labels.get(id).or_else(|| labels.get(&now)) {
-                b.labels.insert(now.clone(), label.clone());
+            if let Some(label) = label(id).or_else(|| label(&now)) {
+                b.labels.entry(now.clone()).or_insert_with(|| label.to_string());
+            }
+            if !commands.insert(now.clone()) {
+                return false;
             }
             *id = now;
             true
         });
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
-        b.labels.retain(|id, label| {
-            *label = label.trim().to_string();
-            held.contains(id) && !label.is_empty() && check_label(label).is_ok()
-        });
+        b.labels.retain(|id, _| held.contains(id));
         let old = std::mem::take(&mut b.last_used);
         for (first, slot) in b.slots.iter().filter_map(|s| Some((s.first()?, s))) {
             let at = crate::toolbar::slot_id(first);
@@ -1782,14 +1783,19 @@ mod tests {
             assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(buttons[0].1));
         }
 
-        let mut bars = vec![CustomToolbar {
-            commands: [old.0, current.0].map(String::from).to_vec(),
-            labels: [(current.0.into(), current.1.into())].into(),
-            ..blank(1, "Mine".into())
-        }];
-        sanitize(&mut bars);
-        assert_eq!(bars[0].commands, [current.0]);
-        assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(current.1));
+        // Only one of the two has a label that can stay: the button keeps it, whichever comes first.
+        for (buttons, blank_label, labeled) in
+            [([old.0, current.0], None, current), ([current.0, old.0], None, old), ([old.0, current.0], Some(old.0), current)]
+        {
+            let mut bars = vec![CustomToolbar {
+                commands: buttons.map(String::from).to_vec(),
+                labels: blank_label.map(|id| (id, " ")).into_iter().chain([labeled]).map(|(id, label)| (id.to_owned(), label.to_owned())).collect(),
+                ..blank(1, "Mine".into())
+            }];
+            sanitize(&mut bars);
+            assert_eq!(bars[0].commands, [current.0]);
+            assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(labeled.1));
+        }
     }
 
     /// A hidden toolbar that `window.toolbar.dock` or `window.toolbar.float` shows brings back the
