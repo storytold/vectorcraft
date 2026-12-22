@@ -56,7 +56,13 @@ fn perspective_type_cuts_like_outlines_on_its_plane() {
     s.execute("perspective.attach", &json!({"ids": [text], "plane": "right"})).unwrap();
     let projected = s.execute("cut.preview", &params).unwrap();
     assert_ne!(projected["paths"], flat["paths"]);
-    s.execute("select.set", &params).unwrap();
+    let program = s.execute("cut.export", &params).unwrap();
+    s.execute("perspective.editText", &json!({"id": text})).unwrap();
+    let editing = std::sync::Arc::clone(&s.doc().unwrap().doc);
+    assert_eq!(s.execute("cut.preview", &params).unwrap()["paths"], projected["paths"]);
+    assert_eq!(s.execute("cut.export", &params).unwrap()["dataBase64"], program["dataBase64"]);
+    assert!(std::sync::Arc::ptr_eq(&editing, &s.doc().unwrap().doc));
+    assert_eq!(s.doc().unwrap().isolation, Some(NodeId(text)));
     let outlines = s.execute("type.createOutlines", &json!({})).unwrap();
     let cut = s.execute("cut.preview", &json!({"ids": outlines["ids"]})).unwrap();
     assert_eq!(projected["paths"], cut["paths"]);

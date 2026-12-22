@@ -22,6 +22,8 @@ const COMPOUND_SHAPES: &str =
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Design {
     pub paths: Vec<Vec<Point>>,
+    /// Whether collecting the visible artwork consulted text layout.
+    pub uses_text_layout: bool,
     /// What was left out.
     pub warnings: Vec<String>,
 }
@@ -86,6 +88,7 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
             }
             NodeKind::Compound { children, .. } | NodeKind::Intertwine { children } => stack.extend(children.iter().rev().map(|c| &**c)),
             NodeKind::Text(t) => {
+                design.uses_text_layout = true;
                 // Only a painted frame is artwork. A bare baseline or text box is a layout aid.
                 if let Some(frame) = n.type_path_shape()
                     && frame.appearance.items.iter().any(|item| item.visible() && !item.paint().is_none())
@@ -112,7 +115,9 @@ pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
                 let outlines = glyphs.chain(bars.iter().map(|(_, bar)| bar));
                 // Match Create Outlines: subdivide relative to the whole flat artwork, then
                 // project each contour before applying the cut tolerance in document space.
-                let projection = n.projection().map(|h| {
+                // Edit Text temporarily flattens the view. The stored map still places the
+                // current text on its plane, including the shift made when editing began.
+                let projection = n.extras().perspective.as_deref().and_then(|a| a.homography()).map(|h| {
                     let bounds =
                         outlines.clone().filter(|bp| !bp.elements().is_empty()).map(|bp| (t.xf * bp).bounding_box()).reduce(|a, b| a.union(b));
                     let piece = bounds.map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));

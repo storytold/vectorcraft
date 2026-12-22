@@ -351,6 +351,8 @@ impl Language {
 pub struct Plan {
     /// The job craft-plotter encodes.
     pub job: craft_plotter::Job,
+    /// Whether a change to fonts or line breaking can invalidate this plan.
+    pub uses_text_layout: bool,
     /// The language [`program`] writes the job in.
     pub language: Language,
     /// The machine has a second tool holder, so the Silhouette dialect selects holder 1.
@@ -562,6 +564,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let travel_length_mm = travel.iter().map(|[a, b]| dist(*a, *b)).sum();
     Ok(Plan {
         job,
+        uses_text_layout: design.uses_text_layout,
         language: options.language,
         two_holders: options.machine.is_some_and(|m| m.holders > 1),
         tooling: *tooling,

@@ -17,7 +17,7 @@
 //! (`keep`, or an offset the panel lists, in micrometers), `panelForce` (grams), `panelQuality`,
 //! `panelSmoothing` and `panelAutoUnroll` (places in the panel's lists, from 0); unset, a setting
 //! is left as the panel has it. The `preview` row draws `cut.preview`'s
-//! toolpaths, which [`pump`] runs again whenever the fields, selection, document or text layout inputs change,
+//! toolpaths, which [`pump`] updates when the fields, selection, document or relevant text layout inputs change,
 //! and shows the program text of the last Dry Run and the progress or result of Send.
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
@@ -311,23 +311,31 @@ struct Made {
     document: Weak<vectorcraft_doc::Document>,
     /// The selection.
     selection: Selection,
-    /// Fonts and line-breaking settings can change without an edit to the document.
-    layout: LayoutStamp,
+    /// Only plans that consult text layout depend on fonts and line breaking.
+    layout: Option<LayoutStamp>,
 }
 
-impl PartialEq for Made {
-    fn eq(&self, other: &Self) -> bool {
-        self.params == other.params
-            && Weak::ptr_eq(&self.document, &other.document)
-            && self.selection == other.selection
-            && self.layout == other.layout
+impl Made {
+    fn matches(&self, current: &Self) -> bool {
+        self.params == current.params
+            && Weak::ptr_eq(&self.document, &current.document)
+            && self.selection == current.selection
+            && (self.layout.is_none() || self.layout == current.layout)
+    }
+
+    /// Preserve the stamp taken before planning unless the planner ruled out text.
+    fn for_reply(mut self, reply: &Value) -> Self {
+        if reply["usesTextLayout"].as_bool() == Some(false) {
+            self.layout = None;
+        }
+        self
     }
 }
 
 /// What `params` are made from in the active document now.
 fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
     let st = app.session.active()?;
-    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone(), layout: LayoutStamp::now() })
+    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone(), layout: Some(LayoutStamp::now()) })
 }
 
 /// A preview recomputed after the click has not been seen yet.
@@ -947,7 +955,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     remember(app, &catalog, &fields);
     set_field(app, TRANSCRIPT, Some(FieldValue::Json(reply.clone())));
     if let Some(open) = app.cut_dialog.as_mut() {
-        open.transcript = made;
+        open.transcript = made.map(|key| key.for_reply(&reply));
     }
     Ok(reply)
 }
@@ -1380,7 +1388,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(mut open) = app.cut_dialog.take() else { return };
     // Send runs here and the host handles OK after this pump has updated the preview.
-    open.reviewed_layout = open.shown.as_ref().or(open.transcript.as_ref()).map(|made| made.layout);
+    open.reviewed_layout = open.shown.as_ref().or(open.transcript.as_ref()).and_then(|made| made.layout);
     let Some(action) =
         app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
     else {
@@ -1430,25 +1438,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.as_mut() else { return };
     // A program shown from other settings, art or selection is no longer the one OK would write, even
     // when the preview shown is still the current one.
-    let stale = open.transcript.as_ref().is_some_and(|made| *made != key);
+    let stale = open.transcript.as_ref().is_some_and(|made| !made.matches(&key));
     if stale {
         open.transcript = None;
     }
-    if open.shown.as_ref() == Some(&key) {
+    if open.shown.as_ref().is_some_and(|made| made.matches(&key)) {
         if stale {
             set_field(app, TRANSCRIPT, None);
         }
         return;
     }
-    open.shown = Some(key);
     match app.session.execute("cut.preview", &p) {
         Ok(reply) => {
+            open.shown = Some(key.for_reply(&reply));
             set_field(app, PREVIEW, Some(FieldValue::Json(reply)));
             if !refused {
                 set_field(app, ERROR, None);
             }
         }
         Err(e) => {
+            open.shown = Some(key);
             set_field(app, PREVIEW, None);
             set_field(app, ERROR, Some(FieldValue::Text(e.to_string())));
         }

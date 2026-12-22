@@ -17928,7 +17928,8 @@ its line: a filled shape is its closed outline and a stroked path is its center 
 left out. Clipping masks, opacity masks, live effects and compound shapes are not applied: a clip group's art and
 its clipping path are cut whole, masked art is cut whole, a path with effects is cut along its own line, and each
 path of a compound shape is cut along its own line, each with a warning. Editable text contributes glyph
-outlines, ruby and decoration bars in place, including their perspective projection. A text frame is cut
+outlines, ruby and decoration bars in place. Text on a perspective plane keeps its projection even while
+`perspective.editText` shows it flat for editing. A text frame is cut
 only when a visible fill or stroke has paint. If no cuttable paths remain, the command returns a
 `nothing to cut` error. Otherwise the job warns about omitted ruby readings, overflow text, colour glyphs,
 inline graphics, placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents
@@ -18036,6 +18037,10 @@ cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm
 line without its line ending (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
 and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
 travel the same way as `cut.preview`.
+
+Both `cut.preview` and `cut.dryRun` return `usesTextLayout`. When true, changes to available fonts or
+line breaking can affect the cut even if the document has not changed. The Cut dialog then refreshes
+the preview and clears the old Dry Run. Path-only jobs keep their preview and Dry Run across these changes.
 
 `cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's

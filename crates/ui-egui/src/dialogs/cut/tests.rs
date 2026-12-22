@@ -574,6 +574,24 @@ fn closing_the_last_document_clears_its_preview_error() {
 }
 
 #[test]
+fn a_font_change_keeps_a_path_only_dry_run_and_allows_export() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-path-font-change");
+    let file = dir.join("path.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    let font = vectorcraft_doc::CompositeFont::new("Cut path test font", "Source Sans 3", "Regular");
+    {
+        let _loan = vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]);
+        frame(&mut app);
+        assert_eq!(reply(&app, TRANSCRIPT), dry);
+    }
+    // Dropping the loan changes the fonts again, just as the user presses OK.
+    confirm(&mut app);
+    assert!(file.exists());
+}
+
+#[test]
 fn a_font_change_invalidates_the_cut_preview_and_dry_run_before_export() {
     let mut app = opened();
     app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
