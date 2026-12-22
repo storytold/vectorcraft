@@ -1,0 +1,1 @@
+Pasting objects that another Craft app copied uses the color profiles the document has when the objects are inserted. If the profiles or the color settings change after Paste is chosen, the colors are converted again from the copied ones.
