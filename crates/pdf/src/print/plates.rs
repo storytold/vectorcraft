@@ -467,6 +467,9 @@ impl<'a> Separator<'a> {
 
 /// Retain original paints for live blends and brush colorization before separating them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
+    if let NodeKind::Blend { children, spec } = &mut node.kind {
+        vectorcraft_doc::blend::retain_plate_steps(children, spec);
+    }
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
     let is_color_paint = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::Gradient(_));
     let frame = match &mut node.kind {
@@ -1725,6 +1728,40 @@ mod mask_tests {
         let badge = &text.runs[0].inline.as_ref().unwrap().symbol;
         assert_eq!(plate.symbol_natural_xf(badge), Affine::scale_non_uniform(4.0, 1.0));
         assert!(plate.unknown.get(SYMBOL_SIZES).and_then(|sizes| sizes.get(badge)).is_none());
+    }
+
+    #[test]
+    fn smooth_color_blend_uses_the_same_step_positions_on_every_plate() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, color| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
+        };
+        let children = vec![
+            key(20.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)),
+            key(120.0, Color::cmyk(0.0, 0.5, 0.0, 0.0)),
+            key(240.0, Color::cmyk(0.0, 0.0, 0.0, 0.0)),
+        ];
+        let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+        let positions = |children: &[Arc<Node>], spec: &BlendSpec| {
+            blend_expand(children, spec).into_iter().map(|step| step.visual_bounds().unwrap().center()).collect::<Vec<_>>()
+        };
+        let expected = positions(&children, &spec);
+        assert!(expected.len() > 100, "Smooth Color generates intermediate artwork");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            let actual = positions(children, spec);
+            assert_eq!(actual.len(), expected.len(), "{ink} plate");
+            assert!(actual.iter().zip(&expected).all(|(a, b)| a.distance(*b) < 0.001), "{ink} plate");
+        }
     }
 
     #[test]

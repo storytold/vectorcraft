@@ -5569,6 +5569,9 @@ pub const MAX_BLEND_STEPS: usize = 100_000;
 
 /// The steps between each pair of keys, as the blend's spacing asks for them.
 fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> Vec<usize> {
+    if spec.plate_steps.len() == keys.len().saturating_sub(1) {
+        return spec.plate_steps.clone();
+    }
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
@@ -5576,6 +5579,14 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
             _ => 0,
         })
         .collect()
+}
+
+/// Retain the composite's Smooth Color step requests before converting the keys into plate grays.
+/// Each plate still applies the ordinary nested-step budget when it generates intermediate art.
+pub fn retain_plate_steps(keys: &[Arc<Node>], spec: &mut BlendSpec) {
+    if matches!(spec.spacing, BlendSpacing::SmoothColor) {
+        spec.plate_steps = requested_steps(keys, spec, None);
+    }
 }
 
 /// Most steps `spacing` makes between keys `a` and `b`, whatever their size and distance
@@ -6003,10 +6014,12 @@ impl StepCount {
     fn most(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
         let inside = self.nodes(keys, true);
         let stored = stored_matches(keys, spec);
+        let plate_steps = (spec.plate_steps.len() == keys.len().saturating_sub(1)).then_some(&spec.plate_steps);
         let pairs = keys.windows(2).enumerate().map(|(i, w)| match w {
             [a, b] => {
                 let cut = can_start_elsewhere(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
-                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(most_steps(a, b, spec.spacing))
+                let count = plate_steps.map_or_else(|| most_steps(a, b, spec.spacing), |steps| steps[i]);
+                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(count)
             }
             _ => 0,
         });

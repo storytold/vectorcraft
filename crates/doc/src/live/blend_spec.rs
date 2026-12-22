@@ -123,6 +123,9 @@ pub struct BlendSpec {
     /// Missing or outdated matches are worked out when the blend is drawn.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_matches")]
     pub matches: Vec<BlendPairMatches>,
+    /// Source step counts for a temporary separation plate. Set before the keys are recolored.
+    #[serde(skip)]
+    pub plate_steps: Vec<usize>,
 }
 
 impl BlendSpec {
