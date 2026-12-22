@@ -43,6 +43,68 @@ fn editing_a_character_style_preserves_its_explicit_font_selector() {
     assert!(!char_attrs(&t.runs[0].style).contains_key("font_postscript"));
 }
 
+/// The font's PostScript name of the first run of `id`.
+fn postscript(s: &Session, id: u64) -> Option<String> {
+    runs(s, id)[0].style.font_postscript.clone()
+}
+
+#[test]
+fn a_changed_or_removed_font_selector_updates_linked_text() {
+    let (mut s, linked) = session_with_text("Linked");
+    // Text in the style with a font of its own, the last in Normal's.
+    let fonts = [("Other", "Regular"), ("Test", "Bold"), ("Base", "Regular")];
+    let local = fonts.map(|_| s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Local"})).unwrap()["id"].as_u64().unwrap());
+    // A Normal style in another font: its PostScript name does not go to text in the style's font.
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"font_family": "Base", "font_postscript": "Base-Custom"}})).unwrap();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": null}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "ids": [linked, local[0], local[1], local[2]]})).unwrap();
+    for (id, (family, style)) in local.into_iter().zip(fonts) {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), style.into());
+    }
+    let without = json!({"font_family": "Test"});
+    let with = |name: Value| json!({"font_family": "Test", "font_postscript": name});
+    for (attrs, expected) in [
+        (with(json!("Test-Custom")), Some("Test-Custom")),
+        (with(Value::Null), None),
+        (without.clone(), None),
+        (with(json!("Test-Custom")), Some("Test-Custom")),
+        (without, None),
+    ] {
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": attrs})).unwrap();
+        assert_eq!(postscript(&s, linked).as_deref(), expected, "linked text under {attrs}");
+        assert_eq!(runs(&s, linked)[0].style.font_family, "Test");
+        assert_eq!(local.map(|id| postscript(&s, id)), [None, None, None], "text in another font under {attrs}");
+    }
+}
+
+/// A style that names no family applies to text in any font.
+#[test]
+fn text_in_its_own_font_keeps_its_selector_when_the_styles_changes() {
+    let (mut s, id) = session_with_text("Own");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+    t.runs[0].style.font_family = "Other".into();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_postscript": "First-Custom"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"font_postscript": "Second-Custom"}})).unwrap();
+    assert_eq!(postscript(&s, id).as_deref(), Some("First-Custom"));
+}
+
+#[test]
+fn redefining_a_style_with_a_font_selector_keeps_it() {
+    let (mut s, source) = session_with_text("Source");
+    let linked = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Linked"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom"}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "ids": [source, linked]})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [source], "kerning": 40})).unwrap();
+    s.execute("charStyle.redefine", &json!({"name": "Body", "id": source})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.char_styles[0].attrs.get("font_postscript"), Some(&json!("Test-Custom")));
+    assert_eq!(runs(&s, linked)[0].style.kerning, Some(40.0));
+    assert_eq!(postscript(&s, linked).as_deref(), Some("Test-Custom"));
+}
+
 #[test]
 fn captured_character_style_excludes_a_one_character_glyph_choice() {
     let style = CharStyle {

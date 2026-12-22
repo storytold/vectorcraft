@@ -56,6 +56,12 @@ impl Kind {
 /// goes with Hard.
 const KINSOKU: [&str; 2] = ["kinsoku", "kinsoku_set"];
 
+/// The key of the PostScript name an opened file gave a font ([`CharStyle::font_postscript`]).
+const FONT_POSTSCRIPT: &str = "font_postscript";
+
+/// The keys that name a font: its family and style.
+const FONT: [&str; 2] = ["font_family", "font_style"];
+
 /// Paragraph style attributes `attrs` with Kinsoku Set as one attribute: one that gives only
 /// `kinsoku` gets no custom set, and one that gives only `kinsoku_set` gets Hard beside it.
 fn kinsoku_pair(attrs: &mut Map<String, Value>) {
@@ -220,7 +226,7 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
     m.remove("glyphAlternate");
     m.remove("kerningBefore");
     // The name an opened file gave the font belongs to that file's type, not to a character style.
-    m.remove("font_postscript");
+    m.remove(FONT_POSTSCRIPT);
     for (k, x) in [
         ("font_version", json!(v.font_version)),
         ("fontAxes", json!(v.font_axes)),
@@ -265,6 +271,14 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
     ] {
         m.insert(k.into(), x);
     }
+    m
+}
+
+/// [`char_attrs`] with the PostScript name an opened file gave the font, null for none: what a
+/// run is compared with a style in, as an imported style can give that name.
+pub fn char_run_attrs(v: &CharStyle) -> Map<String, Value> {
+    let mut m = char_attrs(v);
+    m.insert(FONT_POSTSCRIPT.into(), json!(v.font_postscript));
     m
 }
 
@@ -323,7 +337,7 @@ pub(crate) fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<
 /// `cur` after its style changed from `old` to `new`: attributes still equal to the old style's
 /// value (for one the old style does not set, the value of `old_base`, what the text had under
 /// it) take the new value, and removed attributes return to `base`; overrides stay. `attrs`
-/// lists every attribute of `cur` ([`char_attrs`], [`para_attrs`]), so one at its default
+/// lists every attribute of `cur` ([`char_run_attrs`], [`para_attrs`]), so one at its default
 /// matches a style that sets the default. Unchanged if the style doesn't round-trip through JSON.
 fn restyle<T: Serialize + DeserializeOwned + Clone>(
     cur: &T,
@@ -338,6 +352,7 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     m.extend(attrs(cur));
     let pair = |m: &Map<String, Value>| KINSOKU.map(|k| m.get(k).cloned());
     let own = pair(&m);
+    let (own_font, own_postscript) = (FONT.map(|k| m.get(k).cloned()), m.get(FONT_POSTSCRIPT).cloned());
     for (k, v) in new {
         if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
             m.insert(k.clone(), v.clone());
@@ -349,6 +364,16 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             && let Some(base_value) = base.get(k)
         {
             m.insert(k.clone(), base_value.clone());
+        }
+    }
+    // A font's PostScript name goes with that font: only a run in the old style's font takes the
+    // new one's. Another run keeps its own name while the style gives one and its font stays.
+    if m.get(FONT_POSTSCRIPT) != own_postscript.as_ref() {
+        let font = FONT.map(|k| m.get(k).cloned());
+        let followed = own_font == FONT.map(|k| old.get(k).or_else(|| old_base.get(k)).cloned());
+        if !followed || font != FONT.map(|k| new.get(k).or_else(|| base.get(k)).cloned()) {
+            let kept = own_postscript.filter(|_| new.contains_key(FONT_POSTSCRIPT) && font == own_font);
+            m.insert(FONT_POSTSCRIPT.into(), kept.unwrap_or(Value::Null));
         }
     }
     // Kinsoku Set's two keys change together: a paragraph whose Kinsoku Set is not the old
@@ -507,11 +532,19 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
     let char_default = default_char_style(d);
     let over_defaults = |attrs: &Map<String, Value>| -> Result<Map<String, Value>> {
         Ok(match kind {
-            Kind::Char => char_attrs(&with_attrs(&char_default, attrs, &kind.cmd("edit"))?),
+            Kind::Char => char_run_attrs(&with_attrs(&char_default, attrs, &kind.cmd("edit"))?),
             Kind::Para => para_attrs(&with_attrs(&ParaStyle::default(), attrs, &kind.cmd("edit"))?),
         })
     };
-    let (base, old_base) = (over_defaults(&normal)?, over_defaults(old_normal)?);
+    let (mut base, mut old_base) = (over_defaults(&normal)?, over_defaults(old_normal)?);
+    // Under a style in another font, text does not have the PostScript name of Normal's font.
+    if kind == Kind::Char {
+        for (under, attrs) in [(&mut base, new), (&mut old_base, old)] {
+            if FONT.iter().any(|k| attrs.get(*k).is_some_and(|v| under.get(*k) != Some(v))) {
+                under.insert(FONT_POSTSCRIPT.into(), Value::Null);
+            }
+        }
+    }
     each_text_mut(d, &mut |t| {
         let mut changed = false;
         // The first character whose leading the new definition changed.
@@ -536,7 +569,7 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
                             r.style.leading = l;
                         }
                         let was = r.style.leading;
-                        r.style = font_change(&r.style, restyle(&r.style, char_attrs, old, new, &base, &old_base), new);
+                        r.style = font_change(&r.style, restyle(&r.style, char_run_attrs, old, new, &base, &old_base), new);
                         changed = true;
                         if r.style.leading != was && leading_at.is_none() {
                             leading_at = Some(off);
@@ -570,6 +603,17 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
 /// Paragraph capture always samples the paragraph at `start`. An `id` that isn't an object id is
 /// an error under the `verb` command of `kind`.
 fn selection_attrs(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Option<Map<String, Value>>> {
+    selection_attrs_as(s, p, kind, verb, char_attrs)
+}
+
+/// [`selection_attrs`] with a character's attributes read by `char_map`.
+fn selection_attrs_as(
+    s: &Session,
+    p: &Value,
+    kind: Kind,
+    verb: &str,
+    char_map: fn(&CharStyle) -> Map<String, Value>,
+) -> Result<Option<Map<String, Value>>> {
     let d = &s.doc()?.doc;
     let id = match object_param(p, "id", &kind.cmd(verb))? {
         Some(id) => Some(id),
@@ -583,7 +627,7 @@ fn selection_attrs(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Opt
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
                 None => vectorcraft_text::edit::style_at(&t.runs, at),
             };
-            char_attrs(&style)
+            char_map(&style)
         }
         // The paragraph at `start`, without the number its list gives that paragraph alone.
         Kind::Para => {
@@ -704,8 +748,8 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                     let mut canonical = char_attrs(&st);
                     // Explicit imported selectors survive definition editing and loading.
                     // Capturing a style from selected text still omits the file's selector.
-                    if m.contains_key("font_postscript") {
-                        canonical.insert("font_postscript".into(), json!(st.font_postscript));
+                    if m.contains_key(FONT_POSTSCRIPT) {
+                        canonical.insert(FONT_POSTSCRIPT.into(), json!(st.font_postscript));
                     }
                     canonical
                 }
@@ -1023,7 +1067,11 @@ pub(crate) fn redefine_normal_char(d: &mut Document, attrs: &Map<String, Value>)
 
 fn redefine(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let name = name_param(p, kind, "redefine")?.to_string();
-    let attrs = selection_attrs(s, p, kind, "redefine")?.ok_or_else(|| bad(&kind.cmd("redefine"), "select text to redefine the style from"))?;
+    // A style that gives a font's PostScript name takes the text's, so its users keep theirs.
+    let named = kind == Kind::Char && kind.attrs(&s.doc()?.doc, &name).is_some_and(|a| a.contains_key(FONT_POSTSCRIPT));
+    let char_map = if named { char_run_attrs } else { char_attrs };
+    let attrs =
+        selection_attrs_as(s, p, kind, "redefine", char_map)?.ok_or_else(|| bad(&kind.cmd("redefine"), "select text to redefine the style from"))?;
     redefine_to(s, kind, &name, attrs, "redefine")
 }
 
