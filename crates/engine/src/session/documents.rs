@@ -24,6 +24,7 @@ impl Session {
         // Placed documents are read by the native format's loader.
         vectorcraft_doc::placed_document::set_loader(cmd::place::document::read_document);
         vectorcraft_doc::placed_document::set_file_reader(cmd::place::document::read_file_again);
+        vectorcraft_doc::placed_document::set_authority(file_access::read_authority);
         vectorcraft_doc::placed_document::set_read_check(|path| file_access::check_read(path).is_ok());
         // The background workers of placed documents read files in the scope that asked.
         vectorcraft_render::placed_document::set_scope_capture(|| {
