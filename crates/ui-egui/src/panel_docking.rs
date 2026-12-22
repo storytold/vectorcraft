@@ -1553,6 +1553,9 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show the CMYK sliders and the room of a full list of Recent Colors.
         "color" => egui::vec2(260.0, 440.0),
         crate::addons::packaging::preview::ID => egui::vec2(520.0, 440.0),
+        // Tall enough to show an extruded object's Object page, whose sliders sit under their labels at this width, down
+        // to the Export 3D Object button. A shorter dock area caps the window at its height, and the panel scrolls.
+        crate::panels::three_d::ID => egui::vec2(260.0, 900.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
