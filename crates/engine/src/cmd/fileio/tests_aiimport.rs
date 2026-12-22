@@ -2033,8 +2033,10 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
         let glyphs: Vec<_> = chars.iter().map(|&ch| FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
         build_file_font(&info, &glyphs).unwrap()
     };
-    let file =
-        carried_font_pdf(CARRIED_FONT_TEXT, None, &typed_document(postscript), &build(postscript, &['H', 'i']), &"400 ".repeat(95), postscript);
+    // With an art box: a `.ai` page of type alone without one is the notice of a file saved
+    // without its PDF part.
+    let art = Some([0.0, 0.0, 100.0, 100.0]);
+    let file = carried_font_pdf(CARRIED_FONT_TEXT, art, &typed_document(postscript), &build(postscript, &['H', 'i']), &"400 ".repeat(95), postscript);
     let _fonts = crate::adding_fonts();
     let dir = vectorcraft_testkit::temp_dir("import-font-folder-precedence");
     let db = FontDb::global();
@@ -2043,7 +2045,6 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
     let opts = LoadOptions::default();
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     for name in [postscript, "ImportFolderPrecedenceOther-Regular"] {
-        // Each font has a file of its own: Windows can refuse to write over a file just read.
         let path = dir.join(format!("{name}.ttf"));
         std::fs::write(&path, build(name, &['x'])).unwrap();
         assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces), "{name}");
