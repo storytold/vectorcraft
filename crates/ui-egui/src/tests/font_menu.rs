@@ -48,6 +48,19 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
 }
 
+#[test]
+fn the_font_sample_text_choice_is_shared_and_saved() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let before = picker_settings(&app);
+    assert!(before.sample_text.is_none());
+    let mut after = before.clone();
+    after.sample_text = Some("alphabet".to_owned());
+    crate::font_menu::store_picker_settings(&mut app, &before, after);
+    assert_eq!(picker_settings(&app).sample_text.as_deref(), Some("alphabet"));
+    let restored: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+    assert_eq!(restored.font_sample_text.as_deref(), Some("alphabet"));
+}
+
 /// Text the face cannot draw is shown as the generic sample, not as glyphs from another font.
 #[test]
 fn samples_show_the_text_in_the_family_or_a_generic_sample() {

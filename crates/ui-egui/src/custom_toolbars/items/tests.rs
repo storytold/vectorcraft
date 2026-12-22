@@ -616,3 +616,28 @@ fn recent_file_slots_show_their_numbers_in_one_column() {
     assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
     assert!(!super::super::icons::uses_command_icon("app.home"));
 }
+
+/// Recent Font 1 to 15 share one icon, each with its number under it; the id without a number, 0, a
+/// number past the last and a leading zero have none.
+#[test]
+fn recent_font_slots_share_one_icon() {
+    let panel = shown(&["type.recentFont1", "type.recentFont15"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "15"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for n in 1..=crate::MAX_RECENT_FONTS {
+        let id = format!("type.recentFont{n}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some("dc-recent-font"), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
+    for id in ["type.recentFont", "type.recentFont0", "type.recentFont16", "type.recentFont01"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+    }
+}

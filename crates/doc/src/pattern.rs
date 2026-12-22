@@ -996,8 +996,7 @@ impl Placing {
     /// turns them with the guide. Any layout turns them by a tone turn or a copy rotation.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        // A tone or copy turn in stretched grid axes stretches the copy unevenly.
-        let even = !turns_copies(grid) || grid.backdrop.tone_aspect == 1.0;
+        let even = !turns_shear(grid);
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
             return if turns_copies(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
@@ -1226,6 +1225,12 @@ fn turns_copies(grid: &RepeaterGrid) -> bool {
 fn tone_turns(grid: &RepeaterGrid) -> bool {
     let backdrop = &grid.backdrop;
     backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 && backdrop.sample.is_some()
+}
+
+/// Whether a Repeater can shear its copies: a tone or copy turn in stretched grid axes stretches the
+/// copy unevenly.
+fn turns_shear(grid: &RepeaterGrid) -> bool {
+    turns_copies(grid) && grid.backdrop.tone_aspect != 1.0
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.
@@ -1688,6 +1693,30 @@ impl RepeatSpec {
             }
             _ => Cow::Borrowed(self.repeated()),
         }
+    }
+
+    /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
+    /// visible paint.
+    fn samples_colors(&self) -> bool {
+        use crate::repeater::BackdropMode;
+        matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
+            || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    }
+
+    /// Whether the copies can be scaled unevenly or sheared.
+    pub fn shears_copies(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(g) if turns_shear(g))
+    }
+
+    /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
+    /// that a copy samples.
+    pub fn repeated_as_painted(&self) -> Cow<'_, [Arc<Node>]> {
+        let mut art = Cow::Borrowed(self.repeated());
+        if self.samples_colors() {
+            let black = Paint::solid(Color::BLACK);
+            art.to_mut().iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
+        }
+        art
     }
 
     /// The source selected by a placement, or the complete source when it carries no selection.

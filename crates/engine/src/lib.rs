@@ -64,7 +64,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{UiRequest, ViewInfo};
+pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -283,6 +283,9 @@ pub struct Session {
     pub swatch_libraries: cmd::swatchlib::Libraries,
     /// The local folder of material packages, set by the desktop app without loading their images.
     pub material_library_dir: Option<String>,
+    /// A desktop worker may parse an ambientCG archive before its matching install command.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,

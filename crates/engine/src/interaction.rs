@@ -129,7 +129,16 @@ pub struct Interaction {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
     pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
+    /// The Type tool's place in threaded type after the last preview ([`crate::Session::preview_text_place`]): the frame,
+    /// selection or marked range the tool held then, and its byte positions in the story without the preview.
+    pub(crate) text_place: Option<(TextPlace, TextPlace)>,
+    /// An edit of the Type tool's text moved its place into the document without the preview
+    /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
+    pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
 }
+
+/// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
+pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
     pub(crate) fn clear_preview_commands(&mut self) {

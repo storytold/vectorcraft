@@ -1344,7 +1344,13 @@ pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cm
 
 /// As [`gradient_edits_stroke`], with targets already validated by `replay_gradient_type_path` for
 /// `paint.editGradient` replay. Other callers keep the ordinary selection and proxy behavior.
-fn gradient_edits_stroke_with_replay_targets(s: &Session, p: &Value, item: ItemTarget, cmd: &str, replay_targets: &[NodeId]) -> Result<bool> {
+pub(super) fn gradient_edits_stroke_with_replay_targets(
+    s: &Session,
+    p: &Value,
+    item: ItemTarget,
+    cmd: &str,
+    replay_targets: &[NodeId],
+) -> Result<bool> {
     let selected = replay_targets.is_empty().then(|| super::typepath::gradient_targets(s, p)).transpose()?;
     let targets = selected.as_deref().unwrap_or(replay_targets);
     let named = p.get("typePath").and_then(Value::as_u64).map(NodeId).filter(|id| targets.contains(id));
@@ -1828,10 +1834,14 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         p["item"] = i;
     }
     let p = &p;
+    let recorded = super::typepath::recorded_targets(s, p, C)?;
     let item = gradient_item_target(s, p, C)?;
-    let stroke = gradient_edits_stroke(s, p, item, C)?;
+    let stroke = gradient_edits_stroke_with_replay_targets(s, p, item, C, recorded.as_deref().unwrap_or_default())?;
     let item = item.of_kind(s, !stroke);
-    let mut type_paths = super::typepath::gradient_targets(s, p)?;
+    let mut type_paths = match recorded {
+        Some(ids) => ids,
+        None => super::typepath::gradient_targets(s, p)?,
+    };
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).ok_or_else(|| bad(C, "`typePath` must be a selected type path object id"))?;
         if !type_paths.contains(&id) {
@@ -1841,6 +1851,10 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
+        if p.get("typePath").is_none() {
+            let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
+            super::typepath::note_frame_edit(s, p, row, Some(stroke));
+        }
         let model = super::paint::new_color_model(s, &Value::Null);
         let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
             let Some(&index) = rows.get(&id) else { return Ok(()) };
