@@ -507,6 +507,12 @@ impl<'a> SymbolBoxes<'a> {
         self.symbol(name).map(|s| &s.art)
     }
 
+    /// Whether the art of the symbol named `name` has no box, so that its instances draw nothing.
+    /// False without such a symbol, and for art that holds an instance of any symbol.
+    pub fn is_empty(&self, name: &str) -> bool {
+        self.symbol_art(name).is_some_and(|art| art.geometric_bounds().is_none())
+    }
+
     /// Makes these boxes measure every symbol instance as [`Node::reach_bounds_with`] does, by its
     /// art box alone. An instance that scales or turns stroked art then measures a little larger
     /// than with [`Node::visual_bounds_with`], and its art is not transformed to measure it, except

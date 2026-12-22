@@ -1087,6 +1087,98 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
 }
 
+/// A group around a template layer that holds a square. → the group and the template layer.
+fn group_with_template(d: &mut Document) -> (Node, NodeId) {
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    let id = notes.id;
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.push(Arc::new(square));
+    }
+    (Node::group(d.alloc_id(), vec![Arc::new(notes)]), id)
+}
+
+/// How many objects the template layer `id` holds in `root` or its opacity masks.
+fn held_in(root: &Node, id: NodeId) -> Option<usize> {
+    let mut held = None;
+    crate::swatches::walk_with_masks(root, &mut |n| {
+        if n.id == id {
+            held = n.children().map(Vec::len);
+        }
+    });
+    held
+}
+
+/// The art of an opacity mask on a path or a layer is emptied by its own appearances alone.
+#[test]
+fn template_sublayers_in_opacity_masks_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+
+    for on_layer in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        // The fill of the object does not read its mask.
+        path.appearance.set_fill(Paint::solid(Color::BLACK));
+        let owner = if on_layer { layer } else { path.id };
+        d.insert(Some(layer), 0, path).unwrap();
+        let (mut art, notes) = group_with_template(&mut d);
+        d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
+        assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "on_layer {on_layer}: nothing in the mask reads it");
+        art.appearance.set_fill(Paint::solid(Color::BLACK));
+        d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let out = d.without_template_sublayers();
+        assert_eq!(held_in(&out.layers[0], notes), Some(0), "on_layer {on_layer}");
+        assert_eq!(held_in(&d.layers[0], notes), Some(1), "on_layer {on_layer}: the document is not changed");
+    }
+}
+
+/// The template layers of a symbol are emptied when an appearance around an instance reads its art:
+/// an effect reads every instance, and a fill the instances in compound shapes, also through another
+/// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art.
+#[test]
+fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+
+    // The document's layer holds a group, a compound shape when `shape`, around an instance.
+    let doc = |shape: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let (art, notes) = group_with_template(&mut d);
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+        let instance = |d: &mut Document, symbol: &str| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() }))
+        };
+        let inner = instance(&mut d, "Art");
+        let outer = Node::group(d.alloc_id(), vec![inner]);
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+        let placed = instance(&mut d, "Outer");
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.extras_mut().compound_shape = shape;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        (d, layer, notes)
+    };
+    let held = |d: &Document, notes| held_in(&d.without_template_sublayers().symbols[0].art, notes);
+    for shape in [false, true] {
+        let (mut d, layer, notes) = doc(shape);
+        assert_eq!(held(&d, notes), Some(1), "shape {shape}: no appearance reads the symbol");
+        d.node_mut(layer).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+        assert_eq!(held(&d, notes), Some(usize::from(!shape)), "shape {shape}: a fill");
+        let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+        d.node_mut(layer).unwrap().appearance.effects.push(effect);
+        assert_eq!(held(&d, notes), Some(0), "shape {shape}: an effect");
+        d.set_symbol_nine_slice("Outer", Some(SymbolNineSlice::default()));
+        let out = d.without_template_sublayers().into_owned();
+        let emptied = &out.symbols[0].art.children().unwrap()[0];
+        assert!(emptied.children().unwrap().iter().all(|c| c.is_guide()), "shape {shape}: 9-slice guides");
+        let size = |d: &Document| d.symbol_boxes().art_bounds("Outer");
+        assert_eq!(size(&d), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        assert_eq!(size(&out), size(&d), "shape {shape}: the box that the guides cut");
+        assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: nothing is left to empty");
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]

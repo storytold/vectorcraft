@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use super::graphic_style::GraphicStyle;
 use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView};
 use super::{
-    Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_REGISTRATION,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -130,10 +132,22 @@ impl Document {
     /// The document for output that leaves template layers out: each template layer inside a layer or
     /// group with a visible fill, stroke or effect of its own, at any depth, is hidden and emptied,
     /// and has no appearance and opacity mask. A container's own fills, strokes and effects read the
-    /// art of its sublayers, so this comes before they are evaluated. The emptied layers stay in
-    /// their places. Borrowed when there are none; other template layers stay as they are.
+    /// art of its sublayers, so this comes before they are evaluated. The art of an opacity mask is a
+    /// tree of its own. The template layers in a symbol's art are emptied too when such an appearance
+    /// reads the art through an instance ([`Self::appearance_symbols`]). In the art of a symbol with
+    /// 9-slice guides, which cut the box of all of it, they stay visible and hold only a guide path
+    /// round the art they held. The emptied layers stay in their places. Borrowed when there are none;
+    /// other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
-        let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, false)).collect();
+        let (read, sliced) = self.appearance_symbols();
+        let boxes = self.symbol_boxes();
+        let first = self.layers.len();
+        let emptied = |(i, n): (usize, &Arc<Node>)| {
+            let symbol = i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
+            let is_in = |names: &HashSet<&str>| symbol.is_some_and(|name| names.contains(name));
+            with_template_sublayers_emptied(n, is_in(&read), is_in(&sliced).then_some(&boxes))
+        };
+        let changed: Vec<Option<Arc<Node>>> = self.art_roots().enumerate().map(emptied).collect();
         if changed.iter().all(Option::is_none) {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -146,10 +160,34 @@ impl Document {
         std::borrow::Cow::Owned(d)
     }
 
+    /// The symbols whose art the appearance of an object reads through an instance ([`Reads`]), at
+    /// any depth of symbols, and the symbols with 9-slice guides, with the symbols in their art. The
+    /// guides cut the box of the whole art. Both are empty when no symbol's art holds a template layer.
+    fn appearance_symbols(&self) -> (HashSet<&str>, HashSet<&str>) {
+        let mut template = false;
+        let mut arts: HashMap<&str, &Node> = HashMap::new();
+        for s in &self.symbols {
+            crate::swatches::walk_with_masks(&s.art, &mut |n| template |= n.is_template());
+            // An instance shows the first symbol of its name.
+            arts.entry(s.name.as_str()).or_insert(&s.art);
+        }
+        if !template {
+            return (HashSet::new(), HashSet::new());
+        }
+        let mut found = vec![];
+        for root in self.art_roots() {
+            symbols_read_in(root, Reads::default(), &mut found);
+        }
+        let read_inside = |n, names: &mut _| symbols_read_in(n, Reads { effect: true, ..Reads::default() }, names);
+        let read = with_symbols_inside(&arts, found, read_inside);
+        let sliced = arts.keys().copied().filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        (read, with_symbols_inside(&arts, sliced, symbols_shown_in))
+    }
+
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
     pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
         for layer in layers {
-            if let Some(new) = with_template_sublayers_emptied(layer, false) {
+            if let Some(new) = with_template_sublayers_emptied(layer, false, None) {
                 *layer = new;
             }
         }
@@ -315,34 +353,122 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
     }
 }
 
+/// Has `n` a visible fill or stroke, and has it a visible effect?
+fn visible_appearance(n: &Node) -> (bool, bool) {
+    (n.appearance.items.iter().any(|i| i.visible()), n.appearance.effects.iter().any(|e| e.visible))
+}
+
+/// What the objects around a symbol instance have. An effect reads the art of every instance in the
+/// object it is on; a fill or stroke of a layer or group reads the art of the instances in its
+/// compound shapes.
+#[derive(Clone, Copy, Default)]
+struct Reads {
+    paint: bool,
+    effect: bool,
+    compound_shape: bool,
+}
+
+/// Add to `found` the symbols of the instances in `n` whose art an appearance reads, with `around`
+/// for the objects that hold `n`. An instance with a visible fill, stroke or effect of its own reads
+/// its art. An object's appearance does not read its opacity mask.
+fn symbols_read_in<'a>(n: &'a Node, around: Reads, found: &mut Vec<&'a str>) {
+    let (paint, effect) = visible_appearance(n);
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+        && (paint || effect || around.effect || (around.paint && around.compound_shape))
+    {
+        found.push(symbol);
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        symbols_read_in(&mask.art, Reads::default(), found);
+    }
+    let around =
+        Reads { paint: around.paint || paint, effect: around.effect || effect, compound_shape: around.compound_shape || n.is_compound_shape() };
+    for c in n.children().into_iter().flatten() {
+        symbols_read_in(c, around, found);
+    }
+}
+
+/// Add to `found` the symbol of every instance in `n`, the art of opacity masks included.
+fn symbols_shown_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) {
+    crate::swatches::walk_with_masks(n, &mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            found.push(symbol);
+        }
+    });
+}
+
+/// The symbols `names` and those that `inside` finds in their art, in `arts` by name, at any depth.
+fn with_symbols_inside<'a>(
+    arts: &HashMap<&str, &'a Node>,
+    mut names: Vec<&'a str>,
+    inside: impl Fn(&'a Node, &mut Vec<&'a str>),
+) -> HashSet<&'a str> {
+    let mut all = HashSet::new();
+    while let Some(name) = names.pop() {
+        if all.insert(name)
+            && let Some(art) = arts.get(name)
+        {
+            inside(art, &mut names);
+        }
+    }
+    all
+}
+
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
-/// or effect. The clipping path of a clipping layer or group stays as it is.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
-    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
+/// or effect. `sliced`, the boxes of the symbols: 9-slice guides cut the box of the art `n` is in, so
+/// a visible template layer keeps its box, as a guide in place of its art. The clipping path of a
+/// clipping layer or group stays as it is.
+fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
+    let children = n.children().map_or(&[][..], Vec::as_slice);
     if n.is_template() {
         if !read || (!n.visible && children.is_empty()) {
             return None;
         }
-        let mut empty = Node { visible: false, ..Node::new(n.id, n.kind.clone()) };
+        let mut guide = None;
+        if n.visible
+            && let Some(boxes) = sliced
+            && let Some(first) = children.first()
+        {
+            if children.len() == 1 && first.is_guide() {
+                return None;
+            }
+            guide = n.geometric_bounds_with(boxes).map(|b| {
+                let mut outline = Node::path(first.id, craft_geom::shapes::rectangle(b), Appearance::default());
+                if let NodeKind::Path { guide, .. } = &mut outline.kind {
+                    *guide = true;
+                }
+                Arc::new(outline)
+            });
+        }
+        let mut empty = Node { visible: guide.is_some(), ..Node::new(n.id, n.kind.clone()) };
         if let Some(held) = empty.children_mut() {
             held.clear();
+            held.extend(guide);
         }
         return Some(Arc::new(empty));
     }
-    let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    let mask = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, false, None));
+    let (paint, effect) = visible_appearance(n);
+    let read = read || paint || effect;
+    let clip = matches!(n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. });
     let mut changed: Option<Vec<Arc<Node>>> = None;
-    for (i, c) in children.iter().enumerate().skip(usize::from(*clip)) {
-        if let Some(new) = with_template_sublayers_emptied(c, read)
-            && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+    for (i, c) in children.iter().enumerate().skip(usize::from(clip)) {
+        if let Some(new) = with_template_sublayers_emptied(c, read, sliced)
+            && let Some(slot) = changed.get_or_insert_with(|| children.to_vec()).get_mut(i)
         {
             *slot = new;
         }
     }
-    let changed = changed?;
+    if mask.is_none() && changed.is_none() {
+        return None;
+    }
     let mut new = Node::clone(n);
-    if let Some(held) = new.children_mut() {
+    if let (Some(held), Some(changed)) = (new.children_mut(), changed) {
         *held = changed;
+    }
+    if let (Some(held), Some(art)) = (new.extras_if_any().and_then(|e| e.mask.as_mut()), mask) {
+        held.art = art;
     }
     Some(Arc::new(new))
 }

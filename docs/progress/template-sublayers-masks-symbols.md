@@ -1,0 +1,1 @@
+Exports leave out template sublayers in opacity masks, and in symbol art that a fill, stroke or effect around an instance reads. The PDF bleed check leaves out template sublayers, and an artboard whose only art is in them exports to the native template format.

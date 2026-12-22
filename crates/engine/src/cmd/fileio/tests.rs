@@ -1065,6 +1065,49 @@ fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
     }
 }
 
+/// Export As offers a native template file of a document whose only art is in a template sublayer
+/// that a layer effect reads, as the file keeps that art, and no format that draws nothing of it.
+#[test]
+fn only_a_native_template_exports_template_sublayers_alone() {
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+    for (format, exports) in [("template", true), ("png", false), ("svg", false), ("pdf", false)] {
+        assert_eq!(super::encode::export_art_bounds(&doc, format).is_some(), exports, "{format}");
+    }
+    let file = super::encode::encode(&doc, "template", &json!({})).unwrap();
+    assert!(vectorcraft_format::load(&file).unwrap().node(blue).is_some());
+}
+
+/// The bleed check of a PDF measures a group and symbol art without their template sublayers, which
+/// the page does not draw.
+#[test]
+fn the_bleed_check_leaves_out_template_sublayers() {
+    let grouped = |sublayer| {
+        let (mut doc, layer, _) = dressed_layer("fill", sublayer);
+        let id = doc.alloc_id();
+        let layer = doc.node_mut(layer).unwrap();
+        layer.appearance = Default::default();
+        let held = layer.children_mut().unwrap();
+        let group = vectorcraft_doc::Node::group(id, std::mem::take(held));
+        held.push(std::sync::Arc::new(group));
+        doc
+    };
+    let placed = |sublayer| dressed_instance("fill", sublayer).0;
+    let short = |mut doc: vectorcraft_doc::Document| {
+        // The blue square reaches the right edge.
+        doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+        super::pdf::short_of_bleed(&doc, [9.0; 4], None, false)
+    };
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(grouped(s))), [1, 0], "a group");
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(placed(s))), [1, 0], "symbol art");
+    // Symbol art that is all template art draws nothing. The right edge is at the side of the square
+    // that measures an instance without art.
+    let mut doc = placed(Sublayer::Template);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
+    doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "symbol art that is all template art");
+}
+
 /// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
 /// without its template sublayers.
 #[test]

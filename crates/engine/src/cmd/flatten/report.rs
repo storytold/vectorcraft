@@ -206,11 +206,12 @@ impl FlattenReport {
     /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
         let art = self.prepared.as_ref().unwrap_or(doc);
+        let symbols = art.symbol_boxes();
         let ids = self.objects(h);
         let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
         let objects = ids.iter().filter_map(|id| {
-            let bounds = rect(art.node(*id)?.visual_bounds()?);
+            let bounds = rect(art.node(*id)?.visual_bounds_with(&symbols)?);
             Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
                 json!({"id": id.0, "bounds": bounds})
             } else {
