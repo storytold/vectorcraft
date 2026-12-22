@@ -1345,20 +1345,28 @@ fn the_status_bar_info_field_shows_the_chosen_readout() {
     }
     assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == untagged), "an unavailable profile: the working space");
 
+    // The date follows the host's region, independently of the English interface language.
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{CalendarDate, DateFormat, DateStyle, DateTime, I18n, Region, TimeZone};
+    use std::sync::Arc;
+    let dates = DateFormat::new(&Region::from_tag("de-DE"));
+    let english_dates = DateFormat::new(&Region::from_tag("en-US"));
+    // English is a built-in source language, so this host needs no external language catalogs.
+    let (i18n, problems) = I18n::from_owned([], &[]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_dates(dates.clone());
+    bar.app().host =
+        Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
+    assert_eq!(bar.app().host.language_code(), "en");
     bar.app().run("view.statusBarShow", json!({"show": "dateTime"})).unwrap();
+    let now = || DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    let before = dates.format(now(), DateStyle::DATE_TIME);
     let texts = status_readout_frame(&mut bar);
-    let is_date = |s: &str| {
-        let b = s.as_bytes();
-        b.len() == 16
-            && b.iter().enumerate().all(|(i, c)| match i {
-                4 | 7 => *c == b'-',
-                10 => *c == b' ',
-                13 => *c == b':',
-                _ => c.is_ascii_digit(),
-            })
-    };
-    assert!(texts.iter().any(|t| is_date(&t.text)), "a date and time: {texts:?}");
-    assert_eq!(super::date_time_label([2026, 3, 7, 9, 5, 59]), "2026-03-07 09:05");
+    let after = dates.format(now(), DateStyle::DATE_TIME);
+    assert!(texts.iter().any(|t| t.text == before || t.text == after), "a regional date and time: {texts:?}");
+    let sample = DateTime { date: CalendarDate::new(2026, 3, 7).unwrap(), hour: 9, minute: 5, second: 59 };
+    assert_eq!(super::date_time_label(&dates, sample), dates.format(sample, DateStyle::DATE_TIME));
+    assert_ne!(super::date_time_label(&dates, sample), super::date_time_label(&english_dates, sample), "date order and clock follow the region");
 
     // Without a document the field shows a dash, which can still be clicked.
     {
