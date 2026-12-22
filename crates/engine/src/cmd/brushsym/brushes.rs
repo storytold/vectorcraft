@@ -1,6 +1,6 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
-    anchor, appearance_owner, bad, brush, check_numbers, find_command, given_objects, ids_json, json, name_param, names_param, ok,
+    anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 
@@ -596,11 +596,7 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             return Err(bad(C, format!("`{key}` must be an object")));
         }
     };
-    let profile_source = p
-        .get("useWidthProfile")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_bool().ok_or_else(|| bad(C, "`useWidthProfile` must be a boolean")))
-        .transpose()?;
+    let profile_source = given(p, "useWidthProfile").map(|_| switch_or(p, "useWidthProfile", false, C)).transpose()?;
     let reset = switch_or(p, "reset", false, C)?;
     if reset && (!params.is_empty() || profile_source.is_some()) {
         return Err(bad(C, "`reset` cannot be combined with `params` or `useWidthProfile`"));

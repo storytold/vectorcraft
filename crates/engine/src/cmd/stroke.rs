@@ -889,7 +889,10 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             st.arrow_scale = (st.arrow_scale.1, st.arrow_scale.0);
         }
         if let (Some(along), Some(pr)) = (flip, &st.profile) {
-            st.profile = Some(flip_profile(pr, along));
+            let flipped = flip_profile(pr, along);
+            if flipped != *pr {
+                st.set_width_profile(Some(flipped));
+            }
         }
     };
     if !type_paths.is_empty() {

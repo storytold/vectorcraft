@@ -1125,6 +1125,15 @@ fn art_brush_size_source_follows_an_explicit_width_edit() {
     s.execute("stroke.widthPoint.set", &json!({"id": c.0, "t": 0.25, "left": 10, "right": 10})).unwrap();
     let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
     assert_eq!(options["useWidthProfile"], true);
+    let null = s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": null})).unwrap_err();
+    assert!(null.to_string().contains("`useWidthProfile` must be true or false"), "{null}");
+    s.execute("stroke.widthProfile.set", &json!({"ids": [c.0], "points": [[0, 1, 2], [1, 1, 2]]})).unwrap();
+    for (way, follows) in [("along", false), ("across", true)] {
+        s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+        s.execute("stroke.setAdvanced", &json!({"ids": [c.0], "flipProfile": way})).unwrap();
+        let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+        assert_eq!(options["useWidthProfile"], follows, "a flip {way} that changes the points uses them, and another leaves the size source");
+    }
     let line = s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap()["id"].clone();
     let ids = json!([line, c.0]);
     s.execute("brush.apply", &json!({"id": line, "name": "Band"})).unwrap();

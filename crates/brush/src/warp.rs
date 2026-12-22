@@ -649,6 +649,14 @@ fn profile_height(art: &Node, bounds: Rect, profile: bool) -> f64 {
     height.max(painted_width(art))
 }
 
+/// Does `row` paint a gradient that a fill of its outline would draw differently: one along or
+/// across its line, or a freeform or contour gradient?
+fn needs_stroke_line(row: &StrokeLayer) -> bool {
+    use vectorcraft_color::{GradientKind, Paint};
+    row.path_gradient().is_some()
+        || matches!(&row.paint, Paint::Gradient(g) if matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour))
+}
+
 /// Prepare supported source stroke rows before warping. Keep the source node's compositing
 /// properties on the wrapper; the children paint in the original appearance order.
 fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &ProfileOutlines) -> Node {
@@ -680,7 +688,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
             && row.width > 0.0
             && !row.paint.is_none()
             && row.brush.is_none()
-            && !matches!(row.paint, vectorcraft_color::Paint::Gradient(_))
+            && !needs_stroke_line(row)
             && row.effects.is_empty()
     };
     // Keep an advanced row on its original object so its paint coordinates and row
@@ -692,7 +700,6 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
         return widen_strokes(node, fallback);
     }
     let Some(path) = node.stroke_path().map(|p| PathData::from_bezpath(&p)) else { return widen_strokes(node, fallback) };
-    out.pin_gradients();
     let mut children = Vec::new();
     for (index, item) in out.appearance.items.iter().enumerate() {
         let outlined = if let AppearanceItem::Stroke(st) = item
@@ -713,7 +720,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
             }
             let AppearanceItem::Stroke(st) = item else { continue };
             let fill = FillLayer {
-                paint: st.paint.clone(),
+                paint: st.paint.stroke_as_fill(),
                 plate_source: st.plate_source.clone(),
                 source_inks: st.source_inks.clone(),
                 opacity: st.opacity,
