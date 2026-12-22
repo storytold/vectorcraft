@@ -1323,7 +1323,19 @@ fn over_raster_margin_with_evaluator(
     mut evaluate: impl FnMut(&Node) -> Option<Node>,
 ) -> bool {
     let mut source = |n: &Node, item| raster_source(n, item, &mut measure);
-    let place = || drawn_document(cx.doc, cx.selection.objects.iter().copied());
+    let place = || {
+        let ids = measurement_ids(cx);
+        let paths = cx.doc.index_paths(ids.iter().copied());
+        let mut shown = drawn_document(cx.doc, ids);
+        for path in paths.values() {
+            if let Some(placed) = shown.node_at(path).and_then(placed_within)
+                && let Some(node) = shown.to_mut().node_mut_at(path)
+            {
+                *node = placed;
+            }
+        }
+        shown
+    };
     let Some(mut st) = cx.preview_memo.and_then(|memo| memo.0.try_borrow_mut().ok()) else {
         return raster_margin_walk(cx, &place(), p, source, |n| evaluate(n).map(std::sync::Arc::new));
     };

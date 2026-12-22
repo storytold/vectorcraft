@@ -1863,9 +1863,9 @@ impl Session {
         }
         let measure = self.bounds_measure();
         let start = (*it.move_box.get_or_init(|| {
-            let objects = &it.selection.objects;
+            let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());
             let shown = vectorcraft_doc::hit::drawn_document(&it.doc, objects.iter().copied());
-            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, objects, measure)
+            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, &objects, measure)
         }))?;
         let moved = start.to_local(Point::new(e, f)).to_vec2();
         Some(vectorcraft_doc::OrientedBox { rect: start.rect + moved, ..start })

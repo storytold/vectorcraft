@@ -113,6 +113,15 @@ fn a_turned_keys_shadow_blocks_shear_where_it_is_drawn() {
     assert!(shear_edge(&c, &b, Point::new(117.0, 121.0), Mods::default()).is_none());
     assert_eq!(memo.0.borrow().measurements, measured);
     assert!(shear_edge(&c, &b, Point::new(83.0, 120.0), Mods::default()).is_some());
+
+    let blend = d.parent_of(bar).unwrap();
+    d.node_mut(bar).unwrap().appearance.effects[0].params = json!({"x": 0, "y": 8, "blur": 0});
+    let s = selected(&[blend]);
+    let c = ToolContext { revision: (1, 2), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let b = shown_box(&c).unwrap();
+    let shadow = Point::new(92.0, 137.0);
+    assert!(shear_strip(&c, &b, shadow).is_some());
+    assert!(shear_edge(&c, &b, shadow, Mods::default()).is_none());
 }
 
 /// Smart Guides line up the drawn edges of a moving key: its drawn right edge stops at the left

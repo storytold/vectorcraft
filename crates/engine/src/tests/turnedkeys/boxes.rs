@@ -67,6 +67,10 @@ fn the_box_of_a_turned_key_is_where_the_canvas_draws_it() {
     }
     pick(&mut s, &[(bar, &[1, 2])]);
     assert_rect(s.selection_page_bounds().unwrap(), Rect::new(240.0, 280.0, 260.0, 280.0), "the anchors of the drawn bottom edge");
+    select(&mut s, &[blend]);
+    s.execute("select.anchors", &json!({"id": bar.0, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [blend, bar]);
+    assert_rect(s.selection_page_bounds().unwrap(), Rect::new(40.0, 40.0, 260.0, 280.0), "the blend and its selected key anchors");
     // What automation reads without `drawn` stays the stored place.
     assert_rect(on_page(s.transform_box(&[bar]).unwrap()), Rect::new(220.0, 240.0, 280.0, 260.0), "the stored box");
 }
