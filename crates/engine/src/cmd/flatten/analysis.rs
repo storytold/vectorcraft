@@ -508,7 +508,8 @@ impl Scratch {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    // Only the first child of a nested clip group gives its region: the others do not show.
+                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
                         return c.clone();
                     }
                     if !parent_knockout {
@@ -518,12 +519,17 @@ impl Scratch {
                     self.preserve_strokes = preserve_strokes || (clips && i == 0);
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
-                    let clip_refused = self.clip_refused;
-                    let child = self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o }));
-                    // Only the first child of a nested clip group contributes to the outer clipping geometry.
-                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
-                        self.clip_refused = clip_refused;
-                    }
+                    let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
+                    let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                        // The clipping path stays intact, and what it paints shows through its mask.
+                        let paint = (!clipping && self.mask_bake_failed(c)).then(|| c.clip_paint());
+                        if paint.is_some_and(|p| p.fill.is_some() || p.stroke.is_some()) {
+                            self.report(c, output_here, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+                        }
+                        (**c).clone()
+                    } else {
+                        self.plain_in(c, output_here)
+                    };
                     self.clipping = clipping;
                     (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
                     // Report against the outermost clip container before visiting its other children.
@@ -2488,6 +2494,28 @@ mod tests {
         assert_eq!(shapes[0], shapes[1], "strokes do not widen the clipping region");
     }
 
+    /// Only the first member of a clip group in a clipping path gives its region, so a live object
+    /// after it takes nothing from the shared budget and cannot stop the flattening.
+    #[test]
+    fn plain_clipping_paths_skip_the_art_that_a_nested_clip_group_clips() {
+        let mut d = Document::new(40.0, 40.0);
+        let art = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
+        let unused = arched(&mut d, vec![art], Default::default());
+        let region = black_square(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(unused)], clip: true });
+        let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+        let mut sc = Scratch::new(d, Default::default());
+        sc.symbol_nodes_left = 100;
+
+        let plain = sc.plain(&group);
+
+        assert_eq!(sc.symbol_nodes_left, 100, "the envelope inside the clipping path is not expanded");
+        assert!(sc.outline_error.is_none() && !sc.live_refused);
+        let clip = &plain.children().unwrap()[0];
+        assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }));
+    }
+
     #[test]
     fn plain_envelopes_preserve_compound_clipping_paths() {
         use vectorcraft_color::Paint;
@@ -2630,10 +2658,14 @@ mod tests {
             let mut masked = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
             let mask = vectorcraft_doc::OpacityMask::new((*sc.doc.symbols[0].art).clone(), true);
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
-            let over_mask = arched(&mut sc.doc, vec![masked], options);
-            sc.plain(&over_mask);
-            let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
-            assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), want, "a stroke in a linked mask, disabled: {disabled}");
+            let shown = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
+            let clip = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(masked.clone()), Arc::new(shown)], clip: true });
+            for (what, art) in [("a path", masked), ("a clipping path", clip)] {
+                let over_mask = arched(&mut sc.doc, vec![art], options);
+                sc.plain(&over_mask);
+                let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+                assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), want, "the linked mask of {what}, disabled: {disabled}");
+            }
         }
 
         let art = Arc::make_mut(&mut sc.doc.symbols[0].art);
