@@ -2760,6 +2760,35 @@ fn image_letters_need_a_tolerance_and_a_threshold_that_finds_ink() {
 }
 
 #[test]
+fn matching_fonts_ranks_a_readable_raster_selection_without_changing_it() {
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 40, "y": 220, "text": "Live", "font": "Source Sans 3", "style": "Bold", "size": 36})).unwrap();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Bold"}), 3.0);
+    let before = s.doc().unwrap().doc.clone();
+    let selected = s.doc().unwrap().selection.clone();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    assert!(enabled(&s).is_ok(), "a readable selected image is searchable");
+
+    // The normal panel route traces on the search thread, preserving the installed search's
+    // outline-only scope. The command consumes the traced letters without changing the image.
+    let p = json!({"count": 96});
+    let run = super::RetypeRun::prepare(&s, "type.retypeFonts", &p).unwrap().unwrap();
+    assert!(run.traces_images());
+    let found = run.search().run().unwrap();
+    assert_eq!(found.json(), json!({"read": 0, "skipped": 0}));
+    found.hand_in(&mut s);
+    let result = s.execute("type.retypeFonts", &p).unwrap();
+    assert_eq!(result["shapes"], json!(4), "{result}");
+    assert!(
+        result["fonts"].as_array().unwrap().iter().any(|f| { f["family"] == "Source Sans 3" && f["style"] == "Bold" && f["matched"] == 4 }),
+        "{result}"
+    );
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selected);
+    assert!(s.doc().unwrap().doc.node(NodeId(img)).is_some());
+}
+
+#[test]
 fn outlines_and_an_image_selected_together_both_retype() {
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
