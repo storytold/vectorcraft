@@ -214,6 +214,15 @@ impl Warper<'_> {
         map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
     }
 
+    /// Map `separated`, clip group `n` with what its clipping path paints as separate art. That art
+    /// has copies of the clipping path's opacity mask, and the mask can hold clip groups like `n`, so
+    /// the copies count against [`MAX_GENERATED`] before they are mapped. The placement budget pays
+    /// for each copy when it is mapped.
+    fn map_separated(&self, n: &Node, separated: &Node) -> Option<Node> {
+        let copies = separated.count_with_masks().saturating_sub(n.count_with_masks());
+        if Generating::charge_unplaced(copies) { map_node(separated, self) } else { None }
+    }
+
     fn reserve_node(&self) -> bool {
         if let Some(prepaid) = self.prepaid
             && let Some(left) = prepaid.get().checked_sub(1)
@@ -277,7 +286,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.clip_paint_bends(n)
         && let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n))
     {
-        return map_node(&separated, w);
+        return w.map_separated(n, &separated);
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
@@ -1090,21 +1099,22 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        let fits = PlacementBudget::reserve(n)
-            && match GENERATED_LEFT.get() {
-                None => true,
-                Some(left) => {
-                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                    if n > left {
-                        PlacementBudget::refuse();
-                    }
-                    n <= left
-                }
-            };
-        if !fits {
+        if PlacementBudget::reserve(n) {
+            return Self::charge_unplaced(n);
+        }
+        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        false
+    }
+
+    /// [`Self::charge`] without the placement budget, for objects that spend it some other way.
+    fn charge_unplaced(n: usize) -> bool {
+        let Some(left) = GENERATED_LEFT.get() else { return true };
+        GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+        if n > left {
+            PlacementBudget::refuse();
             GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
-        fits
+        n <= left
     }
 }
 
