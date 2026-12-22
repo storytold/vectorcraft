@@ -213,7 +213,7 @@ fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
 
 /// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
 /// style suffix, matches the conventional style name for the file's weight and italic flag. A file whose PostScript
-/// name is the family's name can have any width: the family's name says it.
+/// name is the family's name can have any width, as `PTSans-Narrow` does.
 fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     let wanted = if style.trim().is_empty() { "regular".to_string() } else { plain(style) };
     if wanted.is_empty() {

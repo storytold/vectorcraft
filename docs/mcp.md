@@ -21223,7 +21223,8 @@ document.
 - `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
   the first 512 letter parts, or the first 64 different shapes compared. It is also true when splitting or measuring
   a path hits a limit. A compound path past the edge limit is left out.
-- At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty.
+- At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty. A selection
+  with no closed path, compound path or readable placed image is an error.
 - A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
   then the one with the shorter name, stands for both.
 - Letters of other scripts are not in the table. Small lettering in a picture, about 20 pixels tall, seldom lists a font.
@@ -21243,7 +21244,8 @@ download failed. `downloadAccess` is `on`, `notChosen` or `off` after a search i
 shape. It is empty before the first search, after a reset, when a font here matches every shape, and where fonts can't
 be downloaded, so an empty value alone doesn't mean that downloads are unavailable. In the last two cases no search for
 similar fonts runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search
-failed, why the last download did not start or why the font list can't be read.
+failed, why the last download did not start or why the font list can't be read. An error that `retype.downloadFont`
+itself returns, such as while downloads are off, is not repeated there.
 
 `retype.downloadFont {family, style}` downloads a font listed under `similar`, and `retype.stopDownload {}` stops that
 download. Both return what `retype.list` returns while the download goes on in the background. The download starts in a
