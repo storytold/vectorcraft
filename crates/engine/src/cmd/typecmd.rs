@@ -774,11 +774,8 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
     let reshape_inline_art = has_instances && bends_inline_graphics(n);
-    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) {
-        complete_plane_strokes(|| effects::outline_text(n))?
-    } else {
-        None
-    };
+    let runs =
+        if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
     let mut g = if reshape_inline_art {
         effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
     } else if let Some(mut runs) = runs {
