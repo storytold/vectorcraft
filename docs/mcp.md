@@ -16205,10 +16205,11 @@ the color. With Simulate Colored Paper on, it multiplies the color with the pape
 artboard × paper / 255; artboards without a color show the paper color. The transparency grid still covers it while
 it shows. Copies, duplicates and the native format keep the color. Exports draw it behind the art of each artboard
 they write (raster formats, a transparent background too; PDF, SVG and EPS pages; `.ai` files' PDF pages; Export for
-Screens; `file.print` and its preview), as a rectangle of the artboard filled with the color in its own model, on a
+Screens; Save for Web with `clipToArtboard`; `file.print` and its preview), as a rectangle of the artboard filled with the color in its own model, on a
 layer of its own below the others; files that carry the editing data (Preserve Editing, `.ai`, EPS, native rows of
 Export for Screens) keep it as the artboard's color, not as art. `includeArtboardFill: false` on `document.export`,
-`document.serialize`, `document.exportForScreens` (Include Artboard Fill) or `file.print` leaves it out. `inspect_document`
+`document.serialize`, `document.exportForScreens` (Include Artboard Fill), `document.exportForWeb` or `file.print`
+leaves it out. `inspect_document`
 lists it as the artboard's `color` (`#rrggbb`), and `ui.colorPicker {artboard: index}` opens the Color Picker for it.
 The artboard preview and confirmation require the opening document to be active.
 
@@ -18160,6 +18161,10 @@ after a Windows device name such as `aux` (`slices: selected` writes the selecte
 `<stem>.html` placing them, with each slice's URL, target, alt text and status message, and No Image / HTML Text cells.
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
 couldn't be decoded and is missing from the image; the files are written all the same.
+
+With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
+key and keeps the remembered value (`webExport.settings`).
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
