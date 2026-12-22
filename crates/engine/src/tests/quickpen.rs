@@ -1,9 +1,9 @@
 //! The Quick Pen tool driven through the session, and `path.quickPen`.
 
-use craft_geom::{PathData, Point, SubPath};
+use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind, ToolKey};
+use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::ViewInfo;
 use crate::*;
@@ -578,13 +578,157 @@ fn a_click_on_an_open_end_continues_the_path() {
     assert_eq!(ends, [pt(200.0, 100.0), pt(100.0, 100.0), pt(100.0, 200.0)]);
 }
 
+/// A path made of the path data `d`, with nothing selected.
+fn unselected_path(s: &mut Session, d: &str) -> NodeId {
+    let r = s.execute("path.create", &json!({"d": d})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// While a path is being drawn, a click on either end of another open path draws the piece the
+/// action asks for up to that end and joins the two in one undo step. The piece keeps its shape, the
+/// anchor where they meet keeps the other path's handle, and the next click starts a new path.
+#[test]
+fn a_click_on_an_end_of_another_path_joins_the_two() {
+    use vectorcraft_tools::quickpen::{DEFAULT_TURN, Piece, Stroke, build};
+    let (first, last) = (pt(300.0, 200.0), pt(400.0, 200.0));
+    for stroke in Stroke::ALL {
+        for (click_x, end, own_handle, far) in [(301.0, first, pt(330.0, 150.0), last), (399.0, last, pt(370.0, 150.0), first)] {
+            let mut s = session();
+            unselected_path(&mut s, "M300 200 C330 150 370 150 400 200");
+            quick_pen(&mut s);
+            click(&mut s, 100.0, 100.0);
+            click(&mut s, 200.0, 100.0);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": stroke.name()})).unwrap();
+            let drawn = s.doc().unwrap().selection.objects[0];
+            let (before, undo) = (stored_path(&s, drawn), undo_steps(&s));
+            click(&mut s, click_x, 200.0);
+            assert_eq!(undo_steps(&s), undo + 1, "{stroke:?} to {end:?}");
+            assert_eq!(s.doc().unwrap().selection.objects.as_slice(), [drawn]);
+            let sp = only_path(&s);
+            let piece = build(&before, &[Piece { to: end, stroke, turn: DEFAULT_TURN, flip: false }], false);
+            assert_eq!(sp.anchors.len(), piece.anchors.len() + 1, "one anchor where they meet");
+            assert!(piece.anchors.iter().zip(sp.anchors.iter()).all(|(a, b)| (a.p, a.h_in) == (b.p, b.h_in)), "{stroke:?}: {sp:?}");
+            let meet = sp.anchors.get(piece.anchors.len() - 1).unwrap();
+            assert_eq!((meet.p, meet.h_out), (end, own_handle));
+            assert_eq!(sp.anchors.last().unwrap().p, far);
+            assert!(!sp.closed);
+
+            click(&mut s, 600.0, 500.0);
+            assert_eq!(paths(&s).len(), 2, "the drawing ended");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((paths(&s).len(), stored_path(&s, drawn)), (2, before), "the piece and the join are one step");
+        }
+    }
+}
+
+/// The other end can be on another open subpath of the path being drawn.
+#[test]
+fn a_click_on_another_subpath_of_the_path_joins_it() {
+    let mut s = session();
+    let id = unselected_path(&mut s, "M100 100 L200 100 M300 200 L300 300");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 200.0, 100.0);
+    let undo = undo_steps(&s);
+    click(&mut s, 300.0, 300.0);
+    let all = paths(&s);
+    assert_eq!((all.len(), all[0].1.subpaths.len()), (1, 1));
+    let points: Vec<Point> = only_path(&s).anchors.iter().map(|a| a.p).collect();
+    assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(300.0, 300.0), pt(300.0, 200.0)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
+/// A locked or hidden path is not joined: the click adds a point where it is, and drawing goes on.
+#[test]
+fn a_locked_or_hidden_path_is_not_joined() {
+    for command in ["object.lock", "object.hide"] {
+        let mut s = session();
+        let other = unselected_path(&mut s, "M300 200 L400 200");
+        s.execute(command, &json!({"ids": [other.0]})).unwrap();
+        quick_pen(&mut s);
+        click(&mut s, 100.0, 100.0);
+        assert_eq!(s.cursor(pt(301.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "{command}");
+        click(&mut s, 301.0, 200.0);
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(301.0, 200.0), "{command}");
+        assert_eq!(paths(&s).len(), 2, "{command}");
+        assert!(s.tool_ends_on_escape(view()), "still drawing, {command}");
+    }
+}
+
+/// Over an end of another open path the cursor shows the join and the preview ends on that end; over
+/// the first point of the path being drawn it shows the close. A held piece shows neither.
+#[test]
+fn hovering_an_end_shows_what_the_click_joins() {
+    let mut s = session();
+    unselected_path(&mut s, "M300 200 L400 200");
+    quick_pen(&mut s);
+    click(&mut s, 100.0, 100.0);
+    click(&mut s, 200.0, 100.0);
+    let preview_end = |s: &mut Session, x: f64, y: f64| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, x, y), view()).unwrap();
+        let shown = s.overlays(view());
+        shown.iter().find_map(|o| match o {
+            Overlay::Path { path, .. } => path.segments().last().map(|seg| seg.eval(1.0)),
+            _ => None,
+        })
+    };
+    assert_eq!(preview_end(&mut s, 302.0, 200.0), Some(pt(300.0, 200.0)));
+    assert_eq!(s.cursor(pt(302.0, 200.0), Mods::default(), view()), Cursor::PenJoin);
+    assert_eq!(preview_end(&mut s, 102.0, 101.0), Some(pt(100.0, 100.0)));
+    assert_eq!(s.cursor(pt(102.0, 101.0), Mods::default(), view()), Cursor::PenClose);
+    assert_eq!(preview_end(&mut s, 350.0, 200.0), Some(pt(350.0, 200.0)), "the middle of the other path");
+    assert_eq!(s.cursor(pt(350.0, 200.0), Mods::default(), view()), Cursor::PenDrawing);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 300.0), view()).unwrap();
+    assert_eq!(s.cursor(pt(302.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "held");
+}
+
+/// `path.quickPen` with `connect` joins the path after its pieces, with a straight segment where
+/// they end elsewhere, in one undo step. Bad params are refused and change nothing.
+#[test]
+fn path_quick_pen_connects_to_another_path() {
+    let mut s = session();
+    let a = unselected_path(&mut s, "M100 100 L200 100").0;
+    let b = unselected_path(&mut s, "M300 200 L400 200").0;
+    let closed = unselected_path(&mut s, "M500 400 L600 400 L600 500 Z").0;
+    let locked = unselected_path(&mut s, "M500 100 L600 100").0;
+    s.execute("object.lock", &json!({"ids": [locked]})).unwrap();
+    let (before, undo) = (paths(&s), undo_steps(&s));
+    let to_b = json!({"id": b, "end": "start"});
+    for bad in [
+        json!({"start": [0, 0], "connect": to_b}),
+        json!({"id": a, "closed": true, "connect": to_b}),
+        json!({"id": a, "connect": true}),
+        json!({"id": a, "connect": {"end": "start"}}),
+        json!({"id": a, "connect": {"id": b}}),
+        json!({"id": a, "connect": {"id": b, "end": "middle"}}),
+        json!({"id": a, "connect": {"id": b, "subpath": 1, "end": "start"}}),
+        json!({"id": a, "connect": {"id": b, "subpath": -1, "end": "start"}}),
+        json!({"id": a, "connect": {"id": a, "end": "start"}}),
+        json!({"id": a, "connect": {"id": closed, "end": "start"}}),
+        json!({"id": a, "connect": {"id": locked, "end": "start"}}),
+        json!({"id": a, "connect": {"id": 999_999, "end": "start"}}),
+    ] {
+        assert!(s.execute("path.quickPen", &bad).is_err(), "{bad}");
+        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{bad}");
+    }
+    let r = s.execute("path.quickPen", &json!({"id": a, "pieces": [[200, 150]], "connect": {"id": b, "end": "end"}})).unwrap();
+    assert_eq!(r["id"], json!(a));
+    let points: Vec<Point> = stored_path(&s, NodeId(a)).anchors.iter().map(|a| a.p).collect();
+    assert_eq!(points, [pt(100.0, 100.0), pt(200.0, 100.0), pt(200.0, 150.0), pt(400.0, 200.0), pt(300.0, 200.0)]);
+    assert!(s.doc().unwrap().doc.node(NodeId(b)).is_none(), "nothing of it is left");
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
 /// With Smart Guides on, a click near another path's anchor puts the point on that anchor; with
 /// them off, the point stays where the click was.
 #[test]
 fn a_point_snaps_to_a_smart_guide() {
     for (guides, want) in [(true, pt(300.0, 300.0)), (false, pt(302.0, 301.0))] {
         let mut s = session();
-        s.execute("shape.line", &json!({"x1": 300, "y1": 300, "x2": 500, "y2": 450})).unwrap();
+        s.execute("path.create", &json!({"d": "M250 380 L300 300 L500 450"})).unwrap();
         s.execute("select.set", &json!({"ids": []})).unwrap();
         quick_pen(&mut s);
         let v = ViewInfo { smart_guides: guides, ..Default::default() };
@@ -2008,6 +2152,23 @@ fn drawing_goes_on_from_the_shown_end_of_a_turned_key() {
     click(&mut s, 250.0, 220.0);
     assert!(stored_path(&s, line).closed, "a click on the first point");
     assert_near(&drawn_points(&s, line), &want);
+}
+
+/// A turned blend key joined to a path outside the blend keeps its points where they are drawn, and
+/// the two meet where the canvas shows the other path's end.
+#[test]
+fn a_turned_key_joins_another_path_where_the_canvas_shows_it() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, true);
+    let other = unselected_path(&mut s, "M270 280 L290 260");
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    quick_pen(&mut s);
+    click(&mut s, 250.0, 280.0);
+    let undo = undo_steps(&s);
+    click(&mut s, 270.0, 280.0);
+    assert!(s.doc().unwrap().doc.node(other).is_none(), "joined");
+    assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 280.0), pt(270.0, 280.0), pt(290.0, 260.0)]);
+    assert_eq!(undo_steps(&s), undo + 1);
 }
 
 /// The length handles of a turned blend key stand beyond the ends the canvas shows, and a drag moves

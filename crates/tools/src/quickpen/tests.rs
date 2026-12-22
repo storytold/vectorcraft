@@ -523,6 +523,72 @@ fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickP
     (d, id, t)
 }
 
+/// The tool drawing the line from `a` to `b`, its document and the line's id.
+fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
+    let (mut d, id) = doc_with_rect();
+    let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("path fixture") };
+    *path = PathData::single(SubPath::polyline(&[a, b], false));
+    let seen = Seen::of(&d, id);
+    let t = QuickPenTool { drawing: Some(Drawing { id: Some(id), seen, ..Default::default() }), ..Default::default() };
+    (d, id, t)
+}
+
+/// A press too far from an open path to pick it, but which Smart Guides put on its end, joins the
+/// two there, and the cursor and the preview show it. With Smart Guides and Snap to Point off, the
+/// press adds a point where it is.
+#[test]
+fn a_press_smart_guides_land_on_another_paths_end_joins_it() {
+    let (from, end) = (pt(60.0, 340.0), pt(300.0, 400.0));
+    let (mut d, id, mut t) = drawing_line(pt(10.0, 300.0), from);
+    let other = d.alloc_id();
+    let line = PathData::single(SubPath::polyline(&[end, pt(380.0, 340.0)], false));
+    d.insert(Some(d.layers[0].id), 1, Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let on = cx(&d, &sel, &paint);
+    // 1 pt along the path from its end and 3.75 pt to the side of it.
+    let raw = end + Vec2::new(0.8, -0.6) + Vec2::new(-0.6, -0.8) * 3.75;
+    assert!(open_end_at(&on, raw, point_tol(&on), Some((id, 0))).is_none(), "the press itself picks no path");
+
+    t.pointer(&on, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert_eq!(t.cursor(&on, raw, Mods::default()), Cursor::PenJoin);
+    let sp = t.active(&on).unwrap().1;
+    assert_eq!(t.hover_end(&on, &sp), Some(end));
+    let want = json!({
+        "id": id.0, "subpath": 0, "keep": 2,
+        "pieces": [{"x": end.x, "y": end.y, "action": "line"}],
+        "connect": {"id": other.0, "subpath": 0, "end": "start"},
+    });
+    assert_eq!(t.pointer(&on, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)), vec![Action::Exec(COMMAND.into(), want)]);
+    assert!(t.drawing.is_none() && !t.busy());
+
+    let off = ToolContext { smart_guides: false, snap_to_point: false, ..on };
+    let (_, _, mut t) = drawing_line(pt(10.0, 300.0), from);
+    t.drawing.as_mut().unwrap().seen = Seen::of(&d, id);
+    let pressed = t.pointer(&off, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    assert!(matches!(pressed.as_slice(), [Action::Begin(_), Action::Preview(..), Action::Notify(_)]), "{pressed:?}");
+    assert_eq!(t.drawing.unwrap().pieces.last().unwrap().to, raw);
+}
+
+/// A press that the snap puts on the first point of the path being drawn closes the path, as a
+/// press on that point does.
+#[test]
+fn a_press_the_grid_puts_on_the_first_point_closes_the_path() {
+    let first = pt(100.0, 300.0);
+    let (mut d, id, mut t) = drawing_line(first, pt(200.0, 400.0));
+    d.grid.spacing = 100.0;
+    d.grid.subdivisions = 1;
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, snap_to_grid: true, ..cx(&d, &sel, &paint) };
+    let pressed = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 63.0, 303.0));
+    let want = json!({"id": id.0, "subpath": 0, "keep": 2, "closed": true, "pieces": [{"x": first.x, "y": first.y, "action": "line"}]});
+    assert_eq!(pressed, vec![Action::Exec(COMMAND.into(), want)]);
+    assert!(t.drawing.is_none());
+}
+
 /// Size and action changes reject geometry before changing the piece or options.
 #[test]
 fn rejected_arc_size_and_action_changes_preserve_state() {

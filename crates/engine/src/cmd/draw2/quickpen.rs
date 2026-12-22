@@ -5,8 +5,9 @@ use vectorcraft_tools::quickpen::length as qpl;
 use vectorcraft_tools::quickpen::{self as qp, Piece, Stroke};
 
 use super::common::{path_kind, path_mut, point_entry, usize_opt, within_input_bound};
-use super::{Color, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or};
+use super::{Color, Document, NodeId, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or};
 use crate::cmd::f64_req;
+use crate::cmd::path::{compound_or_self, join_pair, join_step};
 
 const C: &str = "path.quickPen";
 /// The most pieces one request takes.
@@ -43,9 +44,39 @@ fn pieces(p: &Value) -> Result<Vec<Piece>> {
         .collect()
 }
 
+/// The end of an open subpath that `connect` names: the path, the subpath and whether the end is the
+/// subpath's last point.
+type OpenEnd = (NodeId, usize, bool);
+
+/// The `connect` param of a request that draws on subpath `from.1` of path `from.0`: an end of
+/// another open subpath of an editable path. None when it is left out or null.
+fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<OpenEnd>> {
+    let Some(v) = p.get("connect").filter(|v| !v.is_null()) else { return Ok(None) };
+    let id = object_param(v, "id", C)?.ok_or_else(|| bad(C, "`connect` needs an `id`"))?;
+    let si = usize_opt(v, "subpath", C)?.unwrap_or(0);
+    let at_end = match v.get("end").and_then(Value::as_str) {
+        Some("start") => false,
+        Some("end") => true,
+        _ => return Err(bad(C, "the `end` of `connect` must be \"start\" or \"end\"")),
+    };
+    if (id, si) == from {
+        return Err(bad(C, "`connect` names the subpath drawn on; `closed` closes it"));
+    }
+    let path = d.node(id).and_then(|n| n.path_data()).ok_or_else(|| bad(C, "the `id` of `connect` is not a path"))?;
+    if !d.is_editable(id) {
+        return Err(bad(C, "the path to connect is locked or hidden"));
+    }
+    let open = path.subpaths.get(si).is_some_and(|sp| !sp.closed && !sp.anchors.is_empty());
+    if open { Ok(Some((id, si, at_end))) } else { Err(bad(C, "`connect` needs an open subpath")) }
+}
+
 pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
     let pieces = pieces(p)?;
     let closed = switch_or(p, "closed", false, C)?;
+    let connected = p.get("connect").is_some_and(|v| !v.is_null());
+    if closed && connected {
+        return Err(bad(C, "give either `closed` or `connect`, not both"));
+    }
     let start_given = p.get("start").is_some_and(|v| !v.is_null());
     let either = "give either `start` for a new path or `id`, not both";
     let Some(id) = object_param(p, "id", C)? else {
@@ -58,6 +89,9 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if ["subpath", "keep"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
             return Err(bad(C, "`subpath` and `keep` need `id`"));
+        }
+        if connected {
+            return Err(bad(C, "`connect` needs the `id` of the path to draw on"));
         }
         let sp = qp::build(&SubPath::new(vec![craft_geom::Anchor::corner(start)], false), &pieces, closed);
         let mut look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
@@ -87,14 +121,27 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{key} must be a number from {min} to {max}")));
     }
     let base = SubPath::new(sp.anchors.get_range(..keep).unwrap_or_default(), false);
+    let to = connect(d, p, (id, si))?;
     let out = qp::build(&base, &pieces, closed);
-    let top = super::super::path::compound_or_self(d, id);
-    s.edit("Quick Pen", |d, sel| {
+    let top = compound_or_self(d, id);
+    let draw = |d: &mut Document| -> Result<()> {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
-        sel.set([top]);
         Ok(())
-    })?;
+    };
+    match to {
+        // The pieces and the join are one undo step.
+        Some((other, osi, at_end)) => join_step(s, "Quick Pen", &[id, other], |d, sel| {
+            draw(d)?;
+            sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), None)?]);
+            Ok(())
+        })?,
+        None => s.edit("Quick Pen", |d, sel| {
+            draw(d)?;
+            sel.set([top]);
+            Ok(())
+        })?,
+    }
     Ok(json!({ "id": id.0 }))
 }
 
@@ -143,7 +190,7 @@ pub(super) fn quick_pen_length(s: &mut Session, p: &Value) -> Result<Value> {
     if (length - piece.length).abs() <= 1e-9 * length.max(1.0) {
         return Ok(json!({ "id": id.0, "kind": kind, "length": piece.length }));
     }
-    let top = super::super::path::compound_or_self(d, id);
+    let top = compound_or_self(d, id);
     s.edit("Quick Pen", |d, sel| {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
