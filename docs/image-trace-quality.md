@@ -1530,7 +1530,7 @@ review.
 A Craft Libs pin update alone does not switch VectorCraft to the shared tracer.
 Adoption is planned with comparison of existing presets, trace geometry and
 output quality. Until that integration is validated, the improvements belong
-to the shared crate's own behavior. The dated quality measurements and
+to the shared crate's own output. The dated quality measurements and
 VectorCraft parity estimates have not been rerun or revised here.
 
 ## Revision history
