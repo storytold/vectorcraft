@@ -417,3 +417,72 @@ fn geometric_scale(xf: Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     (a.abs() + c.abs()).max(b.abs() + d.abs())
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
+
+    use super::*;
+
+    /// A document whose symbol Nib is a line drawn with a 100 pt nib, and type that shows the symbol
+    /// inline.
+    fn inline_nib_file() -> (Document, Node) {
+        let mut file = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&file);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 100.0;
+        vectorcraft_brush::store(&mut file, &lib);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(NodeId(1), shapes::line(Point::new(50.0, 40.0), Point::new(50.0, 60.0)), look);
+        file.symbols.push(Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "A", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Nib"), style));
+        (file, Node::new(NodeId(2), NodeKind::Text(Box::new(t))))
+    }
+
+    /// Past the placement budget, a placed file's cached measurement counts for one inline nesting
+    /// depth: at the deepest one its type draws no inline graphics, and outside inline graphics it
+    /// does.
+    #[test]
+    fn the_cached_brush_reach_of_a_placed_file_is_per_inline_depth() {
+        let (file, art) = inline_nib_file();
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "inline-depth".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(200.0, 100.0);
+        doc.keep_placed_read(&placed, Arc::new(b"inline nib".to_vec()), (file, art, Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let node = Node::new(NodeId(3), NodeKind::PlacedDocument(Box::new(placed)));
+
+        let symbols = doc.symbol_boxes();
+        let measure = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            left: &Cell::new(0),
+            reach: Cell::new(0.0),
+            depth: 0,
+            inline_depth: Cell::new(vectorcraft_doc::MAX_INLINE_DEPTH),
+            symbol_brushes: Default::default(),
+            file_brushes: &RefCell::new(HashMap::new()),
+        };
+        measure.object(&node);
+        assert_eq!(measure.reach.get(), 0.0, "at the deepest inline nesting");
+        measure.inline_depth.set(0);
+        measure.object(&node);
+        assert!(measure.reach.get() > 1.0, "outside inline graphics: {}", measure.reach.get());
+    }
+}

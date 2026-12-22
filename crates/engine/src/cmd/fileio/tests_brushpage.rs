@@ -94,6 +94,59 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
     assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
 }
 
+/// The width and height of the `viewBox` of an SVG file.
+fn view_size(svg: &str) -> (f64, f64) {
+    let view = svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap();
+    let v: Vec<f64> = view.split_whitespace().map(|n| n.parse().unwrap()).collect();
+    (v[2], v[3])
+}
+
+/// An SVG of the art's bounds, an SVG of a document without artboards and the SVG of copied objects
+/// are the size of the brush art. A drop shadow's reach counts too.
+#[test]
+fn an_svg_of_the_art_holds_its_brush_art() {
+    let (mut s, id, _) = nib_session();
+    let bounds_only = json!({"format": "svg", "useArtboards": false});
+    let export = |s: &mut Session, params: &Value| view_size(std::str::from_utf8(&b64(&s.execute("document.export", params).unwrap())).unwrap());
+    let is_nib = |(w, h): (f64, f64)| (w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0;
+
+    let size = export(&mut s, &bounds_only);
+    assert!(is_nib(size), "without artboards chosen: {size:?}");
+
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    let size = view_size(copied["svg"].as_str().unwrap());
+    assert!(is_nib(size), "copied: {size:?}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.artboards.clear();
+    let size = export(&mut s, &json!({"format": "svg"}));
+    assert!(is_nib(size), "a document without artboards: {size:?}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30, "y": 0, "blur": 0}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(shadow);
+    let (w, h) = export(&mut s, &bounds_only);
+    assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
+}
+
+/// Hidden art counts toward an SVG of the art's bounds when the file keeps it, and not otherwise.
+#[test]
+fn an_svg_of_the_art_holds_the_hidden_art_it_keeps() {
+    let (mut s, _, at) = nib_session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut hidden = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(at.x + 40.0, at.y + 30.0, at.x + 160.0, at.y + 40.0)), look);
+    hidden.visible = false;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, hidden).unwrap();
+    for (keep, width) in [(false, 20.0), (true, 120.0)] {
+        let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
+        let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+        assert!((w - width).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "hiddenLayers {keep}: {w} × {h}");
+    }
+}
+
 #[test]
 fn export_for_screens_of_the_full_document_holds_its_brush_art() {
     let (mut s, _, _) = nib_session();
