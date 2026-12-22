@@ -56,6 +56,9 @@ pub mod export_progress;
 mod fields;
 mod file_asks;
 pub mod find_font;
+/// Downloads into the Craft apps' shared font store (desktop: the web has no store).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_downloads;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -289,6 +292,9 @@ pub struct VectorcraftApp {
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// The font list and the font download running ([`font_downloads`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) font_downloads: font_downloads::Runtime,
     /// Save Changes to File Automatically's timer ([`autosave`]).
     pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).
