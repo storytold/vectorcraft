@@ -750,6 +750,16 @@ fn absolute_cmyk_conversion_keeps_the_absolute_appearance() {
 }
 
 #[test]
+fn tagged_builtin_cmyk_keeps_its_ink_values() {
+    let values = [0.4, 0.3, 0.2, 0.8];
+    for name in [GENERIC_CMYK, DEVICE_CMYK] {
+        let destination = Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap();
+        let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(name).unwrap()).unwrap();
+        assert_eq!(destination.tagged_cmyk(&Arc::new(profile), values), Some(Color::cmyk(values[0], values[1], values[2], values[3])));
+    }
+}
+
+#[test]
 fn retained_sources_use_the_current_conversion_options() {
     let source = Cms::new(&ColorSettings { cmyk: GENERIC_CMYK.into(), bpc: true, ..Default::default() }).unwrap();
     let destination = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), bpc: false, ..Default::default() }).unwrap();

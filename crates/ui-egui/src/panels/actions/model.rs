@@ -26,19 +26,24 @@ pub fn set_name(list: &ActionList, set: usize) -> Option<&str> {
     list.sets().get(set).copied()
 }
 
+/// Iterate the list indexes of the actions of `set`, in list order.
+fn member_indices<'a>(list: &'a ActionList, set: &'a str) -> impl Iterator<Item = usize> + 'a {
+    list.actions().iter().enumerate().filter(move |(_, a)| a.set.as_deref() == Some(set)).map(|(i, _)| i)
+}
+
 /// The list indexes of the actions of `set`, in list order.
 pub fn members(list: &ActionList, set: &str) -> Vec<usize> {
-    list.actions().iter().enumerate().filter(|(_, a)| a.set.as_deref() == Some(set)).map(|(i, _)| i).collect()
+    member_indices(list, set).collect()
 }
 
 /// The actions of `set`, in list order.
 pub fn stored_actions(list: &ActionList, set: &str) -> Vec<Action> {
-    members(list, set).into_iter().filter_map(|i| list.action(i)).cloned().collect()
+    member_indices(list, set).filter_map(|i| list.action(i)).cloned().collect()
 }
 
 /// The list index of the `action`-th action of the `set`-th set.
 pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
-    members(list, set_name(list, set)?).get(action).copied()
+    member_indices(list, set_name(list, set)?).nth(action)
 }
 
 /// The (set, action) position of the action at list index `index`: the inverse of [`flat`]. None
@@ -46,7 +51,7 @@ pub fn flat(list: &ActionList, set: usize, action: usize) -> Option<usize> {
 pub fn place(list: &ActionList, index: usize) -> Option<(usize, usize)> {
     let name = list.set_of(index)?;
     let set = list.sets().iter().position(|s| *s == name)?;
-    let action = members(list, name).iter().position(|&i| i == index)?;
+    let action = member_indices(list, name).position(|i| i == index)?;
     Some((set, action))
 }
 
@@ -359,12 +364,14 @@ pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String>
 /// The saved shapes of the action list and of Button Mode: the shapes earlier versions wrote, so old
 /// and new builds read each other's preferences.
 pub mod prefs {
+    use std::collections::HashMap;
+
     use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep};
     use craft::automation::ui::actions::ActionsPanelState;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::{Map, Value, json};
 
-    use super::{automatic_align_to, free_set_name, function_key, function_key_from, members, set_automatic_align_to, set_function_key};
+    use super::{automatic_align_to, free_set_name, function_key, function_key_from, set_automatic_align_to, set_function_key};
 
     fn action_value(action: &Action) -> Value {
         let mut out = Map::new();
@@ -388,11 +395,17 @@ pub mod prefs {
 
     /// Writes the list as `[{name, actions: [..]}]` in [`ActionList::sets`] order, empty sets included.
     pub fn serialize<S: Serializer>(list: &ActionList, s: S) -> Result<S::Ok, S::Error> {
+        let mut by_set: HashMap<&str, Vec<&Action>> = HashMap::new();
+        for action in list.actions() {
+            if let Some(set) = action.set.as_deref() {
+                by_set.entry(set).or_default().push(action);
+            }
+        }
         let sets: Vec<Value> = list
             .sets()
             .into_iter()
             .map(|set| {
-                let actions: Vec<Value> = members(list, set).into_iter().filter_map(|i| list.action(i)).map(action_value).collect();
+                let actions: Vec<Value> = by_set.get(set).into_iter().flatten().copied().map(action_value).collect();
                 json!({"name": set, "actions": actions})
             })
             .collect();

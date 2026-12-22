@@ -94,6 +94,37 @@ fn preflight_scopes_artboards_and_respects_hidden_and_nonprinting_layers() {
 }
 
 #[test]
+fn saved_print_scope_checks_artwork_outside_artboards_and_saved_ranges() {
+    let mut s = new();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 40, "height": 40 })).unwrap();
+    let outside =
+        s.execute("text.create", &json!({ "x": 510, "y": 30, "text": "Label", "font": "Preflight Pasteboard Missing 918" })).unwrap()["id"].clone();
+    s.execute("print.setup", &json!({ "settings": { "artboards": "ignore" } })).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let selected = s.execute("document.preflight", &json!({ "output": "print" })).unwrap();
+    assert_eq!(selected["artboards"], json!([0]));
+    assert!(!codes(&selected).contains(&"missingFont"), "the default checks the selected artboard: {selected}");
+    let saved = s.execute("document.preflight", &json!({ "output": "print", "savedPrintScope": true })).unwrap();
+    assert_eq!(saved["savedPrintScope"], true);
+    assert!(saved["artboards"].is_null(), "Ignore Artboards prints without board indices: {saved}");
+    assert!(saved["findings"].as_array().unwrap().iter().any(|f| f["code"] == "missingFont" && f["ids"] == json!([outside])));
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(s.execute("document.preflight", &json!({ "output": "screen", "savedPrintScope": true })).is_err());
+    assert!(s.execute("document.preflight", &json!({ "output": "print", "artboards": [0], "savedPrintScope": true })).is_err());
+
+    s.execute("artboard.new", &json!({ "x": 700, "y": 0, "width": 500, "height": 400 })).unwrap();
+    let second =
+        s.execute("text.create", &json!({ "x": 720, "y": 30, "text": "Second", "font": "Preflight Range Missing 918" })).unwrap()["id"].clone();
+    s.execute("print.setup", &json!({ "settings": { "artboards": "range", "range": "2" } })).unwrap();
+    let range = s.execute("document.preflight", &json!({ "output": "print", "savedPrintScope": true })).unwrap();
+    assert_eq!(range["artboards"], json!([1]));
+    assert!(range["findings"].as_array().unwrap().iter().any(|f| f["code"] == "missingFont" && f["ids"] == json!([second])));
+    assert!(!range["findings"].as_array().unwrap().iter().any(|f| f["ids"] == json!([outside])));
+}
+
+#[test]
 fn preflight_resolution_follows_placed_size_and_both_axes() {
     let dir = Folder::new("preflight-resolution");
     let path = dir.file("picture.png");

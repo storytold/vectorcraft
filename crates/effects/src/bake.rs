@@ -17,13 +17,15 @@
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
 //! the caller).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
+use vectorcraft_doc::live::MAX_HOOK_DEPTH;
+use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
@@ -205,110 +207,287 @@ pub struct WrittenArt {
     pub clear: bool,
     /// The art of opacity masks.
     pub masks: bool,
-    /// The art of pattern tiles. A writer without it gives a pattern one color.
-    pub patterns: bool,
+    /// The live objects in the art of another one. A writer that expands a level at a time leaves
+    /// them live, so it comes to them itself.
+    pub nested: bool,
 }
 
 impl Default for WrittenArt {
     fn default() -> Self {
-        Self { hidden: false, clear: true, masks: true, patterns: true }
+        Self { hidden: false, clear: true, masks: true, nested: true }
     }
 }
 
-/// Whether `n`, an object a writer draws as its evaluated art, is or holds a distorted Repeater,
-/// whose copies writers expand without the boundary's effects. Baking leaves one live when its
-/// copies do not fit in what the distorted Repeaters of the export may generate, and bakes nothing
-/// in the art of a placed document, which `doc` holds the read of. The art of the symbols that `n`
-/// shows counts, as each instance paints it, and that of its patterns, its opacity masks and its
-/// members that are hidden or at 0% opacity when the writer writes them (`written`). Those members
-/// count in a blend, whose steps can show them, and patterns in an envelope that bends their tiles.
-/// Of another Repeater's boundary only the opacity mask counts, when the boundary clips the copies.
+/// Whether a writer that expands `n`, a live object, expands a distorted Repeater with it, whose
+/// copies it makes without the boundary's effects. Baking leaves one live when its copies do not fit
+/// in what the distorted Repeaters of the export may generate, and bakes nothing in the art of a
+/// placed document, which `doc` holds the read of. A Repeater that makes no copies does not count, and
+/// neither does one in its source.
+///
+/// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
+/// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
+/// linked and, with Distort Pattern Fills, the tiles of fills and of strokes that it outlines (not
+/// brushed ones or those of type, except the characters' in type scaled unevenly or sheared). The
+/// symbols, masks and tiles that the expansion leaves in the art do not: the writer comes to each of
+/// them itself, bakes or places it or leaves it out within its own limits, and looks through the live
+/// objects in it then.
+///
+/// Members that are hidden or at 0% opacity count when the writer writes them (`written`), and in a
+/// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
+/// the boundary clips the copies.
 pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -> bool {
     /// The placed document whose art is looked through, and what it was read as.
     type Within<'a> = Option<(&'a PlacedDocument, &'a Document)>;
-    /// How many patterns deep in one another the art of their tiles is drawn. Each envelope that bends
-    /// tiles draws one more level. [`EVERY_TILE`] levels stand for all of them: the writer writes
-    /// tiles, or that many envelopes are around the object.
-    type Tiles = u8;
-    const EVERY_TILE: Tiles = 8;
+    /// What the envelopes around an object take into their art. Outside an envelope, nothing.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+    struct Bent {
+        /// How many symbols, live objects and patterns deep in one another.
+        depth: u32,
+        /// How many patterns deep in one another: one for each envelope that bends tiles.
+        tiles: u32,
+        /// What places the object, which decides whether an envelope takes the strokes of characters
+        /// in as fills, and whether a Repeat makes copies.
+        scale: Scale,
+    }
+    /// How the transforms around an object, put together, scale it.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+    enum Scale {
+        /// Alike in every direction.
+        #[default]
+        Even,
+        /// Unevenly or sheared: the bits of the linear part of the transform, which the object's own
+        /// can undo.
+        Uneven([u64; 4]),
+        /// Counted as uneven whatever the object's own transform is.
+        Varied,
+    }
+    impl Bent {
+        /// The most envelopes in one another that are told apart.
+        const ENVELOPES: u32 = 8;
+
+        /// Whether an envelope takes the object in.
+        fn bends(self) -> bool {
+            self.depth > 0 || self.tiles > 0
+        }
+
+        /// Placed by `xf` too.
+        fn placed(self, xf: Affine) -> Self {
+            let around = match self.scale {
+                Scale::Even => Affine::IDENTITY,
+                Scale::Uneven(bits) => {
+                    let [a, b, c, d] = bits.map(f64::from_bits);
+                    Affine::new([a, b, c, d, 0.0, 0.0])
+                }
+                Scale::Varied => return self,
+            };
+            let all = around * xf;
+            let [a, b, c, d, ..] = all.as_coeffs();
+            let scale = if crate::reshape::is_similarity(all) { Scale::Even } else { Scale::Uneven([a, b, c, d].map(f64::to_bits)) };
+            Self { scale, ..self }
+        }
+
+        /// In art that transforms of its own place too: what scales it unevenly then counts whatever
+        /// the transforms in it are.
+        fn settled(self) -> Self {
+            if self.scale == Scale::Even { self } else { self.varied() }
+        }
+
+        /// In art that can be scaled unevenly or sheared in more than one way.
+        fn varied(self) -> Self {
+            Self { scale: Scale::Varied, ..self }
+        }
+
+        /// In a symbol, live object or pattern that the envelopes take in.
+        fn deeper(self) -> Self {
+            Self { depth: self.depth.saturating_sub(1), ..self }
+        }
+
+        /// Whether Repeat `n` makes any copies as it is placed: scaled unevenly or sheared, a source
+        /// with no width or height can get a size, and the Repeat then has something to lay out.
+        fn makes_copies(self, n: &Node, doc: &Document) -> bool {
+            let copies = |n: &Node| matches!(&n.kind, NodeKind::Repeat(r) if r.instances(Some(doc)) > 0);
+            let copies_placed = |[a, b, c, d]: [f64; 4]| {
+                let mut placed = n.clone();
+                placed.transform(Affine::new([a, b, c, d, 0.0, 0.0]), true);
+                copies(&placed)
+            };
+            match self.scale {
+                Scale::Even => copies(n),
+                Scale::Uneven(bits) => copies_placed(bits.map(f64::from_bits)),
+                // How it is placed is not known: a shear along both axes stands for it.
+                Scale::Varied => copies(n) || copies_placed([1.0, 0.25, 0.5, 1.0]),
+            }
+        }
+
+        /// In one more envelope, which bends `tiles` or not. The envelopes around it take in what it
+        /// leaves.
+        fn in_envelope(self, tiles: bool) -> Self {
+            Self {
+                depth: (self.deeper().depth + MAX_HOOK_DEPTH).min(Self::ENVELOPES * MAX_HOOK_DEPTH),
+                tiles: (self.tiles + u32::from(tiles)).min(Self::ENVELOPES),
+                ..self
+            }
+        }
+    }
     struct Walk<'a> {
         doc: &'a Document,
         written: WrittenArt,
-        /// The keys of the placed documents whose art was looked through already, with its [`Tiles`].
-        files: HashSet<(String, Tiles)>,
+        /// The keys of the placed documents whose art was looked through already, and in which envelopes.
+        files: HashSet<(String, Bent)>,
         /// The symbols and patterns whose art was, each with the key of the placed document it is in,
-        /// and a symbol's with the changes of the instance to it.
-        symbols: HashSet<(Option<String>, String, String, Tiles)>,
-        patterns: HashSet<(Option<String>, String, Tiles)>,
+        /// and a symbol's with the changes of the instance to its paints.
+        symbols: HashSet<(Option<String>, String, String, Bent)>,
+        patterns: HashSet<(Option<String>, String, Bent)>,
     }
     impl Walk<'_> {
-        /// `changes`: what the instance changes in the symbol's art.
-        fn symbol(&mut self, name: &str, changes: &[SymbolOverride], tiles: Tiles, within: Within) -> bool {
+        /// The most symbols and placed documents looked through with their transforms told apart.
+        const TRANSFORMS: usize = 256;
+
+        /// `bent`, placed by `xf` too.
+        fn placed(&self, bent: Bent, xf: Affine) -> Bent {
+            let placed = bent.placed(xf);
+            if self.symbols.len() + self.files.len() < Self::TRANSFORMS { placed } else { placed.settled() }
+        }
+
+        /// The art of the symbol named `name` as instance `n` paints it.
+        fn symbol(&mut self, name: &str, n: &Node, bent: Bent, within: Within) -> bool {
             let doc = within.map_or(self.doc, |(_, read)| read);
-            let changed = if changes.is_empty() { String::new() } else { format!("{changes:?}") };
-            self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), changed, tiles))
-                && doc.symbols.iter().find(|s| s.name == name).is_some_and(|s| {
-                    let mut art = Node::clone(&s.art);
-                    symbol_overrides::apply(&mut art, changes);
-                    self.holds(&art, false, tiles, within)
+            let extras = n.extras();
+            let changed = format!("{:?}{}", extras.symbol_overrides, extras.repeater_color.is_some());
+            // The parts between 9-slice guides are each scaled by their own factors.
+            let bent = if doc.symbol_nine_slice(name).is_some() { bent.varied() } else { bent };
+            bent.depth > 0
+                && self.symbols.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), changed, bent))
+                && doc
+                    .symbols
+                    .iter()
+                    .find(|s| s.name == name)
+                    .is_some_and(|s| self.holds(&symbol_overrides::instance_art(&s.art, n), false, bent.deeper(), within))
+        }
+
+        /// The tiles of the pattern named `name`, placed by `xf`.
+        fn pattern(&mut self, name: &str, xf: Affine, bent: Bent, within: Within) -> bool {
+            let bent = bent.settled().placed(xf).settled();
+            let doc = within.map_or(self.doc, |(_, read)| read);
+            let inner = Bent { tiles: bent.tiles.saturating_sub(1), ..bent.deeper() };
+            self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), bent))
+                && doc.pattern(name).is_some_and(|p| {
+                    p.art.iter().any(|art| (art.visible || self.written.hidden) && !art.is_template() && self.holds(art, false, inner, within))
                 })
         }
 
-        /// `tiles`: the levels drawn in the pattern's art.
-        fn pattern(&mut self, name: &str, tiles: Tiles, within: Within) -> bool {
-            let doc = within.map_or(self.doc, |(_, read)| read);
-            self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), tiles))
-                && doc.pattern(name).is_some_and(|p| p.art.iter().any(|art| self.holds(art, false, tiles, within)))
-        }
-
         /// `shown`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
-        fn holds(&mut self, n: &Node, shown: bool, tiles: Tiles, within: Within) -> bool {
+        fn holds(&mut self, n: &Node, shown: bool, bent: Bent, within: Within) -> bool {
             if !(shown || self.written.clear || n.opacity > 0.0) {
                 return false;
+            }
+            let doc = within.map_or(self.doc, |(_, read)| read);
+            // A Repeat that makes no copies draws nothing of its source either.
+            if matches!(n.kind, NodeKind::Repeat(_)) && !bent.makes_copies(n, doc) {
+                return false;
+            }
+            let distorted = is_distorted_repeater(n);
+            // Only an envelope evaluates the live objects in it as it is expanded itself.
+            if !self.written.nested && !bent.bends() && !matches!(n.kind, NodeKind::Envelope { .. }) {
+                return distorted;
             }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
-                    self.files.insert((p.key.clone(), tiles))
-                        && p.art_read(Some(self.doc)).0.is_some_and(|read| self.holds(&read.art, false, tiles, Some((&p, &read.doc))))
+                    p.art_read(Some(self.doc)).0.is_some_and(|read| {
+                        let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
+                        self.files.insert((p.key.clone(), bent)) && self.holds(&read.art, false, bent, Some((&p, &read.doc)))
+                    })
                 }
-                NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, &n.extras().symbol_overrides, tiles, within),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| self.symbol(&art.symbol, &[], tiles, within)),
-                _ => is_distorted_repeater(n),
+                NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
+                _ => distorted,
             };
             let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
             let hidden = blend || self.written.hidden;
-            let bends = matches!(&n.kind, NodeKind::Envelope { options, .. } if options.patterns());
-            let bent = (tiles + Tiles::from(bends)).min(EVERY_TILE);
-            let deeper = if tiles == EVERY_TILE { tiles } else { tiles.saturating_sub(1) };
+            let inner = match &n.kind {
+                NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()).settled(),
+                NodeKind::Repeat(r) if r.shears_copies() => bent.deeper().varied(),
+                NodeKind::Repeat(_) => bent.deeper().settled(),
+                // The steps between two transforms can be sheared, whatever the keys are.
+                NodeKind::Blend { .. } => bent.deeper().varied(),
+                NodeKind::Intertwine { .. } => bent.deeper().settled(),
+                _ => bent,
+            };
             let (runs, type_path) = match &n.kind {
                 NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
                 _ => (&[][..], &[][..]),
             };
             let rows = n.appearance.items.iter().chain(type_path);
-            let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), (r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
+            let is_text = matches!(n.kind, NodeKind::Text(_));
+            let stays_a_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if is_text || s.brush.is_some());
+            // Type scaled unevenly or sheared has its characters' strokes as fills of their outlines.
+            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if bent.placed(t.xf).scale != Scale::Even);
+            let characters =
+                runs.iter().flat_map(|r| [Some(&r.style.fill), (filled_strokes && r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
             let (members, clip) = match &n.kind {
                 NodeKind::Repeat(r) => {
                     let clipped = matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped);
-                    (r.repeated(), r.boundary().filter(|_| clipped))
+                    // The paints of the copies matter only where their patterns are bent.
+                    let repeated = if bent.tiles > 0 { r.repeated_as_painted() } else { Cow::Borrowed(r.repeated()) };
+                    (repeated, r.boundary().filter(|_| clipped))
                 }
-                _ => (n.children().map_or(&[][..], Vec::as_slice), None),
+                _ => (Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)), None),
             };
-            let mut masks = std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| !m.disabled);
+            let mut masks = std::iter::once(n).chain(clip.map(|c| &**c)).filter_map(|n| n.extras().mask.as_ref()).filter(|m| m.linked && !m.disabled);
             of_kind
-                || members.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, bent, within))
-                || (tiles > 0
+                || members.iter().any(|c| (c.visible || hidden) && !c.is_template() && self.holds(c, blend, inner, within))
+                || (bent.depth > 0
+                    && bent.tiles > 0
                     && rows
-                        .filter(|i| paints(i) && i.opacity() > 0.0)
+                        .filter(|i| paints(i) && i.opacity() > 0.0 && !stays_a_stroke(i))
                         .map(AppearanceItem::paint)
                         .chain(characters)
-                        .any(|paint| matches!(paint, Paint::Pattern { pattern, .. } if self.pattern(pattern, deeper, within))))
-                || (self.written.masks && masks.any(|m| self.holds(&m.art, false, tiles, within)))
+                        .any(|paint| matches!(paint, Paint::Pattern { pattern, xf } if self.pattern(pattern, *xf, bent, within))))
+                || (bent.bends() && self.written.masks && masks.any(|m| self.holds(&m.art, false, bent, within)))
         }
     }
-    let tiles = if written.patterns { EVERY_TILE } else { 0 };
-    Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() }.holds(n, false, tiles, None)
+    let walk = &mut Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
+    walk.holds(n, false, Bent::default(), None)
+}
+
+/// Where the copies of distorted Repeaters are in the expanded art of a live object
+/// ([`expand_with_undistorted_copies`]), for a writer that can leave part of the art out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndistortedCopies {
+    /// There are none.
+    None,
+    /// In its groups that [`is_undistorted_group`] tells.
+    Groups,
+    /// Anywhere in the art: the object is a distorted Repeater.
+    All,
+}
+
+/// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of
+/// distorted Repeaters. The copies that the expansion had no room for are not in it.
+pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt) -> (Node, UndistortedCopies) {
+    fn in_groups(n: &Node, written: WrittenArt) -> bool {
+        (written.hidden || n.visible)
+            && (written.clear || n.opacity > 0.0)
+            && (is_undistorted_group(n)
+                || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
+                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
+    }
+    let art = crate::live::expand_live_deep_marked(doc, n);
+    let copies = if is_undistorted_group(&art) {
+        UndistortedCopies::All
+    } else if art.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written))) {
+        UndistortedCopies::Groups
+    } else {
+        UndistortedCopies::None
+    };
+    (art, copies)
+}
+
+/// Whether `n`, in the art of [`expand_with_undistorted_copies`], is the group of a distorted
+/// Repeater's copies, which still carries the boundary's effects.
+pub fn is_undistorted_group(n: &Node) -> bool {
+    n.extras().repeater_copies && matches!(n.kind, NodeKind::Group { .. })
 }
 
 /// Runs `f` with the distorted Repeaters of each bake in it sharing at most `limit` generated
@@ -873,10 +1052,21 @@ fn fresh_ids_in(
     let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
-            let old = c.id;
+            // A separated paint mark can name a descendant of this child. The ordinary art walk has
+            // the same order before and after ID reassignment, even when masks are handled separately.
+            let old_ids = clip_paint.then(|| {
+                let mut ids = Vec::new();
+                c.walk(&mut |child| ids.push(child.id));
+                ids
+            });
             fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
-            if clip_paint && c.id != old {
-                child_ids.insert(old, c.id);
+            if let Some(ids) = old_ids {
+                let mut old = ids.into_iter();
+                c.walk(&mut |child| {
+                    if let Some(id) = old.next().filter(|id| *id != child.id) {
+                        child_ids.insert(id, child.id);
+                    }
+                });
             }
         }
     });

@@ -541,6 +541,81 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
 
+#[test]
+fn mixed_clipboard_profiles_convert_each_paint_to_the_destination() {
+    use craft_objects::model::{Profile, ProfileId};
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, IccProfile};
+
+    let destination = Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..ColorSettings::default() }).unwrap();
+    let numbers = [0.62, 0.35, 0.21];
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+    let target = cms::icc_bytes(cms::PROPHOTO_RGB).unwrap();
+    let target = IccProfile::from_bytes(None, &target).unwrap();
+    let mut payload = fixtures::minimal();
+    payload.profiles.push(Profile { name: "Built-in RGB".into(), icc_hash: super::write::icc_hash(&p3), bytes: None });
+    let asset = payload.add_asset("application/vnd.iccprofile", srgb.to_vec());
+    payload.profiles.push(Profile { name: "Embedded RGB".into(), icc_hash: super::write::icc_hash(&srgb), bytes: Some(asset) });
+    let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
+    path.fills = [ProfileId(0), ProfileId(1)]
+        .into_iter()
+        .map(|id| {
+            CoPaint::Solid(Solid {
+                colour: Colour { space: ColourSpace::Rgb, components: numbers.map(f64::from).to_vec(), profile: Some(id), spot: None },
+                opacity: 1.0,
+                swatch: None,
+                tint: None,
+            })
+        })
+        .collect();
+
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let decoded = bundle::decode(&bytes, &Limits::DEFAULT).unwrap();
+    let (clip, report) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &destination).unwrap();
+    assert!(!report.dropped().contains(&Feature::Profile));
+    let [one, other] = clip.nodes[0].appearance.items.as_slice() else { panic!("expected both fills") };
+    assert_ne!(one.paint(), other.paint(), "equal channels with different profiles must look different");
+    for (paint, bytes) in [(one.paint(), p3), (other.paint(), srgb)] {
+        let profile = IccProfile::from_bytes(None, &bytes).unwrap();
+        let [r, g, b] = profile.to_rgb_of(&target, &numbers, destination.settings().intent, destination.settings().bpc).unwrap();
+        assert_eq!(*paint, Paint::solid(Color::rgb(r, g, b)));
+    }
+    assert_eq!(super::from_objects_in(decoded, &destination).0.nodes, clip.nodes);
+}
+
+/// A profile without an inverse transform can't be a working space, but colors read through it.
+#[test]
+fn a_forward_only_profile_converts_the_paints_that_carry_it() {
+    use craft_objects::model::{Profile, ProfileId};
+    use vectorcraft_color::cms::{self, Cms, IccProfile};
+
+    let mut icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for tag in icc[132..132 + tags * 12].as_chunks_mut::<12>().0 {
+        if tag.starts_with(b"B2A") {
+            tag[..3].copy_from_slice(b"zzz");
+        }
+    }
+    let profile = IccProfile::from_bytes(None, &icc).unwrap();
+    assert!(!profile.usable(), "the fixture has no inverse");
+
+    let mut payload = fixtures::minimal();
+    let asset = payload.add_asset("application/vnd.iccprofile", icc.clone());
+    payload.profiles.push(Profile { name: "Forward only".into(), icc_hash: super::write::icc_hash(&icc), bytes: Some(asset) });
+    let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
+    let inks = [0.75, 0.25, 0.5, 0.125];
+    let colour = Colour { space: ColourSpace::Cmyk, components: inks.map(f64::from).to_vec(), profile: Some(ProfileId(0)), spot: None };
+    path.fills = vec![CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: None })];
+
+    let destination = Cms::default();
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &destination).unwrap();
+    assert!(!report.dropped().contains(&Feature::Profile));
+    let converted = destination.tagged_cmyk(&Arc::new(profile), inks).unwrap();
+    assert_ne!(converted, Color::cmyk(inks[0], inks[1], inks[2], inks[3]));
+    assert_eq!(*clip.nodes[0].appearance.items[0].paint(), Paint::solid(converted));
+}
+
 /// A gray stop among RGB ones is written in the RGB space the objects were copied in, whatever
 /// the active space is when the copy is written. Objects from outside a document are in sRGB.
 #[test]
@@ -774,6 +849,68 @@ fn type_in_perspective_copies_as_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Type on a perspective plane that holds an inline graphic pastes with the graphic's art among its
+/// outlines, on the plane.
+#[test]
+fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
+    let (mut s, _, text) = in_perspective();
+    let count = |n: &Node| {
+        let mut paths = 0;
+        n.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Image(_)), "{:?}", c.kind);
+            paths += usize::from(matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        paths
+    };
+    let copied = |s: &crate::Session| round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0.nodes.remove(0);
+    let letters = count(&copied(&s));
+    // Raised above the letters, so the graphic is part of the outlines' bounds.
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+    let want = drawn_on_plane(&s, text);
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    assert!(clip.symbols.iter().any(|sym| sym.name == "Box"), "the symbol the graphic shows goes with the type");
+    let back = copied(&s);
+    assert_eq!(count(&back), letters + 1);
+    assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
+#[test]
+fn incomplete_projected_type_is_rejected_as_a_vector_fallback() {
+    let (mut s, _, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let n = doc.node(text).unwrap();
+    assert!(super::write::on_plane(doc, n).is_some());
+    let mut left = 0;
+    let refused = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        assert!(super::write::on_plane(doc, n).is_none(), "the projected letters are an incomplete fallback");
+        ((), 0)
+    });
+    assert!(refused.is_none(), "the placement limit was reached");
+}
+
+/// Type on a perspective plane with an inline graphic of a symbol that holds an instance of itself
+/// copies without writing that instance's art again and again.
+#[test]
+fn projected_type_with_a_graphic_that_shows_itself_copies() {
+    let (mut s, _, text) = in_perspective();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Loop".into(), art: Arc::new(square.clone()), dynamic: false });
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Loop"})).unwrap();
+    // Edits refuse a symbol that holds itself (too deep to draw), so the document is given one
+    // directly, as an opened file can.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let itself = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::translate((12.0, 0.0)) });
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(itself)]));
+    let loop_symbol = d.symbols.iter_mut().find(|sym| sym.name == "Loop").unwrap();
+    loop_symbol.art = art;
+    d.resolve_inline_art();
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
+    assert_eq!(back.nodes.len(), 1);
+}
+
 /// Type and a symbol instance on a perspective plane with an effect of their own paste as a picture
 /// of them drawn on the plane, which Object › Expand would outline off it.
 #[test]
@@ -844,11 +981,11 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     let want = drawn_on_plane(&s, text);
     let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
     let resources = Clipboard { nodes: vec![], ..clip.clone() };
-    let mut w = super::write::Writer::new(&resources);
+    let mut w = super::write::Writer::new(&resources, usize::MAX);
     let mut lost = vec![];
     let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
     assert!(lost.is_empty(), "{lost:?}");
-    let mut payload = w.payload();
+    let mut payload = w.payload().unwrap();
     payload.nodes = vec![node];
     let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
@@ -1003,6 +1140,7 @@ fn a_file_link_names_its_local_path() {
     assert_eq!(file_path("file:/x.png").as_deref(), Some("/x.png"));
     assert_eq!(file_path("file:///a.png#page=2").as_deref(), Some("/a.png"));
     // The link Copy writes reads back as the path it came from.
+    assert_eq!(file_path("file:///a%252Fb.png").as_deref(), Some("/a%2Fb.png"));
     let path = "/home/a/my #1 50%?.png";
     assert_eq!(file_path(&super::write::file_uri(path)).as_deref(), Some(path));
 }
@@ -1020,11 +1158,15 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
     assert_eq!(file_path("file:////server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
     assert_eq!(file_path(r"file:////server\share/photo.png").as_deref(), Some(r"\\server\share\photo.png"));
     assert_eq!(file_path("file:////server/share%5Cphotos%5Ca.png").as_deref(), Some(r"\\server\share\photos\a.png"));
+    assert_eq!(file_path("file://server/share%2fphotos/a.png").as_deref(), Some(r"\\server\share\photos\a.png"));
     for path in [r"C:\a\my #1.png", r"\\server\my share\my #1.png"] {
         assert_eq!(file_path(&file_uri(path)).as_deref(), Some(path));
     }
     assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
     assert_eq!(file_path("file:////%3F/C:/").as_deref(), Some(r"C:\"));
+    assert_eq!(file_path("file:////%3F/C:%5Ca.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3f/C:%2fa.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3F/C|%5Ca.png"), None);
     assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
 }
 
@@ -1033,7 +1175,11 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
 fn a_file_link_without_a_rooted_file_path_is_refused() {
     use super::read::file_path;
     assert_eq!(file_path("file:rel.png"), None);
+    assert_eq!(file_path("file:C:relative.png"), None);
+    assert_eq!(file_path("file:%66ile:/absolute.png"), None);
     assert_eq!(file_path("file:///a%00b.png"), None);
+    assert_eq!(file_path("file:///bad%2.png"), None);
+    assert_eq!(file_path("file:///a.png#bad\nfragment"), None);
     assert_eq!(file_path("https://h/a.png"), None);
     assert_eq!(file_path("/a.png"), None);
 }
@@ -1092,4 +1238,21 @@ fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
     assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:"), None);
+}
+
+#[test]
+fn offer_budget_counts_identical_stored_images_once() {
+    let png = fixtures::PNG_2X2;
+    let blob = ImageBlob::png(png.to_vec());
+    let key = "small-png".to_owned();
+    let image = ImageObject { key: key.clone(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image.clone()))), Node::new(NodeId(2), NodeKind::Image(Box::new(image)))],
+        images: [(key, blob)].into_iter().collect(),
+        ..Clipboard::default()
+    };
+    let payload = super::to_objects_with_limit(&clip, png.len()).expect("stored image fits once");
+    assert_eq!(payload.assets.len(), 1);
+    assert_eq!(payload.nodes.len(), 2);
+    assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }

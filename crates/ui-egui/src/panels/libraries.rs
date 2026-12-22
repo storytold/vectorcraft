@@ -193,14 +193,17 @@ struct Membership {
     library: String,
     active_document: Option<(u64, u64)>,
     /// The group of each grouped item, by its index in the library's groups.
-    index: HashMap<(ItemKind, String), usize>,
+    index: HashMap<ItemKind, HashMap<String, usize>>,
     /// The groups' names, in the library's order.
     names: Vec<String>,
 }
 
 impl Membership {
     fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>) -> Self {
-        let index = lib.group_index().into_iter().map(|((kind, item), group)| ((kind, item.to_string()), group)).collect();
+        let mut index: HashMap<ItemKind, HashMap<String, usize>> = HashMap::new();
+        for ((kind, item), group) in lib.group_index() {
+            index.entry(kind).or_default().insert(item.to_owned(), group);
+        }
         Membership { library: library.to_string(), active_document, index, names: lib.groups.iter().map(|g| g.name.clone()).collect() }
     }
 
@@ -225,7 +228,7 @@ impl Membership {
     }
 
     fn group_of(&self, kind: ItemKind, key: &str) -> Option<usize> {
-        self.index.get(&(kind, key.to_string())).copied()
+        self.index.get(&kind)?.get(key).copied()
     }
 
     /// `params` with the name of `group` when there is one; without it an item goes out of every group.
@@ -306,8 +309,8 @@ struct View<'a> {
     library: &'a str,
     lib: &'a Library,
     membership: Arc<Membership>,
-    /// The items whose name the search matches, in the library's order.
-    items: Vec<Shown<'a>>,
+    /// The matching items in each group and kind, in the library's order.
+    items: HashMap<(Option<usize>, ItemKind), Vec<Shown<'a>>>,
     /// How many of `items` are ungrouped (first), then in each group.
     counts: Vec<usize>,
     /// The search, trimmed and in lower case; empty while not searching.
@@ -336,16 +339,14 @@ impl<'a> View<'a> {
         let membership = Membership::of(library, lib, active_document);
         let query = query.trim().to_lowercase();
         let searching = !query.is_empty();
-        let items: Vec<Shown<'a>> = lib
-            .items()
-            .filter(|(_, _, name)| !searching || name.to_lowercase().contains(&query))
-            .map(|(kind, key, name)| Shown { kind, key, name, group: membership.group_of(kind, key) })
-            .collect();
+        let mut items: HashMap<(Option<usize>, ItemKind), Vec<Shown<'a>>> = HashMap::new();
         let mut counts = vec![0usize; lib.groups.len() + 1];
-        for item in &items {
-            if let Some(n) = counts.get_mut(item.group.map_or(0, |g| g + 1)) {
+        for (kind, key, name) in lib.items().filter(|(_, _, name)| !searching || name.to_lowercase().contains(&query)) {
+            let group = membership.group_of(kind, key);
+            if let Some(n) = counts.get_mut(group.map_or(0, |g| g + 1)) {
                 *n += 1;
             }
+            items.entry((group, kind)).or_default().push(Shown { kind, key, name, group });
         }
         let empty = lib.items().next().is_none() && lib.groups.is_empty();
         View {
@@ -503,13 +504,10 @@ impl<'a> View<'a> {
     fn kinds(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, group: Option<usize>, acts: &RefCell<Vec<Act>>) -> bool {
         let mut any = false;
         for kind in KINDS {
-            let shown: Vec<&Shown<'a>> = self.items.iter().filter(|item| item.kind == kind && item.group == group).collect();
-            if shown.is_empty() {
-                continue;
-            }
+            let Some(shown) = self.items.get(&(group, kind)) else { continue };
             any = true;
             Text::new(heading(kind)).shade(Shade::Muted).show(ui);
-            self.collection(ui, cx, kind, &shown, group, acts);
+            self.collection(ui, cx, kind, shown, group, acts);
         }
         any
     }
@@ -518,9 +516,9 @@ impl<'a> View<'a> {
     /// styles always), else chips and tiles. An item drags to another place in it, onto the
     /// canvas or into another group; one of its kind dragged from another collection, and art or
     /// a swatch, lands where it is dropped.
-    fn collection(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, kind: ItemKind, shown: &[&Shown<'a>], group: Option<usize>, acts: &RefCell<Vec<Act>>) {
+    fn collection(&self, ui: &mut Ui, cx: &mut BodyCx<'_>, kind: ItemKind, shown: &[Shown<'a>], group: Option<usize>, acts: &RefCell<Vec<Act>>) {
         let keys: Vec<&str> = shown.iter().map(|item| item.key).collect();
-        let source = keyed(shown, |item: &&Shown<'a>| item.key.to_string());
+        let source = keyed(shown, |item: &Shown<'a>| item.key.to_string());
         let takes = DropKind::new::<PanelDrag>(
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
