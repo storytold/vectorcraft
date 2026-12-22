@@ -844,6 +844,9 @@ impl Document {
     /// Remove the nodes `ids` names, as [`Document::remove_many`] does, and put the node that `make`
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
     /// index less the number of listed nodes below it there. Returns the new node's id.
+    ///
+    /// It fails and leaves the document as it was when that takes the last source a Template
+    /// Repeater around the listed nodes can place ([`crate::RepeatSpec::has_template_source`]).
     pub fn wrap(&mut self, ids: &[NodeId], make: impl FnOnce(Vec<Arc<Node>>) -> Node) -> Result<NodeId, DocError> {
         let places = self.places(ids, false, |_| false)?;
         let last = ids.len().checked_sub(1);
@@ -858,6 +861,8 @@ impl Document {
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
+        let templates = self.templates_with_source(&places);
+        let before = (!templates.is_empty()).then(|| self.clone());
         let node = if needs_path {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
             let mut inputs = vec![None; ids.len()];
@@ -883,7 +888,39 @@ impl Document {
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
         self.index.clear();
+        if let Some(before) = before
+            && !self.templates_keep_source(&templates)
+        {
+            *self = before;
+            return Err(DocError::Invalid("the Template Repeater around these objects needs a named source with positive width and height".into()));
+        }
         Ok(id)
+    }
+
+    /// The Template Repeaters that hold the nodes `places` lists and have a source to place.
+    fn templates_with_source(&self, places: &Places) -> Vec<NodeId> {
+        let mut around = BTreeMap::new();
+        for up in places.keys() {
+            let mut nodes = &self.layers;
+            for &i in up {
+                let Some(node) = nodes.get(i) else { break };
+                if let NodeKind::Repeat(spec) = &node.kind
+                    && spec.template_layout()
+                {
+                    around.insert(node.id, spec);
+                }
+                let Some(children) = node.children() else { break };
+                nodes = children;
+            }
+        }
+        let symbols = self.symbol_boxes();
+        around.into_iter().filter(|(_, spec)| spec.has_template_source(&symbols)).map(|(id, _)| id).collect()
+    }
+
+    /// Whether each of the Template Repeaters `ids` has a source to place.
+    fn templates_keep_source(&self, ids: &[NodeId]) -> bool {
+        let symbols = self.symbol_boxes();
+        ids.iter().all(|id| matches!(self.node(*id).map(|n| &n.kind), Some(NodeKind::Repeat(spec)) if spec.has_template_source(&symbols)))
     }
 
     /// Put each list of nodes in `items` directly above its anchor (`replace`: in its place), in

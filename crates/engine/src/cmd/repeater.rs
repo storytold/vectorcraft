@@ -204,19 +204,13 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
     RepeaterTemplate::new(areas).ok_or_else(|| bad(cmd, "the template group needs named areas with positive width and height"))
 }
 
-fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
-    if grid.geometry == RepeaterGeometry::Template
-        && let Some(template) = &grid.template
+fn validate_template_sources(spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
+    if let RepeatKind::Repeater(grid) = &spec.kind
+        && grid.geometry == RepeaterGeometry::Template
+        && grid.template.is_some()
+        && !spec.has_template_source(&doc.symbol_boxes())
     {
-        let names: std::collections::HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
-        let symbols = doc.symbol_boxes();
-        let fits = spec.repeated().iter().any(|node| {
-            template_name(node).is_some_and(|name| names.contains(name))
-                && node.geometric_bounds_with(&symbols).is_some_and(|bounds| bounds.width() > 0.0 && bounds.height() > 0.0)
-        });
-        if !fits {
-            return Err(bad(cmd, "name at least one source object with positive width and height to match a template area"));
-        }
+        return Err(bad(cmd, "name at least one source object with positive width and height to match a template area"));
     }
     Ok(())
 }
@@ -231,11 +225,9 @@ fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd
             continue;
         }
         let Some(NodeKind::Repeat(spec)) = staged.node(id).map(|n| &n.kind) else { continue };
-        let RepeatKind::Repeater(grid) = &spec.kind else { continue };
-        if validate_template_sources(spec, grid, staged, cmd).is_err()
+        if validate_template_sources(spec, staged, cmd).is_err()
             && let Some(NodeKind::Repeat(was)) = doc.node(id).map(|n| &n.kind)
-            && let RepeatKind::Repeater(old) = &was.kind
-            && validate_template_sources(was, old, doc, cmd).is_ok()
+            && validate_template_sources(was, doc, cmd).is_ok()
         {
             return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
         }
@@ -1054,7 +1046,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         kind: RepeatKind::Repeater(Box::new(grid.clone())),
         source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
     };
-    validate_template_sources(&proposed, &grid, doc, C)?;
+    validate_template_sources(&proposed, doc, C)?;
     if proposed.repeater_frame().is_none() {
         return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
     }
@@ -1170,7 +1162,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let mut proposed = spec.clone();
             proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            validate_template_sources(&proposed, &g, doc, C)?;
+            validate_template_sources(&proposed, doc, C)?;
         }
         if g != old {
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {

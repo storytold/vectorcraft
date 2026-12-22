@@ -1746,6 +1746,16 @@ impl RepeatSpec {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
     }
 
+    /// Whether this is a Template Repeater with a source that one of its areas can place: art with
+    /// the area's name and positive width and height along the Repeater's own axes, as the layout
+    /// measures it. Also true when the measurement runs out of layout work, which
+    /// [`Self::repeater_fit_valid_with_doc`] refuses.
+    pub fn has_template_source(&self, symbols: &SymbolBoxes<'_>) -> bool {
+        let count = NestedCount::new(None).with_template_symbols(Some(symbols));
+        self.template_sources(&count)
+            .is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| tile.bounds.width() > 0.0 && tile.bounds.height() > 0.0))
+    }
+
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
@@ -3278,6 +3288,56 @@ mod tests {
         assert!(doc.insert_below(vec![(NodeId(999), vec![copy()])]).is_err());
         assert!(doc.insert_below(vec![(boundary, vec![]), (boundary, vec![])]).is_err());
         assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn wrap_keeps_a_template_repeaters_last_source() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut doc = Document::new(200.0, 200.0);
+        let mut r = repeater(true);
+        for child in &mut r.source {
+            Arc::make_mut(child).id = doc.alloc_id();
+        }
+        Arc::make_mut(&mut r.source[0]).name = Some("Tile".into());
+        let source = r.source[0].id;
+        let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) }]).map(Box::new);
+        let (parent, group) = (doc.alloc_id(), doc.alloc_id());
+        doc.insert(None, 0, Node::new(parent, NodeKind::Repeat(r))).unwrap();
+
+        let before = doc.clone();
+        assert!(doc.wrap(&[source], |nodes| Node::group(group, nodes)).is_err(), "an unnamed group matches no area");
+        assert_eq!(doc, before);
+
+        let named = |nodes| Node { name: Some("Tile".into()), ..Node::group(group, nodes) };
+        assert_eq!(doc.wrap(&[source], named), Ok(group));
+        assert_eq!(doc.parent_of(source), Some(group));
+    }
+
+    #[test]
+    fn wrap_measures_template_sources_along_the_repeaters_axes() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        for (angle, placed) in [(0.0, false), (45.0, true)] {
+            let mut doc = Document::new(200.0, 200.0);
+            let mut r = repeater(true);
+            let mut line = Node::path(NodeId(0), shapes::line(Point::new(0.0, 20.0), Point::new(10.0, 20.0)), Appearance::default());
+            line.name = Some("Tile".into());
+            r.source.insert(0, Arc::new(line));
+            for child in &mut r.source {
+                Arc::make_mut(child).id = doc.alloc_id();
+            }
+            Arc::make_mut(&mut r.source[1]).name = Some("Tile".into());
+            let square = r.source[1].id;
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            grid.angle = angle;
+            grid.geometry = RepeaterGeometry::Template;
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) }]).map(Box::new);
+            let (parent, group) = (doc.alloc_id(), doc.alloc_id());
+            doc.insert(None, 0, Node::new(parent, NodeKind::Repeat(r))).unwrap();
+            // The level line that is left has a height only along turned axes.
+            assert_eq!(doc.wrap(&[square], |nodes| Node::group(group, nodes)).is_ok(), placed, "angle {angle}");
+        }
     }
 
     #[test]

@@ -160,6 +160,72 @@ fn a_nested_repeater_cannot_lose_its_templates_only_source() {
     s.execute("object.repeater.options", &json!({"ids": [inner.0], "spaceX": 5})).unwrap();
 }
 
+/// A Template Repeater with one area, named "Tile", and `sources` as its shapes.
+fn tile_repeater(s: &mut Session, sources: &[NodeId]) -> NodeId {
+    let boundary = rect(s, 0.0, 0.0, 80.0, 40.0);
+    let area = rect(s, 150.0, 0.0, 20.0, 20.0);
+    name(s, area, "Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let ids: Vec<u64> = sources.iter().chain([&boundary, &template]).map(|id| id.0).collect();
+    let params = json!({"ids": ids, "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false});
+    id_of(&s.execute("object.repeater.make", &params).unwrap())
+}
+
+/// Run `command`, which the Template Repeater around its objects refuses, and check that it changes
+/// nothing.
+fn refused_by_template(s: &mut Session, command: &str, params: &Value) {
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(s);
+    let error = s.execute(command, params).unwrap_err().to_string();
+    assert!(error.contains("the Template Repeater around these objects"), "{command}: {error}");
+    assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    assert_eq!(undo_steps(s), steps, "{command}");
+}
+
+#[test]
+fn wrapping_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let outer = tile_repeater(&mut s, &[art, spare]);
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+
+    let nested = json!({"ids": [art.0, spare.0], "boundary": spare.0});
+    refused_by_template(&mut s, "object.repeater.make", &nested);
+    // The new Repeater goes where the outside boundary is, so the source leaves its Repeater.
+    refused_by_template(&mut s, "object.repeater.make", &json!({"ids": [art.0, outside.0], "boundary": outside.0}));
+    for command in ["object.repeat.grid", "object.repeat.radial", "object.repeat.mirror", "object.group"] {
+        refused_by_template(&mut s, command, &json!({"ids": [art.0]}));
+    }
+
+    // With another source for the area, the same command makes the nested Repeater.
+    let other = id_of(&s.execute("object.repeat.grid", &json!({"ids": [spare.0]})).unwrap());
+    name(&mut s, other, "Tile");
+    let inner = id_of(&s.execute("object.repeat.grid", &json!({"ids": [art.0]})).unwrap());
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(inner), Some(outer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn a_nested_repeater_that_empties_a_named_source_is_refused() {
+    let mut s = session();
+    let boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let tile = id_of(&s.execute("object.group", &json!({"ids": [boundary.0, art.0]})).unwrap());
+    name(&mut s, tile, "Tile");
+    tile_repeater(&mut s, &[tile]);
+    // A ring wider than the boundary places no copies, so the named group has nothing to draw.
+    let params = json!({
+        "ids": [boundary.0, art.0], "boundary": boundary.0, "geometry": "shapes", "clipped": false,
+        "shapeOptions": {"guide": "circle", "radius": 500, "ringSpacing": 10, "rings": 1}
+    });
+    refused_by_template(&mut s, "object.repeater.make", &params);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({"ids": [boundary.0, art.0], "boundary": boundary.0})).unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(tile));
+}
+
 #[test]
 fn template_areas_leave_out_compound_clipping_paths() {
     let mut s = session();
