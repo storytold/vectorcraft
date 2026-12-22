@@ -644,6 +644,11 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool) -> (U
     (used, src_brushes, families, dimension_families)
 }
 
+/// The names of the symbols of `src` that `nodes` use, directly or through other resources.
+pub(super) fn used_symbols(src: &Document, nodes: &mut [Node]) -> BTreeSet<String> {
+    collect_resources(src, nodes, false).0.symbols.into_iter().collect()
+}
+
 struct RasterInks<'a> {
     aliases: BTreeMap<String, String>,
     images: BTreeMap<&'a str, vectorcraft_doc::ImageBlob>,

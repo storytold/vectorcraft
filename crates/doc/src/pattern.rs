@@ -449,7 +449,7 @@ pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scalin
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
 /// inside mask art included.
-pub(crate) fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let linked = mask.linked;
         let art = Arc::make_mut(&mut mask.art);
