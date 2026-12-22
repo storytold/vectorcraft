@@ -186,8 +186,8 @@ fn missing_runs_with_shared_face_names_keep_their_styles() {
     for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
         let svg = export_full(&d, &ExportOptions { styling, ..Default::default() }, None).svg;
         let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
-        for style in ["Regular", "Bold"] {
-            let face = format!("\"{LEGACY}\", \"{FAMILY}\", \"{style}\"");
+        for (style, weight) in [("Regular", 400), ("Bold", 700)] {
+            let face = format!("\"{LEGACY}\", \"{FAMILY}\", \"{style}\", {weight} normal");
             assert!(xml.descendants().any(|n| n.attribute("data-vc-face") == Some(face.as_str())), "{svg}");
         }
         let svg = svg.replace("Runsharetest", "Missingrunsharetest");
@@ -201,8 +201,7 @@ fn missing_runs_with_shared_face_names_keep_their_styles() {
     }
 }
 
-/// What export says of a face's names is read only with the list it was written for, and when the
-/// first of them is only another face's of the family, which shares it.
+/// Face metadata applies while the list, weight and slant match and the first name belongs to the family or is missing.
 #[test]
 fn what_export_says_of_a_face_goes_with_its_list() {
     let face = |style, legacy, postscript| FamilyStyle { style, legacy, postscript, weight: 400, italic: true };
@@ -211,11 +210,11 @@ fn what_export_says_of_a_face_goes_with_its_list() {
     for (list, said, family, style) in [
         (
             "'Sharetest Sans Skinny', SharetestSans-Skinny, 'Sharetest Sans'",
-            "'Sharetest Sans Skinny', 'Sharetest Sans', 'Skinny'",
+            "'Sharetest Sans Skinny', 'Sharetest Sans', 'Skinny', 400 normal",
             "Sharetest Sans",
             "Skinny",
         ),
-        ("'Sharetest Other', SaidSans-X, 'Said Sans'", "'Sharetest Other', 'Said Sans', 'X'", "Sharetest Other", "Regular"),
+        ("'Sharetest Other', SaidSans-X, 'Said Sans'", "'Sharetest Other', 'Said Sans', 'X', 400 normal", "Sharetest Other", "Regular"),
         ("'Said Names', SaidSans-X, 'Said Sans'", "'Said Names', 'Said Sans'", "Said Names", "Regular"),
     ] {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{list}" data-vc-face="{said}">A</text></svg>"#);
@@ -228,10 +227,33 @@ fn what_export_says_of_a_face_goes_with_its_list() {
         ("'Edited Sans', serif", "Edited Sans", "Regular"),
     ] {
         let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{list}" data-vc-face="'Edited Names', 'Edited Sans', 'Skinny Cut'">A</text></svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{list}" data-vc-face="'Edited Names', 'Edited Sans', 'Skinny Cut', 400 normal">A</text></svg>"#
         );
         assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{list}");
     }
+    for (declared, recorded, family, style) in [
+        (r#"font-weight="bold" font-style="italic""#, ", 700 italic", "Edited Sans", "Skinny Cut"),
+        (r#"style="font-weight:700; font-style:italic""#, ", 700 italic", "Edited Sans", "Skinny Cut"),
+        (r#"font-weight="400" font-style="italic""#, ", 700 italic", "Edited Names", "Italic"),
+        (r#"font-weight="bold" font-style="normal""#, ", 700 italic", "Edited Names", "Bold"),
+        (r#"font-weight="normal" font-style="normal""#, ", 400 normal", "Edited Sans", "Skinny Cut"),
+        ("", "", "Edited Names", "Regular"),
+        ("", ", 0 normal", "Edited Names", "Regular"),
+        ("", ", 400 invalid", "Edited Names", "Regular"),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'Edited Names', EditedSans-X, 'Edited Sans'" data-vc-face="'Edited Names', 'Edited Sans', 'Skinny Cut'{recorded}" {declared}>A</text></svg>"#
+        );
+        assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{svg}");
+    }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g style="font-weight:bold; font-style:italic"><text x="1" y="20" font-family="'Edited Names', EditedSans-X, 'Edited Sans'" data-vc-face="'Edited Names', 'Edited Sans', 'Skinny Cut', 700 italic">A<tspan font-weight="normal">B</tspan></text></g></svg>"#;
+    let mut found = vec![];
+    import(svg).unwrap().walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())));
+        }
+    });
+    assert_eq!(found, [("Edited Sans", "Skinny Cut"), ("Edited Names", "Italic")].map(|(f, s)| (f.to_string(), s.to_string())));
 }
 
 /// A legacy family name that CSS reads as a word of its own is quoted, and leads back to the face.

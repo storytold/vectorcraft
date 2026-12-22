@@ -97,23 +97,35 @@ fn quoted_family(v: &str) -> Option<(String, &str)> {
 }
 
 /// Attribute our export writes on type whose `font-family` lists a face's own names before its
-/// family: the first of those names, the family and the style, as three CSS strings.
+/// family: the first name, family and style as three CSS strings, then the declared weight and slant.
 pub(crate) const FACE: &str = "data-vc-face";
 
-/// What a [`FACE`] attribute says.
+/// The face and the list, weight and slant it was written for.
 struct ExportedFace {
     /// The first name of the list it was written for.
     first: String,
     family: String,
     style: String,
+    weight: u16,
+    italic: bool,
 }
 
-/// What [`FACE`] attribute `v` says. `None` when it doesn't start with three strings with text.
+/// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant.
 fn exported_face(v: &str) -> Option<ExportedFace> {
     let (first, rest) = quoted_family(v.trim_start())?;
     let (family, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
-    let (style, _) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
-    let face = ExportedFace { first, family, style };
+    let (style, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let mut values = rest.trim_start().strip_prefix(',')?.split_ascii_whitespace();
+    let weight = values.next()?.parse::<u16>().ok().filter(|w| (1..=1000).contains(w))?;
+    let italic = match values.next()? {
+        "normal" => false,
+        "italic" => true,
+        _ => return None,
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    let face = ExportedFace { first, family, style, weight, italic };
     [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
 }
 
@@ -1079,18 +1091,19 @@ impl Ctx {
         let css = &self.css;
         let mut st = CharStyle::default();
         let mut listed_style = None;
+        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
+        let weight = self.weight(n);
         // The element that gives the list is the one whose attribute says what it names.
         let listed = self.lineage(n).find_map(|a| {
             let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
-            Some((families, a.attribute(FACE).and_then(exported_face)))
+            let face = a.attribute(FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
+            Some((families, face))
         });
         if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
             (st.font_family, listed_style) = (family, style);
         }
         let size = self.font_size(n);
         st.size = size;
-        let italic = self.prop(n, "font-style").is_some_and(|s| s == "italic" || s == "oblique");
-        let weight = self.weight(n);
         st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
         let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));

@@ -65,7 +65,9 @@ impl Writer<'_> {
         let mut p = css::font_props(st, &face, &len);
         // The face's own names don't say which family and style they are of once it isn't installed.
         if face.families.len() > 1 {
-            p.push((FACE, [face.first(), &st.font_family, &st.font_style].map(css_string).join(", ")));
+            let names = [face.first(), &st.font_family, &st.font_style].map(css_string).join(", ");
+            let slant = if face.italic { "italic" } else { "normal" };
+            p.push((FACE, format!("{names}, {} {slant}", face.weight)));
         }
         // Character paints resolve in the text's space (`to_user` maps it into user space).
         let (bounds, to_user) = space;
