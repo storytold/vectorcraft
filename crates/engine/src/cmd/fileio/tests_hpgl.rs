@@ -832,7 +832,8 @@ fn a_plot_of_the_arts_bounds_measures_a_layers_effect_by_all_its_members() {
 }
 
 /// An instance's own geometry effect works by the box of its symbol's whole art, including paths
-/// that paint nothing, whether the instance is on a layer or in symbol art.
+/// that paint nothing, whether the instance is on a layer or in symbol art. An instance of the same
+/// symbol without an effect is measured without those paths.
 #[test]
 fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
     use craft_geom::{Affine, Rect};
@@ -854,6 +855,12 @@ fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
         // The whole art's box runs from x 10 to 320, so x maps to 2x - 165 and the square starts at -145.
         let b = super::export_art_bounds(&d, "hpgl").unwrap();
         assert!((b.x0 + 145.0).abs() < 1e-6, "nested: {nested}, {b:?}");
+
+        // The square of a plain instance ends at x 5030, and the path that paints nothing at 5320.
+        let plain = plot_instance(&mut d, "Mixed", Affine::translate((5000.0, 0.0)));
+        plot_on_layer(&mut d, plain);
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        assert!((b.x0 + 145.0).abs() < 1e-6 && (b.x1 - 5030.0).abs() < 1e-6, "nested: {nested}, a plain instance too: {b:?}");
     }
 }
 
