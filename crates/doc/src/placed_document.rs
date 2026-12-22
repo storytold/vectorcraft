@@ -28,6 +28,9 @@ use vectorcraft_color::{Color, Paint};
 
 use crate::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol};
 
+mod graph_designs;
+use graph_designs::PlacedDesigns;
+
 /// A placed document: an artboard of another VectorCraft file, a page of a PDF or `.ai` file, or
 /// an EPS file's art, shown as one locked object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -398,36 +401,38 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. Only the
-    /// subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. The designs
+    /// that the art's graphs name join the document's. Only the subtrees holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document) {
+        fn update(n: &mut Arc<Node>, doc: &Document, designs: &PlacedDesigns) {
             if !holds(n) {
                 return;
             }
-            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
+                designs.rename_in(&mut g, &p.key);
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc);
+                update(&mut m.art, doc, designs);
             }
             for c in n.children_mut().into_iter().flatten() {
-                update(c, doc);
+                update(c, doc, designs);
             }
         }
         if self.has_placed() {
+            let designs = PlacedDesigns::join(self);
             let doc = self.clone();
             for root in roots_mut(self) {
-                update(root, &doc);
+                update(root, &doc, &designs);
             }
         }
     }

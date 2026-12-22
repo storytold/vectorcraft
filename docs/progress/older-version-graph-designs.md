@@ -1,0 +1,1 @@
+A save for a version before placed documents (`version` below 4) holds the graph designs that the graphs of placed files name for their columns, bars and markers, so the graphs keep their designs when they are drawn again. A design whose name the document uses for a different one gets a free name (`Coin 2`).

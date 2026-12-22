@@ -17779,8 +17779,12 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   multiple files. A write that the operating system refuses later can still leave some of the files written.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
-  brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
-  documents in a brush's art as groups of the art they show.
+  brush's art shows embedded keeps its pixels either way.
+- A `version` below 4 saves every placed document, those in the art of the stored brushes included, as a group of the
+  art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
+  that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
+  the name of a design that its file does not hold, or that would pass the 1,000 designs a document keeps, when the
+  document has a design under that name.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves

@@ -3106,7 +3106,8 @@ fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_
 
 /// Placing a file without Link, Break Link and Expand Envelope bring in the design that a graph of
 /// the file draws its columns with, under a free name where the document has another of that name,
-/// as one undo step. New data draws the columns with it again.
+/// as one undo step. New data draws the columns with it again. A save for a version before placed
+/// documents holds the design in the same way.
 #[test]
 fn placed_graphs_keep_the_designs_of_their_file() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3126,11 +3127,20 @@ fn placed_graphs_keep_the_designs_of_their_file() {
     s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
     save(&mut s, &src);
 
-    for way in ["place", "break link", "envelope"] {
+    for way in ["place", "break link", "envelope", "older version"] {
         let mut s = session();
         coin(&mut s, BLUE);
         if way == "place" {
             s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
+        } else if way == "older version" {
+            // The saved art keeps its ids: keep the document's apart from the file's.
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
+            place(&mut s, &src);
+            let older = dir.file("older.vectorcraft");
+            s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+            s = session();
+            open(&mut s, &older);
+            assert!(!s.doc().unwrap().doc.has_placed());
         } else {
             let id = place(&mut s, &src);
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -3159,6 +3169,9 @@ fn placed_graphs_keep_the_designs_of_their_file() {
         s.doc().unwrap().doc.node(*graph).unwrap().walk(&mut |n| fills.push(n.appearance.fill_paint()));
         assert!(fills.contains(&solid(RED)) && !fills.contains(&solid(BLUE)), "{way}: {fills:?}");
 
+        if way == "older version" {
+            continue;
+        }
         s.execute("edit.undo", &json!({})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(designs(&s), [("Coin".to_owned(), solid(BLUE))], "{way}: one undo step");

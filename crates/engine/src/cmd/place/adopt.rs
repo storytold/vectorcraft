@@ -127,18 +127,7 @@ fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl Fn
 /// The paints of `graph` and the designs its series name.
 fn graph_refs(graph: &mut GraphSpec, f: &mut impl FnMut(Ref)) {
     vectorcraft_doc::swatches::graph_paints_mut(graph).for_each(|paint| paint_refs(paint, f));
-    for marker in graph.series_markers.iter_mut().filter(|marker| marker.is_some()) {
-        f(Ref::GraphDesign(marker));
-    }
-    for series in &mut graph.series_columns {
-        let Some(column) = series else { continue };
-        let mut design = Some(std::mem::take(&mut column.design));
-        f(Ref::GraphDesign(&mut design));
-        match design {
-            Some(design) => column.design = design,
-            None => *series = None,
-        }
-    }
+    graph.map_designs(|design| f(Ref::GraphDesign(design)));
 }
 
 /// Every resource reference in `n` and its descendants.
@@ -320,18 +309,6 @@ fn same_pattern(dst: &Document, a: &PatternDef, b: &PatternDef) -> bool {
 /// Do graph designs `a` and `b` draw the same, whatever ids their art has ([`canon`])?
 fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
     Arc::ptr_eq(&a.art, &b.art) || canon(dst, &a.art) == canon(dst, &b.art)
-}
-
-/// The start of the numbered variants of graph design `name` (`Coin` of `Coin 2`): `name`, cut so
-/// that a variant is no longer than a design's name can be.
-fn design_stem(name: &str) -> &str {
-    // A space and the number. Two documents hold at most twice as many designs as one can.
-    const NUMBER: usize = 5;
-    if name.chars().count() + NUMBER <= GraphDesign::MAX_NAME {
-        return name;
-    }
-    let end = name.char_indices().nth(GraphDesign::MAX_NAME - NUMBER).map_or(name.len(), |(at, _)| at);
-    name[..end].trim_end()
 }
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches, graph
@@ -569,7 +546,7 @@ fn reusable_name(
             taken.extend(maps[6].iter().filter(|(name, _)| **name != key.1).filter_map(|(_, (new, _))| new.clone()));
             matching_name(
                 &key.1,
-                design_stem(&key.1),
+                GraphDesign::numbered_stem(&key.1),
                 &dst.graph_designs,
                 &taken,
                 |design| &design.name,
@@ -1226,7 +1203,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         unshare(&mut patterns, &pat, &used.patterns, |c| dst.pattern(c).is_some());
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
         for name in des {
-            let stem = design_stem(&name);
+            let stem = GraphDesign::numbered_stem(&name);
             let free = unique_name(stem, |c| {
                 c == stem
                     || dst_design(c).is_some()
