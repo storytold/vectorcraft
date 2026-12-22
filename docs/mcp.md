@@ -12224,7 +12224,8 @@ the first one moved to 50, become 50 and 75. The anchor stays where it is (or wh
 a corner anchor each handle keeps its own direction. An (x, y) past the anchor retracts both handles, a retracted other
 handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
 ("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or
-`link` true ("`independent` and `proportional` cannot both be true", naming the param). A request that leaves both
+`link` true ("`independent` and `proportional` cannot both be true", naming the param), or with an invalid `which`
+("`which` must be one of in, out"). A request that leaves both
 handles as they are records no undo step. `text.setPathHandle` takes `proportional` in the same way for type on a path,
 measured on the page, and `object.blend.spine.moveAnchor` with `handle` for a blend's spine point; without `handle` it
 is refused. These rules are VectorCraft's own.

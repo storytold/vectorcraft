@@ -840,7 +840,7 @@ fn a_scaling_drag_covers_type_on_a_path_in_drawn_space_and_blend_spines() {
 
 /// The three commands that place a handle: `proportional` records no undo step when both handles
 /// are already there, and is refused with a param that places the other handle otherwise, with a
-/// value that is not true or false, and for a handle without a length.
+/// value that is not true or false, for an unknown handle side, and for a handle without a length.
 #[test]
 fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
     let with = |base: &Value, extra: Value| {
@@ -867,8 +867,11 @@ fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
             let both = with(there, json!({"proportional": true, other: true}));
             refused(&mut s, command, both, &format!("`{other}` and `proportional` cannot both be true"));
         }
-        // The first anchor's incoming handle has no length.
         let side = if there.get("handle").is_some() { "handle" } else { "which" };
+        let unknown = with(there, json!({"proportional": true, side: "inn"}));
+        let message = if side == "handle" { "handle must be in or out" } else { "`which` must be one of in, out" };
+        refused(&mut s, command, unknown, message);
+        // The first anchor's incoming handle has no length.
         let none = with(there, json!({"proportional": true, "anchor": 0, side: "in"}));
         refused(&mut s, command, none, "`proportional` scales a handle that has a length");
     }

@@ -886,11 +886,12 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing id"))?;
     let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
-    let out = str_param(p, "which") != Some("in");
     let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
     if is_proportional(p, "path.setHandle")? {
+        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
         return scale_handle_pair(s, p, id, si, ai, out, pos);
     }
+    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, "path.setHandle")? {
         return link_handle(s, p, id, si, ai, out, pos);
     }
