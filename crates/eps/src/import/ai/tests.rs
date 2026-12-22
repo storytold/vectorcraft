@@ -2697,15 +2697,50 @@ fn a_color_other_art_sets_in_a_clipping_group_ends_with_it() {
     // again after the groups where other art set it, so those go back as before, also when the
     // clipping path paints with one.
     let square = |x: f64| rect_path(x, 20.0, x + 50.0, 80.0);
-    for op in ["n", "b"] {
-        let clip = format!("q\n0 0 1 0 k\n0 0 0 1 K\n{}b\n{}H\nW\n{op}\nQ\n", square(60.0), square(70.0));
-        let body = format!("0 1 0 0 k\n1 0 0 0 K\n{}b\n{clip}{}b\n", square(0.0), square(140.0));
-        let a = art(&read_ok(&layer(&body)).doc);
-        assert_eq!(a.len(), 3, "{a:#?}");
-        let stroke = a[2].appearance.stroke().and_then(|s| s.paint.color());
+    let (yellow, black) = ("0 0 1 0 k\n", "0 0 0 1 K\n");
+    let colors = format!("{yellow}{black}");
+    let path = format!("{colors}{}b\n", square(60.0));
+    // Legacy type: its characters, its type path, and that path stroked after its fill.
+    let frame = |paint: &str| format!("1 To\n1 0 0 1 60 80 0 Tp\n{paint}TP\nTO\n");
+    let type_path = frame(&format!("{colors}{}b\n", square(60.0)));
+    let stroked_type_path = frame(&format!("{yellow}{}F\n{black}1 BB\n", square(60.0)));
+    let mask = format!(
+        "{colors}%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 1 0 0 1 60 80 ] 4 1 0 Xh\n\
+         [ 1 0 0 1 60 80 ] 0 0 4 1 4 1 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 2\rXI\n60%%EndData\r\nXH\r\n%AI5_EndRaster\r\nF\n"
+    );
+    // A nested group whose art paints with the colors set before it.
+    let nested = format!("{colors}q\n{}b\n{}W\nn\nQ\n", square(60.0), square(65.0));
+    let masked = format!(
+        "{0}b\n{colors}%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_60 20 m\n%_60 50 L\n%_90 50 L\n%_f\n%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n",
+        square(60.0)
+    );
+    for (name, art_, op) in [
+        ("a path", path.as_str(), "n"),
+        ("a path", &path, "b"),
+        ("type", &point_type(&colors, "Hi"), "b"),
+        ("a type path", &type_path, "b"),
+        ("a stroked type path", &stroked_type_path, "b"),
+        ("an image mask", &mask, "b"),
+        ("a nested group", &nested, "b"),
+        ("an opacity mask", &masked, "b"),
+    ] {
+        let clip = format!("q\n{art_}{}H\nW\n{op}\nQ\n", square(70.0));
+        let a = art(&legacy_read(&format!("0 1 0 0 k\n1 0 0 0 K\n{}b\n{clip}{}b\n", square(0.0), square(140.0))).doc);
+        let last = a.last().expect("the art");
+        assert!(matches!(last.kind, NodeKind::Path { .. }), "{name}: {last:?}");
+        let stroke = last.appearance.stroke().and_then(|s| s.paint.color());
         let before = (Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
-        assert_eq!((fill(&a[2]).color(), stroke), before, "{op}");
+        assert_eq!((fill(last).color(), stroke), before, "{name}, {op}");
     }
+}
+
+#[test]
+fn a_clipping_path_with_no_points_keeps_no_color_after_its_group() {
+    // GUARDS: `W f` with no path makes no clipping path, but its white stayed after `Q`.
+    let square = rect_path(0.0, 0.0, 50.0, 50.0);
+    let a = art(&read_ok(&layer(&format!("0 g\nq\n1 g\nW\nf\nQ\n{square}f\n"))).doc);
+    let last = a.last().expect("the art");
+    assert_eq!(fill(last).color(), Some(Color::gray(1.0)), "the black from before the group");
 }
 
 #[test]

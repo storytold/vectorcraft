@@ -558,6 +558,7 @@ impl Reader<'_> {
         let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
         let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
         let unread = unread_fill || unread_stroke;
+        self.gs.used_by_art();
         let gs = self.gs.clone();
         let mut items = vec![];
         if fill && !unread_fill {
@@ -582,6 +583,7 @@ impl Reader<'_> {
     /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`. A
     /// stroke whose pattern isn't read is left out, and the text path is marked as having unread paint.
     pub(super) fn stroke_text_path(&mut self, close_path: bool) {
+        self.gs.used_by_art();
         let gs = self.gs.clone();
         let stroke = self.stroke_layer(gs.stroke.clone(), &gs);
         let unread = self.pending_unread_stroke;
@@ -910,6 +912,7 @@ impl Reader<'_> {
             t.vertical = brk.as_ref().map_or(st.vertical, |b| b.vertical);
         }
         t.direction_changed |= st.vertical != t.vertical || brk.as_ref().is_some_and(|b| b.vertical != t.vertical);
+        self.gs.used_by_art();
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !t.vertical;

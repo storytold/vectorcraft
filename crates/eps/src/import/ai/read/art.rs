@@ -351,13 +351,13 @@ impl<'a> Reader<'a> {
             "b" => (true, true),
             _ => (false, false),
         };
+        if bp.elements().is_empty() {
+            return Ok(());
+        }
         self.gs.fill_for.painted(clip && fill && fill_paint.is_none());
         // `1 BB` can still stroke a clipping path a gradient fills ([`Self::stroke_last`]).
         if stroke || !clip || fill_paint.is_none() {
             self.gs.stroke_for.painted(clip && stroke && stroke_paint.is_none());
-        }
-        if bp.elements().is_empty() {
-            return Ok(());
         }
         if op.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
             close(&mut bp);
@@ -823,7 +823,8 @@ impl<'a> Reader<'a> {
 
     /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
     /// solid color.
-    fn mask_paint(&self) -> Paint {
+    fn mask_paint(&mut self) -> Paint {
+        self.gs.used_by_art();
         match &self.gs.fill {
             p @ Paint::Solid { .. } => p.clone(),
             _ => Paint::solid(vectorcraft_color::Color::BLACK),

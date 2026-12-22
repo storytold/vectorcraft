@@ -98,7 +98,8 @@ impl<'a> Reader<'a> {
         // aside: the writer leaves out paint that doesn't change, so a mask rectangle with no color
         // of its own takes the white of the art before it, not a fresh state's black, which hides
         // what it masks. Lock, visibility and transparency start afresh, as a dictionary's art does.
-        if let Some(f) = self.frames.iter().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+        if let Some(f) = self.frames.iter_mut().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+            f.gs.used_by_art();
             self.gs.take_paint(&f.gs);
             (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
         }

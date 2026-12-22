@@ -121,6 +121,14 @@ impl GState {
         (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
         (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
     }
+
+    /// After art that isn't painted as a path of its own (type and its type path, an image mask, a
+    /// clipping group, an opacity mask): the colors set before it weren't set for the clipping path
+    /// that follows. As after a path ([`SetFor::painted`]), that is both, also one the art doesn't use.
+    pub(crate) fn used_by_art(&mut self) {
+        self.fill_for.painted(false);
+        self.stroke_for.painted(false);
+    }
 }
 
 impl Default for GState {

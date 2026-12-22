@@ -120,6 +120,7 @@ impl<'a> Reader<'a> {
             // as the files write the color again after those. One the clipping path of a nested group sets
             // is taken to stay after the outer group too: no file shows it either way.
             let kept = std::mem::replace(&mut self.gs, gs.clone());
+            self.gs.used_by_art();
             let now = &mut self.gs;
             (now.width, now.cap, now.join, now.miter, now.dash) = (kept.width, kept.cap, kept.join, kept.miter, kept.dash);
             (now.opacity, now.blend, now.isolate) = (kept.opacity, kept.blend, kept.isolate);
