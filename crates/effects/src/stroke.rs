@@ -33,8 +33,10 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile}
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
+pub(crate) use dash::MIN_ENTRY as MIN_DASH_ENTRY;
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
+pub(crate) use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
@@ -412,10 +414,11 @@ fn profile_outline(line: &BezPath, profile: &WidthProfile, st: &StrokeLayer, wid
     let Some(d) = st.dash.as_ref().and_then(|d| dash(line, d)) else {
         return width::width_outline(line, width, profile, st, tol, trim);
     };
-    let (mut out, lobes) = width::outline_spans(&d.path, &d.spans, width, profile, st, tol, trim);
+    let (mut out, lobes) = width::outline_spans(&d.path, (&d.spans, &d.span_closed), width, profile, st, tol, trim);
     for dot in &d.dots {
-        // The dot spans the profile's left and right widths there.
-        let (l, r) = profile.at(dot.t);
+        // The dot spans the profile's left and right widths there (at a shifted seam, the
+        // widths the outline draws either side of it).
+        let (l, r) = st.profile_width_at(profile, dot.t, dot.closed);
         let (l, r) = (l.max(0.0), r.max(0.0));
         let at = dot.at + width::left(dot.dir) * (width * (l - r) / 4.0);
         out.extend(dot_outline(&[Dot { at, ..*dot }], width * (l + r) / 2.0, st.cap, tol).iter());
@@ -662,7 +665,7 @@ fn point_dots(line: &BezPath) -> Vec<Dot> {
                 PathEl::CurveTo(a, b, c) => *a == at && *b == at && *c == at,
                 PathEl::ClosePath => true,
             });
-            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0 })
+            still.then_some(Dot { at, dir: kurbo::Vec2::new(1.0, 0.0), t: 0.0, closed: false })
         })
         .collect()
 }
@@ -671,6 +674,8 @@ fn point_dots(line: &BezPath) -> Vec<Dot> {
 mod tests;
 #[cfg(test)]
 mod tests_arrows;
+#[cfg(test)]
+mod tests_blend;
 #[cfg(test)]
 mod tests_fit;
 #[cfg(test)]

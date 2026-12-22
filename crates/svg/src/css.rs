@@ -50,6 +50,30 @@ pub(crate) fn blend_css(b: BlendMode) -> &'static str {
     }
 }
 
+/// `image-rendering` for an image whose pixels stay hard at any scale, each value for the viewers
+/// that know it, the last one a viewer supports winning: `optimizeSpeed` (SVG 1.1's own value,
+/// which resvg draws with nearest sampling), `pixelated` (CSS Images 3, which Chromium had before
+/// `crisp-edges`), then `crisp-edges`. `crisp-edges` last: at a scale that isn't a whole number, a
+/// viewer may smooth a `pixelated` image after scaling it up by a whole number, which adds partly
+/// covered pixels. The CSS values go in a style ([`hard_pixels_in_style`]). SVG Tiny 1.2 has
+/// `optimizeSpeed` alone.
+pub(crate) fn hard_pixels(tiny: bool) -> Props {
+    let mut p = vec![("image-rendering", "optimizeSpeed".to_string())];
+    if !tiny {
+        p.push(("image-rendering", "pixelated".to_string()));
+        p.push(("image-rendering", "crisp-edges".to_string()));
+    }
+    p
+}
+
+/// Whether `(k, v)` of `props` is one of [`hard_pixels`]' CSS values, which viewers ignore as an
+/// attribute: `crisp-edges`, and `pixelated` before it. A `pixelated` alone (the node's Pixelated
+/// setting) stays an attribute.
+pub(crate) fn hard_pixels_in_style(props: &[(&'static str, String)], (k, v): &(&'static str, String)) -> bool {
+    let hard = props.iter().any(|(k, v)| *k == "image-rendering" && v == "crisp-edges");
+    *k == "image-rendering" && (v == "crisp-edges" || (hard && v == "pixelated"))
+}
+
 /// An object's opacity, blend mode and isolation, and `display: none` when it is hidden (written
 /// only when hidden objects are kept).
 pub(crate) fn transparency(n: &Node) -> Props {
@@ -774,7 +798,7 @@ enum Corners {
 }
 
 /// The corners of a path that is an upright rectangle (a live one keeps its radii) or a whole,
-/// upright live ellipse; `None` for other shapes.
+/// upright live ellipse of 4 anchors or more; `None` for other shapes.
 fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     let upright = |xf: &Affine| {
         let [_, b, c, _, _, _] = xf.as_coeffs();
@@ -800,7 +824,8 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
                 Some(Corners::Round(radii.to_vec()))
             }
         }
-        Some(LiveShape::Ellipse { pie, xf, .. }) if upright(xf) => {
+        // The curves of 2 or 3 anchors stray visibly from the ellipse a border radius draws.
+        Some(LiveShape::Ellipse { pie, xf, anchors: 4.., .. }) if upright(xf) => {
             let sweep = (pie.1 - pie.0).abs();
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }

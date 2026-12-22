@@ -28,6 +28,10 @@ pub(super) fn app(dir: &std::path::Path, web: bool) -> (VectorcraftApp, Log) {
         }));
     }
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.services.write_new = Some(crate::testing::new_file_writer());
+    }
     // The files go to disk, where the tests read them back.
     app.services.write = Some(Box::new(|path: &str, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string())));
     let dir = dir.to_path_buf();
@@ -477,6 +481,70 @@ fn save_keeps_the_remembered_transparency_dither() {
     assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
 }
 
+/// The panes and the saved file show the artboard's background color, and the remembered
+/// `includeArtboardFill: false`, which the dialog has no field for, leaves it out of both.
+#[test]
+fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    for (include, corner) in [(true, [0, 0, 255, 255]), (false, [0, 0, 0, 0])] {
+        app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": include})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty(), "the panes asked for their pictures");
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "panes, includeArtboardFill {include}");
+        save(&mut app);
+        let path = dir.join("Untitled-1.png");
+        assert_eq!(pixels(&path).get_pixel(0, 0).0, corner, "file, includeArtboardFill {include}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
+    }
+}
+
+/// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
+/// says. A change of that preference while the dialog is open draws the panes and the Original
+/// picture again and drops the Optimize to File Size result.
+#[test]
+fn the_panes_and_the_file_follow_the_black_output_preference() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-black-output");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 60, "height": 40, "colorMode": "cmyk", "name": "Black"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24"})).unwrap();
+    let pane = |app: &VectorcraftApp| {
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        render.as_ref().unwrap().rgba[..3] == [0, 0, 0]
+    };
+    for (value, rich) in [("accurate", false), ("rich", true)] {
+        app.run("prefs.set", json!({"key": "blackOutput", "value": value})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert_eq!(pane(&app), rich, "panes, {value}");
+        save(&mut app);
+        let path = dir.join("Black.png");
+        assert_eq!(pixels(&path).get_pixel(30, 20).0[..3] == [0, 0, 0], rich, "file, {value}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    assert!(pane(&app));
+    app.web_export.optimized = Some(json!({"art": art_key(&app)}));
+    frame(&mut app);
+    assert!(app.web_export.optimized.is_some(), "the result holds for the art it measured");
+    app.run("prefs.set", json!({"key": "blackOutput", "value": "accurate"})).unwrap();
+    frame(&mut app);
+    assert!(!pane(&app), "the open dialog's panes follow the preference");
+    assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    assert!(app.web_export.optimized.is_none(), "the size measured with the other black is dropped");
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");
@@ -490,6 +558,89 @@ fn html_output_with_slices_saves_the_page_and_images() {
     assert!(std::fs::read_to_string(dir.join("Untitled-1.html")).unwrap().contains("images/Untitled-1_01.gif"));
     assert!(dir.join("images/Untitled-1_01.gif").exists());
     assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
+}
+
+/// A page's image that is there already, which the save panel did not ask about, is asked about
+/// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
+/// explicit path is also checked before replacement.
+#[test]
+fn save_asks_before_replacing_the_images_beside_the_page() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-replace");
+    let (mut app, _) = app(&dir, false);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let (page, image) = (dir.join("Untitled-1.html"), dir.join("images/Untitled-1.gif"));
+    std::fs::create_dir(dir.join("images")).unwrap();
+    std::fs::write(&image, b"other art").unwrap();
+    let asks_about_the_image = |app: &VectorcraftApp| {
+        let files = crate::dialogs::confirm::open_replace_files(app).unwrap_or_default();
+        files.iter().map(std::path::Path::new).eq([image.as_path()])
+    };
+    let exports = |app: &VectorcraftApp| app.session.journal.since(0).iter().filter(|(id, _)| id == "document.exportForWeb").count();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "html", json!(true));
+    frame(&mut app);
+    save(&mut app);
+    assert!(asks_about_the_image(&app));
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art", "nothing is written while it asks");
+    crate::tests::picks::answer_replace(&mut app, false);
+    settle(&mut app);
+    assert!(!page.exists(), "Cancel writes no page");
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art", "Cancel keeps the image");
+    assert_eq!(exports(&app), 0, "a canceled export is not journaled");
+    std::fs::write(&page, b"old page").unwrap();
+    let path = page.to_string_lossy().into_owned();
+    let r = app.run("file.saveForWeb", json!({"path": path, "output": "html", "format": "gif"})).unwrap();
+    assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
+    let files = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+    assert!(files.iter().any(|f| std::path::Path::new(f) == page));
+    assert!(files.iter().any(|f| std::path::Path::new(f) == image));
+    crate::tests::picks::answer_replace(&mut app, true);
+    settle(&mut app);
+    assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"), "OK writes the page");
+    assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"), "OK replaces the image");
+    assert_eq!(exports(&app), 1);
+}
+
+/// A request before a window is ready must fail explicitly rather than lose its continuation.
+#[test]
+fn an_early_web_export_refuses_a_replacement_without_a_window() {
+    for exists in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("sfw-early-request");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({})).unwrap();
+        app.services.exists = Some(Arc::new(move |_| exists));
+        let path = dir.join("page.gif");
+        let result = app.run("file.saveForWeb", json!({"path": path.to_string_lossy(), "format": "gif"}));
+        if exists {
+            assert!(result.unwrap_err().contains("window is not ready"));
+            assert!(!path.exists());
+        } else {
+            result.unwrap();
+            assert!(std::fs::read(path).unwrap().starts_with(b"GIF89a"));
+        }
+    }
+}
+
+/// OK of the replace question writes nothing once the drawing was reverted.
+#[test]
+fn save_asks_again_after_file_revert() {
+    let dir = vectorcraft_testkit::TempDir::new("sfw-replace-revert");
+    let (mut app, _) = app(&dir, false);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    app.session.execute("document.save", &json!({"path": at("saved.vectorcraft")})).unwrap();
+    app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let (page, image) = (dir.join("page.html"), dir.join("images/page.gif"));
+    std::fs::create_dir(dir.join("images")).unwrap();
+    std::fs::write(&image, b"other art").unwrap();
+    let r = app.run("file.saveForWeb", json!({"path": at("page.html"), "output": "html", "format": "gif"})).unwrap();
+    assert_eq!(r["pending"], crate::dialogs::confirm::REPLACE_FILES, "{r}");
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    crate::tests::picks::answer_replace(&mut app, true);
+    settle(&mut app);
+    assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+    assert!(!page.exists());
+    assert_eq!(app.ui.status, "The document was reverted. Reopen this dialog to continue.");
 }
 
 #[test]
@@ -507,8 +658,10 @@ fn the_web_downloads_and_has_no_browser_preview() {
 
 #[test]
 fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
+    // The document title "../..", joined from its two steps.
+    let parents = ["..", ".."].join("/");
     for (title, name) in
-        [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
+        [("Poster", "Poster"), (parents.as_str(), "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
     {
         assert_eq!(preview_folders::preview_name(title), name, "{title}");
     }
@@ -986,4 +1139,131 @@ fn params_text_names_the_dialog_key_ui_inspect_lists() {
     let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
     assert_eq!(key, "save-for-web");
     assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
+}
+
+/// Picker approval covers an existing page, while image approval never approves a newly created page.
+#[test]
+fn a_picked_page_appearing_during_confirmation_is_checked() {
+    for (existing, outcome) in [(false, "cancel"), (false, "accept"), (false, "fail"), (true, "accept")] {
+        let dir = vectorcraft_testkit::TempDir::new("sfw-picked-late-page");
+        let (mut app, _) = app(&dir, false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let (page, image) = (dir.join("page.html"), dir.join("images/page.gif"));
+        std::fs::create_dir(dir.join("images")).unwrap();
+        std::fs::write(&image, b"other art").unwrap();
+        if existing {
+            std::fs::write(&page, b"old page").unwrap();
+        }
+        let r = app.run("file.saveForWeb", json!({"output": "html", "format": "gif"})).unwrap();
+        assert_eq!(r["pending"], "fileDialog");
+        picker.answer_saved(&page.to_string_lossy(), None);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        let asked = crate::dialogs::confirm::open_replace_files(&app).unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked.iter().any(|p| std::path::Path::new(p) == image));
+        assert!(!asked.iter().any(|p| std::path::Path::new(p) == page));
+        if !existing {
+            std::fs::write(&page, b"late page").unwrap();
+        }
+        crate::tests::picks::answer_replace(&mut app, true);
+        if !existing {
+            assert_eq!(std::fs::read(&page).unwrap(), b"late page");
+            assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
+            if outcome == "fail" {
+                std::fs::remove_file(&page).unwrap();
+                std::fs::create_dir(&page).unwrap();
+                app.services.write = Some(Box::new(|_, _| Err("page write refused".into())));
+            }
+            crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        }
+        if outcome == "accept" {
+            assert!(std::fs::read_to_string(&page).unwrap().contains("images/page.gif"));
+            assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"));
+        } else {
+            assert_eq!(std::fs::read(&image).unwrap(), b"other art");
+            if outcome == "cancel" {
+                assert_eq!(std::fs::read(&page).unwrap(), b"late page");
+            } else {
+                assert!(app.ui.status.contains("page write refused"), "{}", app.ui.status);
+            }
+        }
+    }
+}
+
+/// A companion arriving during commit pauses without replacing it or rewriting the page on OK.
+#[test]
+fn web_exports_resume_the_retained_companion_after_a_commit_collision() {
+    for outcome in ["accept", "cancel", "fail"] {
+        let dir = vectorcraft_testkit::TempDir::new("web-commit-collision");
+        let (mut app, _) = app(&dir, false);
+        let page = dir.join("page.html");
+        let image = dir.join("images/page.gif");
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        let create = app.services.write_new.clone().unwrap();
+        app.services.write_new = Some(Arc::new(move |path, bytes| {
+            if path.ends_with("page.gif") {
+                std::fs::write(path, b"late image").map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+            create(path, bytes)
+        }));
+        let r = app.run("file.saveForWeb", json!({"path": page, "output": "html", "format": "gif"})).unwrap();
+        assert_eq!(r["pending"], "replaceFiles");
+        assert!(std::fs::read_to_string(&page).unwrap().contains("images/page.gif"));
+        assert_eq!(std::fs::read(&image).unwrap(), b"late image");
+        std::fs::write(&page, b"completed page changed").unwrap();
+        app.run("edit.clear", json!({})).unwrap();
+        if outcome == "fail" {
+            app.services.write = Some(Box::new(|_, _| Err("companion write refused".into())));
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        assert_eq!(std::fs::read(&page).unwrap(), b"completed page changed");
+        if outcome == "accept" {
+            assert!(std::fs::read(&image).unwrap().starts_with(b"GIF89a"));
+        } else {
+            assert_eq!(std::fs::read(&image).unwrap(), b"late image");
+            if outcome == "fail" {
+                assert!(app.ui.status.contains("companion write refused"));
+            }
+        }
+    }
+}
+
+/// Only a native save-panel answer exempts the selected page; setting path alone grants no approval.
+#[test]
+fn the_hosted_web_dialog_keeps_only_native_panel_approval() {
+    for (picked, fails) in [(false, false), (true, false), (true, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("web-hosted-approval");
+        let (mut app, _) = app(&dir, false);
+        let page = dir.join("Untitled-1.html");
+        std::fs::write(&page, b"old page").unwrap();
+        let selected = page.clone();
+        save_panel(&mut app, move |_| Some(selected.to_string_lossy().into_owned()));
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "html", json!(true));
+        if !picked {
+            set(&mut app, "path", json!(page));
+        }
+        if fails {
+            app.services.write = Some(Box::new(|_, _| Err("native page write refused".into())));
+        }
+        save(&mut app);
+        if fails {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
+            assert!(app.ui.status.contains("native page write refused"), "{}", app.ui.status);
+        } else if picked {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+            assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.gif"));
+        } else {
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
+            assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
+            crate::tests::picks::answer_replace(&mut app, false);
+            assert_eq!(std::fs::read(&page).unwrap(), b"old page");
+        }
+    }
 }

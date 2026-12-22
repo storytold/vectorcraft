@@ -38,6 +38,8 @@ pub struct LoadOptions {
     /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
     /// document and whose pages don't open as links ([`Self::text_as_for`]).
     pub text_as_default: Option<TextAs>,
+    /// Also apply the default to PDF pages imported from an .ai file.
+    pub text_as_default_for_ai: bool,
     /// A PDF's optional content groups become layers (else one layer per page, without the art
     /// that is off), and a PSD or PSB file's layers become layers (else its merged image opens).
     pub layers: bool,
@@ -88,6 +90,7 @@ impl Default for LoadOptions {
             grays: Grays::default(),
             text_as: TextAs::default(),
             text_as_default: None,
+            text_as_default_for_ai: false,
             layers: true,
             hidden_layers: false,
             layer_comp: None,
@@ -140,6 +143,10 @@ impl LoadOptions {
                 given_text_as.is_none().then_some(t)
             }
             None => None,
+        };
+        let text_as_default_for_ai = match p.get("textAsDefaultForAi").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "textAsDefaultForAi must be true or false"))?,
         };
         let layers = match p.get("layers").filter(|v| !v.is_null()) {
             None => true,
@@ -196,6 +203,7 @@ impl LoadOptions {
             grays,
             text_as,
             text_as_default,
+            text_as_default_for_ai,
             layers,
             hidden_layers,
             layer_comp,
@@ -217,10 +225,10 @@ impl LoadOptions {
     /// when the params gave none, `textAsDefault` for a PDF that carries neither an editor's copy of
     /// its art nor a VectorCraft document (`editor_copy`: Outlines would open it from its PDF content
     /// instead) and whose pages don't open as links (a linked page shows the file's own text). A `.ai`
-    /// or `.ait` file reads `textAs` only.
+    /// file can opt into the default for imported PDF pages; a `.ait` file reads `textAs` only.
     pub fn text_as_for(&self, format: &str, editor_copy: bool) -> TextAs {
         match self.text_as_default {
-            Some(t) if format == "pdf" && !editor_copy && !self.link_pages => t,
+            Some(t) if (format == "pdf" || (format == "ai" && self.text_as_default_for_ai)) && !editor_copy && !self.link_pages => t,
             _ => self.text_as,
         }
     }
@@ -239,17 +247,17 @@ impl LoadOptions {
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
-    /// `.ai` with Illustrator private data opens on its trim boxes by default,
-    /// with the bleed around them. An explicit crop-box request uses its crop box.
+    /// `.ai` with Illustrator private data opens on its trim boxes by default, with the bleed
+    /// around them. A PDF with the VectorCraft attachment and PDF-form editing data uses
+    /// its crop box, as does an explicit crop-box request.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
-            crop: if is_ai { CropTo::Trim } else { self.crop },
+            crop: self.page_crop(opened, editor_document),
             password: self.password.clone(),
             text_as: self.text_as,
             layers: self.layers,
@@ -257,6 +265,20 @@ impl LoadOptions {
             embedded_fonts: self.embedded_fonts,
             ..Default::default()
         })
+    }
+
+    /// The page box used for these import options. `editor_document` identifies a PDF-compatible
+    /// AI document. The Import PDF dialog uses the default options to pick its initial box.
+    pub fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
+        if !self.explicit_crop_box
+            && self.crop == CropTo::Crop
+            && opened.has_illustrator_data()
+            && (editor_document || !opened.has_editing_file() || opened.has_ai_private_data())
+        {
+            CropTo::Trim
+        } else {
+            self.crop
+        }
     }
 }
 
@@ -374,7 +396,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     let bounding = o.crop == CropTo::Bounding;
     // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
     // an explicit crop-box request keeps its crop boxes.
-    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    let crop = o.page_crop(&opened, matches!(super::extension(name).as_str(), "ai" | "ait"));
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();

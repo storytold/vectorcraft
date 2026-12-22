@@ -135,7 +135,6 @@ pub(crate) type Preset = (String, Value, Value, bool);
 
 /// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the rows
 /// and select entries made from them.
-// PLAN: the contract's `revision` field is the key of the memo `app.canvas.trace_presets`; it is not kept twice.
 #[derive(Debug)]
 pub(crate) struct PresetList {
     pub(crate) presets: Vec<Preset>,
@@ -153,13 +152,12 @@ impl PresetList {
     }
 }
 
-/// Every preset, built-in then saved. `imageTrace.presets` runs once for each revision of the saved
-/// presets ([`vectorcraft_engine::Session::trace_presets_revision`]); the list is kept in
-/// `app.canvas`, which the panel, the Control bar, Properties and Edit → Tracing Presets share.
+/// Every preset, built-in then saved. The panel, Control bar, Properties and Edit → Tracing Presets
+/// share this cache. A language change rebuilds the translated built-in labels.
 pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
-    let revision = app.session.trace_presets_revision();
+    let cache_key = (app.session.trace_presets_revision(), crate::i18n::current());
     if let Some((key, list)) = &app.canvas.trace_presets
-        && *key == revision
+        && *key == cache_key
     {
         return list.clone();
     }
@@ -173,7 +171,7 @@ pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
         })
         .unwrap_or_default();
     let list = Arc::new(PresetList::new(presets));
-    app.canvas.trace_presets = Some((revision, list.clone()));
+    app.canvas.trace_presets = Some((cache_key, list.clone()));
     list
 }
 
@@ -352,7 +350,9 @@ fn run_reporting(app: &mut VectorcraftApp, id: &str, params: Value) {
 /// View calls it; per the public documentation of the panel, that control is pressed and held to
 /// view the source image
 /// (<https://web.archive.org/web/20250831090623/https://helpx.adobe.com/illustrator/using/image-trace.html>).
-fn hold_source(app: &mut VectorcraftApp, down: bool) {
+/// `ctx` is the pass of the window the panel is drawn in, the main window or the panel's floating
+/// window: the canvas ends the hold when that window's primary button is up.
+fn hold_source(app: &mut VectorcraftApp, ctx: &egui::Context, down: bool) {
     let ids = app
         .session
         .active()
@@ -360,11 +360,12 @@ fn hold_source(app: &mut VectorcraftApp, down: bool) {
         .map(|st| st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(is_trace)).collect::<Vec<_>>())
         .filter(|ids| !ids.is_empty())
         .map(std::sync::Arc::new);
+    if ids.is_some() {
+        app.ui.trace_hold_viewport = ctx.viewport_id();
+    }
     if ids != app.ui.trace_hold_source {
         app.ui.trace_hold_source = ids;
-        if let Some(ctx) = &app.ui_ctx {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
 }
 
@@ -881,7 +882,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (mut retrace, held) = settings.inner.unwrap_or_default();
     let (preview_toggled, trace_clicked, expand_clicked) = actions;
     if !ui.is_sizing_pass() {
-        hold_source(app, t.any_trace && held);
+        hold_source(app, ui.ctx(), t.any_trace && held);
     }
     if preview_toggled {
         run_reporting(app, "imageTrace.preview", json!({}));
@@ -1046,9 +1047,9 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     }
     split_row(app, ui);
 
-    let data = RowsData::of_selection(app);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
     let (main, advanced) = rows::settings_group(ui, |ui| {
+        let data = RowsData::of_selection(app, &st.params);
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
         let advanced = Section::new(tl!("Advanced"))
             .open(Bind::bound(&mut app.ui.image_trace_advanced))

@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
@@ -51,7 +51,7 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
     pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found, bool)>,
-    meshes: FrameCache<(usize, usize), MeshEntry>,
+    meshes: FrameCache<(usize, usize, bool), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
@@ -186,13 +186,15 @@ struct Shown {
 
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
-/// objects and of type's characters, the address of each symbol instance's art, and the address of
+/// objects and of type's characters, the address of the art of each symbol that an instance or an
+/// inline graphic of type shows with its 9-slice guides and natural size, and the address of
 /// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
 /// the file is read), its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
-/// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
+/// and each shared symbol art once ([`first_seen`]). Placement metadata is hashed for each symbol
+/// reference. `shown` records the type, placed files, reads,
 /// such images and plug-in effects found, counting a placed file as one that can hold plug-in
 /// effects. Symbols are found by name in `symbols`.
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
@@ -216,15 +218,22 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     todo.extend(def.art.iter().map(|a| &**a));
                 }
             }
-            match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => {
-                    if let Some(s) = symbols.symbol(symbol) {
-                        (Arc::as_ptr(&s.art) as usize).hash(h);
-                        if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
-                            todo.push(&s.art);
-                        }
+            let instance = match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+                _ => None,
+            };
+            for symbol in instance.into_iter().chain(runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))) {
+                if let Some(s) = symbols.symbol(symbol) {
+                    (Arc::as_ptr(&s.art) as usize).hash(h);
+                    // Names that share the same art can place it differently.
+                    doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
+                    doc.symbol_natural_xf(symbol).as_coeffs().map(f64::to_bits).hash(h);
+                    if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
+                        todo.push(&s.art);
                     }
                 }
+            }
+            match &c.kind {
                 NodeKind::PlacedDocument(p) => {
                     let (read, scoped_brushes) = p.art_read(Some(doc));
                     read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
@@ -575,9 +584,9 @@ impl Renderer {
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
     /// settings that colored them ([`GradientMesh::color_at`]) stay the same.
-    fn mesh_quads(&mut self, doc: &Document, a: &Arc<Node>, m: &GradientMesh, level: usize, cache: bool) -> Arc<Vec<MeshQuad>> {
-        let key = (Arc::as_ptr(a) as usize, level);
-        let inputs = self.doc_inputs(doc);
+    fn mesh_quads(&mut self, f: &Frame, a: &Arc<Node>, m: &GradientMesh, level: usize, cache: bool) -> Arc<Vec<MeshQuad>> {
+        let key = (Arc::as_ptr(a) as usize, level, f.opts.coverage_opacity);
+        let inputs = self.doc_inputs(f.doc);
         if cache
             && let Some(e) = self.live.meshes.get(&key, self.stamp)
             && Arc::ptr_eq(&e.0, a)
@@ -599,17 +608,25 @@ impl Renderer {
 
     /// Draw a live node reached through the tree walk (handles its transparency group).
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
-        let opacity = self.opacity_of(a);
+        let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
         let knockout = !f.opts.outline
             && matches!(a.kind, NodeKind::Blend { .. })
             && a.knockout.resolve(self.knockout)
             && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
+        if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let comp = crate::group::Composite {
+                blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),
+                opacity,
+                isolated: a.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_live_body(c, fr, a, true));
         } else {
             self.draw_live_body(ctx, f, a, true);
@@ -638,6 +655,9 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                // Outline view evaluates the object from sources without their effects.
+                let plain = self.sources_plain_in(self.outline_for(f, a), a);
+                let a = plain.as_ref().unwrap_or(a);
                 let type_outer = self.outline_type_ids.len();
                 // In Outline view, a copy whose converted type is marked as such is made, and
                 // evaluated, again each frame.
@@ -678,7 +698,13 @@ impl Renderer {
         }
         let Some(b) = m.bounds() else { return };
         let level = mesh_level(m, b.width().max(b.height()) / f.px.max(1e-12));
-        let quads = self.mesh_quads(f.doc, a, m, level, cache);
+        let normalized = f.opts.coverage_opacity.then(|| {
+            let mut mesh = m.clone();
+            vectorcraft_doc::coverage::normalize_mesh(&mut mesh);
+            mesh
+        });
+        let m = normalized.as_ref().unwrap_or(m);
+        let quads = self.mesh_quads(f, a, m, level, cache);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
         if draw_mesh_raster(ctx, f, m, &quads, alpha) {
@@ -747,6 +773,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::Document;
 
     #[test]
     fn placing_the_same_read_with_scoped_brushes_changes_the_live_cache_key() {

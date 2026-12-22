@@ -6,8 +6,13 @@ use write_fonts::tables::glyf::Bbox;
 
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
+        self.plan.anchors.validate_export()?;
+        if matches!(format, "svg" | "ufoz") && !self.named_glyphs.is_empty() {
+            return Err("Use a binary font format to preserve named glyphs.".into());
+        }
         match format {
-            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
+            "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
+            "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -15,6 +20,14 @@ impl Letters {
 }
 
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    let (bytes, warnings) = export_with_warnings(letters, family, pairs, format)?;
+    if let Some(warning) = warnings.first() {
+        return Err((*warning).to_owned());
+    }
+    Ok(bytes)
+}
+
+pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
     letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
@@ -22,18 +35,37 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
             return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{ch}"));
         }
     }
-    match format {
+    let mut warnings = Vec::new();
+    let bytes = match format {
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
         "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
-        "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
+        "otf" if !letters.plan.is_variable() && letters.len() + letters.named_glyphs.len() > 64609 => {
+            Err("Use at most 64,609 mapped glyphs for OTF export.".into())
+        }
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
-            source(letters, family, pairs, format)
+            source(letters, family, pairs, format, &mut warnings)
         }
         _ => Err("Unknown font format.".into()),
-    }
+    }?;
+    Ok((bytes, warnings))
+}
+
+/// A compiled TTF with the WOFF2 and WOFF files that the `woff2` and `woff` formats write.
+pub(crate) struct WebFonts {
+    pub ttf: Vec<u8>,
+    pub woff2: Vec<u8>,
+    pub woff: Vec<u8>,
+}
+
+/// Compiles the TTF once and wraps it as WOFF, and compiles the WOFF2 file.
+pub(crate) fn web_fonts(letters: &Letters, family: &str, pairs: &str) -> Result<WebFonts, String> {
+    let ttf = export(letters, family, pairs, "ttf")?;
+    let woff = woff(&ttf, letters.plan.metadata.version_parts()?)?;
+    let woff2 = crate::font_design::compile_woff2(letters, family.trim(), pairs)?;
+    Ok(WebFonts { ttf, woff2, woff })
 }
 
 fn woff(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
@@ -144,7 +176,7 @@ fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn glyph_name(c: char) -> String {
+pub(crate) fn glyph_name(c: char) -> String {
     if c as u32 <= 65535 { format!("uni{:04X}", c as u32) } else { format!("u{:X}", c as u32) }
 }
 
@@ -174,6 +206,109 @@ pub(crate) fn cubic_outline_and_bounds(path: &BezPath) -> Result<(BezPath, Bbox)
     Ok((outline, bounds))
 }
 
+pub(crate) fn transformed_cubic_outline_and_bounds(default: &BezPath, transformed: &BezPath) -> Result<(BezPath, Bbox), String> {
+    let rounded = rounded_cubic(transformed)?;
+    let mut outline = BezPath::new();
+    for (index, ((original, unrounded), contour)) in default.subpaths().zip(transformed.subpaths()).zip(rounded.subpaths()).enumerate() {
+        let area = original.area();
+        let keeps_winding = |points: &[PathEl]| area == 0. || (area * points.area() > 0.);
+        let has_fill = |points: &[PathEl]| crate::font_design::has_fill(&BezPath::from_vec(points.to_vec()));
+        if keeps_winding(contour) && (contour.area() != 0. || !has_fill(original)? || has_fill(contour)?) {
+            outline.extend(contour.iter().copied());
+            continue;
+        }
+        // A different rounding phase can retain a contour's fill and winding.
+        let unrounded = BezPath::from_vec(unrounded.to_vec());
+        let recovered = cubic_rounding_phases(&unrounded)
+            .take(32)
+            .find_map(|phase| {
+                let (outline, _) = cubic_outline_and_bounds(&(craft_geom::Affine::translate((phase, 0.)) * &unrounded)).ok()?;
+                if !keeps_winding(outline.elements()) {
+                    return None;
+                }
+                let trial: BezPath = transformed
+                    .subpaths()
+                    .zip(rounded.subpaths())
+                    .enumerate()
+                    .flat_map(|(i, (source, target))| {
+                        let area = target.area();
+                        if i == index {
+                            outline.elements()
+                        } else if area == 0. || area * source.area() < 0. {
+                            source
+                        } else {
+                            target
+                        }
+                    })
+                    .copied()
+                    .collect();
+                check_cubic_topology(transformed, &trial).ok()?;
+                Some(outline)
+            })
+            .ok_or("A variable OTF contour cannot preserve its fill or winding on the font grid.")?;
+        outline.extend(recovered.iter());
+    }
+    check_cubic_topology(default, &outline)?;
+    let bounds = measured_cubic_bounds(&outline)?;
+    Ok((outline, bounds))
+}
+
+pub(crate) fn check_cubic_topology(before: &BezPath, after: &BezPath) -> Result<(), String> {
+    use craft_geom::{FillRule, PathData};
+
+    if before == after {
+        return Ok(());
+    }
+    let winding_counts = |path: &BezPath| {
+        let shape = craft_pathops::try_normalize(&PathData::from_bezpath(path), FillRule::NonZero)
+            .map_err(|error| format!("The variable OTF contours could not be checked.\n{error}"))?;
+        Ok::<_, String>(shape.to_bezpath().subpaths().fold([0, 0], |mut counts, contour| {
+            let area = contour.area();
+            if area != 0. {
+                counts[usize::from(area < 0.)] += 1;
+            }
+            counts
+        }))
+    };
+    let changed = || "A variable OTF contour cannot preserve its fill or winding on the font grid.".to_owned();
+    // Normalizing orients every fill the same way, so the drawn directions are compared first.
+    if crate::font_design::contours_reverse(before, after)? || winding_counts(before)? != winding_counts(after)? {
+        return Err(changed());
+    }
+    for (before, after) in before.subpaths().zip(after.subpaths()) {
+        if before != after && winding_counts(&BezPath::from_vec(before.to_vec()))? != winding_counts(&BezPath::from_vec(after.to_vec()))? {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
+fn cubic_rounding_phases(path: &BezPath) -> impl Iterator<Item = f64> {
+    let mut edges = vec![-0.5, 0., 0.5];
+    for element in path.iter() {
+        let mut edge = |p: Point| edges.push((-p.x).rem_euclid(1.) - 0.5);
+        match element {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => edge(p),
+            PathEl::CurveTo(a, b, p) => {
+                edge(a);
+                edge(b);
+                edge(p);
+            }
+            PathEl::QuadTo(a, p) => {
+                edge(a);
+                edge(p);
+            }
+            PathEl::ClosePath => {}
+        }
+    }
+    edges.sort_unstable_by(f64::total_cmp);
+    edges.dedup();
+    let mut phases: Vec<_> = edges.windows(2).map(|pair| f64::midpoint(pair[0], pair[1])).collect();
+    phases.extend(edges);
+    phases.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    phases.into_iter().filter(|phase| *phase != 0.)
+}
+
 fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
     if !crate::font_design::has_fill(path)? {
         return Err("Remove stray points and collapsed contours.".into());
@@ -192,21 +327,27 @@ pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borro
 }
 
 pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox, Vec<u8>), String> {
-    // Quantize before translating so crossing the origin preserves the glyph's width.
-    let rounded = rounded_cubic(path)?;
-    let positioned = position_outline(&rounded, offset)?;
-    Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
+    let (positioned, bounds) = positioned_cubic_outline(path, offset)?;
+    Ok((bounds, charstring(&positioned, width)?))
 }
 
-pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
+pub(crate) fn positioned_cubic_outline(path: &BezPath, offset: i32) -> Result<(BezPath, Bbox), String> {
+    // Quantize before translating so crossing the origin preserves the glyph's width.
+    let rounded = rounded_cubic(path)?;
+    let positioned = if offset == 0 { rounded } else { position_outline(&rounded, offset)?.into_owned() };
+    let bounds = measured_cubic_bounds(&positioned)?;
+    Ok((positioned, bounds))
+}
+
+pub(crate) fn cff_data(glyphs: Vec<(String, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
-    let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];
+    let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), letters.plan.font_metrics.space_advance)?];
     let mut names = Vec::new();
     let mut charset = vec![0, 0, 1];
-    for (ch, program) in glyphs {
+    for (name, program) in glyphs {
         charset.extend((391 + names.len() as u16).to_be_bytes());
-        names.push(glyph_name(ch).into_bytes());
+        names.push(name.into_bytes());
         programs.push(program);
     }
     let strings = index(&names)?;
@@ -269,9 +410,17 @@ fn glif(path: &BezPath) -> String {
     out
 }
 
-fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
-    let ascent = letters.baseline;
-    let descent = ascent - 1000;
+fn ufo_windows_extents(letters: &Letters, ascent: i16, descent: i16) -> (f64, f64) {
+    letters.iter().fold((f64::from(ascent), -f64::from(descent)), |(above, below), (_, (path, _))| {
+        let bounds = cubic_path(path).control_box();
+        (above.max(bounds.y1.ceil()), below.max(-bounds.y0.floor()))
+    })
+}
+
+fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: &mut Vec<&'static str>) -> Result<Vec<u8>, String> {
+    let metrics = letters.plan.font_metrics;
+    let (ascent, descent) = metrics.vertical(letters.baseline);
+    let space = metrics.space_advance;
     let mut kern = std::collections::BTreeMap::<char, Vec<(char, i16)>>::new();
     for (a, b, n) in crate::font_design::parse_pairs(pairs)? {
         kern.entry(a).or_default().push((b, n));
@@ -284,7 +433,13 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let metadata = &letters.plan.metadata;
     let (major, minor) = metadata.version_parts()?;
     if format == "svg" {
-        let descent = 1000 - ascent;
+        let descent = -descent;
+        let mut heights = String::new();
+        for (name, height) in [("cap-height", metrics.cap_height), ("x-height", metrics.x_height)] {
+            if let Some(height) = height {
+                let _ = write!(heights, r#" {name}="{height}""#);
+            }
+        }
         let metadata = if metadata.is_empty() {
             String::new()
         } else {
@@ -294,7 +449,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
             format!("<metadata id=\"font-metadata\">{}</metadata>", vectorcraft_svg::xml_escape(&json))
         };
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"/>"#,
             style.replace(' ', ""),
             if letters.plan.style.bold() { "bold" } else { "normal" },
             if letters.plan.style.italic() { "italic" } else { "normal" },
@@ -317,6 +472,35 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
+    let (win_ascent, win_descent) = ufo_windows_extents(letters, ascent, descent);
+    let mut vertical_info = String::new();
+    for (key, value, warning) in [
+        ("openTypeOS2WinAscent", win_ascent, "UFOZ omits Windows ascent above 65,535 font units."),
+        ("openTypeOS2WinDescent", win_descent, "UFOZ omits Windows descent above 65,535 font units."),
+    ] {
+        if value <= f64::from(u16::MAX) {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{}</integer>", value as u16);
+        } else {
+            warnings.push(warning);
+        }
+    }
+    if metrics.has_typographic_override() {
+        vertical_info.push_str("<key>openTypeOS2Selection</key><array><integer>7</integer></array>");
+    }
+    for (key, value) in [
+        ("capHeight", metrics.cap_height),
+        ("xHeight", metrics.x_height),
+        ("openTypeHheaAscender", Some(ascent)),
+        ("openTypeHheaDescender", Some(descent)),
+        ("openTypeHheaLineGap", Some(metrics.line_gap)),
+        ("openTypeOS2TypoAscender", Some(ascent)),
+        ("openTypeOS2TypoDescender", Some(descent)),
+        ("openTypeOS2TypoLineGap", Some(metrics.line_gap)),
+    ] {
+        if let Some(value) = value {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
+        }
+    }
     let mut properties = format!("<key>versionMajor</key><integer>{major}</integer><key>versionMinor</key><integer>{minor}</integer>");
     for (_, key, value) in metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
         let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
@@ -325,10 +509,10 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     put(
         "fontinfo.plist",
         plist(&format!(
-            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{properties}</dict>"
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{vertical_info}{properties}</dict>"
         )),
     );
-    put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());
+    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"/><unicode hex="0020"/></glyph>"#));
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
     for (&ch, (path, width)) in letters.iter() {
         let path = position_outline(path, letters.plan.bearing_offset(ch))?;
@@ -420,6 +604,118 @@ mod tests {
     }
 
     #[test]
+    fn cubic_topology_rejects_rounding_away_a_lobe_of_a_crossing_contour() -> Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L4,100 L0,100 L0.4,0 Z").map_err(|error| error.to_string())?;
+        let rounded = rounded_cubic(&path)?;
+        assert!(check_cubic_topology(&path, &rounded).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cubic_topology_rejects_a_contour_that_reverses_on_the_grid() -> Result<(), String> {
+        for svg in ["M0,0 L1.49,2 L1.51,3 Z", "M0,0 L1.51,3 L1.49,2 Z"] {
+            let path = BezPath::from_svg(svg).map_err(|error| error.to_string())?;
+            let rounded = rounded_cubic(&path)?;
+            assert!(path.area() * rounded.area() < 0., "rounding reverses {svg}");
+            let error = check_cubic_topology(&path, &rounded).expect_err("the reversed contour is refused");
+            assert!(error.contains("winding"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sliver_that_normalizing_drops_still_reverses() -> Result<(), String> {
+        let sliver = |svg| BezPath::from_svg(svg).map_err(|error| error.to_string());
+        let (regular, heavy) = (sliver("M0,0 L200,1 L199,1 Z")?, sliver("M0,0 L200,1 L201,1 Z")?);
+        assert!(crate::font_design::contours_reverse(&regular, &heavy)?);
+        assert!(!crate::font_design::contours_reverse(&regular, &regular)?);
+        // Normalizing drops one lobe before rounding and the other after it. Neither lobe changes direction.
+        let touching = sliver("M0,0 L200,0.51 L199,1.49 L0,0 L-200,1.499 L-199,1.501 Z")?;
+        let rounded = rounded_cubic(&touching)?;
+        assert!(touching.area() * rounded.area() < 0., "the signed area changes sign");
+        assert!(!crate::font_design::contours_reverse(&touching, &rounded)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cubic_topology_keeps_a_crossing_contour_whose_larger_lobe_changes() -> Result<(), String> {
+        // Each lobe keeps its own direction while rounding makes the other one larger.
+        let bow = "0.4,0 L10.6,0 L0.6,20 L11.4,20";
+        for traces in [1, 20] {
+            let svg = format!("M{} Z", vec![bow; traces].join(" L0.4,0 L"));
+            let path = BezPath::from_svg(&svg).map_err(|error| error.to_string())?;
+            let rounded = rounded_cubic(&path)?;
+            assert!(path.area() * rounded.area() < 0., "the signed area changes sign");
+            assert!(!crate::font_design::contours_reverse(&path, &rounded)?, "traced {traces} times");
+        }
+        let path = BezPath::from_svg(&format!("M{bow} Z")).map_err(|error| error.to_string())?;
+        check_cubic_topology(&path, &rounded_cubic(&path)?)
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_keeps_thin_and_reversing_contours() -> Result<(), String> {
+        for triangle in ["M0,0 L1,1 L4,3 Z", "M0,0 L1,2 L3,5 Z"] {
+            let path = BezPath::from_svg(triangle).map_err(|error| error.to_string())?;
+            let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+            let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+            assert!(rounded.area() * path.area() > 0., "the rounded contour keeps its original winding: {triangle}");
+        }
+        let path = BezPath::from_svg("M0,0 L1,2 L1,3 Z").map_err(|error| error.to_string())?;
+        let transformed = craft_geom::Affine::new([1., 0., 12_f64.to_radians().tan(), 1., 0., 0.]) * &path;
+        let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+        assert!(rounded.area() * path.area() > 0., "the slanted contour keeps its original winding");
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_a_counter_that_cannot_reopen() {
+        let mut path = Rect::new(1., 0., 4., 100.).to_path(0.1);
+        path.extend(Rect::new(2., 10., 3., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_a_counter_that_touches_the_outer_outline() {
+        let mut path = Rect::new(2., 0., 5., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 10., 4., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_recovers_an_enclosed_counter() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 20., 100.).to_path(0.1);
+        path.extend(Rect::new(2., 10., 3., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+        assert!([1.5, 2.5].into_iter().any(|x| rounded.winding(Point::new(x, 50.)) == 0));
+        assert_ne!(rounded.winding(Point::new(10., 50.)), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_two_components_that_touch() {
+        let mut path = Rect::new(0., 0., 2., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 0., 10., 100.).to_path(0.1));
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_detects_a_split_and_a_join_in_the_same_glyph() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 2., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 0., 10., 100.).to_path(0.1));
+        path.extend(
+            BezPath::from_svg("M0,200 L5,200 L5,250 L3,250 L3,350 L5,350 L5,400 L0,400 L0,350 L2,350 L2,250 L0,250 Z")
+                .map_err(|error| error.to_string())?,
+        );
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn cff_fractional_outline_keeps_its_width_at_a_custom_bearing() -> Result<(), String> {
         use crate::font_opentype::{Features, GlyphMetrics};
         use std::collections::BTreeMap;
@@ -503,6 +799,87 @@ mod tests {
             assert!(export(&letters, "Proof", "", format).is_err(), "{format}");
         }
     }
+    #[test]
+    fn authored_metrics_report_the_longest_substitution_context() -> Result<(), String> {
+        use crate::font_opentype::{Features, FontMetrics};
+        let outline = sample().iter().next().map(|(_, (path, _))| path.clone()).ok_or("Missing sample outline.")?;
+        let glyphs = ['A', 'B', 'C', '1', '2', '/', '\u{bd}'].map(|ch| (ch, (outline.clone(), 600)));
+        let font_metrics = FontMetrics { cap_height: Some(700), ..Default::default() };
+        let max_context = |features: Features| -> Result<Option<u16>, String> {
+            let mut letters = Letters::from(glyphs.clone());
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Context", "", "ttf")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let os2 = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).ok_or("Missing OS/2 table.")?;
+            Ok(os2.get(94..96).map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])))
+        };
+        assert_eq!(max_context(Features { font_metrics, ..Default::default() })?, Some(1));
+        assert_eq!(max_context(Features { font_metrics, contextual: "ABA=C".into(), ..Default::default() })?, Some(2));
+        assert_eq!(max_context(Features { font_metrics, fractions: "1/2=\u{bd}".into(), ..Default::default() })?, Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn font_metrics_export_with_authored_space_and_height() -> Result<(), String> {
+        use crate::font_opentype::{Features, FontMetrics};
+        let mut letters = sample();
+        assert!(serde_json::from_value::<Features>(serde_json::json!({"fontMetrics": [950, -250, 90, 720, 490, 420]})).is_err());
+        let font_metrics =
+            FontMetrics { ascent: Some(950), descent: Some(-250), line_gap: 90, cap_height: Some(720), x_height: Some(490), space_advance: 420 };
+        Features { font_metrics, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Metrics", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
+            assert_eq!(face.capital_height(), Some(720));
+            assert_eq!(face.x_height(), Some(490));
+            assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+            assert_eq!(face.glyph_index('\u{a0}'), face.glyph_index(' '));
+            let os2 = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).ok_or("Missing OS/2 table.")?;
+            assert_eq!(os2.get(66..68), Some(&[0, 0xa0][..]));
+        }
+        assert!(export(&letters, "Metrics", "", "svg").is_err());
+        let ufo = export(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(String::from_utf8_lossy(&info).contains("<key>openTypeHheaLineGap</key><integer>90</integer>"));
+        let zero_ascent = FontMetrics { ascent: Some(0), line_gap: 0, ..font_metrics };
+        Features { font_metrics: zero_ascent, ..Default::default() }.apply(&mut letters)?;
+        let bytes = export(&letters, "Metrics", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        assert_eq!((face.ascender(), face.descender()), (0, -250));
+        let svg = String::from_utf8(export(&letters, "Metrics", "", "svg")?).map_err(|error| error.to_string())?;
+        assert!(svg.contains(r#"ascent="0" descent="250" cap-height="720" x-height="490""#));
+        assert!(svg.contains(r#"glyph-name="space" horiz-adv-x="420""#));
+        assert!(Features { font_metrics: FontMetrics { ascent: Some(-1), ..font_metrics }, ..Default::default() }.apply(&mut letters).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ufo_metrics_use_the_written_cubic_controls() -> Result<(), String> {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.quad_to((250., 70_000.), (500., 0.));
+        path.close_path();
+        let letters = Letters::from([('A', (path, 600))]);
+        let ufo = export(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(String::from_utf8_lossy(&info).contains("<key>openTypeOS2WinAscent</key><integer>46667</integer>"));
+        let mut large = BezPath::new();
+        large.move_to((0., 0.));
+        large.quad_to((250., 110_000.), (500., 0.));
+        large.close_path();
+        let letters = Letters::from([('A', (large, 600))]);
+        let (ufo, warnings) = export_with_warnings(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(!String::from_utf8_lossy(&info).contains("openTypeOS2WinAscent"));
+        assert_eq!(warnings, ["UFOZ omits Windows ascent above 65,535 font units."]);
+        assert!(export(&letters, "Metrics", "", "ufoz").is_err());
+        Ok(())
+    }
+
     #[test]
     fn opentype_uses_cubic_charstrings() -> Result<(), String> {
         let bytes = export(&sample(), "Proof", "AA -20", "otf")?;

@@ -1,7 +1,7 @@
-//! Smart Guides: snapping to anchors, path segments (for dragged anchors and drawn points), object
-//! bounds (edges/centres), artboards, with the magenta construction lines and labels Illustrator
-//! users expect. Preferences › Smart Guides sets their colour, which of them show ([`GuideStyle`]),
-//! how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
+//! Smart Guides: snapping to anchors, path segments (for dragged anchors, drawn points and a
+//! transform tool's reference point), object bounds (edges/centres), artboards, with the magenta
+//! construction lines and labels Illustrator users expect. Preferences › Smart Guides sets their
+//! colour, which of them show ([`GuideStyle`]), how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
 //! guides drawn points land on (`ToolContext::construction_angles`).
 //!
 //! The drawing tools (Pen, Curvature, Pencil, the shape tools, Type, Artboard) all snap the points
@@ -20,17 +20,47 @@ use vectorcraft_text::{FontDb, layout as layout_text};
 use crate::bbox::Handle;
 use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 
+/// A hit-tested direction handle whose smart guide label can be reused until the view,
+/// document, selection or handle display changes.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleHover {
+    point: Point,
+    revision: (u64, u64),
+    screen: Option<ScreenFrame>,
+    multiple: bool,
+    zoom: f64,
+}
+
+impl HandleHover {
+    pub(crate) fn new(cx: &ToolContext, point: Point) -> Self {
+        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, zoom: cx.zoom }
+    }
+
+    pub(crate) fn label(self, cx: &ToolContext) -> Option<Overlay> {
+        (cx.smart_guides
+            && cx.anchor_path_labels
+            && self.revision == cx.revision
+            && self.screen == cx.screen
+            && self.multiple == cx.handles_multiple
+            && self.zoom == cx.zoom)
+            .then(|| Overlay::Label { p: self.point, text: "handle".into(), color: cx.smart_guide_color })
+    }
+}
+
 mod bitangent;
+pub(crate) mod level;
 mod snap;
 mod targets;
+pub(crate) mod ticks;
 
 pub(crate) use bitangent::TangentLine;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path};
+pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
 pub use targets::Targets;
+pub(crate) use targets::{ArtWithoutGuides, ShownTargets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};
 
@@ -53,7 +83,7 @@ impl RotationEdges {
             return None;
         }
         let &[id] = cx.selection.objects.as_slice() else { return None };
-        let path = cx.doc.node(id)?.path_data()?;
+        let path = crate::drawn::path(cx.doc, id)?;
         // A bounding box is not an artwork edge. Use actual straight segments and limit
         // the number of straight edges tested per drag, even for dense imported paths.
         let original: Vec<_> = path
@@ -123,6 +153,7 @@ impl GuideStyle {
 }
 
 /// A ruler guide as a snap target.
+#[derive(Clone)]
 struct Ruler {
     vertical: bool,
     pos: f64,

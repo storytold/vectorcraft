@@ -266,22 +266,31 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
         }
     });
     if changed {
-        // Source grayscale on opaque images is not newly generated vector black.
-        restore_opaque_sources(&mut made, art);
+        // Opaque images and Bitmap inputs retain their source colors until the pixels are made.
+        restore_raster_sources(&mut made, art);
         Arc::new(made)
     } else {
         art.clone()
     }
 }
 
-/// Restore image source paints after mapping generated art without changing its structure.
-fn restore_opaque_sources(mapped: &mut Node, source: &Node) {
+/// Restore image and Bitmap source paints after mapping generated art without changing its structure.
+fn restore_raster_sources(mapped: &mut Node, source: &Node) {
+    if crate::fx::draws_transparent_bitmap(&source.appearance.effects) {
+        *mapped = source.clone();
+        return;
+    }
     if source.colorize_opaque() {
         mapped.extras_mut().colorize = source.extras().colorize.clone();
     }
+    for (mapped, source) in mapped.appearance.items.iter_mut().zip(&source.appearance.items) {
+        if crate::fx::draws_transparent_bitmap(source.effects()) {
+            *mapped = source.clone();
+        }
+    }
     if let (Some(mapped), Some(source)) = (mapped.children_mut(), source.children()) {
         for (mapped, source) in mapped.iter_mut().zip(source) {
-            restore_opaque_sources(Arc::make_mut(mapped), source);
+            restore_raster_sources(Arc::make_mut(mapped), source);
         }
     }
 }
@@ -349,6 +358,17 @@ impl PlateLut {
         match self.proof.separations {
             Some(_) => self.shown(self.cms.srgb_to_cmyk(rgb, self.proof.intent)),
             None => self.cms.proof_srgb(rgb, &self.proof),
+        }
+    }
+
+    /// Show finished premultiplied display pixels through the same tables as a placed RGB image.
+    pub(crate) fn show_rgb_pixels(&self, pixels: &mut Pixmap) {
+        let t = self.rgb.get_or_init(|| ProofLut::build(|rgb| self.shown_rgb(rgb)));
+        for px in pixels.data_mut().iter_mut().filter(|p| p.a > 0) {
+            let a = f32::from(px.a);
+            let un = |v: u8| (f32::from(v) / a).min(1.0);
+            let [r, g, b] = t.apply([un(px.r), un(px.g), un(px.b)]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
+            (px.r, px.g, px.b) = (r, g, b);
         }
     }
 }
@@ -441,15 +461,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
                 *o = PremulRgba8 { r, g, b, a };
             }
         }
-        None => {
-            let t = lut.rgb.get_or_init(|| ProofLut::build(|rgb| lut.shown_rgb(rgb)));
-            for px in out.data_mut().iter_mut().filter(|p| p.a > 0) {
-                let a = f32::from(px.a);
-                let un = |v: u8| (f32::from(v) / a).min(1.0);
-                let [r, g, b] = t.apply([un(px.r), un(px.g), un(px.b)]).map(|v| (v.clamp(0.0, 1.0) * a).round() as u8);
-                (px.r, px.g, px.b) = (r, g, b);
-            }
-        }
+        None => lut.show_rgb_pixels(&mut out),
     }
     let out = images::store().insert(want.clone(), Arc::new(out));
     (want, out)
@@ -693,6 +705,19 @@ impl How<'_> {
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
         darken_overprints(a, self.discard_white, &self.doc.images);
+        // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
+        // Keep the overprint blend that has just been prepared along with that paint.
+        let bitmap_items: Vec<_> = if self.plates.is_some() {
+            a.appearance
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
+                .map(|(i, item)| (i, item.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.white_characters(a)
             && let NodeKind::Text(t) = &mut Arc::make_mut(a).kind
         {
@@ -708,6 +733,9 @@ impl How<'_> {
             map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
             if let Some(colorize) = colorize {
                 node.extras_mut().colorize = Some(colorize);
+            }
+            for (i, item) in bitmap_items {
+                node.appearance.items[i] = item;
             }
         }
     }
@@ -739,7 +767,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let symbol_art: Vec<Arc<Node>> = doc.symbols.iter().map(|s| s.art.clone()).collect();
     let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
     let same = |made: &[Arc<Node>], from: &[Arc<Node>]| made.iter().zip(from).all(|(a, b)| Arc::ptr_eq(a, b));
-    let patterns = if seps.is_some() { prepare_patterns(doc, earlier.as_ref(), &how) } else { Vec::new() };
+    let patterns = prepare_patterns(doc, earlier.as_ref(), &how);
     let same_patterns = patterns.iter().all(|(original, drawn)| same(original, drawn));
     let out = if same(&made_layers, &doc.layers) && same(&made_art, &symbol_art) && same_patterns {
         Cow::Borrowed(doc)
@@ -756,6 +784,18 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     };
     *kept = Some(Prepared { inputs, spots, layers: (doc.layers.clone(), made_layers), art: (symbol_art, made_art), patterns });
     out
+}
+
+/// The original colors of a separated drawing, with overprint blends prepared as they are in
+/// Overprint Preview. A Bitmap cutoff can then use the same source symbols as ordinary Rasterize.
+pub(crate) fn source_colors<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Option<Cow<'a, Document>> {
+    if opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
+        let source = RenderOptions { overprint_preview: true, ..Default::default() };
+        Some(prepare(doc, &source, kept))
+    } else {
+        *kept = None;
+        None
+    }
 }
 
 /// The source and plate-prepared art of each pattern, reusing the previous tile's art by position.
@@ -798,6 +838,14 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         && Arc::ptr_eq(was, n)
     {
         return made.clone();
+    }
+    // An object-level transparent Bitmap first draws this whole subtree in its own source colors.
+    // The resulting image is separated after the cutoff, just as Object › Rasterize is.
+    if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
+        // The prepared frame keeps a separate identity from the source node, even when its paints agree.
+        let mut source = Arc::new(Node::clone(n));
+        darken_overprints(&mut source, how.discard_white, &how.doc.images);
+        return source;
     }
     let members = n.children().map(|ch| {
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();

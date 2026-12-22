@@ -108,6 +108,28 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
 }
 
+/// A guide dragged out of a ruler lands on a guide object's edge until the guides are hidden, with
+/// Smart Guides or Snap to Point.
+#[test]
+fn a_new_guide_leaves_hidden_guide_objects_alone() {
+    let (mut d, _) = doc_with_rect();
+    add_guide_object(&mut d, craft_geom::shapes::rectangle(craft_geom::Rect::new(310.0, 320.0, 410.0, 440.0)));
+    let (s, p) = (Selection::default(), paint());
+    for smart_guides in [true, false] {
+        let shown = ToolContext { smart_guides, ..cx(&d, &s, &p) };
+        let hidden = guides_hidden(&shown);
+        let mut g = NewGuide::new(&shown, true, None);
+        let mut to = |c: &ToolContext| {
+            let a = g.pointer(c, &ev(PointerKind::Drag, 311.0, 50.0, Mods::default()), true);
+            let Some(Action::Preview(_, p)) = a.last() else { panic!("{a:?}") };
+            p["pos"].as_f64().unwrap()
+        };
+        assert_eq!(to(&shown), 310.0);
+        assert_eq!(to(&hidden), 311.0);
+        assert_eq!(to(&shown), 310.0);
+    }
+}
+
 /// #8531: in a document with more anchors than the snap targets gather, a guide dragged out of
 /// the top ruler still lands on the edge of the rectangle drawn last, over all of them.
 #[test]
@@ -403,7 +425,7 @@ fn dropped_on_its_ruler_the_guide_is_deleted() {
     let mut s = Selection::default();
     s.set_guides([gid(&d, 1)]);
     // The window shows the document from (0, 0) at 100 %: above y = 0 is the top ruler.
-    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0) };
+    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
     let c = ToolContext { screen: Some(screen), ..cx(&d, &s, &p) };
     let m = Mods::default();
     let gesture = |to: Point, mods: Mods| {
@@ -706,7 +728,7 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let (q, _) = t.snap_point(Point::new(405.0, 205.0), 2.0);
     assert_eq!(q, Point::new(405.0, 205.0), "beyond the 2 px Snap to Point distance");
     // A dragged selection's grabbed point lands on it too.
-    let (moved, _, held) = Targets::rulers(&cx(&d, &s, &p)).snap_moved_to_rulers(Point::new(401.0, 201.0), None, 2.0, [false, false]);
+    let (moved, _, held, _) = Targets::rulers(&cx(&d, &s, &p)).snap_moved_to_rulers(Point::new(401.0, 201.0), None, 2.0, [false, false]);
     assert!(held && (moved - Vec2::new(-1.0, -1.0)).hypot() < 1e-9, "{moved:?}");
 
     d.add_ruler_guide(&Guide::new(true, 402.0));
@@ -714,7 +736,7 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let p = Point::new(401.0, 201.0);
     let (q, _) = t.snap_point(p, 2.0);
     assert_eq!(q, Point::new(402.0, 201.0));
-    let (moved, _, held) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
+    let (moved, _, held, _) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
     assert!(held);
     assert_eq!(p + moved, q);
 }
@@ -749,4 +771,34 @@ fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
     let (s, p) = (Selection::default(), paint());
     let cx = ToolContext { screen: turned_view(-20.0), ..cx(&d, &s, &p) };
     assert_eq!(GuideEdit::default().cursor(&cx, guide.point_at(0.0)), Some(Cursor::ResizeNwSe));
+}
+
+/// The art's targets are gathered when a guide drag starts with the grid off. Snap to Grid turned
+/// on during the drag takes over from them, unless snap targets take priority over the grid.
+#[test]
+fn the_grid_turned_on_during_a_guide_drag_wins_over_the_targets_gathered_before() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let off = cx(&d, &s, &p);
+    let grid = ToolContext { snap_to_grid: true, ..off };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let mut snap = GuideSnap::new(&off);
+    assert_eq!(snap.snap(&off, true, 201.0, false), 200.0, "the rect's right edge");
+    assert_eq!(snap.snap(&grid, true, 201.0, false), 198.0, "the grid's 9 pt subdivisions");
+    assert_eq!(snap.snap(&preferred, true, 201.0, false), 200.0, "the edge takes priority");
+}
+
+/// A guide drag that starts with the grid on goes to the art's targets once they take priority over
+/// the grid, or the grid is off, during the drag.
+#[test]
+fn a_guide_drag_started_on_the_grid_reaches_targets_when_they_take_priority_during_it() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let off = cx(&d, &s, &p);
+    let grid = ToolContext { snap_to_grid: true, ..off };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let mut snap = GuideSnap::new(&grid);
+    assert_eq!(snap.snap(&grid, true, 201.0, false), 198.0, "the grid's 9 pt subdivisions");
+    assert_eq!(snap.snap(&preferred, true, 201.0, false), 200.0, "the rect's right edge takes priority");
+    assert_eq!(snap.snap(&off, true, 201.0, false), 200.0, "the grid is off");
 }

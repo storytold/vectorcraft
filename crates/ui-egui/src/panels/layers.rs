@@ -55,8 +55,9 @@ use std::sync::Arc;
 
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
 use craft::layers::ui::options::LayersSettings;
-use craft::layers::ui::panel::{Groups, LayerRowLook, LayersPanel};
+use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
 use craft::layers::ui::thumbs::ThumbContents;
+use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Bind, PlainData, Tracked};
 use craft::ui::list::{ThumbPoints, ThumbSize};
 use egui::{Color32, Ui};
@@ -79,6 +80,8 @@ pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
 use model::{DocLayers, LayerRows, RowId, isolated_root};
 pub(crate) use model::{by_xml_id, rows_differ, shown_name};
 pub(crate) use rows::end_removed_sweep;
+#[cfg(test)]
+pub(crate) use thumbs::layer_thumbnails;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -238,7 +241,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let Some(uid) = app.session.active().map(|st| st.uid) else { return };
     // The reveal and the rename are requests: the pass that takes them sends them, and a second pass
-    // in the frame sends none, as the panel acts on each once.
+    // in the frame sends none, as the panel acts on each once. A measuring run neither scrolls nor
+    // opens the name field, so both go back after it for the run that shows the panel.
+    let request = app.session.active().and_then(|st| st.layers_reveal);
     let reveal = reveal_for(app);
     let rename = app.ui.layers_ui.rename.take();
     let mut filter = app.ui.layers_ui.filter.clone();
@@ -253,7 +258,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_rows(app);
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
-    let source = thumbs::LayerThumbs::new(&st.doc, thumbs::layer_paper(st));
+    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)
@@ -261,19 +266,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .filter_types([FilterBy::Objects])
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        // No row lists its object's effects: the Appearance panel lists and edits them.
+        .effects_parts(false)
         .blend_rows(false)
         .deletable(true)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
-        .trailing(|id, info| cells::build(&tree, id, info), |id, shown| cells::output(&mut picks, &mut target_click, &mut art_click, id, shown))
+        .trailing(
+            |row, info| match row {
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                _ => None,
+            },
+            |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
+        )
         .row_menu(|target| controls::row_menu(&tree, target))
-        .footer(|ui| controls::footer(&tree, ui, &mut footer))
+        .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
     if let Some(row) = rename {
-        panel = panel.start_rename(row);
+        panel = panel.start_rename(LayerRowKey::Layer(row));
     }
     let output = panel.show(ui);
     // A Shift-click starts at the last circle clicked in this document, else at the targeted row.
@@ -294,6 +307,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
+    let pending = request.filter(|_| !output.requests_taken);
+    if !output.requests_taken {
+        app.ui.layers_ui.rename = rename;
+        if let Some(st) = app.session.active_mut() {
+            st.layers_reveal = pending;
+        }
+    }
     rows::apply(app, output.events);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
     for (c, p) in footer.into_iter().chain(picks).chain(clicks) {
@@ -304,7 +324,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(st) = app.session.active_mut()
         && matches!(st.layers_reveal, Some(LayersReveal::Selected(_)))
     {
-        st.layers_reveal = None;
+        st.layers_reveal = pending;
     }
 }
 

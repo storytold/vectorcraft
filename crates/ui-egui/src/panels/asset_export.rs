@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Lazy, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
-    TooltipSpec, clicked, request_rename,
+    Bind, CollectionEvent, Entry, Lazy, Pad, PadEdges, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, TooltipSpec, clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -65,6 +65,10 @@ pub const ID: &str = "assetExport";
 /// The id prefix of the panel menu's commands.
 const PREFIX: &str = "ui.assetExport.";
 
+/// The command that writes the picture assets, and the one that writes the 3D assets.
+const EXPORT: &str = "assets.export";
+const EXPORT_3D: &str = "assets.export3D";
+
 /// The Asset Export panel's own state, kept while the app runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AssetExportPanel {
@@ -93,11 +97,15 @@ pub(crate) fn doc_panel(app: &mut VectorcraftApp) -> Option<&mut AssetExportDoc>
     Some(app.ui.asset_export_panel.docs.entry(uid).or_default())
 }
 
+/// The asset IDs held in a document's panel selection.
+fn held_selection(app: &VectorcraftApp, uid: u64) -> &[u64] {
+    app.ui.asset_export_panel.docs.get(&uid).map(|d| d.selection.items.as_slice()).unwrap_or_default()
+}
+
 /// The assets selected in the panel that are still in the document.
 pub(crate) fn selected(app: &VectorcraftApp) -> Vec<u64> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let held = app.ui.asset_export_panel.docs.get(&st.uid).map(|d| d.selection.items.as_slice()).unwrap_or_default();
-    held.iter().copied().filter(|id| st.doc.asset(*id).is_some()).collect()
+    held_selection(app, st.uid).iter().copied().filter(|id| st.doc.asset(*id).is_some()).collect()
 }
 
 /// A selection of exactly `ids`.
@@ -183,36 +191,27 @@ pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, 
 }
 
 /// The document's assets as the tile grid's items.
-struct Assets {
-    ids: Vec<u64>,
-    names: Vec<String>,
-}
+struct Assets<'a>(&'a [ExportAsset]);
 
-impl Assets {
-    fn of(st: &DocState) -> Self {
-        Assets { ids: st.doc.assets.iter().map(|a| a.id).collect(), names: st.doc.assets.iter().map(|a| a.name.clone()).collect() }
-    }
-}
-
-impl DisplayOrder<u64> for Assets {
+impl DisplayOrder<u64> for Assets<'_> {
     fn len(&self) -> usize {
-        self.ids.len()
+        self.0.len()
     }
 
     fn key(&self, at: usize) -> u64 {
-        self.ids.get(at).copied().unwrap_or_default()
+        self.0.get(at).map_or(0, |asset| asset.id)
     }
 
     fn text(&self, at: usize) -> Option<std::borrow::Cow<'_, str>> {
-        self.names.get(at).map(|name| std::borrow::Cow::Borrowed(name.as_str()))
+        self.0.get(at).map(|asset| std::borrow::Cow::Borrowed(asset.name.as_str()))
     }
 }
 
-impl ItemSource<u64> for Assets {}
+impl ItemSource<u64> for Assets<'_> {}
 
 /// The tile of asset `id`: its art, name, and a 3D badge for a 3D asset.
-fn tile(st: &DocState, id: u64) -> Tile<'_> {
-    let Some(a) = st.doc.asset(id) else { return Tile::new("") };
+fn tile(st: &DocState, id: u64, at: usize) -> Tile<'_> {
+    let Some(a) = st.doc.assets.get(at).filter(|a| a.id == id).or_else(|| st.doc.asset(id)) else { return Tile::new("") };
     let mut tile = Tile::new(a.name.clone())
         .tooltip(TooltipSpec::new(format!("{}\n{}", a.name, tl!("Double-click to rename"))))
         .thumb(ThumbAspect::SQUARE, move |cx, r| paint_thumb(&cx.painter, (st.uid, st.revision), &st.doc, a, r));
@@ -351,18 +350,53 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
         meshes["folder"] = p["folder"].clone();
         meshes["openLocation"] = p["openLocation"].clone();
     }
-    // The meshes are written at once, before the pictures start on the background thread. When
-    // they fail, the pictures are not exported and the status bar shows the error.
-    if !three_d.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export3D", meshes)
-    {
-        return app.status(e);
-    }
-    if !ids.is_empty()
-        && let Err(e) = io::export_files(app, "assets.export", p)
-    {
+    if let Err(e) = write_assets(app, (!three_d.is_empty()).then_some(meshes), (!ids.is_empty()).then_some(p)) {
         app.status(e);
     }
+}
+
+/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
+/// files there that either would replace are asked about at once, before the first is written.
+fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+    if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
+        // The files of the exports and saves started before are there by then.
+        crate::background::wait_all(app);
+        let asking = io::ReplaceAsk::new(app, "");
+        let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
+        staged.validate_destinations()?;
+        let files = staged.replaced(&asking);
+        if !files.is_empty() {
+            return staged.ask(app, asking, files);
+        }
+        return staged.write(app, asking);
+    }
+    write_both(app, meshes, pictures, &[])
+}
+
+/// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
+/// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
+/// when the mesh export fails or is canceled.
+fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
+    if let Some(meshes) = meshes {
+        let allowed = allowed.to_vec();
+        io::save::allow_replacing(app, &allowed);
+        let (again_meshes, again_pictures) = (meshes.clone(), pictures.clone());
+        let retry: Option<crate::dialogs::confirm::Then> = pictures.as_ref().map(|_| {
+            Box::new(move |app: &mut VectorcraftApp| write_assets(app, Some(again_meshes), again_pictures).map(|()| Value::Null))
+                as crate::dialogs::confirm::Then
+        });
+        io::export_files_then(
+            app,
+            EXPORT_3D,
+            meshes,
+            Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
+            retry,
+        )?;
+    } else if let Some(pictures) = pictures {
+        io::save::allow_replacing(app, allowed);
+        io::export_files(app, EXPORT, pictures)?;
+    }
+    Ok(())
 }
 
 /// Create Sub-folders for the remembered settings `saved`, as Export for Screens opens on it: off
@@ -412,12 +446,21 @@ enum Settings {
     Format(String),
 }
 
-/// The Format of the 3D assets among `ids`: a row shown only when there are some, set to their
+/// The Format of the selected 3D assets (all when no asset is selected): a row shown only when there are some, set to their
 /// format (blank when they differ). Returns those assets and the format picked for them.
 fn format_3d(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<(Vec<u64>, &'static str)> {
-    let three_d: Vec<(u64, &str)> = ids.iter().filter_map(|id| Some((*id, st.doc.asset(*id)?.format_3d.as_deref()?))).collect();
-    let first = three_d.first()?.1;
-    let current = if three_d.iter().all(|(_, f)| *f == first) { FORMATS_3D.iter().position(|f| *f == first) } else { None };
+    // Use document order when nothing is selected, otherwise follow the selected IDs. Only collect
+    // IDs when a format is chosen, and stop looking for mixed formats as soon as one differs.
+    let all_count = if ids.is_empty() { st.doc.assets.len() } else { 0 };
+    let mut three_d = st
+        .doc
+        .assets
+        .iter()
+        .take(all_count)
+        .chain(ids.iter().filter_map(|id| st.doc.asset(*id)))
+        .filter_map(|a| Some((a.id, a.format_3d.as_deref()?)));
+    let (first_id, first) = three_d.next()?;
+    let current = if three_d.clone().all(|(_, f)| f == first) { FORMATS_3D.iter().position(|f| *f == first) } else { None };
     let entries: Vec<Entry<u8>> = FORMATS_3D.iter().enumerate().map(|(i, f)| Entry::new(i as u8, format_3d_label(f))).collect();
     let label = format!("3D {}", tl!("Format:"));
     let mut picked = None;
@@ -426,7 +469,7 @@ fn format_3d(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<(Vec<u64>, &'sta
         let out = Select::new(label.clone(), Bind::given(value), &entries).show(ui);
         picked = out.events.committed().copied().and_then(|i| FORMATS_3D.get(usize::from(i)).copied());
     });
-    picked.map(|f| (three_d.into_iter().map(|(id, _)| id).collect(), f))
+    picked.map(|f| (std::iter::once(first_id).chain(three_d.map(|(id, _)| id)).collect(), f))
 }
 
 /// The text of field `key` in `fields`.
@@ -548,7 +591,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let alt = craft::ui::runtime::pointer::frame(&ctx).mods.alt;
     // The footer is measured before the grid: it reads the selection the grid starts the pass with.
     let shown_sel = model.selection.items.clone();
-    let all: Vec<u64> = st.doc.assets.iter().map(|a| a.id).collect();
+    let asset_count = st.doc.assets.len();
     let has_art = !st.selection.is_empty();
     let (selection, saving, reveal_save) = (&mut model.selection, &mut model.saving, &mut model.reveal_save);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
@@ -562,20 +605,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             |ui, _| {
                 crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
                     seen.change = settings(ui, st);
-                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                    seen.format_3d = format_3d(ui, st, &shown_sel);
                 });
             },
         );
         seen.save = save_row(ui, saving, reveal_save);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
-            let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
+            let label = if shown_sel.is_empty() || shown_sel.len() == asset_count {
                 tl!("Export").to_string()
             } else {
                 crate::i18n::fmt(tl!("Export {count} Selected"), &[("count", &shown_sel.len().to_string())])
             };
             let button = Button::new(label)
                 .variant(Variant::PRIMARY)
-                .enabled(!all.is_empty())
+                .enabled(asset_count != 0)
                 .tooltip(TooltipSpec::new(tl!("Export the selected assets (else all of them)")))
                 .show(ui);
             export_clicked = clicked(&button);
@@ -602,11 +645,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .scroll(Scroll::vertical())
                 .show(ui, |ui, _| {
                     let zone = drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
-                        Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
-                            .title(tl!("No assets"))
-                            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
-                            .layout(NoticeLayout::Centred)
-                            .show(ui);
+                        Stack::new().fill_width().pad(Pad::Control).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
+                            Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
+                                .title(tl!("No assets"))
+                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                                .layout(NoticeLayout::Centred)
+                                .show(ui);
+                        });
                     });
                     settings_part(ui);
                     zone
@@ -622,10 +667,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let zone = footed.show(ui, |ui, _| {
             drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
-                let items = Assets::of(st);
+                let items = Assets(&st.doc.assets);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
-                let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
+                let out = grid.show_items(ui, &items, &mut |id, item| tile(st, *id, item.at));
                 opener = Some(out.response.response.clone());
                 events = out.response.events;
             })
@@ -653,12 +698,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
-    let sel = model.selection.items.clone();
+    let sel = &model.selection.items;
     if let (Some(id), Some(opener)) = (model.menu, &opener)
         && let Some(a) = st.doc.asset(id)
     {
-        seen.tile = tile_menu(ui, opener, a, &sel, has_art);
+        seen.tile = tile_menu(ui, opener, a, sel, has_art);
     }
+    // Capture action targets before any commands can change the document or selection.
+    // An idle pass needs only the asset count and the borrowed selection above.
+    let footer_pick = footer.as_ref().and_then(|f| f.picked.map(|i| (i, f.mods.alt)));
+    let export_targets = if matches!(&seen.change, Some(Settings::Format(_))) || screens || export_clicked {
+        if sel.is_empty() { st.doc.assets.iter().map(|a| a.id).collect() } else { sel.to_vec() }
+    } else {
+        Vec::new()
+    };
+    let remove_targets = if matches!(footer_pick, Some((0, _))) { sel.to_vec() } else { Vec::new() };
     // Act on what the panel saw (the document is no longer borrowed).
     for (id, name) in seen.renames {
         run_command(app, "assets.rename", json!({ "asset": id, "name": name }));
@@ -670,7 +724,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(Settings::Set(p)) => {
             run_command(app, "assets.settings.set", p);
         }
-        Some(Settings::Format(f)) => format_settings(app, &sel_or_all(&sel, &all), &f),
+        Some(Settings::Format(f)) => format_settings(app, &export_targets, &f),
         None => {}
     }
     if let Some(pick) = seen.save {
@@ -679,16 +733,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some((assets, format)) = seen.format_3d {
         run_command(app, "assets.set3DFormat", json!({ "assets": assets, "format": format }));
     }
-    match footer.as_ref().and_then(|f| f.picked.map(|i| (i, f.mods.alt))) {
-        Some((0, _)) => remove_selected(app, &sel),
+    match footer_pick {
+        Some((0, _)) => remove_selected(app, &remove_targets),
         Some((_, alt)) => collect(app, None, alt),
         None => {}
     }
     if screens {
-        open_export_for_screens_assets(app, Some(&sel_or_all(&sel, &all)));
+        open_export_for_screens_assets(app, Some(&export_targets));
     }
     if export_clicked {
-        export(app, sel_or_all(&sel, &all));
+        export(app, export_targets);
     }
     match seen.tile {
         Some(TileAct::Export(targets)) => export(app, targets),
@@ -799,17 +853,23 @@ fn shared_settings(app: &VectorcraftApp) -> Value {
     Value::Object(settings)
 }
 
+/// All assets of the active document, in panel order.
+fn all_assets(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.active().map(|st| st.doc.assets.iter().map(|a| a.id).collect()).unwrap_or_default()
+}
+
 /// The selected assets, else all of them.
-fn sel_or_all(sel: &[u64], all: &[u64]) -> Vec<u64> {
-    if sel.is_empty() { all.to_vec() } else { sel.to_vec() }
+fn selected_or_all(app: &VectorcraftApp) -> Vec<u64> {
+    let sel = selected(app);
+    if sel.is_empty() { all_assets(app) } else { sel }
 }
 
 /// What the panel menu's rows and commands read from the active document.
 struct Facts {
     uid: u64,
     has_art: bool,
-    all: Vec<u64>,
-    sel: Vec<u64>,
+    has_assets: bool,
+    has_selected: bool,
     subfolders: bool,
     open_location: bool,
     /// The format Format Settings opens on.
@@ -833,8 +893,8 @@ impl Facts {
         Some(Facts {
             uid: st.uid,
             has_art: !st.selection.is_empty(),
-            all: st.doc.assets.iter().map(|a| a.id).collect(),
-            sel: selected(app),
+            has_assets: !st.doc.assets.is_empty(),
+            has_selected: held_selection(app, st.uid).iter().any(|id| st.doc.asset(*id).is_some()),
             subfolders: subfolders_on(saved),
             open_location: open_location(saved),
             format: screen_formats::settings_format(&screen_saved_rows(saved).0),
@@ -887,8 +947,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         let state = match (&facts, row) {
             (None, _) => CommandState::new().enabled(false),
             (Some(f), "add" | "add3D") => CommandState::new().enabled(f.has_art),
-            (Some(f), "selectAll") => CommandState::new().enabled(!f.all.is_empty()),
-            (Some(f), "remove") => CommandState::new().enabled(!f.sel.is_empty()),
+            (Some(f), "selectAll") => CommandState::new().enabled(f.has_assets),
+            (Some(f), "remove") => CommandState::new().enabled(f.has_selected),
             (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
             (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
             (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
@@ -930,7 +990,7 @@ fn menu_label(row: &str) -> &'static str {
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let name = id.strip_prefix(PREFIX)?;
     let Some(f) = Facts::of(app) else { return Some(Err(tl!("No document").to_string())) };
-    let (uid, targets) = (f.uid, sel_or_all(&f.sel, &f.all));
+    let uid = f.uid;
     let done: Result<(), String> = match name {
         "add" => {
             collect(app, None, !params["multiple"].as_bool().unwrap_or(false));
@@ -938,18 +998,22 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         }
         "add3D" => add_3d(app, None),
         "selectAll" => {
-            select(app, f.all);
+            let all = all_assets(app);
+            select(app, all);
             Ok(())
         }
         "remove" => {
-            remove_selected(app, &f.sel);
+            let sel = selected(app);
+            remove_selected(app, &sel);
             Ok(())
         }
         "exportForScreens" => {
+            let targets = selected_or_all(app);
             open_export_for_screens_assets(app, Some(&targets));
             Ok(())
         }
         "formatSettings" => {
+            let targets = selected_or_all(app);
             format_settings(app, &targets, f.format);
             Ok(())
         }

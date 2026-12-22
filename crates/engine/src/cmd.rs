@@ -10,6 +10,7 @@ mod assets;
 pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
+pub mod bookmarks;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;
@@ -26,6 +27,7 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
@@ -67,6 +69,7 @@ pub(crate) mod newart;
 pub mod newdoc;
 mod object;
 pub(crate) mod objects_on_path;
+pub(crate) mod oncanvas;
 mod opacitymask;
 mod overprint;
 pub mod package;
@@ -74,6 +77,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -96,7 +100,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
-mod repeater;
+pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -110,6 +114,7 @@ pub mod stylelib;
 mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
+pub mod materials;
 mod swatch;
 pub mod swatchlib;
 pub(crate) mod symboledit;
@@ -368,6 +373,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(bookmarks::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
@@ -443,6 +449,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(paint::proxy_specs());
         v.extend(overprint::specs());
         v.extend(swatchlib::specs());
+        v.extend(materials::specs());
         v.extend(freeform::specs());
         v.extend(flatten::specs());
         v.extend(stylelib::specs());
@@ -515,9 +522,20 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
     index
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: makes the next run of the command with this id panic.
+    pub(crate) static PANIC_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs command `spec`'s implementation with `p`. A plug-in command's runs the plug-in
 /// ([`plugin::run_command`]), which needs the command's id.
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
+    #[cfg(test)]
+    if PANIC_IN.get() == Some(spec.id) {
+        PANIC_IN.set(None);
+        panic!("{} panicked", spec.id);
+    }
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
     }
@@ -908,9 +926,10 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// A group or layer that a paint command gives to its contents: any but a compound shape.
-fn stands_for_contents(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+/// Does a paint command given `n` change its contents: a group or layer but a compound shape, or a
+/// blend, whose steps follow its key objects (#12843)?
+pub(crate) fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.is_compound_shape()
 }
 
 /// Returns the object whose appearance draws selected or given object `n`: the outermost compound
@@ -921,15 +940,17 @@ pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
     d.appearance_owner(n)
 }
 
-/// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
-/// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
+/// Leaves whose appearance a paint command changes: groups, layers and blends expand to their
+/// contents ([`stands_for_contents`]), and compound paths and compound shapes own their members'
+/// appearance, so a member stands for its compound path or compound shape ([`appearance_owner`]),
+/// which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, false)
 }
 
-/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
-/// layers in a compound expand to their contents too, and a selected member keeps its own stack.
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups,
+/// layers and blends in a compound expand to their contents too, and any other selected member of a
+/// compound is edited on its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }
@@ -1006,14 +1027,16 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
+pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::locked_within;
-pub use object::selection_has_clipping_release_target;
+pub use layer::{can_toggle_layer_clip, locked_within};
+#[cfg(test)]
+pub(crate) use object::lengths_measured;
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
@@ -1066,6 +1089,13 @@ pub use compoundshape::selected_member_modes;
 /// Make Compound Shape's warning when a member is an open path that encloses no area.
 pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+pub use patterncmds::selected_repeats;
+
+/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
+/// Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
+
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
@@ -1110,6 +1140,7 @@ pub use pathops::shape_count;
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
+pub use menucmds::transform_each_move_limit;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

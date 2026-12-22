@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
@@ -45,11 +46,13 @@ const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened t
 pub(crate) struct WebExport {
     document: Option<(u64, u64)>,
     opening: Arc<()>,
+    /// The exact destination whose replacement the native save panel approved.
+    approved: Option<PathBuf>,
     /// The rendering of the art before optimisation, by [`render_key`].
     render: Option<(String, Result<Arc<WebRender>, String>)>,
-    /// The stroke trimming key last used to refresh the dialog's panes.
-    trim: u64,
-    /// The last pane requests, used to refresh the pictures when stroke trimming changes.
+    /// The preferences last used to refresh the dialog's panes.
+    look: Look,
+    /// The last pane requests, used to refresh the pictures when those preferences change.
     variants: Vec<WantedVariant>,
     /// The Original pane's picture, `None` while the dialog has not been given the current rendering's.
     original: Option<SizedTexture>,
@@ -63,8 +66,23 @@ pub(crate) struct WebExport {
     kept: Value,
 }
 
+/// What an image's pixels depend on besides the document and the export settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Look {
+    /// The stroke trimming key.
+    trim: u64,
+    /// Appearance of Black › Printing / Exporting is Output All Blacks as Rich Black.
+    rich_black: bool,
+}
+
+impl Look {
+    fn of(app: &VectorcraftApp) -> Self {
+        Self { trim: trim_key(), rich_black: app.session.prefs.black_output == "rich" }
+    }
+}
+
 /// Engine settings to keep when the dialog has no matching field.
-const KEPT: [&str; 2] = ["transparencyDither", "transparencyDitherAmount"];
+const KEPT: [&str; 3] = ["transparencyDither", "transparencyDitherAmount", "includeArtboardFill"];
 
 /// The [`KEPT`] keys of the engine's settings `s`.
 fn kept_of(s: &WebSettings) -> Value {
@@ -204,7 +222,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let s = remembered(app);
     app.web_export = WebExport {
         document: Some(document),
-        trim: trim_key(),
+        look: Look::of(app),
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
         kept: kept_of(&s),
         ..WebExport::default()
@@ -286,10 +304,11 @@ fn dialog_presets(app: &VectorcraftApp) -> Vec<WebPreset> {
 
 /// `file.saveForWeb` with settings: write the files (`path`, else a picked file: the page with HTML
 /// output, else the image); the web downloads them. The status bar shows the export's warnings as
-/// [`io::report_saved`] shows a save's notes.
-pub(crate) fn save(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, String> {
+/// [`io::report_saved`] shows a save's notes. A recorded step keeps the `richBlack` used.
+pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
     // Bad settings never open a save panel.
     let s = app.session.web_settings(&p)?;
+    let mut p = fileio::with_black_output(&app.session, "file.saveForWeb", &p).map_err(|e| e.to_string())?;
     let path = p.get("path").and_then(Value::as_str).map(str::to_string);
     if path.is_none() && io::is_web(app) {
         let r = app.run("document.exportForWeb", p)?;
@@ -307,19 +326,53 @@ pub(crate) fn save(app: &mut VectorcraftApp, mut p: Value) -> Result<Value, Stri
         return Ok(json!({ "files": names, "bytes": r["bytes"], "warnings": r["warnings"] }));
     }
     let ext = if s.output == WebOutput::Html { "html" } else { s.format.ext() };
+    let picked = path.is_none();
     io::target_path(app, path, ext, move |app, path| {
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let r = app.run("document.exportForWeb", p)?;
-        let n = r["files"].as_array().map_or(0, Vec::len);
-        if n > 1 && !has_warnings(&r) {
-            app.status(format!("Saved {n} files beside {path}"));
-        } else {
-            io::report_saved(app, &path, &r);
-        }
-        Ok(r)
+        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        write(app, p, path, approved)
     })
+}
+
+/// Writes the export `p` to its `path` and beside it, asking first whether to replace existing output files
+/// except the file confirmed by the save panel ([`io::ReplaceAsk`]).
+fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Result<Value, String> {
+    let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
+    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let at = app.session.journal.len();
+    let snapshot = crate::panels::actions::WriteSnapshot::capture(app);
+    let prepared = app.session.prepare_web_export(&p);
+    app.session.take_back_journaled(at, "document.exportForWeb");
+    let prepared = prepared.map_err(|e| e.to_string())?;
+    let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
+    let mut batch = io::export::OutputBatch::engine_files();
+    for (target, bytes) in prepared.files {
+        // As with the engine export, only companion images need a child directory.
+        if target != path
+            && let Some(parent) = std::path::Path::new(&target).parent()
+        {
+            vectorcraft_engine::file_access::check_write(&target)?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        batch.push(&target, &bytes)?;
+    }
+    let r = prepared.reply;
+    batch.write(
+        app,
+        asking,
+        Box::new(move |app| {
+            let n = r["files"].as_array().map_or(0, Vec::len);
+            if n > 1 && !has_warnings(&r) {
+                app.status(format!("Saved {n} files beside {path}"));
+            } else {
+                io::report_saved(app, &path, &r);
+            }
+            step.journal(app);
+            Ok(r)
+        }),
+    )
 }
 
 /// Whether an export's reply `r` has warnings (an image that couldn't be decoded):
@@ -358,12 +411,12 @@ fn temp_folder() -> Result<String, String> {
     preview_folders::temp_folder_under(preview_folders::ROOT)
 }
 
-/// What the rendering for `s` depends on: the active document, its revision and the settings that
-/// change the image's pixels.
-fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String> {
+/// What the rendering for `s` depends on: the active document, its revision, `look` and the settings
+/// that change the image's pixels.
+fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+        "{}:{}:{look:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -372,6 +425,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String
         s.anti_alias.id(),
         s.clip_to_artboard,
         s.artboard,
+        s.include_artboard_fill,
         (!s.clip_to_artboard).then_some(s.slices)
     ))
 }
@@ -382,24 +436,24 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision, selected objects, slices and stroke trimming key for
-/// an Optimize to File Size result. The selection decides the slices Save writes with `slices: selected`
-/// and the slice Current Slice measures, and a selection made on the canvas or with the Slice
-/// Selection tool leaves the revision as it is.
+/// The active document, its revision, selected objects, slices and [`Look`] for an Optimize to File
+/// Size result. The selection decides the slices Save writes with `slices: selected` and the slice
+/// Current Slice measures, and a selection made on the canvas or with the Slice Selection tool
+/// leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
     app.session
         .active()
-        .map_or_else(String::new, |st| format!("{}:{}:{}:{:?}:{:?}", st.uid, st.revision, trim_key(), st.selection.objects, st.selection.slices))
+        .map_or_else(String::new, |st| format!("{}:{}:{:?}:{:?}:{:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices))
 }
 
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
 fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
-    let trim = trim_key();
-    let key = render_key(app, s, trim).ok_or("no document")?;
+    let look = Look::of(app);
+    let key = render_key(app, s, look).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let st = app.session.active().ok_or("no document")?;
-        let render = with_trim_inner_lobes(trim & 1 != 0, || webexport::render(&st.doc, s));
+        let render = with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
     }
@@ -546,13 +600,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ask_path(app, &host, asked.id, req, &asked.options);
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
-    let trim = trim_key();
-    let trim_changed = std::mem::replace(&mut app.web_export.trim, trim) != trim;
+    let look = Look::of(app);
+    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look;
     let has_requests = !wanted.is_empty();
     if has_requests {
         answer_variants(app, ctx, &host, &wanted);
         app.web_export.variants = wanted;
-    } else if trim_changed {
+    } else if look_changed {
         let visible = on_dialog(&host, |d| match d.json_fields().as_ref().and_then(|fields| fields["view"].as_str()) {
             Some("fourUp") => 3,
             Some("optimized" | "twoUp") => 1,
@@ -562,13 +616,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let variants: Vec<_> = app.web_export.variants.iter().filter(|w| w.index < visible).cloned().collect();
         answer_variants(app, ctx, &host, &variants);
     }
-    if trim_changed {
+    if look_changed {
         let p = settings_of(&asked.options, &app.web_export.table, &app.web_export.kept, None);
         if let Ok(s) = app.session.web_settings(&p) {
             let _ = render_for(app, &s);
         }
     }
-    if has_requests || trim_changed {
+    if has_requests || look_changed {
         answer_original(app, ctx, &host);
     }
 }
@@ -804,7 +858,9 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 }
 
 /// Gives the dialog `id` the path its request `key` asked for.
-fn answer_path(app: &VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
+fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
+    app.web_export.approved =
+        (!io::is_web(app) && app.services.exists.as_ref().is_some_and(|exists| exists(&path.to_string_lossy()))).then(|| path.clone());
     if let Some(host) = app.dialogs() {
         host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path)));
     }
@@ -816,6 +872,7 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     let problem = document_problem(app).filter(|_| result.path.is_some());
     let table = std::mem::take(&mut app.web_export.table);
     let kept = std::mem::take(&mut app.web_export.kept);
+    let approved = app.web_export.approved.take();
     app.web_export = WebExport::default();
     if let Some(reason) = problem {
         return app.status(reason);
@@ -830,7 +887,14 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     if !io::is_web(app) {
         p["path"] = json!(path.to_string_lossy().replace('\\', "/"));
     }
-    if let Err(e) = save(app, p) {
+    let result = if io::is_web(app) {
+        save(app, p)
+    } else {
+        let approved = approved.as_ref() == Some(&path);
+        let path = path.to_string_lossy().replace('\\', "/");
+        write(app, p, path, approved)
+    };
+    if let Err(e) = result {
         app.status(e);
     }
 }

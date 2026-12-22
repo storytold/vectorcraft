@@ -31,8 +31,8 @@ mod paint;
 mod text;
 mod variables;
 
-use nodes::SymbolDef;
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
+use nodes::{MaskLog, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
@@ -187,6 +187,7 @@ fn write(
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
+        masks: MaskLog::default(),
         region_boxes: None,
         art_reach: HashMap::new(),
         warnings: vec![],
@@ -198,6 +199,7 @@ fn write(
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
+        symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
@@ -265,7 +267,15 @@ fn write(
     }
     // A positive pixel size that the chosen decimals round to 0 is written with enough digits to stay positive.
     let nonzero = |v: f64, s: String| if v > 0.0 && s == "0" { physical_num(v) } else { s };
-    let (ww, hh) = (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())));
+    let size_unit = if opts.responsive || opts.units.is_some() { None } else { native_size_unit(doc) };
+    // A root sized in a physical unit keeps its significant digits ([`physical_num`]); the viewBox
+    // keeps as many, or a tiny side's ratio to the other differs between the two and readers
+    // scale the art out of shape.
+    let (ww, hh) = if size_unit.is_some() {
+        (physical_num(rect.width()), physical_num(rect.height()))
+    } else {
+        (nonzero(rect.width(), w.num(rect.width())), nonzero(rect.height(), w.num(rect.height())))
+    };
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     if let Some(prefix) = &class_prefix {
         root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
@@ -283,7 +293,7 @@ fn write(
             let (width, height) =
                 (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
             root = root.attr("width", &width).attr("height", &height);
-        } else if let Some((unit, suffix)) = native_size_unit(doc) {
+        } else if let Some((unit, suffix)) = size_unit {
             let w_val = physical_num(unit.from_pt(rect.width()));
             let h_val = physical_num(unit.from_pt(rect.height()));
             root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
@@ -426,6 +436,8 @@ struct Writer<'a> {
     /// The filters that paint art black keeping its alpha (knockout masks), by the region
     /// attributes they were defined with.
     knockout_filters: HashMap<String, String>,
+    /// The masks written with the picture being written, which knockout shapes use again.
+    masks: MaskLog,
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
@@ -448,8 +460,10 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// What each symbol's instances can share, by symbol name (see [`Writer::symbol_use`]).
-    symbols: HashMap<String, SymbolDef>,
+    /// What each symbol's instances can share, by name, appearance and applicable depth.
+    symbols: HashMap<SymbolKey, SymbolDef>,
+    /// Whether a modified definition can write another symbol and is therefore depth-sensitive.
+    symbol_has_placements: HashMap<String, bool>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.
     symbol_lookup: vectorcraft_doc::SymbolBoxes<'a>,
@@ -466,9 +480,10 @@ struct Writer<'a> {
     fonts: Vec<FontUse>,
     /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
     shared_images: HashMap<SharedImageKey, String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
+    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
+    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
     colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, String>,
+    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
     shared_colorized: HashMap<ColorizedKey, String>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,

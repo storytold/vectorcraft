@@ -966,6 +966,7 @@ impl<'a> Reader<'a> {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
         self.constraint_art(o);
+        self.asset_art(o);
         self.placed_page(o);
         // A blend's key object or spine.
         if let Some(kind) = o.text("ShapeBlendPathType")
@@ -1037,12 +1038,14 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), and its Objects on Path records.
+    /// Effects Settings, its variable library (the first one read), its Objects on Path records and its
+    /// Asset Export collection.
     pub(super) fn document(&mut self, o: &Obj) {
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
         self.constraint_data(o);
+        self.asset_data(o);
         if let Some(r) = find_entry(o, "AI Auto Rasterize", 0) {
             raster_settings(r, &mut self.doc);
         }
@@ -1157,10 +1160,17 @@ impl<'a> Reader<'a> {
 
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
-    /// origin there, as an instance's matrix in it is; `None` there without a template box.
+    /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
+    /// pattern's definition whose images are written that way ([`Self::tile_images_about_canvas`]),
+    /// the matrix is in that same space (as the pattern's gradients are written about that point),
+    /// taken on into the pattern's space; plain art space without a template box.
     pub(super) fn image_space(&mut self) -> Option<Affine> {
+        let about_origin = self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+        if self.pattern.is_some() && self.tile_images_about_canvas {
+            return Some(about_origin.map_or(FLIP, |c| FLIP * c));
+        }
         if self.pattern.is_none() && self.symbol.is_some() {
-            return self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+            return about_origin;
         }
         Some(self.space())
     }
@@ -1387,7 +1397,9 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let patterned = st.simple_pattern_fill || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
+            let patterned = st.simple_pattern_fill
+                || st.pattern_stroke
+                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
             let scribbled =
                 patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
             if patterned && (scribbled || !st.plain) {
@@ -1452,13 +1464,27 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
+        // A large canvas scale given after the first layer: the symbols' instances are already made.
+        if self.scales_symbol_type() {
+            return Err("its large canvas scale comes after symbols that hold type".into());
+        }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.paint_slot_frames();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        let mut held = std::collections::HashSet::new();
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
+            self.warn(super::assets::CUT);
+        }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -1649,6 +1675,7 @@ impl<'a> Reader<'a> {
             unread: self.unread,
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
+            slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
             placeholders: self.placeholders,

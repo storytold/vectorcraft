@@ -141,7 +141,7 @@ fn rotate_bounding_box_menu_item_turns_the_box_by_the_dialog_angle() {
 }
 
 /// A live rectangle's Rectangle Properties show one Corner menu for all four corners while Corner
-/// Radius is linked, blank when the corners' kinds differ, and one per corner when it is unlinked.
+/// Radius is linked, mixed when the corners' kinds differ, and one per corner when it is unlinked.
 #[test]
 fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     let mut app = new_app();
@@ -149,11 +149,12 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     set_pref(&mut app, "singleCornerRadius", true);
     let mut p = panel(app);
     assert!(p.shows("Corner") && !p.shows("Top Left Corner"));
-    assert_eq!(p.value("Corner").map(|s| s.is_empty()), Some(false), "one kind: the menu reads it");
-    // Kinds that differ leave the linked menu blank.
+    assert!(p.value("Corner").is_some_and(|s| !s.is_empty() && s != "Mixed"), "one kind: the menu reads it");
+    // Kinds that differ leave the linked menu with no kind: it reads as mixed.
     p.app().run("object.setLiveShape", json!({"kind": "chamfer", "corners": [2]})).unwrap();
     p.frame();
-    assert!(p.shows("Corner") && blank(p.value("Corner")));
+    assert!(p.shows("Corner"));
+    assert_eq!(p.value("Corner").as_deref(), Some("Mixed"));
     set_pref(&mut p.app(), "singleCornerRadius", false);
     p.frame();
     assert!(!p.shows("Corner") && p.shows("Top Left Corner") && p.shows("Bottom Left Corner"));
@@ -690,6 +691,33 @@ fn a_selected_guide_uses_the_final_angle_in_one_frame() {
     let [g] = &st.doc.ruler_guides()[..] else { panic!("the guide stays one ruler guide") };
     assert!(g.slant().is_some_and(|a| (a - 2.0).abs() < 0.01), "the guide runs at 2°: {g:?}");
     assert_eq!(undo_depth(&app), depth + 1, "one undo step for both increments");
+}
+
+#[test]
+fn a_selected_guide_shows_and_sets_its_absolute_angle() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        assert_eq!(degrees(&p, "Angle"), Some(90.0), "{name}: an upright guide is at 90° from horizontal");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: Rotate remains a relative increment");
+        let depth = undo_depth(&p.app());
+        p.type_into("Angle", "30");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(30.0), "{name}: the field reads the new orientation");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: setting an orientation is one undo step");
+        p.type_into("Angle", "210");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: the same undirected line needs no edit");
+        p.type_into("Angle", "-15");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(-15.0), "{name}: the new value is absolute, not incremental");
+        p.app().run("guide.add", json!({"pos": 200, "vertical": false})).unwrap();
+        p.app().run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        p.frame();
+        assert!(!p.enabled("Angle"), "{name}: multiple guides have no single angle property");
+        assert!(p.enabled("Rotate"), "{name}: relative rotation of several guides is still available");
+    }
 }
 
 /// Escape in a guide Rotate field drops its typed angle and leaves another interaction's preview running.
@@ -1426,6 +1454,120 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
     }
 }
 
+/// Projected symbol registration is the displayed and edited page point, including while sizing
+/// and turning the instance. The existing flat box measurements still decide the W/H values.
+#[test]
+fn a_projected_symbol_uses_its_drawn_registration_point_for_transforms() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(vectorcraft_doc::NodeId(id)).unwrap();
+    let h = craft_geom::Homography::from_array([1.0, 0.0, 44.0, 0.0, 1.0, 22.0, 0.002, 0.0, 1.0]).unwrap();
+    node.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+        projection: Some(h.to_array()),
+        ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)
+    }));
+    app.run("prefs.set", json!({"key": "useRegistrationPointForSymbol", "value": true})).unwrap();
+    let registration = |app: &VectorcraftApp| {
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        let NodeKind::SymbolInstance { xf, .. } = &node.kind else { panic!("symbol instance") };
+        let flat = *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF);
+        node.projection().unwrap().apply(flat).unwrap()
+    };
+    let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-6;
+    let q = registration(&app);
+    assert!(near(q, craft_geom::Point::new(120.0, 60.0)), "the projection moves the original registration point");
+    let mut p = panel(app);
+    assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(q.x)), Some(pt(q.y))));
+    p.type_into("X position", "180");
+    assert!(near(registration(&p.app()), craft_geom::Point::new(180.0, q.y)), "X moves the projected point");
+    p.type_into("Y position", "90");
+    let q = craft_geom::Point::new(180.0, 90.0);
+    assert!(near(registration(&p.app()), q), "Y moves the projected point");
+    let before = p.app().session.active().unwrap().revision;
+    let angle = p.app().selection_box().unwrap().angle;
+    p.type_into("Rotate", &format!("{}", angle + 30.0));
+    assert_ne!(p.app().session.active().unwrap().revision, before);
+    assert!(near(registration(&p.app()), q), "rotation keeps the projected registration point");
+    let before = p.app().session.active().unwrap().revision;
+    let width = p.app().selection_page_box().unwrap().rect.width();
+    p.type_into("Width", &format!("{}", width + 30.0));
+    assert_ne!(p.app().session.active().unwrap().revision, before);
+    assert!(near(registration(&p.app()), q), "sizing keeps the projected registration point");
+}
+
+/// A zero-size request is an edit; even when it collapses a projected symbol, its registration
+/// point should stay in place during the live edit and after Enter.
+#[test]
+fn a_zero_size_keeps_a_projected_symbol_registration_point_in_place() {
+    use egui::{Key, Modifiers};
+
+    let mut all_kept = true;
+    let mut reports = Vec::new();
+    for preview in [false, true] {
+        for linked in [false, true] {
+            for field in ["Width", "Height"] {
+                let mut app = new_app();
+                app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+                app.run("stroke.set", json!({"weight": 10})).unwrap();
+                let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap()["id"].as_u64().unwrap();
+                app.run("select.set", json!({"ids": [id]})).unwrap();
+                let st = app.session.active_mut().unwrap();
+                let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(vectorcraft_doc::NodeId(id)).unwrap();
+                let h = craft_geom::Homography::from_array([1.0, 0.0, 10.0, 0.0, 1.0, 5.0, 0.0, 0.0, 1.0]).unwrap();
+                node.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+                    projection: Some(h.to_array()),
+                    ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)
+                }));
+                set_pref(&mut app, "useRegistrationPointForSymbol", true);
+                set_pref(&mut app, "usePreviewBounds", preview);
+                set_pref(&mut app, "constrainProportions", linked);
+                set_pref(&mut app, "scaleStrokes", false);
+                set_pref(&mut app, "scaleSymbolArtStrokes", false);
+                let mut p = panel(app);
+                let snapshot = |p: &Panel, phase: &str| {
+                    let mut app = p.app();
+                    let measured = app.selection_page_box().map(|b| (b.rect.width(), b.rect.height()));
+                    let interaction = app.session.in_interaction();
+                    let undo = undo_depth(&app);
+                    let st = app.session.active().unwrap();
+                    let node = st.doc.node(vectorcraft_doc::NodeId(id));
+                    let symbol = node.and_then(|n| {
+                        let NodeKind::SymbolInstance { xf, .. } = &n.kind else { return None };
+                        let flat = *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF);
+                        let projection = n.projection();
+                        Some((
+                            *xf,
+                            craft_geom::Homography::affine_is_invertible(*xf),
+                            flat,
+                            projection.as_ref().map(|h| h.to_array()),
+                            projection.and_then(|h| h.apply(flat)).unwrap_or(flat),
+                        ))
+                    });
+                    let point = symbol.as_ref().map(|(_, _, _, _, projected)| *projected);
+                    let report = format!(
+                        "PROJECTED_ZERO field={field} preview_bounds={preview} linked={linked} phase={phase} measured={measured:?} interaction={interaction} undo={undo} symbol_affine_invertible_flat_projection_projected={symbol:?}"
+                    );
+                    (point, undo, interaction, report)
+                };
+                let (before, depth, _, start_report) = snapshot(&p, "before");
+                p.click_role(field, craft::ui::contract::Role::SPIN_BUTTON);
+                p.key(Key::A, Modifiers::COMMAND);
+                p.type_text("0");
+                let (live, _, _, live_report) = snapshot(&p, "live");
+                p.key(Key::Enter, Modifiers::NONE);
+                let (committed, final_depth, interaction, commit_report) = snapshot(&p, "committed");
+                let kept = |point: Option<craft_geom::Point>| before.zip(point).is_some_and(|(a, b)| (a - b).hypot() < 1e-6);
+                all_kept &= kept(live) && kept(committed) && final_depth == depth + 1 && !interaction;
+                reports.extend([start_report, live_report, commit_report]);
+            }
+        }
+    }
+    assert!(all_kept, "zero-size edits keep the registration point and commit one undo step:\n{}", reports.join("\n"));
+}
+
 /// Use Registration Point for Symbol: a W typed for an instance, square to the page or turned by 30°, keeps its
 /// registration point in place and gives the width on the page, also with Use Preview Bounds measuring a stroke that
 /// does not scale.
@@ -1476,7 +1618,7 @@ fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
     app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap();
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     let original = app.selection_page_box().unwrap();
-    let reference = |index| PanelReference { index, point: original.reference_point(index), shift: Vec2::ZERO };
+    let reference = |index| PanelReference { index, point: original.reference_point(index), shift: Vec2::ZERO, projected: false };
     let intent = Intent { proportional: false, copy: false };
 
     set_size_live(&mut app, reference(0), "width", 110.0, intent, Live::Dragging);

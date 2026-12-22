@@ -949,7 +949,10 @@ impl Importer {
             NodeKind::Image(Box::new(ImageObject { key, width: pw, height: ph, xf, link, placement: Default::default(), pixels: None })),
         )?;
 
-        if i.rendering_mode() == usvg::ImageRendering::Pixelated {
+        // `pixelated` is the Pixelated setting, and so are `crisp-edges` and `optimizeSpeed`, which
+        // SVG export writes for a 1-bit image mask and the SVG renderer draws with nearest
+        // sampling too.
+        if matches!(i.rendering_mode(), usvg::ImageRendering::Pixelated | usvg::ImageRendering::CrispEdges | usvg::ImageRendering::OptimizeSpeed) {
             node.extras_mut().pixelated = true;
         }
 
