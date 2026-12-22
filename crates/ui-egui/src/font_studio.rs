@@ -331,7 +331,7 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         }
         let mut remove = None;
         for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
                 ui.label(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph"))));
                 if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
@@ -372,7 +372,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                 for (index, layer) in layers.iter().enumerate() {
                     let occurrence = layers[..index].iter().filter(|previous| *previous == layer).count();
                     ui.push_id((ch, layer, occurrence), |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(*layer);
                             let number = index + 1;
                             let glyph = ch.to_string();
@@ -447,7 +447,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             features.preview_palette = selected;
             changed = true;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(count < 15 && !colors.is_empty(), egui::Button::new(tr("Add palette"))).clicked() {
                 features.palettes.push(Default::default());
                 features.preview_palette = count + 1;
@@ -476,7 +476,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("#{key}"));
                         let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(key).then_some(*rgb)).unwrap_or(*original);
                         let mut updated = false;
@@ -1376,7 +1376,7 @@ fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, la
     if let Some(&choice) = Select::new(tr("Font collection face"), Bind::given(pending.selected), &entries).show(ui).events.committed() {
         pending.selected = choice;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if Button::new(tr("Import selected face")).enabled(pending.selected.is_some()).show(ui).clicked() {
             Some(true)
         } else if Button::new(tr("Cancel")).show(ui).clicked() {
@@ -1415,7 +1415,7 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
     } else {
         tr("Import selected characters")
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if Button::new(import_label).enabled(pending.face.is_some() && !pending.chosen.is_empty()).show(ui).clicked() {
             Some(true)
         } else if Button::new(tr("Cancel")).show(ui).clicked() {
@@ -1839,7 +1839,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     }
     let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
     let custom = studio.character_set > CHARACTER_SETS.len();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let save = if exists { tr("Replace character set") } else { tr("Save as character set") };
         if Button::new(save).enabled(valid).show(ui).clicked() {
             save_character_set(studio);
@@ -2298,9 +2298,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                         let weight_label = ui.label(tr("Weight"));
                         ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
                         let name_label = ui.label(tr("Style name"));
-                        ui.push_id((s.uid, "instance-name"), |ui| {
-                            ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
-                        });
+                        // An id scope here would limit the field to the rest of the row, so the field carries its own id.
+                        let name = egui::TextEdit::singleline(&mut s.instance_name).id_salt((s.uid, "instance-name"));
+                        ui.add(name).labelled_by(name_label.id);
                         if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
                             s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
                             changed = true;
@@ -5763,6 +5763,58 @@ mod tests {
             assert!(focused_shows_whole(&panel), "{action} fits inside the narrow scroll view");
         }
         assert!(panel.rect("Validate TTF").top() > panel.rect("Save Settings").top(), "the action row wraps");
+    }
+
+    /// In a constrained window, the Style name field of a named weight moves to its own line at the width of the Family
+    /// field instead of shrinking into the rest of the row.
+    #[test]
+    fn style_name_keeps_its_width_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.family = "Proof".into();
+            studio.instance_name = "Semibold".into();
+            studio.features.weight_masters = "A=B".into();
+        }
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.click("Family style");
+        panel.advance(1.);
+        panel.frame();
+
+        let family = panel.rect_role_with_value(Role::TEXT_INPUT, "Proof");
+        let name = panel.rect_role_with_value(Role::TEXT_INPUT, "Semibold");
+        // The section's indent takes a little of the width.
+        assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
+    }
+
+    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog.
+    #[test]
+    fn color_palette_rows_wrap_in_a_narrow_dialog() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let doc = app.session.active().unwrap().doc.clone();
+        app.ui.font_studio = Some(Studio {
+            sequence: "AB".into(),
+            features: Features { layers: "A=B#FF0000".into(), palettes: vec![Default::default()], preview_palette: 1, ..Default::default() },
+            ..Default::default()
+        });
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut() {
+                edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN);
+            }
+        });
+        panel.room(egui::vec2(200., 1000.)).frame();
+        panel.click("Color palettes");
+        panel.advance(1.);
+        panel.frame();
+
+        for (first, last) in [("Move A layer 1 up", "Move A layer 1 down"), ("Red #FF0000", "Blue #FF0000")] {
+            let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
+            assert!(top(last) > top(first), "{last} wraps below {first}");
+        }
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
