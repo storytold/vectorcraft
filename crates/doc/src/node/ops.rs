@@ -421,7 +421,7 @@ impl Node {
                 }) else {
                     return self.with_own_paint(self.visual(symbols), symbols);
                 };
-                let map = s.document().symbol_slice_map_of(symbol, art.geometric, *xf);
+                let map = s.document().symbol_slice_map_of(symbol, art.frame, *xf);
                 let placed = if moves_only(*xf) && map.is_none() {
                     xf.transform_rect_bbox(region)
                 } else {
@@ -516,10 +516,13 @@ impl Node {
             NodeKind::SymbolInstance { symbol, xf } => {
                 let bounds = symbols.and_then(|s| s.placed_geometric(symbol, *xf)).unwrap_or_else(|| {
                     // At the work limit this is an estimate of rebuilt live layouts.
-                    let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
-                    xf.transform_rect_bbox(art)
+                    match symbols.and_then(|s| Some((s, s.art(symbol)?))) {
+                        Some((s, art)) => s.placed_art_box(symbol, art, *xf),
+                        None => xf.transform_rect_bbox(SYMBOL_SQUARE),
+                    }
                 });
-                self.projected(Some(bounds))
+                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
@@ -739,23 +742,24 @@ impl Node {
                     if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art, Affine::IDENTITY)) } else { s.rebuilt_visual(symbol, *xf, art) }
                 });
                 let b = rebuilt.unwrap_or_else(|| match art {
-                    Some((s, art)) if !s.art_strokes() => xf.transform_rect_bbox(art.geometric),
+                    Some((s, art)) if !s.art_strokes() => s.placed_art_box(symbol, art, *xf),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
-                    Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.geometric, *xf).is_none() => {
+                    Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.frame, *xf).is_none() => {
                         xf.transform_rect_bbox(art.visual)
                     }
                     Some((s, art)) => {
                         let visual =
                             (!s.geometric_work_limit_hit()).then(|| s.placed_visual(symbol, *xf).or_else(|| s.sliced_visual(symbol, *xf))).flatten();
                         match visual {
-                            Some(v) => v.union(xf.transform_rect_bbox(art.geometric)),
+                            Some(v) => v.union(s.placed_art_box(symbol, art, *xf)),
                             None => s.placement_bounds_estimate(symbol, art, *xf, Affine::IDENTITY, Some(1.0)),
                         }
                     }
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
-                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(symbol, self.art_stroke_scale()));
-                self.projected(Some(b)).map(|b| b.inflate(o, o))
+                let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol));
+                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
+                self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
                 // Character paint can extend past the glyphs. The type path has its own paint.
