@@ -903,15 +903,10 @@ fn map_renamed_raster_keys(
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
-    // The source's type was measured without its composite fonts that fail their checks or are
-    // named like an installed font (the font database does not lend them), so they don't come in.
-    let db = vectorcraft_text::FontDb::global();
-    let fonts = src
-        .composite_fonts
-        .iter()
-        .filter(|font| families.contains(&font.name.to_lowercase()) && font.check().is_ok() && !db.has_installed_family(&font.name))
-        .cloned()
-        .collect::<Vec<_>>();
+    // The source's type was measured without its composite fonts that fail their checks (the font
+    // database does not lend them), so they don't come in.
+    let fonts =
+        src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase()) && font.check().is_ok()).cloned().collect::<Vec<_>>();
     // A family the source does not define as a composite font, which the destination defines as
     // one, would draw in the destination's composite font after placement.
     let undefined_clash =

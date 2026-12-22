@@ -1,0 +1,1 @@
+A document's composite font with the name of a font installed on the computer is kept when the document opens and is saved. Type that names it draws in the composite font, and a note on opening lists such fonts. Placed and pasted type brings its composite fonts, under a free name when an installed font or a different composite font has the name.

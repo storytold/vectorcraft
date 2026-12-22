@@ -1642,8 +1642,10 @@ fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
             if !db.has_family(family) {
                 return Err(font_unavailable("text.fontList", format!("font family `{family}` is not available")));
             }
-            // The name as the font spells it.
-            let name = db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned().unwrap_or_else(|| family.to_string());
+            // The name as the font spells it, a composite font's before an installed font's.
+            let composite = db.composite_font(family).map(|f| f.name.clone());
+            let installed = || db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned();
+            let name = composite.or_else(installed).unwrap_or_else(|| family.to_string());
             let styles = db.styles(family);
             let style = str_param(p, "style").map(str::to_string).or_else(|| styles.first().cloned()).unwrap_or_else(|| "Regular".into());
             let axes: Vec<Value> = db

@@ -103,13 +103,13 @@ fn kept_text(session: &mut Session, font: &CompositeFont) -> (NodeId, Node) {
 }
 
 #[test]
-fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_installed_font() {
+fn placing_a_document_whose_composite_font_names_an_installed_font_brings_it_under_a_free_name() {
     let _context = FontContext::hold();
-    assert!(FontDb::global().has_installed_family("Source Sans 3"), "CONTROL: the bundled test face is installed");
-    let mut source = destination(&[]);
-    source.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
-    let mut doc: Document = document(&source).clone();
-    *doc.composite_fonts = vec![CompositeFont::new("Source Sans 3", "NativeInstalledNamePart", "Regular")];
+    let incoming = CompositeFont::new("NativeInstalledName", "JetBrains Mono", "Regular");
+    let doc = font_document(&incoming);
+    let names = ("NativeInstalledName", "Regular", "1.0", "NativeInstalledName-Regular");
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap());
+    assert!(FontDb::global().has_installed_family("NativeInstalledName"), "CONTROL: the font is installed");
     let dir = TempDir::new("native-composite-installed");
     let path = dir.join("installed.vectorcraft");
     let options = vectorcraft_format::SaveOptions { include_linked: true, precision: None, ..Default::default() };
@@ -117,9 +117,10 @@ fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_ins
     for linked in [false, true] {
         let mut session = destination(&[]);
         let id = place(&mut session, &path, linked);
-        assert_eq!(placed_family(&session, id), "Source Sans 3", "the placed type keeps the installed family it was measured in");
+        assert_eq!(placed_family(&session, id), "NativeInstalledName 2", "the installed font keeps its name in the document");
         let fonts = &document(&session).composite_fonts;
-        assert!(fonts.is_empty(), "no composite font comes in for a name the source could not use: {fonts:?}");
+        assert_eq!(fonts.iter().map(|font| font.name.as_str()).collect::<Vec<_>>(), ["NativeInstalledName 2"]);
+        assert_eq!((&fonts[0].parts, &fonts[0].custom), (&incoming.parts, &incoming.custom), "the placed type keeps its composite font");
     }
 }
 

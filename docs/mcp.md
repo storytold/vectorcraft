@@ -15843,12 +15843,14 @@ too, showing the art `link: false` places (clipped to its bounding box, or its a
 with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
-composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
+composite font of that name, the placed type gets a free name such as "Name 2" so it does not take that composite
+font's look. The free name is listed as a missing font, also when an installed font has the original name.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
-A composite font of the placed file that is named like an installed font, or whose own name or part values are out of
-range, does not come in: the file's type was laid out without it, and keeps that font. Two definitions of one name
-that both come in still refuse the placement.
+A composite font of the placed file that is named like an installed font comes in under a free name, and the placed type
+follows it. One whose own name or part values are out of range does not come in: the file's type was laid out without it,
+and keeps that font. A part set in a font that is a composite font of the document takes a free name too, and is listed
+as a missing font. Two definitions of one name that both come in still refuse the placement.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
@@ -15984,8 +15986,11 @@ brushes, with the swatches, patterns and text styles a graph keeps for its serie
 text styles behind, those of graph labels included) brings them into the active document in the same undo step: an identical resource is reused,
 a missing one added, and one of the same name that differs is added renamed ("Mark 2"; a copy an earlier paste
 added is reused), which the pasted objects follow. Linked colours show the document's swatch at their tint (a Lab
-spot colour as its Spot Colors option says). The result reports `{ids, added, merged, renamed: [{kind, from,
-to}]}`.
+spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
+and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
+the document, joins under a free name such as "Name 2". A family that is no composite font where it was copied and is one
+in the document also takes a free name. The result reports `{ids, added, merged, renamed: [{kind, from,
+to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.
 
 `edit.pasteWithoutFormatting` sets the labels of a pasted graph in a new graph's label character style and
 paragraph attributes, keeping each label's alignment and where it starts. The pasted graph no longer keeps its labels' character and
@@ -20343,7 +20348,8 @@ type's size, VectorCraft's own ranges. `hScale` and `vScale` (10 to 400, 100 by 
 Numerals only, and `scaleAtCenter` (Kana only) scales kana from the center of the em box instead of the baseline. A
 value out of range, a scale on another class, an unknown class or key, a name that is empty, longer than 255
 characters, shared by two fonts (in any case) or the name of an installed font, and a part set in a composite font are
-each refused with an error, and nothing changes. A document keeps at most 256.
+each refused with an error, and nothing changes. A name that one of the document's composite fonts already has stays
+allowed when an installed font has it. A document keeps at most 256.
 
 `custom` lists a font's custom character sets
 ([Customize characters in a composite font](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348)),
@@ -20358,8 +20364,11 @@ an error, and nothing changes.
 Type set in a composite font names it as its family (`text.setStyle {font: "My Composite"}`), and the font menus list
 composite fonts first. The layout sets each character in its custom set's or its class's font, a letter and its
 combining marks together.
-A composite font taken out of the document leaves its type naming it, and the type shows as missing. Composite fonts
-are saved with the document. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
+A composite font taken out of the document leaves its type naming it, and the type shows as missing, or is set in the
+installed font of that name. Composite fonts are saved with the document. When a document opens with a composite font
+that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
+font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
+installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 

@@ -381,9 +381,10 @@ impl FontDb {
     /// guard of this thread lends fonts of this database (and the database holds some), else
     /// nothing.
     fn lend(&self, fonts: &[CompositeFont], always: bool) -> LentCompositeFonts<'_> {
-        // A font a document can't use (its name an installed family's, or a value out of range)
-        // is not lent: an app leaves it out when it opens the document.
-        let usable: Vec<&CompositeFont> = fonts.iter().filter(|f| f.check().is_ok() && !self.has_installed_family(&f.name)).collect();
+        // A font a document can't use (a value out of range) is not lent: an app leaves it out when
+        // it opens the document. One named like an installed family is lent, and type naming it is
+        // set in the document's font.
+        let usable: Vec<&CompositeFont> = fonts.iter().filter(|f| f.check().is_ok()).collect();
         if usable.is_empty() && !always && (self.lends() || self.composites.read().unwrap_or_else(|e| e.into_inner()).is_empty()) {
             return LentCompositeFonts { number: None, thread: PhantomData };
         }
