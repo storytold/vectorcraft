@@ -91,6 +91,12 @@ pub struct Prefs {
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
+    /// General › Repeat › Start New Repeaters From the Last Settings (off by default).
+    /// With this on, `object.repeater.make` starts from the last Repeater made, changed or
+    /// released in the session. Given `data` always takes precedence. Without `data`, saved
+    /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
+    /// with this off. Call options apply over any starting settings.
+    pub repeater_last_settings: bool,
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
@@ -835,6 +841,7 @@ impl Default for Prefs {
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
+            repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
