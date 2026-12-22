@@ -982,6 +982,28 @@ fn reshaped_images_and_instances_keep_their_attributes() {
                 out.walk(&mut |c| holders += usize::from(c.extras().attrs.is_some()));
                 assert_eq!(holders, 1, "{kind:?}");
             }
+            // Baked for a writer, the pieces have ids of their own, and the symbol's art keeps its id.
+            let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            assert_eq!(written.node(NodeId(50)).unwrap().extras().attrs, n.extras().attrs, "{kind:?}");
+            let (mut ids, mut symbol_art) = (std::collections::HashSet::new(), 0);
+            written.walk(|c| {
+                if c.id == NodeId(60) {
+                    symbol_art += 1;
+                } else {
+                    assert!(ids.insert(c.id), "{kind:?}: duplicate id {}", c.id);
+                }
+            });
+            assert_eq!(symbol_art > 0, matches!(kind, NodeKind::SymbolInstance { .. }), "{kind:?}");
+            // Flattening finds the image in the art by the object's id.
+            if matches!(kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1 {
+                let mut images = vec![];
+                baked.walk(|c| {
+                    if matches!(c.kind, NodeKind::Image(_)) {
+                        images.push(c.id);
+                    }
+                });
+                assert_eq!(images, [NodeId(50)]);
+            }
         }
     }
 }

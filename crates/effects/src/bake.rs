@@ -26,7 +26,7 @@ use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::symbol_overrides;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeKind, PlacedDocument, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, paints};
@@ -550,6 +550,8 @@ struct Placing {
     /// The names of the symbols whose art draws something that baking changes, directly or through
     /// the instances of other such symbols in it ([`drawn_symbols`]).
     symbols: HashSet<String>,
+    /// The ids of the objects in the art of the document's symbols ([`own_piece_ids`]).
+    symbol_ids: HashSet<NodeId>,
     /// Whether 9-slice cells are clipped ([`Document::place_symbol_art`]) or not
     /// ([`Document::place_symbol_art_unclipped`]).
     clip_slices: bool,
@@ -835,7 +837,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         if instance {
             INSTANCE_DEPTH.with(|c| c.set(c.get() - 1));
         }
-        let baked = baked.unwrap_or(m);
+        let mut baked = baked.unwrap_or(m);
         if nested {
             let spent = before.saturating_add(baked.count() as u64);
             if spent.saturating_add(NESTED_DROPPED.with(|c| c.get())) > crate::SYMBOL_ART_MAX_NODES {
@@ -845,6 +847,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             }
             NESTED_NODES.with(|c| c.set(spent));
         }
+        own_piece_ids(d, &mut baked);
         return Some(baked);
     }
     // Symbol instances whose art draws live effects, when the caller asks for them: the art
@@ -1031,19 +1034,33 @@ pub fn fresh_ids_with(
     masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    fresh_ids_in(d, n, seen, masks, false, renamed);
+    fresh_ids_in(d, n, seen, &HashSet::new(), masks, false, renamed);
 }
 
-/// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set.
+/// While [`bake_document_placing_symbols`] bakes, gives the pieces of `art`, baked from an object
+/// drawn through its outlines ([`needs_outline`]), ids of their own, so a writer that finds an
+/// object's name by its id writes it on `art` alone. `art` keeps the object's id. Art of the
+/// document's symbols keeps the ids it has there, which writers tell it by. Other bakes leave the
+/// ids as they are: flattening finds the colorized images it keeps by their ids.
+fn own_piece_ids(d: &mut Document, art: &mut Node) {
+    let Some(placing) = PLACING.with(|p| p.borrow().clone()) else { return };
+    // Copies that live objects make all have the id 0.
+    let mut seen: HashSet<NodeId> = [NodeId(0)].into_iter().filter(|id| *id != art.id).collect();
+    fresh_ids_in(d, art, &mut seen, &placing.symbol_ids, None, false, &mut |_, _| {});
+}
+
+/// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set. Nodes whose ids are in
+/// `kept` keep them.
 fn fresh_ids_in(
     d: &mut Document,
     n: &mut Node,
     seen: &mut std::collections::HashSet<vectorcraft_doc::NodeId>,
+    kept: &HashSet<NodeId>,
     masks: Option<&std::collections::HashSet<vectorcraft_doc::NodeId>>,
     in_mask: bool,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) {
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) && !kept.contains(&n.id) {
         let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
@@ -1060,7 +1077,7 @@ fn fresh_ids_in(
                 c.walk(&mut |child| ids.push(child.id));
                 ids
             });
-            fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
+            fresh_ids_in(d, Arc::make_mut(c), seen, kept, masks, in_mask, renamed);
             if let Some(ids) = old_ids {
                 let mut old = ids.into_iter();
                 c.walk(&mut |child| {
@@ -1077,7 +1094,7 @@ fn fresh_ids_in(
     if masks.is_some()
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
-        fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, masks, true, renamed);
+        fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, kept, masks, true, renamed);
     }
 }
 
@@ -1712,7 +1729,13 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         let symbols = drawn_symbols(&placed);
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
-        Placing { symbols, clip_slices, most_nodes, heights, layers }
+        let mut symbol_ids = HashSet::new();
+        for s in &placed.symbols {
+            s.art.walk(&mut |n| {
+                symbol_ids.insert(n.id);
+            });
+        }
+        Placing { symbols, symbol_ids, clip_slices, most_nodes, heights, layers }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
