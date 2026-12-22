@@ -3341,7 +3341,9 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
 /// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
 /// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
 /// transform that stretches one axis more than the other scales strokes by neither axis alone, and
-/// one that shrinks the art keeps the distances of its effects.
+/// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
+/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]), which is taken to
+/// reach any point.
 fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
     let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
@@ -3349,7 +3351,7 @@ fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: 
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
     let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
-    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
+    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p) || symbols.lays_out_repeats_again(art, xf)
 }
 
 thread_local! {

@@ -6038,6 +6038,55 @@ fn review13_clipping_frame_outer_stroke_hit() {
     }
 }
 
+/// An inline graphic turned with its type is not passed over for a click on a copy of a Grid Repeat:
+/// the copies stay in rows along the document's axes, outside the turned box of the graphic. Art
+/// without a Repeat, and art only scaled evenly, is passed over away from its box.
+#[test]
+fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
+    use crate::text::{InlineArt, TextRun};
+    use craft_geom::Affine;
+    let mut d = Document::new(300.0, 300.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let mut spec = crate::pattern::RepeatSpec::grid(vec![Arc::new(square.clone())], 20.0, 20.0);
+    let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 2);
+    let tiles = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    group_symbol(&mut d, "Tiles", vec![Arc::new(tiles.clone())]);
+    let instance = instance_of(&mut d, "Tiles");
+    let mut text = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+    text.runs = vec![TextRun::inline(InlineArt::new("Tiles"), crate::CharStyle::default())];
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let symbols = d.symbol_boxes();
+    let opt = HitOptions::default();
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    // The turned square is 20√2 wide, so the center of the second copy is that and the spacing
+    // to the right of the first copy's.
+    let second = turn * Point::new(10.0, 10.0) + craft_geom::Vec2::new(20.0 * 2.0_f64.sqrt() + 20.0, 0.0);
+    for art in [&tiles, &*instance] {
+        let mut placed = art.clone();
+        placed.transform(turn, true);
+        assert!(hit_any(&placed, second, opt, &symbols).is_some(), "the second copy is drawn there");
+        assert!(placed_may_reach(art, turn, second, opt, &symbols), "the click is on the second copy");
+        for even in [Affine::translate((5.0, 5.0)), Affine::scale(2.0)] {
+            assert!(!placed_may_reach(art, even, Point::new(250.0, 250.0), opt, &symbols), "away from the copies");
+        }
+    }
+    // Turning an instance back lays its copies out along the axes of the art again. A quarter turn
+    // and its inverse give the exact identity.
+    let quarter = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    let mut turned = (*instance).clone();
+    turned.transform(quarter, true);
+    let mut back = turned.clone();
+    back.transform(quarter.inverse(), true);
+    let unturned = Point::new(59.0, 1.0);
+    assert!(hit_any(&back, unturned, opt, &symbols).is_some(), "the corner of the second copy is drawn there");
+    assert!(symbols.lays_out_repeats_again(&turned, quarter.inverse()), "the instance turned back");
+    assert!(placed_may_reach(&turned, quarter.inverse(), unturned, opt, &symbols), "the click is on the copy turned back");
+    assert!(!placed_may_reach(&square, turn, second, opt, &symbols), "art without a Repeat");
+    assert!(symbols.lays_out_repeats_again(&text, turn), "type can show a Repeat in its inline graphics");
+    assert!(!symbols.lays_out_repeats_again(&text, Affine::scale(2.0)), "type only scaled evenly");
+}
+
 /// A grid repeat keeps the placement of each copy when Outline shows past its source's mask.
 #[test]
 fn outline_remaining_repeat_admits_the_unclipped_copy_edge() {

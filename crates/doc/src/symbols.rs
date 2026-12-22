@@ -844,6 +844,32 @@ impl<'a> SymbolBoxes<'a> {
         )
     }
 
+    /// Whether placing this subtree by `xf` can lay out the copies of a Repeat, in symbols included,
+    /// past the box that holds them now transformed by `xf`: a Grid Repeat keeps its rows and columns
+    /// along the document axes. Type that shows inline graphics counts as such art unless `xf` only
+    /// moves it and scales it evenly.
+    pub(crate) fn lays_out_repeats_again(&self, node: &Node, xf: Affine) -> bool {
+        let linear = |xf: Affine| {
+            let [a, b, c, d, ..] = xf.as_coeffs();
+            [a, b, c, d]
+        };
+        if linear(xf) == IDENTITY_LINEAR {
+            return false;
+        }
+        let past = |xf: Affine, minimum: f64| positive_uniform_scale(linear(xf)).is_none_or(|k| k < minimum);
+        self.subtree_has(
+            node,
+            |part| match &part.kind {
+                NodeKind::Repeat(_) => past(xf, minimum_uniform_scale(part)),
+                NodeKind::Text(t) => past(xf, 0.0) && t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            },
+            // The box of an instance holds the copies as its own transform lays them out, which
+            // `xf` can also undo.
+            |art, inner| art.rebuilds_when_scaled && [inner, xf * inner].into_iter().any(|m| past(m, art.minimum_uniform_scale)),
+        )
+    }
+
     /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
     /// art ([`crate::symbol_overrides::scales_art_strokes`]).
     pub fn scales_art_strokes(&self, node: &Node) -> bool {
