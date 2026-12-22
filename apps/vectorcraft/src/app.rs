@@ -237,12 +237,20 @@ impl App {
             #[cfg(target_os = "macos")]
             let files = open_documents::take();
             #[cfg(not(target_os = "macos"))]
-            let files = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
-            if !files.is_empty() {
+            let request = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
+            #[cfg(not(target_os = "macos"))]
+            let files = request.files;
+            #[cfg(target_os = "macos")]
+            let bring_forward = !files.is_empty();
+            #[cfg(not(target_os = "macos"))]
+            let bring_forward = !files.is_empty() || !request.rejected_names.is_empty();
+            if bring_forward {
                 bring_window_forward(ctx);
             }
             open_files(&mut self.app, held);
             open_files(&mut self.app, files);
+            #[cfg(not(target_os = "macos"))]
+            report_not_unicode(&mut self.app, &request.rejected_names);
         }
         let now = ctx.input(|i| i.time);
         if let Some(w) = &self.winit_window {

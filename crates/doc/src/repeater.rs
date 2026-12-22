@@ -43,6 +43,10 @@ pub const MAX_REPEATER_CELLS: usize = 100_000;
 // Count rows too: a dense grid may have millions of rows with no candidate spans.
 const MAX_REPEATER_WORK: usize = 1_000_000;
 
+/// The shortest side [`RepeaterGrid::for_source`] gives a cell, in points. It is the shortest
+/// step the Repeater tool's spacing handle keeps.
+const MIN_DEFAULT_CELL_SIDE: f64 = 0.01;
+
 /// The largest shift in either direction, in percent of the step.
 pub const MAX_REPEATER_SHIFT: f64 = 1000.0;
 
@@ -177,9 +181,16 @@ pub struct RepeaterGrid {
 
 impl RepeaterGrid {
     /// The default grid for source shapes measuring `source`: one cell the size of the source,
-    /// at least 1 pt wide and high, with gaps a quarter of the cell. These are VectorCraft's own defaults.
+    /// with gaps a quarter of the cell. A source whose larger side is under 1 pt is scaled up,
+    /// keeping its proportions, until that side is 1 pt. After that scaling, a side shorter than
+    /// 0.01 pt is raised to 0.01 pt, and a side with no length gets 1 pt. These are VectorCraft's
+    /// own defaults.
     pub fn for_source(source: Rect) -> Self {
-        let (w, h) = (source.width().max(1.0), source.height().max(1.0));
+        let largest = source.width().max(source.height());
+        let side = |length: f64| {
+            if length > 0.0 { (if largest < 1.0 { length / largest } else { length }).max(MIN_DEFAULT_CELL_SIDE) } else { 1.0 }
+        };
+        let (w, h) = (side(source.width()), side(source.height()));
         Self {
             geometry: RepeaterGeometry::Grid,
             path_options: Box::default(),
@@ -2570,6 +2581,66 @@ mod tests {
         let b = v[0].transform_rect_bbox(src);
         assert!((b.width() - 5.0).abs() < 1e-9 && (b.height() - 2.5).abs() < 1e-9, "{b:?}");
         assert_eq!(b.center(), Point::new(5.0, 5.0));
+    }
+
+    #[test]
+    fn equal_spaces_leave_equal_gaps_around_a_small_tall_source() {
+        // A source under 1 pt on its larger side keeps its proportions in the default cell, so
+        // equal Space X and Space Y give the same gap between neighboring copies both ways.
+        let src = Rect::new(0.0, 0.0, 0.25, 0.75);
+        let default = RepeaterGrid::for_source(src);
+        assert!((default.extent_h - 1.0).abs() < 1e-12, "the larger side reaches 1 pt: {}", default.extent_h);
+        assert!(
+            (default.extent_h - 3.0 * default.extent_w).abs() < 1e-12,
+            "the cell keeps the source's proportions: {} x {}",
+            default.extent_w,
+            default.extent_h
+        );
+        assert_eq!((default.space_x, default.space_y), (default.extent_w / 4.0, default.extent_h / 4.0));
+        let g = RepeaterGrid { space_x: 0.5, space_y: 0.5, clipped: false, ..default };
+        let v = repeater_transforms(&g, src, &square(Rect::new(0.0, 0.0, 6.0, 6.0)), FillRule::NonZero);
+        let boxes: Vec<Rect> = v.iter().map(|m| m.transform_rect_bbox(src)).collect();
+        let middle =
+            boxes.iter().copied().min_by(|a, b| a.center().distance(Point::new(3.0, 3.0)).total_cmp(&b.center().distance(Point::new(3.0, 3.0))));
+        let Some(middle) = middle else { panic!("the boundary holds copies") };
+        let gap = |next: fn(&Rect, &Rect) -> Option<f64>| boxes.iter().filter_map(|b| next(&middle, b)).filter(|d| *d > 0.0).min_by(f64::total_cmp);
+        let across = gap(|m, b| ((b.center().y - m.center().y).abs() < 1e-9).then_some(b.x0 - m.x1));
+        let down = gap(|m, b| ((b.center().x - m.center().x).abs() < 1e-9).then_some(b.y0 - m.y1));
+        let (Some(across), Some(down)) = (across, down) else { panic!("the middle copy has neighbors across and down") };
+        assert!((across - down).abs() < 1e-9, "gap across {across}, gap down {down}");
+    }
+
+    #[test]
+    fn the_default_cell_keeps_proportions_within_its_limits() {
+        let cell = |w: f64, h: f64| {
+            let g = RepeaterGrid::for_source(Rect::new(0.0, 0.0, w, h));
+            (g.extent_w, g.extent_h)
+        };
+        // A larger side of 1 pt or more is not scaled; the narrow side keeps its length.
+        assert_eq!(cell(0.25, 2.0), (0.25, 2.0));
+        // Without scaling, a side under the shortest default side is raised to it.
+        assert_eq!(cell(0.001, 2.0), (0.01, 2.0));
+        // A side with no length gets 1 pt, in either orientation, and the other side keeps its length.
+        assert_eq!(cell(0.0, 2.0), (1.0, 2.0));
+        assert_eq!(cell(2.0, 0.0), (2.0, 1.0));
+        // The side with no length gets 1 pt, and the positive side scales to 1 pt.
+        assert_eq!(cell(0.0, 0.5), (1.0, 1.0));
+        // After scaling, a very thin side is raised to the shortest default side.
+        assert_eq!(cell(1e-16, 0.75), (0.01, 1.0));
+        // Subnormal sizes keep their proportions instead of overflowing a reciprocal.
+        let tiny = f64::MIN_POSITIVE / 8.0;
+        assert_eq!(cell(tiny, 2.0 * tiny), (0.5, 1.0));
+        // The thin source's default grid steps across by the raised side plus its quarter gap.
+        let thin = Rect::new(0.0, 0.0, 1e-16, 0.75);
+        let g = RepeaterGrid { clipped: false, ..RepeaterGrid::for_source(thin) };
+        let Some(v) = checked_repeater_transforms(&g, thin, &square(Rect::new(0.0, 0.0, 2.0, 2.0)), FillRule::NonZero) else {
+            panic!("the thin source's default grid lays out")
+        };
+        let c = centers(&v, thin);
+        let Some(first) = c.first() else { panic!("the boundary holds copies") };
+        let pitch = c.iter().filter(|p| (p.y - first.y).abs() < 1e-9).map(|p| (p.x - first.x).abs()).filter(|d| *d > 1e-12).min_by(f64::total_cmp);
+        let Some(pitch) = pitch else { panic!("a row holds more than one copy") };
+        assert!((pitch - 0.0125).abs() < 1e-9, "pitch {pitch}");
     }
 
     #[test]

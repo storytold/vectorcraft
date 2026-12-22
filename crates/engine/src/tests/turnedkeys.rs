@@ -10,6 +10,8 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use crate::*;
 
+mod boxes;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
@@ -816,6 +818,8 @@ fn one_offset_moves_mesh_points_of_keys_placed_in_different_ways() {
     }
     assert_eq!(undo_steps(&s), steps + 1);
 }
+
+mod objects;
 
 /// Align to a key anchor of a turned key puts the other points where the canvas marks that anchor.
 /// A point of the key that is drawn level with it stays exactly as it is stored.
