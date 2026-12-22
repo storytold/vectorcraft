@@ -22688,8 +22688,24 @@ Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
 a recording counts as half pressure, half tilt, 0° and the wheel half way, as brushes read it; angles turn the shorter way round; a key's
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
-starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
-kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). When
+starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway. Between an open and a
+closed path of one contour each, the points of profiles and recordings keep their places between the anchors, so a
+line's wide end stays at the corner it opens into. They keep their places by length instead where a closed key's dashes
+are kept as drawn, or where the closed key has such points and a segment takes up less than 0.01% of the folded contour
+and a smaller share than in the closed contour. Width profiles and pen recordings with room for more samples pick up
+readings at interior anchors before their points move, including on stroke rows copied whole. A closed key's width
+profile is placed from the start of its path. Blended readings between each key's moved knots use that key's source curve.
+A copied width profile keeps the source width at its own points and at interior anchors. The curve between them runs
+through those points, and a smooth start follows that curve. Pressure, tilt and wheel are simplified in the step's coordinates. Copied angle recordings are
+simplified after moving to the step, keeping their whole turns. Matching appearance stacks pair strokes by row.
+Different stacks pair the top strokes.
+In a mitered stroke, a corner that an open contour's end opens into is allowed a miter ratio (miter length divided by
+stroke width) of at most 1 plus the closed key's ratio at that corner times the step's distance from the open key
+(0 to 1). The closed key contributes when the corresponding stroke uses a miter join and its limit allows the ratio.
+With different stacks, the top stroke uses the closed key's top stroke for this check, and each lower stroke uses its
+own join and limit. The step's `miterLimit` preserves the miters its other corners already had. Corners already beveled by the step's own limit leave
+room to lower it. Gradients of one kind with different stop counts resample to a common set of stops, keeping each step
+(two stops at one offset). When
 both keys are paths or compound paths and either one is a single point (a one-click path or a zero-size rectangle), the
 steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
