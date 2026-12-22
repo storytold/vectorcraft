@@ -43,6 +43,7 @@ use vectorcraft_doc::OrientedBox;
 use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
 use crate::drawn::transform_on_canvas;
+use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
@@ -97,8 +98,9 @@ enum SelectionDrag {
     /// move has begun once the pointer left the drag threshold.
     Move { start: Point, hold: Point, began: bool, snap: Box<MoveSnap> },
     /// Turning the selection about `center` from where the press was. `last`: where the last drag
-    /// was, and whether Alt (a copy) was down then.
-    Rotate { center: Point, start: Point, last: Option<(Point, bool)> },
+    /// was, and whether Alt (a copy) was down then. `level`: the levels the turn snaps to (Level
+    /// Guides While Rotating).
+    Rotate { center: Point, start: Point, last: Option<(Point, bool)>, level: Option<Box<LevelSnap>> },
 }
 
 pub struct ShapeTool {
@@ -363,7 +365,12 @@ impl ShapeTool {
         } else {
             match hit_center(cx, ev.pos, cx.point_tol()) {
                 Some((_, hold)) => Some(SelectionDrag::Move { start: ev.pos, hold, began: false, snap: Box::new(MoveSnap::new(cx)) }),
-                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate { center, start: ev.pos, last: None }),
+                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate {
+                    center,
+                    start: ev.pos,
+                    last: None,
+                    level: LevelSnap::begin(cx, false).map(Box::new),
+                }),
             }
         };
         self.selection.as_ref()?;
@@ -410,11 +417,13 @@ impl ShapeTool {
                 out.push(Action::Preview("object.transform".into(), transform_on_canvas(cx, params)));
                 out
             }
-            (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
+            (PointerKind::Drag, SelectionDrag::Rotate { center, start, last, level }) => {
                 *last = Some((ev.pos, ev.mods.alt));
-                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx));
+                let level = level.as_deref();
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, *center, *start, ev.pos);
+                self.guides.extend(level.map(|l| l.overlays(cx, *center, deg)).unwrap_or_default());
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
                 if ev.mods.alt {

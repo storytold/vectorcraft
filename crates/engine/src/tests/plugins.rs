@@ -22,6 +22,21 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
+#[test]
+fn plug_in_host_capabilities_are_available_before_opening_a_document() {
+    let mut s = Session::new();
+    let caps = run(&mut s, "plugin.capabilities", json!({}));
+    assert_eq!(caps["apiLevels"], json!({"min": 1, "max": vectorcraft_plugins::permissions::API_LEVEL}));
+    assert_eq!(caps["wasmAbiVersion"], vectorcraft_plugins::ABI_VERSION);
+    assert!(caps["kinds"].as_array().unwrap().contains(&json!("filter")));
+    assert!(caps["events"]["names"].as_array().unwrap().contains(&json!("selection.changed")));
+    let imports = caps["wasmHostImports"]["functions"].as_array().unwrap();
+    assert!(imports.iter().any(|entry| entry["name"] == "vc_progress" && entry["permission"] == "progress"));
+    assert_eq!(run(&mut s, "plugin.capabilities", Value::Null), caps);
+    assert!(s.execute("plugin.capabilities", &json!({"id": "example"})).is_err());
+    assert!(s.execute("plugin.capabilities", &json!([])).is_err());
+}
+
 /// Installs `wasm`, in place of any module installed with its id (`replace: true`).
 fn install(s: &mut Session, wasm: &[u8]) -> Value {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "replace": true}))
@@ -3059,6 +3074,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
     assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
+    assert!(!crate::waits_for_plugin_loads("plugin.capabilities"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
@@ -5375,6 +5391,9 @@ fn install_reading(s: &mut Session, src: &str) -> Value {
 #[test]
 fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     use cmd::plugin::FilterRun;
+    if !in_own_process("an_unselected_filter_reads_the_document_context_it_asks_for") {
+        return;
+    }
     let mut s = session();
     run(&mut s, "artboard.new", json!({"x": 500, "y": 0, "width": 100, "height": 50}));
     let hidden = run(&mut s, "layer.new", json!({"name": "Hidden", "visible": false}))["id"].as_u64().unwrap();

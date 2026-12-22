@@ -701,17 +701,9 @@ fn drive(app: &mut VectorcraftApp, mut open: Open) {
     app.effect_dialogs.effect = Some(open);
 }
 
-/// Load Texture…: asks for a raster image, then gives `then` its path and the fields it sets. A file
-/// that can't be read or isn't an image is reported in the status bar.
-pub(super) fn pick_texture(
-    app: &mut VectorcraftApp,
-    owner: Owner,
-    then: impl FnOnce(&mut VectorcraftApp, PathBuf, [(&'static str, FieldValue); 2]) + 'static,
-) {
-    pick_texture_while(app, owner, |_| true, then);
-}
-
-fn pick_texture_while(
+/// Load Texture…: reads the picked image while `current` holds, then gives `then` its path and fields.
+/// A file that can't be read or isn't an image is reported in the status bar.
+pub(super) fn pick_texture_while(
     app: &mut VectorcraftApp,
     owner: Owner,
     current: impl FnOnce(&VectorcraftApp) -> bool + 'static,
@@ -721,6 +713,9 @@ fn pick_texture_while(
     let rasters = fileio::FORMATS.iter().filter(|f| f.read && f.raster);
     let request = rasters.fold(PickRequest::open("texture"), |r, f| r.filter(f.label, fileio::read_extensions(f)));
     file_asks::ask_while(app, request, owner, current, move |app: &mut VectorcraftApp, picked: Picked| {
+        if let Picked::Failed(reason) = picked {
+            return Err(reason);
+        }
         let Some(path) = picked.first_path() else { return Ok(Value::Null) };
         let bytes = match picked {
             Picked::Contents(mut files) if !files.is_empty() => files.swap_remove(0).1,

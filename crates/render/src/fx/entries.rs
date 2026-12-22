@@ -1,4 +1,5 @@
 use super::raster::{BandRasterRequest, ViewCrop};
+use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -26,6 +27,9 @@ pub(super) struct Content<'a> {
     /// Where the image of the Rasterize first in these effects is kept for the effects after a
     /// split ([`Renderer::raster_fx`]), which draw this content more than once.
     pub(super) kept: Option<&'a Kept>,
+    /// The image of the part of a split stack before these effects, which drawing this content
+    /// draws: a raster of the content can hold its charge ([`super::work`]).
+    pub(super) split: Option<&'a Kept>,
 }
 
 /// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]). It
@@ -40,6 +44,11 @@ pub(crate) struct Kept {
     pub(super) frame: Option<(Affine, f64)>,
     /// The kept pixels in live and opacity-normalized draws, respectively.
     images: [std::cell::RefCell<Option<KeptImage>>; 2],
+    /// What making each of them charged the frame's allowances.
+    works: [std::cell::Cell<RasterWork>; 2],
+    /// The charge of each of them in this draw, once it is made or a reused raster that holds it
+    /// has charged it.
+    charges: [std::cell::Cell<Option<ImageCharge>>; 2],
     /// Kept for the placements of a path's Rasterize image that the Transform effects after it
     /// copy ([`Renderer::draw_staged`]): it holds only the image on its own grid
     /// ([`KeptImage::Grid`]), and each placement keeps its own raster across frames.
@@ -49,7 +58,7 @@ pub(crate) struct Kept {
 impl Kept {
     /// Keep an image for the passes that draw the effects after a split.
     pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64)>) -> Self {
-        Self { window, frame, images: Default::default(), shared: false }
+        Self { window, frame, images: Default::default(), works: Default::default(), charges: Default::default(), shared: false }
     }
 
     /// The pixels kept for this opacity mode.
@@ -57,7 +66,22 @@ impl Kept {
         &self.images[usize::from(coverage_opacity)]
     }
 
-    /// Share images on their own grids with another placement of the same effect.
+    /// What making the image of this opacity mode charged.
+    pub(super) fn work(&self, coverage_opacity: bool) -> &std::cell::Cell<RasterWork> {
+        &self.works[usize::from(coverage_opacity)]
+    }
+
+    /// The charge of the image of this opacity mode in this draw.
+    pub(super) fn charge(&self, coverage_opacity: bool) -> &std::cell::Cell<Option<ImageCharge>> {
+        &self.charges[usize::from(coverage_opacity)]
+    }
+
+    /// Whether the kept image of this opacity mode is on its own grid.
+    pub(super) fn holds_grid(&self, coverage_opacity: bool) -> bool {
+        matches!(&*self.image(coverage_opacity).borrow(), Some(KeptImage::Grid(..)))
+    }
+
+    /// Share images on their own grids, and their charges, with another placement of the same effect.
     pub(super) fn copy_grids_from(&self, source: &Self) {
         for mode in [false, true] {
             let target = self.image(mode);
@@ -65,13 +89,20 @@ impl Kept {
                 && let Some(grid @ KeptImage::Grid(..)) = source.image(mode).borrow().clone()
             {
                 *target.borrow_mut() = Some(grid);
+                self.work(mode).set(source.work(mode).get());
+            }
+            // A reused raster can hold the charge of an image that no placement has drawn.
+            if self.charge(mode).get().is_none()
+                && let Some(charge) = source.charge(mode).get().filter(|c| c.grid)
+            {
+                self.charge(mode).set(Some(charge));
             }
         }
     }
 
     /// A [`Kept`] for the placements of one path's Rasterize image (`shared`).
     pub(super) fn for_placements() -> Self {
-        Kept { window: Rect::ZERO, frame: None, images: Default::default(), shared: true }
+        Kept { window: Rect::ZERO, frame: None, images: Default::default(), works: Default::default(), charges: Default::default(), shared: true }
     }
 }
 
@@ -121,8 +152,11 @@ pub(crate) struct ShadowEntry {
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request, the reach of effects above the shadow, and their crop.
     pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
-    /// Source pixels the request plans for Rasterize bands in the silhouette.
-    pub(super) banded_pixels: u64,
+    /// What drawing the silhouette charged the frame's allowances: each frame that reuses the
+    /// shadow charges it again.
+    pub(super) charge: RasterCharge,
+    /// The shadows and glows drawn into the silhouette whose own silhouettes left out a symbol.
+    pub(super) short: Vec<ShortShadow>,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
@@ -145,12 +179,14 @@ pub(super) struct Shadow {
     /// For a raster cropped to the view, or made over a raster that is ([`ShadowEntry::view`]), the
     /// rect it was made for, in this frame's device pixels ([`ViewCrop::served`]).
     pub(super) cropped: Option<Rect>,
+    /// [`RasterCharge::left_out_at`] of its silhouette.
+    pub(super) left_out_at: Option<(u64, u64)>,
 }
 
 impl ShadowEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes()
+        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>()
     }
 }
 
@@ -441,7 +477,7 @@ impl Inputs {
 
 /// What raster contents read from the document by name or key, and the color settings, as a frame
 /// finds them ([`Renderer::doc_inputs`]): hashes of the patterns' tilings
-/// ([`crate::pattern::hash_tiling`]), of the symbols' names and art, of the images' keys and
+/// ([`crate::pattern::hash_tiling`]), of the symbols' names, art, 9-slice guides and natural sizes, of the images' keys and
 /// pixels and of the swatches' and patterns' names, the address of the color settings, and whether
 /// the patterns' and symbols' art has a plug-in effect. Art, pixels and previews are hashed by the
 /// addresses of their shared values, and names, keys, tiles, tile types and overlaps are hashed by

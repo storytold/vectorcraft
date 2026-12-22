@@ -993,7 +993,11 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     Ok(())
 }
 
-fn make(s: &mut Session, p: &Value) -> Result<Value> {
+/// What Make Repeater (`object.repeater.make`) makes from `p` before it edits the document: the outermost objects it
+/// wraps (`p`'s `ids`, else the selected objects, less the template group `templateId` names), the boundary they fill
+/// (`p`'s `boundary`, else the largest path or compound path among them, the backmost of equals) and the Repeater's
+/// grid. An error gives the reason it cannot make a Repeater.
+fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGrid)> {
     const C: &str = "object.repeater.make";
     let mut roots = roots(s, p, C)?;
     if let Some(template) = template_id(p, C)? {
@@ -1079,13 +1083,55 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if copies.is_none() {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
+    Ok((roots, boundary, grid))
+}
+
+/// Whether Make Repeater (`object.repeater.make`) can make a Repeater from the selection with its default options,
+/// else the reason it refuses. It runs the command's checks (`make_plan`), then wraps the selection and writes back
+/// any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]). These edits
+/// run on a copy of the document. Only the command itself checks that the result stays within the canvas range.
+pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
+    let (roots, boundary, grid) = make_plan(s, &json!({})).map_err(|err| match err {
+        crate::EngineError::BadParams { msg, .. } => msg,
+        err => err.to_string(),
+    })?;
+    let st = s.doc().map_err(|err| err.to_string())?;
+    let mut staged = (*st.doc).clone();
+    let id = staged.alloc_id();
+    wrap_repeater(&mut staged, id, &roots, boundary, grid).map_err(|err| err.to_string())?;
+    if staged.symbol_edit.is_some() {
+        super::symboledit::sync(&st.doc, &mut staged, &mut super::textwrap::WrapRefreshBudget::new()).map_err(|err| err.to_string())?;
+    }
+    if staged.mask_edit.is_some() {
+        super::maskedit::sync(&mut staged);
+    }
+    if staged.too_deep(Some(&st.doc)) {
+        return Err(crate::TOO_DEEP.into());
+    }
+    Ok(())
+}
+
+/// Wraps `roots` in the new Repeater `id` laid out by `grid`, its shapes first and `boundary` last, as Make Repeater
+/// does ([`Document::wrap`]).
+fn wrap_repeater(
+    d: &mut Document,
+    id: NodeId,
+    roots: &[NodeId],
+    boundary: NodeId,
+    grid: RepeaterGrid,
+) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
+    d.wrap(roots, |nodes| {
+        let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
+        source.extend(last);
+        Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+    })
+}
+
+fn make(s: &mut Session, p: &Value) -> Result<Value> {
+    let (roots, boundary, grid) = make_plan(s, p)?;
     let id = s.edit("Make Repeater", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |nodes| {
-            let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
-            source.extend(last);
-            Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
-        })?;
+        wrap_repeater(d, id, &roots, boundary, grid)?;
         sel.set([id]);
         Ok(id)
     })?;

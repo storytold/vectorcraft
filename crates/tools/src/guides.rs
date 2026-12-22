@@ -48,6 +48,7 @@ impl HandleHover {
 }
 
 mod bitangent;
+pub(crate) mod level;
 mod snap;
 mod targets;
 pub(crate) mod ticks;

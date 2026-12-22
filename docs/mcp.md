@@ -605,6 +605,8 @@ that are identical, such as matching outlines, and keep their own names and
 character maps. The collection can be at most 128 MiB. When a drawing cannot be
 exported, the error names its style.
 
+A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
+
 `document.exportFontCollection` accepts `format` as `ttc` or `otc`, an optional
 `documents` array of zero-based open drawing indices in face order, `path` and
 `acknowledgeLoss`. Without `documents`, it uses the open drawings of the active
@@ -2727,6 +2729,11 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+`file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
+that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
+a failed write changes neither. A `format` or `range` that is not a string and a `useArtboards` that is not true or
+false are errors. With `path`, no remembered choice applies.
 
 For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
 omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
@@ -6214,7 +6221,9 @@ document, and in a CMYK document they then separate through that document's CMYK
 picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
 document's profiles. The picker's CMYK fields, its gamut warning and the swatch of a CMYK color it opens on use the
 CMYK profile of the run's active document, in an RGB document too; an RGB color opens as the document the window
-shows draws it, the profile its RGB fields read. An answer taken from `answers`
+shows draws it, the profile its RGB fields read. Its Color Swatches view lists the solid-color swatches of the run's active
+document, changes the script made included, and of the swatch libraries, drawn through that document's profiles; OK on a
+swatch returns the swatch's own color, an RGB swatch separated to CMYK in a CMYK document. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
@@ -9643,6 +9652,24 @@ effect's `material` object. The native format keeps the referenced image resourc
 
 See [the material library](three-d.md#material-library) for the file and rendering limits.
 
+## AmbientCG material source (desktop)
+
+- `material.source.search {query,offset?,consent:true}` reads one page of the external CC0 catalog. It returns
+  material IDs, titles, credit URLs, available texture resolutions and sizes, and a next-page offset.
+- `material.source.preview {assetId,consent:true}` returns the selected material's preview as `dataBase64`.
+- `material.source.install {assetId,variant,consent:true}` downloads the selected JPG or PNG texture archive,
+  validates its maps and adds it to the active document as an editable material. Variants are `1K-JPG`, `1K-PNG`,
+  `2K-JPG`, `2K-PNG`, `4K-JPG` and `4K-PNG` when the catalog offers them within the file-size limit.
+  In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
+  session, `material.export {name,format:zip,path}` saves the same portable library package.
+  Recorded download steps require a new explicit download. Import the local archive for offline playback.
+- `material.source.import {assetId,title,path | dataBase64}` imports an already downloaded texture ZIP with ambientCG
+  source credit. It contacts no network endpoint. `path` names a ZIP in the read folders. Use it for an archive that is too
+  large to send as `dataBase64` in one request.
+
+Search, preview and install send requests only after explicit consent and use the public ambientCG material
+source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+
 ## 3D object type
 
 `effect.setParams {index: int, threeDType: "plane" | "extrude" | "revolve" | "inflate", params?, item?, ids?, aligned?}`
@@ -10661,7 +10688,9 @@ direction of the text around it and the line's reordering places it.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
-where the layout puts it.
+where the layout puts it. The type's geometry effects and its perspective plane reshape the graphics with the letters,
+on the canvas and in exports. The effects take their reference box from the letters and the type's painted frame,
+without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 
 ## Flatten Transparency
 
@@ -11009,6 +11038,12 @@ The layout options, template areas and samples save with the document.
 While the selected targets or their repeat kinds differ from those Repeat Options opened on, Preview skips the edit
 and OK keeps the dialog open and asks you to reopen it.
 
+The Repeater panel's footer shows the Make, Release, Options… and Expand buttons whether or not a Repeater is selected.
+Make is dimmed when Make Repeater would refuse the selection. A Repeater that would go past the canvas range is
+refused after the click, with the reason in the status bar.
+Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
+During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
+or is dimmed with "Finish the active edit first." if there is no result.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
 Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
@@ -11030,13 +11065,19 @@ the changed one without a source to place.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
+The Repeater panel menu runs these commands on the Repeater the panel shows. Save Geometry Style… and Save Geometry
+Preset… ask for a name and save the geometry under it, Apply Geometry Style and Apply Geometry Preset list the saved
+names, and Copy Geometry and Paste Geometry copy and paste the geometry.
+After Undo, Redo or a canceled edit in the document the name dialog opened on, OK keeps the dialog open and asks to
+reopen it.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together. A Repeater that does not fit is written without the distortion and without geometry effects or color
-adjustments of its own, and the reply's `warnings` says so. A legacy `.ai` file (`aiVersion`) holds every distorted
-Repeater that way, and other files hold those in the art of linked placed documents that way, with the same warning.
-Outside placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
+objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
+written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+says so. Print as Bitmap draws each Repeater with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes that way, and other files
+hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
+art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
@@ -14917,6 +14958,25 @@ Guides change where a snapped point lands:
   rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
   string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
   for a scale.
+- `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
+  bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
+  turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on
+  either side of an axis of symmetry, comes to lie level. The anchors are those the drag turns: every anchor of the
+  selected objects, or with the Rotate tool and anchors selected with Direct Selection, those anchors and the paths
+  selected whole (an Alt drag, which turns a copy of the whole objects, uses all their anchors). Visible paths in
+  groups, Intertwine groups and compound paths count; hidden paths, guide paths, connectors, dimensions, pixel-aligned
+  objects, a Shaper Group's originals, paths inside envelopes, blends, symbols or repeats, and objects attached to an
+  Objects on Path spine selected without their group or attached to a connector or pixel-aligned spine do not. At most
+  64 anchors are read, and two anchors less than 0.01 pt apart do not count. A turn snaps when its pointer comes within
+  `snappingTolerance` of where the level turn would put it, measured around the circle through the pointer (at least 24
+  px out). At a level turn, a line in the Smart Guides color runs through each row that lies level (at most 8), 24 px
+  past its end anchors, the first labeled "level" while `anchorPathLabels` is on. The level is checked before the angle
+  ticks of `rotationAngleTicks`. Shift still turns in 45° steps. With the Rotate tool, a pointer that Smart Guides, Snap
+  to Grid or Snap to Pixel already pulled keeps that place. With the Selection tool, Cmd/Ctrl pressed during the drag
+  turns the snapping off.
+  During a bounding-box rotation with the Selection tool or a rotation drag with the Rotate tool, holding the backquote
+  key turns only pattern tiles and prevents snapping to a level. Off, a rotation drag does not snap to levels and shows
+  no level lines. A value other than `true` or `false` (a boolean or that string) is refused.
 - `snapToLastLocation` (Snap to Last Location, off by default): with Smart Guides on, a selection moved by dragging
   (Selection, Group Selection or Direct Selection tool / `pointer_gesture` with `selection`, Shift too) goes back to
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it
@@ -19340,7 +19400,7 @@ Clipping type without glyphs becomes an empty clipping path and goes on hiding t
 Clipping type remains editable if Create Outlines cannot apply all the geometry effects needed for its painted outlines.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
-`type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
+`type.retype` (Type › Retype to Editable Text) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
 an available font. With `tolerance` (0 to 0.05), a shape of at most 8 contours that is no glyph exactly becomes a
 glyph it is close to when its leftover distance from that glyph, relative to the shape's outline spread (the root
 mean square distance of its sampled outline points from their center), is at most the
@@ -20230,7 +20290,10 @@ default) its fonts join the document's, replacing a font of the same name, as on
 only returns them. Opening a `.vccomposite` file imports it.
 
 Type › Composite Fonts… (shown with Show East Asian Options) opens the Composite Fonts dialog on the document's fonts:
-Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. New adds a
+Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. Units
+shows those numeric attributes in percent (the default) or in Q, using VectorCraft's fixed display reference of 13 Q
+per 100%. Switching the display unit preserves the stored percentages, and Q edits convert to the same percentages
+and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
 one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
@@ -20799,10 +20862,11 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 ## Retype panel
 
+In the open window, `ui.retype` opens **Type › Retype**, also available in the context menu for supported artwork and the Properties quick action. Opening the panel leaves the selected artwork unchanged. Find Matching Fonts runs the font search described below.
+
 `type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
-first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
 matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
 When two versions of a font are loaded,
@@ -22406,9 +22470,12 @@ point's own fills and strokes and the ones they replace, so a gradient the point
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
-their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
-per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
-and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
+their tints, and colors in different spaces (or Lab) by their RGB values over 255. A change of opacity counts the same
+way when it is larger than the color change: the keys' object opacities, and the opacities of the compared fills and
+strokes that have a paint on both keys and show on at least one, so a color fading to the same
+color at 0% opacity makes 254 steps. The count is then at most eight per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
+and when a key has no bounds it is the color count alone. A solid paint against no paint adds no color or opacity
+difference of its own. When the compared colors and opacities show no difference, or a
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and

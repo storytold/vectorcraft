@@ -1516,6 +1516,51 @@ fn wrap_bounds_doc() -> Document {
     doc
 }
 
+/// The editing data reports a Repeater written without its distortion only when there was room for
+/// some of its copies, not for its group, its clipping path or the art around it alone, and only when
+/// the opacity mask that holds it is written.
+#[test]
+fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
+    for what in ["alone", "clipped", "after a path in a Grid Repeat", "after a group with an effect in a placed document", "in an opacity mask"] {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut n = crate::tests::distorted_repeater(&mut doc);
+        match what {
+            "clipped" => crate::tests::clip_copies(&mut n),
+            "after a path in a Grid Repeat" => n = crate::tests::after_a_path(&mut doc, n),
+            "after a group with an effect in a placed document" => {
+                n = crate::tests::placed_after_an_effect(&mut doc, "ai-repeater-object-limit", n);
+            }
+            "in an opacity mask" => {
+                // The path after it in the mask can be the one that does not fit.
+                let [last, mut masked] = [(); 2].map(|()| square(&mut doc, Rect::new(50.0, 60.0, 150.0, 100.0), Color::BLACK));
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(n), Arc::new(last)]);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                n = masked;
+            }
+            _ => {}
+        }
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        // No allowance, so the Repeater stays live.
+        let write = |max| vectorcraft_effects::with_repeater_allowance(0, || export_within(&doc, &opts(), max)).unwrap();
+        let read = crate::import::objects_read(&write(crate::import::MAX_EDITING_OBJECTS).program).unwrap();
+        let mut seen = [false; 2];
+        for max in 1..=read {
+            let out = write(max);
+            let (back, mut drawn) = (crate::ai_alone(&out.program).unwrap().0, false);
+            // The copies' paths: not clipping paths, and not the black art around the Repeater.
+            let black = |i: &AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if *color == Color::BLACK);
+            let copy = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && !n.appearance.items.iter().any(black);
+            for layer in &back.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| drawn |= copy(n));
+            }
+            let warned = out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+            assert_eq!(warned, drawn, "{what}, room for {max}: {:?}", out.warnings);
+            seen[usize::from(warned)] = true;
+        }
+        assert_eq!(seen, [true; 2], "{what}: some limits leave the copies out and some do not");
+    }
+}
+
 /// A blend whose own art and steps don't all fit within the object limit is written as its steps,
 /// as many as fit, with the limit's warning and the blends warning; it writes no part of its own
 /// art or its record.
