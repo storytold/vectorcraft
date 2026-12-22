@@ -1010,27 +1010,52 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                 Justify::Auto if lay.lines.first().is_some_and(|l| l.rtl) => x1,
                 _ => x0,
             };
-            let share = match p0.justify {
-                Justify::Center | Justify::JustifyCenter => 0.5,
-                Justify::Right | Justify::JustifyRight => 1.0,
-                _ => 0.0,
-            };
             // Point type has no Dynamic Text: Block is turned off, keeping the sizes it set, so
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
             t.kind = TextKind::Point;
             // Area type counts the spaces typed at a line's end only as far as its frame has room,
-            // point type counts all of them: the origin moves by its share of what the frame left
-            // out, so the first line stays where it was. Point type has one origin, so a later line
-            // whose frame had room for fewer of its typed spaces than it has still moves by its
-            // share of the rest.
-            let ox = match (lay.lines.first(), vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.first()) {
-                (Some(area), Some(point)) if area.trailing < 0.0 || point.trailing < 0.0 => {
-                    let left_out = area.trailing - point.trailing;
-                    if left_out.is_finite() { ox + share * left_out } else { ox }
-                }
-                _ => ox,
+            // point type counts all of them. Each line moves back by its paragraph's alignment share
+            // of what the frame left out: the type moves when every line moves alike, otherwise
+            // each such paragraph's right indent takes it, so a line with no typed spaces stays
+            // where it was. After the conversion every line starts a paragraph or follows a forced
+            // line break, so the lines of both layouts match one for one. A paragraph whose lines
+            // differ (a forced line break after clipped spaces) keeps its indent, so its line with
+            // clipped spaces still moves by its share of them.
+            let share = |j: Justify| match j {
+                Justify::Center | Justify::JustifyCenter => 0.5,
+                Justify::Right | Justify::JustifyRight => 1.0,
+                _ => 0.0,
             };
+            let converted = t.plain_text();
+            let point_lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+            let moves: Vec<(usize, f64, f64)> = lay
+                .lines
+                .iter()
+                .zip(&point_lines)
+                .map(|(area, point)| {
+                    let para = converted.get(..point.start).map_or(0, |before| before.matches('\n').count());
+                    let left_out = if area.trailing < 0.0 || point.trailing < 0.0 { area.trailing - point.trailing } else { 0.0 };
+                    let left_out = if left_out.is_finite() { left_out } else { 0.0 };
+                    (para, left_out, share(t.para_at(para).justify) * left_out)
+                })
+                .collect();
+            let first = moves.first().map_or(0.0, |m| m.2);
+            let alike = moves.iter().all(|m| (m.2 - first).abs() < 1e-9);
+            let ox = if alike { ox + first } else { ox };
+            if !alike {
+                let mut styles = t.paragraph_styles();
+                for (para, style) in styles.iter_mut().enumerate() {
+                    let mut of_para = moves.iter().filter(|m| m.0 == para);
+                    let Some(&(_, left_out, moved)) = of_para.next() else { continue };
+                    // A paragraph whose lines (forced line breaks) differ keeps its indent: one
+                    // indent can't hold them all, and the lines without clipped spaces stay put.
+                    if moved != 0.0 && of_para.all(|m| (m.1 - left_out).abs() < 1e-9) {
+                        style.right_indent -= left_out;
+                    }
+                }
+                t.set_paragraph_styles(styles);
+            }
             // The origin is in the area type's line space; point type's line space puts its own
             // origin there (vertical point type turns its lines about a different point).
             let point_xf = if lay.vertical { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).line_xf } else { Affine::IDENTITY };
