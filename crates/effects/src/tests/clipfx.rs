@@ -431,7 +431,7 @@ fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips
 }
 
 /// The clipping path of a clip group with clipping path `clip`, as a direct export writes it.
-fn exported_clip(clip: &Node) -> Arc<Node> {
+fn clip_as_exported(clip: &Node) -> Arc<Node> {
     let mut d = Document::new(400.0, 400.0);
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, clip_group(200, clip.clone())).unwrap();
@@ -489,10 +489,10 @@ fn geometry_effects_in_an_envelope_reshape_the_region_it_clips_to() {
         for clip in [&on, &off] {
             assert_ne!(region(clip), region(&plain), "{what}: Offset Path reshapes the region");
             // The canvas, a direct export and an exported repeat or blend clip alike.
-            assert_same_region(clip, &exported_clip(clip), what);
+            assert_same_region(clip, &clip_as_exported(clip), what);
             let held = Node::group(NodeId(20), vec![Arc::new(clip.clone())]);
             assert_same_region(&held, clip, what);
-            assert_same_region(&held, &exported_clip(&held), what);
+            assert_same_region(&held, &clip_as_exported(&held), what);
             // The enclosing group's effect moves the region after the envelope reshapes it.
             let moved = fx("distort.transform", json!({"moveH": 30}));
             let mut expected = crate::reshape::clip_region_path(clip).unwrap();
@@ -501,7 +501,7 @@ fn geometry_effects_in_an_envelope_reshape_the_region_it_clips_to() {
                 let mut outer = Node::group(NodeId(22), vec![Arc::new(member)]);
                 outer.appearance.effects.push(moved.clone());
                 assert_same_region(&outer, &expected, what);
-                assert_same_region(&exported_clip(&outer), &expected, what);
+                assert_same_region(&clip_as_exported(&outer), &expected, what);
             }
             // The clip group itself or a plain group around it moves the existing clip region.
             let clipped = clip_group(21, clip.clone());
@@ -645,7 +645,7 @@ fn an_envelopes_own_effect_reshapes_its_region_before_the_effects_around_it() {
         late.appearance.effects.push(offset());
         clip.appearance.effects.push(offset());
         assert_same_region(&clip, &late, what);
-        assert_same_region(&exported_clip(&clip), &late, what);
+        assert_same_region(&clip_as_exported(&clip), &late, what);
         assert_region_moves_with_the_groups_around_it(&clip, what);
         for live in repeat_and_blend(&clip) {
             let canvas = clips_in(&crate::expand_live(None, &live));
@@ -673,7 +673,7 @@ fn effects_on_the_fill_of_type_in_a_clipping_envelope_leave_its_region_as_it_is(
     let (plain, offset) = (clip(vec![]), clip(vec![fx("path.offsetPath", json!({"offset": 2}))]));
     let what = "type in an envelope";
     assert_same_region(&offset, &plain, what);
-    assert_same_region(&exported_clip(&offset), &plain, what);
+    assert_same_region(&clip_as_exported(&offset), &plain, what);
     assert_region_moves_with_the_groups_around_it(&offset, what);
 }
 
@@ -738,7 +738,7 @@ fn geometry_effects_in_a_blend_or_a_distorted_repeater_reshape_the_region_it_cli
         let blend = Node::new(NodeId(1), NodeKind::Blend { children: vec![key(2, first), key(3, last)], spec });
         let b = bounds(&blend);
         assert!((b.x1 - last - 150.0).abs() < 1e-6 && (b.y0 - 50.0).abs() < 1e-6 && (b.y1 - 150.0).abs() < 1e-6, "{b:?}");
-        assert_same_region(&blend, &exported_clip(&blend), "blend");
+        assert_same_region(&blend, &clip_as_exported(&blend), "blend");
     }
 
     let repeater = |distorted: bool| {
@@ -751,7 +751,7 @@ fn geometry_effects_in_a_blend_or_a_distorted_repeater_reshape_the_region_it_cli
     };
     let (plain, b) = (bounds(&repeater(false)), bounds(&repeater(true)));
     assert!((b.x0 - plain.x0 - 20.0).abs() < 1e-6 && (b.x1 - plain.x1 - 20.0).abs() < 1e-6, "{b:?} from {plain:?}");
-    assert_same_region(&repeater(true), &exported_clip(&repeater(true)), "distorted Repeater");
+    assert_same_region(&repeater(true), &clip_as_exported(&repeater(true)), "distorted Repeater");
 }
 
 #[test]
@@ -1613,6 +1613,30 @@ fn a_pathfinder_result_is_the_region_a_clipping_path_clips_to() {
     let mut hidden = overlapping_squares();
     hidden.appearance.effects.push(Effect { visible: false, ..fx("pathfinder.subtract", json!({})) });
     assert_extent(extent(&hidden), (Rect::new(50.0, 50.0, 200.0, 150.0), 15000.0), "a hidden effect");
+}
+
+/// A Pathfinder effect and a compound shape in the source of a repeat shape the region the repeat
+/// clips to, on the canvas and in an export.
+#[test]
+fn a_pathfinder_operation_in_a_clipping_repeat_shapes_its_region() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut effect = overlapping_squares();
+    effect.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+    let mut compound = overlapping_squares();
+    compound.extras_mut().compound_shape = true;
+    if let Some(ch) = compound.children_mut() {
+        Arc::make_mut(&mut ch[1]).extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    }
+    for (what, source) in [("effect", effect), ("compound shape", compound)] {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let clip = Node::new(NodeId(7), NodeKind::Repeat(spec));
+        let want = (Rect::new(50.0, 50.0, 100.0, 150.0), 5000.0);
+        assert_extent(extent(&clip), want, &format!("{what}, on the canvas"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("{what}, exported"));
+    }
 }
 
 /// A symbol instance in a clipping path adds nothing to the region, so it takes no part in a
