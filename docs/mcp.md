@@ -604,8 +604,8 @@ WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
 To package a family in one file, open the drawings of two to four styles, save
-the settings in each one, and choose **TTC collection** or **OTC collection** in
-**Export format**.
+the settings in each one, choose **TTC collection** or **OTC collection** in
+**Export format** and click **Export**.
 TTC holds TrueType faces and OTC holds CFF faces, as described in the
 [OpenType font collections](https://learn.microsoft.com/en-us/typography/opentype/spec/otff#font-collections)
 specification. The collection holds every open drawing with the active drawing's family

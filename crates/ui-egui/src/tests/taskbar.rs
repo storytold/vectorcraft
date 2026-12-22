@@ -1857,21 +1857,30 @@ fn the_task_bar_follows_the_active_document() {
     assert!(!locked(&app, rect), "the button doesn't lock the shape");
 }
 
-/// A newly visible bar stays below the floating windows in the order the user left them.
-#[test]
-fn dialogs_keep_their_order_when_the_task_bar_appears() {
-    let first = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("First"));
-    let second = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Second"));
-    let bar = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Task Bar"));
+/// The layers of [`windows_and_bar`]: the first window, the second window and the bar.
+fn window_and_bar_layers() -> [egui::LayerId; 3] {
+    ["First", "Second", "Task Bar"].map(|name| egui::LayerId::new(egui::Order::Middle, egui::Id::unique(name)))
+}
+
+/// The [`window_and_bar_layers`] from back to front.
+fn window_and_bar_order(panel: &crate::tests::panel_harness::Panel) -> Vec<egui::LayerId> {
+    let layers = window_and_bar_layers();
+    panel.ctx().memory(|m| m.layer_ids().filter(|layer| layers.contains(layer)).collect())
+}
+
+/// Two floating windows, the second in front, and a bar over parts of both that shows once the cell is set.
+fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<bool>>) {
+    let [first, second, bar] = window_and_bar_layers();
     let visible = Rc::new(std::cell::Cell::new(false));
     let show_bar = visible.clone();
     let mut was_visible = false;
     let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
         if show_bar.get() {
+            let pressed = canvas::task_bar::pressed_layer(ui.ctx());
             let shown = egui::Area::new(bar.id).order(bar.order).fixed_pos(egui::pos2(250., 200.)).show(ui.ctx(), |ui| {
                 ui.allocate_exact_size(vec2(300., 80.), egui::Sense::click());
             });
-            canvas::task_bar::keep_windows_above(ui.ctx(), shown.response.layer_id, !was_visible);
+            canvas::task_bar::keep_windows_above(ui.ctx(), shown.response.layer_id, !was_visible, pressed);
         }
         was_visible = show_bar.get();
         for (name, layer, at) in [("First", first, egui::pos2(50., 50.)), ("Second", second, egui::pos2(150., 100.))] {
@@ -1882,23 +1891,106 @@ fn dialogs_keep_their_order_when_the_task_bar_appears() {
     });
     panel.room(CANVAS_ROOM).frame();
     panel.frame();
-    let order = |panel: &crate::tests::panel_harness::Panel| -> Vec<egui::LayerId> {
-        panel.ctx().memory(|m| m.layer_ids().filter(|layer| [first, second, bar].contains(layer)).collect())
-    };
-    assert_eq!(order(&panel), vec![first, second]);
+    assert_eq!(window_and_bar_order(&panel), vec![first, second]);
+    (panel, visible)
+}
+
+/// A newly visible bar stays below the floating windows in the order the user left them.
+#[test]
+fn dialogs_keep_their_order_when_the_task_bar_appears() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (mut panel, visible) = windows_and_bar();
     // Press the exposed part of the first window to bring it above the second.
     panel.click_at(egui::pos2(80., 80.));
     panel.frame();
-    assert_eq!(order(&panel), vec![second, first]);
+    assert_eq!(window_and_bar_order(&panel), vec![second, first]);
     visible.set(true);
     panel.frame();
     panel.frame();
     panel.frame();
-    assert_eq!(order(&panel), vec![bar, second, first]);
+    assert_eq!(window_and_bar_order(&panel), vec![bar, second, first]);
     // A later press on the exposed part of the bar brings it to the front.
     panel.click_at(egui::pos2(500., 240.));
     panel.frame();
-    assert_eq!(order(&panel), vec![second, first, bar]);
+    assert_eq!(window_and_bar_order(&panel), vec![second, first, bar]);
+}
+
+/// A press in the frame the bar appears, or in the next one, brings what it hits to the front: the rear window above
+/// the other window and the bar, or the bar above both windows.
+#[test]
+fn a_press_while_the_task_bar_appears_keeps_its_target_in_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (rear_window, bar_only) = (egui::pos2(80., 80.), egui::pos2(500., 240.));
+    for (frames_before, at, expected) in
+        [(0, rear_window, vec![bar, second, first]), (1, rear_window, vec![bar, second, first]), (1, bar_only, vec![first, second, bar])]
+    {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        panel.click_at_next_frame(at);
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert_eq!(window_and_bar_order(&panel), expected, "press at {at:?} after {frames_before} frames of the bar");
+    }
+}
+
+/// A press on a window at the place where a bar that was in front returns in the same frame goes to the window.
+#[test]
+fn a_press_where_the_task_bar_returns_goes_to_the_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (mut panel, visible) = windows_and_bar();
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![first, second, bar]);
+    visible.set(false);
+    panel.frame();
+    panel.frame();
+    visible.set(true);
+    // The second window and the returning bar both cover this point.
+    panel.click_at_next_frame(egui::pos2(300., 240.));
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(window_and_bar_order(&panel), vec![bar, first, second]);
+}
+
+/// A bar that comes back when the canvas grows goes below the floating windows, as a bar that first appears does.
+#[test]
+fn the_task_bar_returns_below_the_windows_when_the_canvas_grows() {
+    // One room has no space for floating bars. The other has some space between the scroll bar and the gaps at the
+    // canvas's edges, which is less than the bar's height.
+    for no_space in [true, false] {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+        let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+            canvas::show(app, ui);
+            egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+            });
+        };
+        driven(&mut app, CANVAS_ROOM, show, |rig| {
+            let bar = rig.target(BAR).expect("the bar initially shows").rect;
+            let short = if no_space { vec2(8.0, 8.0) } else { vec2(CANVAS_ROOM.x, bar.height() + 24.0) };
+            rig.fx.room(short);
+            assert!(rig.target(BAR).is_none(), "{short:?}: no room for the bar");
+            rig.fx.room(CANVAS_ROOM);
+            assert!(rig.target(BAR).is_some(), "{short:?}: the bar shows once there is room");
+            let floating: Vec<egui::Id> = rig.fx.ctx().memory(|m| {
+                m.layer_ids()
+                    .filter(|layer| layer.order == egui::Order::Middle && m.areas().visible_last_frame(layer))
+                    .map(|layer| layer.id)
+                    .collect()
+            });
+            assert!(floating.len() > 1, "{short:?}: the bar and the window share an order");
+            assert_eq!(floating.last(), Some(&egui::Id::unique("Floating window")), "{short:?}: the window is in front");
+        });
+    }
 }
 
 /// Draw (Pencil) switches to the Pencil tool; Place Image is offered beside it.

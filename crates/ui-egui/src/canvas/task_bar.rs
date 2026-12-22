@@ -486,16 +486,33 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
-/// Raises every other visible layer of the bar's order above a newly visible bar in their relative order.
-pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appeared: bool) {
-    let id = egui::Id::unique(("vectorcraft-task-bar-appeared", ctx.viewport_id()));
+/// The layer a press in this pass hit, found before the bar shows: a bar that returns covers its new place at once.
+pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
+    let at = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    ctx.layer_id_at(at)
+}
+
+/// Raises every other visible layer of the bar's order above a newly visible bar in their relative order. The window in
+/// `pressed` ([`pressed_layer`]) goes above the others, and a press on the bar leaves the bar in front.
+pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
+    let id = egui::Id::unique(("vectorcraft-task-bar-raise-until", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
-    if appeared {
-        ctx.data_mut(|data| data.insert_temp(id, frame));
+    if !appeared && ctx.data(|data| data.get_temp::<u64>(id)).is_none_or(|until| frame > until) {
+        return;
+    }
+    let pressed = pressed.filter(|layer| layer.order == bar.order);
+    if pressed == Some(bar) {
+        ctx.data_mut(|data| data.remove::<u64>(id));
+        return;
+    }
+    // The new bar also moves to the top in its first frame, so raise the windows again in the next one. Layers raised in
+    // one frame keep their relative order, so a pressed window goes up alone and the others follow in the next frame.
+    if appeared || pressed.is_some() {
+        ctx.data_mut(|data| data.insert_temp(id, frame + 1));
         ctx.request_repaint();
     }
-    // The new bar also moves to the top in its first frame, so raise the windows again in the next one.
-    if ctx.data(|data| data.get_temp::<u64>(id)).is_none_or(|at| frame > at + 1) {
+    if let Some(window) = pressed {
+        ctx.move_to_top(window);
         return;
     }
     let layers: Vec<_> =
@@ -509,7 +526,8 @@ pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appear
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
-/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
+/// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen, or `None`
+/// when the canvas has no room for the bar.
 pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
     with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space, appeared))
@@ -533,8 +551,9 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
     let members = members::Shown::of(app, ui.ctx(), &offer, paints);
     let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
-    // The body can run to measure before it paints. Keep the layer from its last run.
+    // The layer the bar is drawn in. A bar without room for its rows only runs its body to measure it.
     let mut layer = None;
+    let pressed = pressed_layer(ui.ctx());
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
@@ -542,11 +561,13 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
-            layer = Some(ui.layer_id());
+            if !craft::ui::runtime::measure::active(ui.ctx()) {
+                layer = Some(ui.layer_id());
+            }
             members::show(app, ui, &offer, &members, &mut picked);
         });
     if let Some(layer) = layer {
-        keep_windows_above(ui.ctx(), layer, appeared);
+        keep_windows_above(ui.ctx(), layer, appeared, pressed);
     }
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
@@ -596,7 +617,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
         Some((c, p)) => crate::menus::invoke(app, c, p),
         None => {}
     }
-    Some(rect)
+    layer.map(|_| rect)
 }
 
 /// The controls the Contextual Task Bar shows after its actions: the Fill and Stroke chips,
