@@ -171,9 +171,10 @@ fn it_works_on_the_document_it_was_opened_on() {
 /// Add Font adds a row up to the sixth, and Remove takes one away down to the second.
 #[test]
 fn rows_are_added_and_removed_within_the_limits() {
-    let mut app = app();
-    open_from_menu(&mut app);
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    // The panel gives the app its own window, so the dialog opens after it: one opened before stays in the old window.
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    open_from_menu(&mut panel.app());
+    panel.frame();
     let count = |panel: &Panel| fonts(&panel.app()).as_array().unwrap().len();
     for rows in 3..=6 {
         panel.click("Add Font");
