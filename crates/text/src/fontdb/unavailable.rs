@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::type1::{installed_type1_fonts, type1_for};
 use super::{FontDb, FontMatch};
 
 /// The start of the note on families that aren't available, before ": " and their names.
@@ -22,6 +24,9 @@ pub const CARRIED_STYLES_NOTE: &str = "font styles that aren't available show as
 /// The start of the note on unavailable fonts whose names are close to an installed font's,
 /// before ": " and their PostScript names, each with the font it shows in.
 pub const OTHER_FACES_NOTE: &str = "fonts that aren't available show in an installed font of a similar name until their font is changed";
+/// The start of the note on fonts type names that are installed as Type 1 fonts, which can't be
+/// read, before ": " and the family and style each with the Type 1 font's PostScript name.
+pub const TYPE1_FONTS_NOTE: &str = "fonts installed as Type 1 files (.pfb, .pfa, .t1), which can't be read yet, show in another font";
 
 /// Most fonts each note names.
 const MAX_NAMED: usize = 64;
@@ -44,6 +49,9 @@ pub struct UnavailableFonts {
     /// the installed font of a similar name that its type is drawn in
     /// ([`vectorcraft_doc::CharStyle::font_postscript`]): `Machine-Bold (Machine Bold)`.
     pub other_faces: Vec<String>,
+    /// The family and style of type listed above whose font is installed as a Type 1 font
+    /// ([`super::type1`]), each with that font's PostScript name: `Machine Bold (Machine-Bold)`.
+    pub type1: Vec<String>,
 }
 
 impl UnavailableFonts {
@@ -55,6 +63,7 @@ impl UnavailableFonts {
             (CARRIED_STYLES_NOTE, &self.carried_styles),
             (MISSING_STYLES_NOTE, &self.missing_styles),
             (OTHER_FACES_NOTE, &self.other_faces),
+            (TYPE1_FONTS_NOTE, &self.type1),
         ]
         .into_iter()
         .filter(|(_, names)| !names.is_empty())
@@ -64,7 +73,7 @@ impl UnavailableFonts {
 
     /// Is `warning` one of [`Self::notes`]?
     pub fn is_note(warning: &str) -> bool {
-        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE]
+        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE]
             .iter()
             .any(|note| warning.starts_with(note))
     }
@@ -77,9 +86,13 @@ impl FontDb {
     /// that keeps the PostScript name a file gave its font ([`vectorcraft_doc::CharStyle::font_postscript`])
     /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
     /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
-    /// Runs without text and inline graphics name none.
+    /// Runs without text and inline graphics name none. Type in any of these lists whose font is an
+    /// installed Type 1 font ([`super::type1::type1_for`]) is also listed apart, with that font: the
+    /// Type 1 fonts are looked for only then.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
+        // The family, style and kept PostScript name of each listed run, once.
+        let mut listed: Vec<(&str, &str, Option<&str>)> = Vec::new();
         // Each family and style's match, and the displayed version's PostScript names.
         let mut matches = HashMap::new();
         for_each_text(d, |t| {
@@ -126,8 +139,27 @@ impl FontDb {
                 if list.len() < MAX_NAMED && !list.contains(&name) {
                     list.push(name);
                 }
+                let key = (family, style, run.style.font_postscript.as_deref());
+                if !listed.contains(&key) {
+                    listed.push(key);
+                }
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if !listed.is_empty() {
+            let dirs = self.type1_dirs.clone().unwrap_or_else(super::system_font_dirs);
+            let fonts = installed_type1_fonts(&dirs);
+            for (family, style, postscript) in listed {
+                let Some(font) = type1_for(&fonts, family, style, postscript) else { continue };
+                let name = format!("{} ({})", format!("{family} {style}").trim(), font.postscript);
+                if out.type1.len() < MAX_NAMED && !out.type1.contains(&name) {
+                    out.type1.push(name);
+                }
+            }
+        }
+        // The web has no font folders to look in.
+        #[cfg(target_arch = "wasm32")]
+        let _ = listed;
         out
     }
 }
@@ -285,6 +317,114 @@ mod tests {
         assert!(db.file_faces(t).is_empty());
         let fonts = db.unavailable_fonts(&d);
         assert!(fonts.other_faces.iter().any(|face| face == "UnavtestSans-Regular (Unavtest Sans Regular)"), "{fonts:?}");
+    }
+
+    /// A Type 1 font named `postscript`, `family` and `full`, written here: one empty `.notdef`
+    /// glyph in its encrypted part (Adobe Type 1 Font Format, chapters 6 and 7). A PFB file, its
+    /// encrypted part binary in segments (Adobe Technical Note #5040, §3.3), when `pfb`; else PFA,
+    /// its encrypted part in hexadecimal.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn type1_font(postscript: &str, family: &str, full: &str, pfb: bool) -> Vec<u8> {
+        let encrypt = |plain: &[u8], mut r: u16| -> Vec<u8> {
+            [0u8; 4]
+                .iter()
+                .chain(plain)
+                .map(|&p| {
+                    let c = p ^ (r >> 8) as u8;
+                    r = u16::from(c).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+                    c
+                })
+                .collect()
+        };
+        // `0 250 hsbw endchar` (§6.2).
+        let notdef = encrypt(&[139, 247, 142, 13, 14], 4330);
+        let mut private = b"dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n\
+            /ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n/lenIV 4 def\n/Subrs 0 array\nreadonly def\n\
+            2 index /CharStrings 1 dict dup begin\n"
+            .to_vec();
+        private.extend(format!("/.notdef {} RD ", notdef.len()).into_bytes());
+        private.extend(notdef);
+        private.extend(b" ND\nend\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
+        let clear = format!(
+            "%!PS-AdobeFont-1.0: {postscript} 001\n12 dict begin\n/FontInfo 4 dict dup begin\n/FullName ({full}) readonly def\n\
+             /FamilyName ({family}) readonly def\nend readonly def\n/FontName /{postscript} def /FontType 1 def /PaintType 0 def\n\
+             /FontMatrix [0.001 0 0 0.001 0 0] readonly def /FontBBox {{0 0 1000 1000}} readonly def\n\
+             /Encoding StandardEncoding def\ncurrentdict end\ncurrentfile eexec\n"
+        )
+        .into_bytes();
+        let encrypted = encrypt(&private, 55665);
+        let trailer = [b"0".repeat(64), b"\n".to_vec()].concat().repeat(8).into_iter().chain(b"cleartomark\n".iter().copied()).collect::<Vec<u8>>();
+        if pfb {
+            let segment = |kind: u8, data: &[u8]| [&[0x80, kind][..], &(data.len() as u32).to_le_bytes(), data].concat();
+            return [segment(1, &clear), segment(2, &encrypted), segment(1, &trailer), vec![0x80, 3]].concat();
+        }
+        let mut out = clear;
+        for line in encrypted.chunks(32) {
+            out.extend(line.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes());
+            out.push(b'\n');
+        }
+        out.extend(trailer);
+        out
+    }
+
+    /// Type whose font is installed only as a Type 1 font (PFB or PFA), which the font scan can't
+    /// read, is named in a note of its own with that font, found by the PostScript name the file
+    /// kept, by its full name, or by its PostScript name split at the hyphen into the family (or
+    /// its family name) and the style. Type in a font that is nowhere isn't, nor is type in
+    /// another style of an installed Type 1 family, nor a regular style of a family whose only
+    /// Type 1 font has a PostScript name without a hyphen that isn't the family's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn type_in_an_installed_type1_font_says_so() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let fonts = [
+            ("sub/UNAVT1.PFB", "UnavtestOne-Bold", "Unavtest One", "Unavtest One Bold"),
+            ("Wide.pfa", "UnavtestWide", "Unavtest Wide", "Unavtest Wide"),
+            ("full.pfb", "UTFullB", "", "Unavtest Full Bold"),
+            ("thin.t1", "UnavtestThin-Roman", "Another Name", "Another Name"),
+            ("fam.pfa", "Zzfam-Roman", "Unavtest Fam", ""),
+            ("cmbx.pfb", "UnavtestCmbx", "Unavtest Cm", "Unavtest Cm Bold Extended"),
+        ];
+        for (file, postscript, family, full) in fonts {
+            let pfb = file.to_ascii_lowercase().ends_with("pfb");
+            std::fs::write(dir.join(file), type1_font(postscript, family, full, pfb)).unwrap();
+        }
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        assert!(db.resolve("Unavtest One", "Bold").is_none_or(|(_, found)| found != FontMatch::Exact), "the scan reads no Type 1 font");
+        let mut d = document(&[
+            ("Unavtest Machine", "Bold", "Kept name"),
+            ("Unavtest One", "Bold", "Full name"),
+            ("Unavtest Wide", "Regular", "Regular style"),
+            ("Unavtest Wide", "Bold", "Other style"),
+            ("Unavtest Thin", "Regular", "Split name"),
+            ("Unavtest Full", "Bold", "Full name only"),
+            ("Unavtest Fam", "Regular", "Family name"),
+            ("Unavtest Cm", "Regular", "No hyphen"),
+            ("Unavtest Nowhere", "Bold", "Nowhere"),
+        ]);
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
+        t.runs[0].style.font_postscript = Some("unavtestone-bold".into());
+        let notes = db.unavailable_fonts(&d).notes();
+        let _ = std::fs::remove_dir_all(&dir);
+        let type1: Vec<&String> = notes.iter().filter(|n| n.starts_with(TYPE1_FONTS_NOTE)).collect();
+        assert_eq!(type1.len(), 1, "{notes:?}");
+        assert!(UnavailableFonts::is_note(type1[0]));
+        for named in [
+            "Unavtest Machine Bold (UnavtestOne-Bold)",
+            "Unavtest One Bold (UnavtestOne-Bold)",
+            "Unavtest Wide Regular (UnavtestWide)",
+            "Unavtest Thin Regular (UnavtestThin-Roman)",
+            "Unavtest Full Bold (UTFullB)",
+            "Unavtest Fam Regular (Zzfam-Roman)",
+        ] {
+            assert!(type1[0].contains(named), "{named} in {notes:?}");
+        }
+        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm"] {
+            assert!(!type1[0].contains(unnamed), "{unnamed} in {notes:?}");
+        }
+        assert!(notes.iter().any(|n| n.starts_with(MISSING_FONTS_NOTE) && n.contains("Unavtest Nowhere")), "{notes:?}");
     }
 
     #[test]
