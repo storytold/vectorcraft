@@ -372,6 +372,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection hits blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
     /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
     /// starting a marquee.
@@ -626,6 +628,7 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -644,13 +647,26 @@ impl ToolContext<'_> {
     /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
     /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
     /// ([`HitOptions::unfilled_interiors`]).
-    /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
-    /// acts on what is drawn and takes [`Self::hit_options`].
+    /// Only for what a press or a hover selects: loaded text acts on what is drawn and takes
+    /// [`Self::hit_options`], and a double-click or a guide's release takes
+    /// [`Self::double_click_hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions {
+            clip_outlines: true,
+            unfilled_interiors: self.unfilled_interiors,
+            painted_live_art_only: self.painted_live_art_only,
+            ..self.hit_options()
+        }
+    }
+
+    /// [`Self::hit_options`] for a double-click with a selection tool: it acts on what is drawn, not
+    /// on a clipping path's outline, and passes through the gaps of a blend or an envelope where a
+    /// press does ([`Self::painted_live_art_only`]).
+    pub fn double_click_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
+        vectorcraft_doc::hit::HitOptions { painted_live_art_only: self.painted_live_art_only, ..self.hit_options() }
     }
 }
 
