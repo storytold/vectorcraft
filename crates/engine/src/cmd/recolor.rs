@@ -2431,6 +2431,9 @@ mod tests {
     #[test]
     fn image_theme_preserves_display_rgb_in_working_space() {
         use vectorcraft_color::cms;
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let opaque = blob([200, 60, 40, 255], 16);
         let transparent = blob([0, 255, 0, 127], 16);
         assert!(opaque.grid_samples_with_profile(1, 1).unwrap().1.is_none(), "the fixture is untagged");
@@ -2477,6 +2480,9 @@ mod tests {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_tagged_working_rgb") {
+            return;
+        }
         let [r, g, b] = TAGGED_INK;
         let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
         cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
