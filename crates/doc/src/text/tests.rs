@@ -1125,8 +1125,8 @@ fn fragment_scaling_keeps_inline_art_raise() {
 }
 
 /// Copied type takes its pattern tiles, placed gradients, strokes and contour distances at the size
-/// they are drawn at, and pasting stores them at the destination's scale. An uneven scale gives
-/// strokes and contours its mean.
+/// they are drawn at, and pasting stores them at the destination's scale. Strokes and contours
+/// scale by the square root of the absolute determinant.
 #[test]
 fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
     use crate::color::{
@@ -1195,6 +1195,34 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
         check(&shown, Affine::scale_non_uniform(sx, sy), mean);
         check(&t.fragment_from_document(shown), Affine::IDENTITY, 1.0);
         check(&t.fragment_from_document(f.clone()), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy), 1.0 / mean);
+    }
+
+    // Sheared type: a vertical shear, a horizontal one, and a slant that keeps both axes' lengths.
+    for coeffs in [[1.0, 1.0, 0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 1.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.6, 0.8, 0.0, 0.0]] {
+        let xf = Affine::new(coeffs);
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.xf = xf;
+        t.runs.clone_from(&f.runs);
+        let scale = t.style_scale().unwrap();
+        // A transform with unit determinant has no stroke scale factor.
+        let stroke_scale = crate::Scaling::factor(t.xf).unwrap_or(1.0);
+        let shown = t.fragment_to_document(f.clone());
+        check(&shown, Affine::scale_non_uniform(scale.points * scale.horizontal, scale.points), stroke_scale);
+        assert_eq!(t.fragment_from_document(shown.clone()), f);
+        let mut other = TextObject::point(Point::ZERO, "", CharStyle::default());
+        other.xf = xf;
+        let pasted = other.fragment_from_document(shown);
+        for (stored, original) in pasted.runs.iter().zip(&f.runs) {
+            assert!((stored.style.stroke_width - original.style.stroke_width).abs() < 1e-9);
+        }
+        if coeffs == [1.0, 0.0, 0.6, 0.8, 0.0, 0.0] {
+            let geom = GradientGeom { start, end, aspect: 1e-9, focal: None };
+            let mut radial = gradient(GradientKind::Radial);
+            radial.geom = Some(geom);
+            let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(radial)), &pattern)], ..Default::default() });
+            let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
+            assert_eq!(g.geom, Some(geom));
+        }
     }
 
     // Copying scaled type preserves the distinct endpoints of a short gradient.

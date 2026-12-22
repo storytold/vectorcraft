@@ -44,12 +44,11 @@ impl TypeFragment {
         self.runs.extend(next.runs);
     }
 
-    /// The fragment with its sizes, strokes, pattern tiles, placed gradients, indents, spacing and
+    /// The fragment with its sizes, pattern tiles, placed gradients, indents, spacing and
     /// tab stops multiplied by `scale`; `None` when a size can't be represented. Stroke weights,
-    /// dashes and contour distances take the mean of an uneven scale. `vertical`: the lines run top
-    /// to bottom.
-    fn scaled(mut self, scale: TextStyleScale, vertical: bool) -> Option<Self> {
-        if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) {
+    /// dashes and contour distances take `stroke_scale`. `vertical`: the lines run top to bottom.
+    fn scaled(mut self, scale: TextStyleScale, stroke_scale: f64, vertical: bool) -> Option<Self> {
+        if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) && stroke_scale == 1.0 {
             return Some(self);
         }
         // Remove ordinary rounding noise only when it is negligible relative to the dimension.
@@ -61,24 +60,24 @@ impl TypeFragment {
         let near_placement = |v| round_near(v, 16.0 * f64::EPSILON);
         let across = scale.points * scale.horizontal;
         let paint_scale = Affine::scale_non_uniform(across, scale.points);
-        // The mean of the two scales, written so that an even scale stays exact.
-        let mean = scale.points * scale.horizontal.sqrt();
         for run in &mut self.runs {
             let mut st = TextObject::scaled_char_style(&run.style, scale)?;
-            st.stroke_width = near(st.stroke_width * mean);
+            st.stroke_width = near(st.stroke_width * stroke_scale);
             if let Some(d) = &mut st.stroke_dash {
-                d.scale(mean);
+                d.scale(stroke_scale);
                 for v in d.pattern.iter_mut().chain([&mut d.offset]) {
                     *v = near(*v);
                 }
             }
             for paint in [&mut st.fill, &mut st.stroke] {
-                transform_placed_paint(paint, paint_scale);
-                map_placement(paint, near_placement);
+                if paint_scale != Affine::IDENTITY {
+                    transform_placed_paint(paint, paint_scale);
+                    map_placement(paint, near_placement);
+                }
                 if let Paint::Gradient(g) = paint
                     && let Some(mut contour) = g.contour()
                 {
-                    contour.distance = near(contour.distance * mean);
+                    contour.distance = near(contour.distance * stroke_scale);
                     g.contour = Some(contour);
                 }
             }
@@ -159,11 +158,20 @@ fn matching_indices<T: Serialize + PartialEq>(own: impl Iterator<Item = T>, copi
 }
 
 impl TextObject {
+    /// The square root of the absolute determinant, with orthogonal axes kept exact.
+    fn fragment_stroke_scale(&self, scale: TextStyleScale) -> f64 {
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        let (sx, sy) = (a.hypot(b), c.hypot(d));
+        let determinant = ((a / sx) * (d / sy) - (b / sx) * (c / sy)).abs();
+        let angle_factor = if (determinant - 1.0).abs() <= 1e-12 { 1.0 } else { determinant.sqrt() };
+        scale.points * scale.horizontal.sqrt() * angle_factor
+    }
+
     /// `f`, copied from this object, at the size it has in the document: the object's scale is
     /// taken into its character dimensions, strokes and paints, paragraph distances and inline
     /// offsets.
     pub fn fragment_to_document(&self, f: TypeFragment) -> TypeFragment {
-        self.style_scale().and_then(|s| f.clone().scaled(s, self.vertical)).unwrap_or(f)
+        self.style_scale().and_then(|s| f.clone().scaled(s, self.fragment_stroke_scale(s), self.vertical)).unwrap_or(f)
     }
 
     /// `f`, at its size in the document, as this object stores it: it then shows at that size
@@ -175,10 +183,10 @@ impl TextObject {
 
     /// As [`Self::fragment_from_document`], preferring matching attributes at or after byte `at`.
     pub fn fragment_from_document_at(&self, f: TypeFragment, at: usize) -> TypeFragment {
-        let mut f = match self.style_scale() {
-            Some(s) if s != (TextStyleScale { points: 1.0, horizontal: 1.0 }) => {
+        let mut f = match self.style_scale().map(|s| (s, self.fragment_stroke_scale(s))) {
+            Some((s, stroke_scale)) if s != (TextStyleScale { points: 1.0, horizontal: 1.0 }) || stroke_scale != 1.0 => {
                 let inverse = TextStyleScale { points: 1.0 / s.points, horizontal: 1.0 / s.horizontal };
-                let mut stored = f.clone().scaled(inverse, self.vertical).unwrap_or_else(|| f.clone());
+                let mut stored = f.clone().scaled(inverse, 1.0 / stroke_scale, self.vertical).unwrap_or_else(|| f.clone());
                 self.restore_own_attributes(&f, &mut stored, s, at);
                 stored
             }
@@ -201,7 +209,7 @@ impl TextObject {
     /// moves some gradients to the nearest placement.
     fn restore_own_attributes(&self, copied: &TypeFragment, stored: &mut TypeFragment, scale: TextStyleScale, at: usize) {
         let own = TypeFragment { runs: self.runs.clone(), paras: self.paragraph_styles(), ruby: vec![] };
-        let Some(shown) = own.clone().scaled(scale, self.vertical) else { return };
+        let Some(shown) = own.clone().scaled(scale, self.fragment_stroke_scale(scale), self.vertical) else { return };
         let mut remaining = at;
         let mut run_from = 0;
         let mut para_from = 0;
