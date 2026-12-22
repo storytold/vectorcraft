@@ -23,3 +23,8 @@ Counts after this pass: nb.tsv holds 6457 data rows (1444 `@msg`,
 9 `@msgplural`). The interface strings are complete; the status and
 error messages are partial, matching `COMPLETE_MESSAGES` in the i18n
 tests: `nb` is not listed there.
+
+
+## 2026-12-22 (second pass)
+
+- 6457 data rows (1444 @msg, 9 @msgplural) after this pass.
