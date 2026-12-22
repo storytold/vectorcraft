@@ -106,7 +106,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
     }
     let ink = (kind == "arc" && click.is_none()).then(|| {
         ArcPreviewPrefs::sync(&ctx, &app.session, None);
-        ArcInk::of(&app.session)
+        ArcInk::of(app)
     });
     let params = shape_params(kind, &values, lengths, ink);
     let fields = form::fields_of(&params, &values);
@@ -410,11 +410,14 @@ fn arc_preview_shape(fields: &DialogFields, constrain: f64, ease_ends: bool, rec
     (outline.len() >= 2 && outline.iter().all(finite) && finite(&reference)).then_some(ArcPreview { outline, closed, reference })
 }
 
-/// A paint as one color for the arc picture: a solid color as it is, a gradient or pattern gray.
-fn arc_preview_color(paint: &vectorcraft_color::Paint) -> Option<egui::Color32> {
+/// A paint as one color for the arc picture: a solid color as it is, or as its nearest CMYK reproduction in a CMYK
+/// document (`cmyk`); a gradient or pattern gray.
+fn arc_preview_color(cmyk: bool, paint: &vectorcraft_color::Paint) -> Option<egui::Color32> {
     match paint {
         vectorcraft_color::Paint::None => None,
-        vectorcraft_color::Paint::Solid { color, tint, .. } => Some(crate::panels::c32(&color.tinted(*tint))),
+        vectorcraft_color::Paint::Solid { color, tint, .. } => {
+            Some(crate::panels::c32(&crate::panels::color::printable_color(cmyk, color.tinted(*tint))))
+        }
         _ => Some(egui::Color32::from_gray(160)),
     }
 }
@@ -428,8 +431,10 @@ struct ArcInk {
 }
 
 impl ArcInk {
-    fn of(session: &vectorcraft_engine::Session) -> Self {
-        ArcInk { fill: arc_preview_color(&session.paint.fill), stroke: arc_preview_color(&session.paint.stroke).unwrap_or(egui::Color32::BLACK) }
+    fn of(app: &VectorcraftApp) -> Self {
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let paint = &app.session.paint;
+        ArcInk { fill: arc_preview_color(cmyk, &paint.fill), stroke: arc_preview_color(cmyk, &paint.stroke).unwrap_or(egui::Color32::BLACK) }
     }
 }
 
@@ -1060,12 +1065,43 @@ mod tests {
         assert!(fx.by_label("Preview").is_none(), "a click dialog has no picture");
     }
 
+    /// The picture draws the out-of-gamut fill and stroke of a CMYK document as their nearest CMYK colors, and those of an
+    /// RGB document as they are.
+    #[test]
+    fn a_cmyk_documents_arc_picture_draws_its_printable_fill_and_stroke() {
+        use vectorcraft_color::{Color, Paint};
+
+        for cmyk in [true, false] {
+            let (mut app, mut fx) = shown();
+            app.run("file.documentColorMode", json!({"mode": if cmyk { "cmyk" } else { "rgb" }})).unwrap();
+            let stored = [Color::rgb8(0, 255, 0), Color::rgb8(0, 0, 255)];
+            [app.session.paint.fill, app.session.paint.stroke] = stored.map(Paint::solid);
+            open_options(&mut app, "arc").unwrap();
+            set(&app, &fx, "arc", "fillArc", json!(true)).unwrap();
+            settle(&mut app, &mut fx);
+            let shapes = fx.frame_shapes();
+            let drawn = |color: Color, stroke: bool| {
+                let ink = crate::panels::c32(&color);
+                shapes.iter().any(|shape| match shape {
+                    egui::Shape::Path(path) if stroke => path.stroke.color == egui::epaint::ColorMode::Solid(ink),
+                    egui::Shape::Path(path) => path.fill == ink,
+                    egui::Shape::Mesh(mesh) => !stroke && mesh.vertices.iter().any(|v| v.color == ink),
+                    _ => false,
+                })
+            };
+            for (color, stroke) in stored.into_iter().zip([false, true]) {
+                let printable = crate::panels::color::printable_color(true, color);
+                assert_eq!((drawn(printable, stroke), drawn(color, stroke)), (cmyk, !cmyk), "cmyk: {cmyk}, stroke: {stroke}");
+            }
+        }
+    }
+
     /// The picture follows the General preferences while Arc Segment Tool Options stays open.
     #[test]
     fn the_open_arc_preview_follows_general_preferences() {
         let (mut app, mut fx) = shown();
         app.session.paint.stroke = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(74, 120, 53));
-        let ink = ArcInk::of(&app.session).stroke;
+        let ink = ArcInk::of(&app).stroke;
         open_options(&mut app, "arc").unwrap();
         set(&app, &fx, "arc", "lengthY", json!(60.0)).unwrap();
         set(&app, &fx, "arc", "slope", json!(50.0)).unwrap();
@@ -1239,6 +1275,13 @@ mod tests {
         app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
         super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
         assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(6.0));
+
+        // With Keep Ellipses with Other Anchor Counts Live on, OK draws a live ellipse of the 6.
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        press_ok(&mut app, &mut fx, "ellipse");
+        let n = last(&app);
+        assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", n.live_shape());
+        assert_eq!(n.path_data().unwrap().anchor_count(), 6);
     }
 
     /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the

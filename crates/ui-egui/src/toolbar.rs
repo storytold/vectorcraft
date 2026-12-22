@@ -706,6 +706,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         _ => None,
     };
     let measured = matches!(at, GroupAt::Measure(_));
+    // Where the dock shows the toolbar, for an Add Tool… menu that opens beside it.
+    let placed = match at {
+        GroupAt::Show(rect) => Some(rect),
+        GroupAt::Measure(_) => None,
+    };
     let mut tools_edit = None;
     let footer = |ui: &mut Ui, footer: RailFooter| {
         with_standard_place(ui, |ui| {
@@ -713,7 +718,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
                 bottom_controls(app, ui, footer);
                 tools_edit = search_and_edit_buttons(app, ui, footer);
             } else if let Some(id) = bar {
-                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured);
+                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured, placed);
             }
         });
     };

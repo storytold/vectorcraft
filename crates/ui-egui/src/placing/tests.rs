@@ -2155,6 +2155,20 @@ fn the_place_dialogs_lines_are_read_off_the_ui_thread() {
     });
     assert!(!reading, "the lines were read");
     assert_eq!(place_lines(&app), want);
+
+    // A canvas change must refresh the lines even after the first worker completed.
+    app.session.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().unwrap();
+        d.info.fill("stale dimensions".into());
+        crate::place::fill_lines(&mut app, &d.files, &mut d.info);
+    });
+    crate::place::wait_lines(&mut app);
+    host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().unwrap();
+        assert!(!crate::place::fill_lines(&mut app, &d.files, &mut d.info));
+    });
+    assert_eq!(place_lines(&app), want);
 }
 
 /// Several files dropped together are placed in the order they were dropped, a large one first

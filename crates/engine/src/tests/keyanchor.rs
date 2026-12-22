@@ -1878,7 +1878,7 @@ fn convert_to_shape_matches_thin_ellipse_anchors_one_to_one_in_contour_order() {
     for reverse in [false, true] {
         for shift in 0..4 {
             let mut outline =
-                vectorcraft_doc::LiveShape::Ellipse { w: 0.01, h: 100.0, pie: (0.0, 360.0), xf: craft_geom::Affine::IDENTITY }.to_path();
+                vectorcraft_doc::LiveShape::Ellipse { w: 0.01, h: 100.0, pie: (0.0, 360.0), xf: craft_geom::Affine::IDENTITY, anchors: 4 }.to_path();
             let anchors = &mut outline.subpaths[0].anchors;
             let right = anchors.iter_mut().max_by(|a, b| a.p.x.total_cmp(&b.p.x)).unwrap();
             right.p.x = 0.001;
