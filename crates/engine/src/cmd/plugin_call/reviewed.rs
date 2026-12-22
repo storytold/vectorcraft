@@ -562,6 +562,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.anchors",
     "select.anchorsMany",
     "select.byNote",
+    "select.clearSizeReference",
     "select.color",
     "select.font",
     "select.globalEdit",
@@ -570,6 +571,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "select.inverse",
     "select.key",
     "select.magicWand",
+    "select.markSizeReference",
     "select.nextAbove",
     "select.nextBelow",
     "select.none",
@@ -794,6 +796,7 @@ pub(super) const ALLOWED: &[&str] = &[
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
+    "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",
     "addon.type.fontSheet",
     "addon.type.numbers",
