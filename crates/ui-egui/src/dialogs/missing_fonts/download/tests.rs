@@ -9,7 +9,7 @@ use vectorcraft_engine::Session;
 
 use super::super::tests::{answer_cancel, answer_ok, app_for, family, fields, folder, is_open, open, pump, save_doc, set_field};
 use super::*;
-use crate::font_downloads::tests::Fake;
+use crate::font_downloads::{Store, tests::Fake};
 
 /// An app whose downloads go to `store`.
 fn app_with(root: &std::path::Path, store: &Arc<Fake>) -> VectorcraftApp {
