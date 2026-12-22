@@ -277,8 +277,10 @@ impl Tones {
         let mut a: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
         blur_plane(&mut l, w, h, sigma);
         blur_plane(&mut a, w, h, sigma);
-        let v = l.iter().zip(&a).map(|(l, a)| if *a > 1e-4 { (l / a).clamp(0.0, 1.0) } else { 0.0 }).collect();
-        Self { v, w, h }
+        for (l, a) in l.iter_mut().zip(a) {
+            *l = if a > 1e-4 { (*l / a).clamp(0.0, 1.0) } else { 0.0 };
+        }
+        Self { v: l, w, h }
     }
 
     pub(super) fn get(&self, x: usize, y: usize) -> f64 {

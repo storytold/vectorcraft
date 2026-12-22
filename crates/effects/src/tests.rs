@@ -1480,6 +1480,32 @@ fn transform_on_a_group_moves_and_copies_its_symbol_instances() {
     assert_eq!(xs(&evaluate_container(None, &g).unwrap()), [75.0]);
 }
 
+/// The art a geometry effect makes of an image or a symbol instance is hidden and locked as the
+/// object is, and the copies in it that each carry a shadow are shown and unlocked.
+#[test]
+fn art_of_an_image_or_instance_keeps_its_visibility_and_lock() {
+    use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
+    let symbol_art = Node::group(NodeId(1), vec![std::sync::Arc::new(Node::path(NodeId(2), square(), Appearance::default()))]);
+    let image = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut image = Node::new(NodeId(9), NodeKind::Image(Box::new(image)));
+    let mut n = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    for (object, symbol_art) in [(&mut image, None), (&mut n, Some(&symbol_art))] {
+        object.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        for state in [(true, false), (false, false), (true, true)] {
+            (object.visible, object.locked) = state;
+            let art = crate::expand_outlined(None, object, symbol_art).unwrap();
+            assert_eq!((art.visible, art.locked), state, "{}", object.kind_label());
+        }
+    }
+    n.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 70, "copies": 2}))];
+    (n.visible, n.locked) = (false, true);
+    let art = crate::expand_outlined(None, &n, Some(&symbol_art)).unwrap();
+    assert_eq!((art.visible, art.locked), (false, true));
+    let copies = art.children().unwrap();
+    assert_eq!(copies.len(), 3);
+    assert!(copies.iter().all(|c| c.visible && !c.locked), "unlocking the art unlocks its copies");
+}
+
 /// Images and symbol instances share the copy budget: copies of one leave less room for the other.
 #[test]
 fn images_and_symbol_instances_share_the_copy_budget() {

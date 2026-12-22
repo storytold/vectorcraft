@@ -424,6 +424,40 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) 
     areas
 }
 
+#[test]
+fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut rectangle = |x: f64| {
+        Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(x, 2.0, x + 2.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        )
+    };
+    // The near member is 1.75 pt beyond the artboard. Both the antialiasing margin and the
+    // 1 pt flattener pixel must be considered before the whole group can contribute.
+    let near = Arc::new(rectangle(11.75));
+    let far = Arc::new(rectangle(40.0));
+    let unrelated = rectangle(80.0);
+    let group = Node::group(doc.alloc_id(), vec![near, far]);
+    doc.insert(Some(layer), 0, group).unwrap();
+    doc.insert(Some(layer), 1, unrelated).unwrap();
+
+    let region = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let areas = with_overlapping_art(&doc, &[region], 72.0);
+    assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, 44.0, 10.0)]);
+
+    // At 144 ppi the smaller flattener pixel reaches only 0.5 pt beyond the artboard. The group
+    // does not overlap (its antialiasing box starts at 10.75 pt).
+    let areas = with_overlapping_art(&doc, &[region], 144.0);
+    assert_eq!(areas, vec![region, region.inflate(0.5, 0.5)]);
+}
+
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid
 /// preparing objects outside its output regions. An empty region list means the whole document.
 pub(super) fn trim_export_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
