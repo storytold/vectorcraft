@@ -401,6 +401,19 @@ fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
     }
 }
 
+/// A plug-in of another kind installed over the active tool's leaves the Selection tool active.
+#[test]
+fn a_filter_installed_over_the_active_tool_ends_it() {
+    let mut s = session();
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.filter", &[("down", &drawn), ("up", &drawn)]);
+    install(&mut s, &module::tool(&manifest("engine.tool.filter", ALL), &[("down", "{}")]), ALL);
+    assert_eq!(s.tool_id(), "plugin.engine.tool.filter", "a new version of the tool stays active");
+    install(&mut s, &module::returning(&module::manifest("engine.tool.filter", "filter", "{}"), "{}"), &[]);
+    assert_eq!(s.tool_id(), "selection");
+    assert!(vectorcraft_tools::tool_info("plugin.engine.tool.filter").is_none());
+}
+
 /// `plugin.install` refuses a tool until its permissions are granted, and `plugin.run` doesn't run it.
 #[test]
 fn a_tool_is_installed_with_its_permissions_and_is_no_filter() {

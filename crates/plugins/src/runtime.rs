@@ -405,19 +405,25 @@ fn check_tables(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Checks the exports a run needs without instantiating `module`: its memory as `memory`, whose
-/// initial size fits in `max_memory_bytes`, and `vc_alloc` and `vc_run` with the ABI's types, and
-/// `vc_event` with its type when `events` is set (the manifest lists events).
-fn check_exports(module: &Module, max_memory_bytes: usize, events: bool) -> Result<()> {
-    use ValType::{I32, I64};
-    let export = |name: &str| module.exports().find(|e| e.name() == name).map(|e| e.ty().clone());
-    let Some(ExternType::Memory(memory)) = export("memory") else {
-        return Err(Error::Abi("the module must export its linear memory as `memory`".into()));
-    };
+/// Checks that the memory `module` exports, when it exports one, starts within `max_memory_bytes`.
+fn check_memory(module: &Module, max_memory_bytes: usize) -> Result<()> {
+    let Some(ExternType::Memory(memory)) = module.get_export("memory") else { return Ok(()) };
     // Pages are 64 KiB: the engine's configuration leaves custom page sizes off.
     let initial = memory.minimum().saturating_mul(1 << 16);
     if initial > max_memory_bytes as u64 {
         return Err(Error::Limit(format!("memory budget (the module's initial memory is {initial} bytes, limit {max_memory_bytes})")));
+    }
+    Ok(())
+}
+
+/// Checks the exports a run needs without instantiating `module`: its memory as `memory`, `vc_alloc`
+/// and `vc_run` with the ABI's types, and `vc_event` with its type when `events` is set (the
+/// manifest lists events).
+fn check_exports(module: &Module, events: bool) -> Result<()> {
+    use ValType::{I32, I64};
+    let export = |name: &str| module.exports().find(|e| e.name() == name).map(|e| e.ty().clone());
+    if !matches!(export("memory"), Some(ExternType::Memory(_))) {
+        return Err(Error::Abi("the module must export its linear memory as `memory`".into()));
     }
     let wanted: [(&str, &[ValType], &[ValType], &str); 2] =
         [("vc_alloc", &[I32], &[I32], "(param i32) (result i32)"), ("vc_run", &[I32, I32, I32, I32], &[I64], "(param i32 i32 i32 i32) (result i64)")];
@@ -520,14 +526,14 @@ impl Plugin {
             return Ok(false);
         };
         self.take(manifest, text, imports)?;
-        check_exports(&module, self.limits.max_memory_bytes, !self.manifest.events.is_empty())?;
+        check_exports(&module, !self.manifest.events.is_empty())?;
         check_tables(bytes)?;
         Ok(true)
     }
 
     /// Takes `manifest`, parsed from JSON `text`, as the plug-in's: checks that it allows each host
     /// import of `imports`, and gives a heavy filter its larger budget and a tool its smaller one
-    /// ([`crate::tool::limits`]). A WebAssembly module's
+    /// ([`crate::tool::limits`]), which the module's initial memory must fit. A WebAssembly module's
     /// manifest must leave `runtime` out.
     fn take(&mut self, manifest: Manifest, text: Vec<u8>, imports: &[&Import]) -> Result<()> {
         if manifest.runtime != Runtime::Wasm {
@@ -538,6 +544,9 @@ impl Plugin {
         self.heavy_limits();
         if self.manifest.kind == crate::Kind::Tool {
             self.limits = crate::tool::limits(&self.limits);
+        }
+        if let Code::Wasm { module, .. } = &self.code {
+            check_memory(module, self.limits.max_memory_bytes)?;
         }
         self.manifest_text = text;
         Ok(())

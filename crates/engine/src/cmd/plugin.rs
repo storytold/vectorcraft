@@ -1709,6 +1709,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     }
     drop(turn);
     s.plugins_changed_for_events();
+    leave_missing_tool(s, installed.id())?;
     let mut v = describe_installed(&installed);
     if !unknown.is_empty() {
         v["unknownCommands"] = json!(unknown);
@@ -2585,11 +2586,18 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.plugins_changed_for_events();
     s.panel_states.remove(id);
-    // Its tool leaves the toolbar, so it isn't the active tool either.
-    if vectorcraft_tools::plugin_tool::plugin_id(s.tool_id()) == Some(id) {
+    leave_missing_tool(s, id)?;
+    Ok(json!({"removed": id}))
+}
+
+/// Chooses the Selection tool when the active tool is the one plug-in `id` added and adds no more: the
+/// plug-in was removed, or one of another kind was installed over it.
+fn leave_missing_tool(s: &mut Session, id: &str) -> Result<()> {
+    let tool = s.tool_id();
+    if vectorcraft_tools::plugin_tool::plugin_id(tool) == Some(id) && vectorcraft_tools::tool_info(tool).is_none() {
         s.switch_tool("selection", s.last_view)?;
     }
-    Ok(json!({"removed": id}))
+    Ok(())
 }
 
 /// `plugin.clearCache`: empties the cache of plug-in `id`, else of every installed plug-in →

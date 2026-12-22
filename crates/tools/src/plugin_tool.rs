@@ -125,6 +125,9 @@ struct Drag {
 pub struct PluginTool {
     id: &'static str,
     params: Map<String, Value>,
+    /// The plug-in as it was installed at the last press ([`Plugin::serial`]): `state` and `failures`
+    /// are its own, and another one starts without them.
+    serial: u64,
     /// What the plug-in kept at its last event, for the document with id `.0`.
     state: (u64, Value),
     drag: Option<Drag>,
@@ -164,7 +167,7 @@ fn allowed(p: &Plugin, params: Map<String, Value>, values: Option<&Map<String, V
 
 impl PluginTool {
     fn new(plugin: &str, params: Map<String, Value>) -> Self {
-        Self { id: tool_id(plugin), params, state: (0, Value::Null), drag: None, guides: vec![], failures: 0, failures_before: 0 }
+        Self { id: tool_id(plugin), params, serial: 0, state: (0, Value::Null), drag: None, guides: vec![], failures: 0, failures_before: 0 }
     }
 
     fn plugin(&self) -> Result<Arc<Plugin>, String> {
@@ -196,10 +199,6 @@ impl PluginTool {
     fn press(&mut self, cx: &ToolContext, kind: EventKind, ev: &PointerEvent) -> Vec<Action> {
         let mut acts = self.stop(None);
         self.failures_before = 0;
-        if self.failures >= MAX_FAILURES {
-            acts.push(Action::Status("The tool stopped after it failed several times. Choose it again to use it.".into()));
-            return acts;
-        }
         let p = match self.plugin() {
             Ok(p) => p,
             Err(e) => {
@@ -207,6 +206,13 @@ impl PluginTool {
                 return acts;
             }
         };
+        if self.serial != p.serial() {
+            (self.serial, self.state, self.failures) = (p.serial(), (0, Value::Null), 0);
+        }
+        if self.failures >= MAX_FAILURES {
+            acts.push(Action::Status("The tool stopped after it failed several times. Choose it again to use it.".into()));
+            return acts;
+        }
         // The plug-in may have been replaced since they were set.
         self.params = fitted(&p, &self.params);
         let uid = cx.revision.0;
@@ -672,6 +678,31 @@ mod tests {
         let declined = t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
         assert_eq!(names(&declined), ["cancel", "status"]);
         assert_eq!(status(&declined), "Ray: Drag farther.");
+    }
+
+    /// A plug-in installed over one that stopped is run at the next press, without what the old one
+    /// kept.
+    #[test]
+    fn a_replacement_starts_without_the_failures_and_state_of_the_old_one() {
+        let mut t = answering("tools.replaced", json!({}), &[("down", r#"{"state":{"old":1}}"#), ("up", "{}"), ("doubleClick", "")]);
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let cx = cx(&d, &s, &p);
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::DoubleClick, 1.0, 1.0))), ["status"]);
+        }
+        assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0))), ["status"], "it isn't run again");
+        let drawn = format!(r#"{{"objects":[{SQUARE}]}}"#);
+        answering("tools.replaced", json!({}), &[("down", &drawn)]);
+        assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0))), ["begin", "preview"]);
+
+        let mut t = PluginTool::new("tools.replaced", Map::new());
+        answering("tools.replaced", json!({}), &[("down", r#"{"state":{"old":1}}"#), ("up", "{}")]);
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
+        assert_eq!(t.state.1, json!({"old": 1}));
+        install(&module::tool_keeping_input(&manifest("tools.replaced", json!({}))));
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(t.state.1["state"], Value::Null, "{}", t.state.1);
     }
 
     /// Objects need `doc.write`, and only what the plug-in was given may change.

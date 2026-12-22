@@ -488,7 +488,7 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 - `tolerance`: how near the pointer counts as on something at the current zoom, in points. `moved` turns true once the
   pointer was farther than that from the press, and stays true: a click is an `up` with `moved` false.
 - `state`: what the tool returned as `state` last, `null` at first. The host keeps it for one document while the tool is
-  chosen; it is not saved.
+  chosen and its plug-in isn't replaced; it is not saved.
 - `objects`: with `doc.read`, the paths and compound paths whose bounds are within 8 times `tolerance` of the press or
   the pointer, bottom first, as a [filter](#input) gets them and as they were at the press. Hidden and locked objects,
   guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
@@ -520,7 +520,7 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 elsewhere during the drag take the preview back and add no undo step. So does removing or replacing the plug-in during
 the drag. A trap, a limit, an answer that can't be read, an object the tool was not given or may no longer change, and
 `error` do the same and show why in the status bar, on the release too. After three failed gestures in a row the tool
-does not run again until it is chosen again.
+does not run again until it is chosen again or its plug-in is replaced.
 
 **Limits.** These are VectorCraft's own values, for each event:
 

@@ -711,6 +711,22 @@ fn a_sectioned_module_s_imports_and_exports_are_checked_before_it_runs() {
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
 }
 
+/// A tool whose initial memory is past the smaller limit of a tool's runs doesn't load, whichever
+/// way its manifest is read.
+#[test]
+fn a_tool_s_initial_memory_fits_the_limit_of_its_runs() {
+    let manifest = r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":7,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let most = (vectorcraft_plugins::tool::MAX_MEMORY >> 16) as u32;
+    for text in [tpl::module, tpl::sectioned] {
+        let load = |pages: u32| Plugin::load(&build(&text(manifest, tpl::ECHO, "", pages)), Limits::default());
+        assert!(load(most).is_ok());
+        let e = load(most + 1).unwrap_err().to_string();
+        assert!(e.contains("the module's initial memory"), "{e}");
+    }
+    let e = Plugin::load_checked(&build(&tpl::module(manifest, tpl::ECHO, "", most + 1)), Limits::default(), manifest.as_bytes()).unwrap_err();
+    assert!(e.to_string().contains("the module's initial memory"), "{e}");
+}
+
 /// Progress is clamped and passed on to the caller's sink as a share; the run's last report is kept.
 #[test]
 fn progress_reports_are_clamped_and_reach_the_caller() {
