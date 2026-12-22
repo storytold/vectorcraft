@@ -611,6 +611,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("view.grid", "Show Grid", "Cmd+'", "{}"),
     ("view.snapToGrid", "Snap to Grid", "Cmd+Shift+'", "{}"),
     ("view.snapToPoint", "Snap to Point", "Cmd+Alt+'", "{}"),
+    (
+        "view.snappingPreset",
+        "Snapping Preset",
+        "",
+        "{preset?: \"default\"|\"grid\"|\"pixel\"|\"glyph\"} set the five View snapping switches together, preserving other view and preference settings; omitted queries the current preset (custom if the switches do not match) → {preset}",
+    ),
     ("view.presentation", "Presentation Mode", "Shift+F", "{}"),
     ("view.screenMode", "Screen Mode", "F", "{mode?: 0..2} (no param cycles)"),
     (

@@ -514,6 +514,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
+        super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
         _ => return None,
     };
     Some(r)
