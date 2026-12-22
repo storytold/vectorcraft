@@ -1937,6 +1937,8 @@ Shift puts the end on the corner of the square on the pointer's side, and Alt pu
 second end across the origin, so with Shift and Alt together the start is opposite the square's corner. The tool's
 `lengthX`, `lengthY` and `reference` options are for the click dialog only.
 
+The Arc Segment Tool Options preview updates when the current fill, stroke, or document color mode changes.
+
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
 and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the drag's
 origin, which Space moves as above, or with Alt the point opposite the second end across the origin), `x2`, `y2` offset from it by the arc's run along those axes,
