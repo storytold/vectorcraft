@@ -3583,7 +3583,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. Objects
   that another Craft app copied can name a profile for each color. Paste converts such colors to the document's RGB and
   CMYK profiles (the working spaces with no document open), reads RGB without a profile as sRGB, and asks no profile
-  question. When the desktop app reads the clipboard in the background, the profiles are the ones the document has when
+  question. A color whose profile is the one the document has keeps its numbers. When the desktop app reads the clipboard in the background, the profiles are the ones the document has when
   the objects are inserted. Colors that can't convert (a profile that can't be read or has no transform for the
   rendering intent) keep their numbers, and the paste lists color profiles among what it left out. New from
   Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK

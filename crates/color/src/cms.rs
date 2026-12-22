@@ -888,13 +888,19 @@ impl Cms {
         matches!(self.rgb, RgbSpace::Srgb)
     }
 
-    /// Whether these RGB numbers already use the ICC profile held by this context.
+    /// Whether RGB numbers in `profile` already use the ICC profile held by this context. A built-in
+    /// space also matches the file [`icc_bytes`] writes for it, whose name and copyright tags the
+    /// profile held here doesn't have.
     pub fn uses_rgb_icc(&self, profile: &IccProfile) -> bool {
-        matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity())
+        matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity() || profile.is_file_of_builtin(&own.name))
     }
 
-    /// Convert tagged device values to the destination RGB space with its conversion options.
+    /// Convert tagged device values to the destination RGB space with its conversion options. RGB
+    /// numbers already in that space stay as they are.
     pub fn tagged_to_rgb(&self, source: &IccProfile, values: &[f32]) -> Option<[f32; 3]> {
+        if self.uses_rgb_icc(source) || (self.rgb_is_srgb() && source.is_file_of_builtin(SRGB)) {
+            return values.try_into().ok();
+        }
         let destination = match &self.rgb {
             RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
             RgbSpace::Icc(profile) => Arc::clone(profile),

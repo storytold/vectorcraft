@@ -366,7 +366,7 @@ impl Reader<'_> {
         match (c.space, profile.kind) {
             (ColourSpace::Rgb, ProfileKind::Rgb) => {
                 let rgb = [component(0), component(1), component(2)];
-                let [r, g, b] = if self.destination.uses_rgb_icc(profile) { rgb } else { self.destination.tagged_to_rgb(profile, &rgb)? };
+                let [r, g, b] = self.destination.tagged_to_rgb(profile, &rgb)?;
                 Some(Color::rgb(r, g, b))
             }
             (ColourSpace::Cmyk, ProfileKind::Cmyk) => {

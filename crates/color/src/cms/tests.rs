@@ -759,6 +759,22 @@ fn tagged_builtin_cmyk_keeps_its_ink_values() {
     }
 }
 
+/// RGB numbers tagged with the file written for a built-in space keep their values in that space, and
+/// convert into the other ones.
+#[test]
+fn tagged_builtin_rgb_keeps_its_values() {
+    let values = [32.0 / 255.0, 224.0 / 255.0, 48.0 / 255.0];
+    for name in BUILTIN_RGB {
+        let destination = Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+        for source in BUILTIN_RGB {
+            let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(source).unwrap()).unwrap();
+            let same = source == name;
+            assert_eq!(destination.uses_rgb_icc(&profile), same && name != SRGB, "{source} in {name}");
+            assert_eq!(destination.tagged_to_rgb(&profile, &values).unwrap() == values, same, "{source} in {name}");
+        }
+    }
+}
+
 #[test]
 fn retained_sources_use_the_current_conversion_options() {
     let source = Cms::new(&ColorSettings { cmyk: GENERIC_CMYK.into(), bpc: true, ..Default::default() }).unwrap();
