@@ -346,8 +346,7 @@ impl<'a> Reader<'a> {
             .split(u8::is_ascii_whitespace)
             .filter(|w| !w.is_empty())
             .take(5)
-            // `+ 0.0` turns -0.0 into 0 ([`super::types::UNSET_BLACK`]).
-            .map(|w| Some(std::str::from_utf8(w).ok()?.parse::<f32>().ok().filter(|n| (0.0..=1.0).contains(n))? + 0.0))
+            .map(|w| std::str::from_utf8(w).ok()?.parse::<f32>().ok().filter(|n| (0.0..=1.0).contains(n)))
             .collect();
         let color = match parts.as_slice() {
             [Some(c), Some(m), Some(y), Some(k)] if cmyk => vectorcraft_color::Color::cmyk(*c, *m, *y, *k),

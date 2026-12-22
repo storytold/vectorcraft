@@ -48,16 +48,11 @@ pub(super) struct Named {
     pub spot: bool,
 }
 
-/// A color component kept within 0..=1. `clamp` keeps a -0.0, so `+ 0.0` turns it into 0: only a
-/// paint without a color of its own has negative zeros (`read`'s `UNSET_BLACK`).
-fn unit(v: f32) -> f32 {
-    v.clamp(0.0, 1.0) + 0.0
-}
-
 /// The paint of a colour operator's operands (`op`: its name, lower case or not), with the named
 /// colour it uses, its name read by `names`. `None` when the operands don't fit.
 pub(super) fn color_op_in(op: &str, vals: &[V], names: &mut Names) -> Option<(Paint, Option<Named>)> {
     let nums: Vec<f32> = vals.iter().filter_map(V::num).map(|v| v as f32).collect();
+    let unit = |v: f32| v.clamp(0.0, 1.0);
     let last = |n: usize| nums.get(nums.len().checked_sub(n)?..);
     match op.to_ascii_lowercase().as_str() {
         "g" => Some((Paint::solid(Color::gray(1.0 - unit(*nums.last()?))), None)),
@@ -119,6 +114,7 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
     let name = vals.get(at)?;
     let before: Vec<f32> = vals.get(..at)?.iter().filter_map(V::num).map(|v| v as f32).collect();
     let after: Vec<f32> = vals.get(at + 1..)?.iter().filter_map(V::num).map(|v| v as f32).collect();
+    let unit = |v: f32| v.clamp(0.0, 1.0);
     let tint = 1.0 - unit(*after.first()?);
     if is_registration(&name.text()?) {
         let full = Color::cmyk(1.0, 1.0, 1.0, 1.0);
@@ -168,6 +164,7 @@ fn registration(op: &str, vals: &[V]) -> Option<(Paint, Option<Named>)> {
 /// The colour of a gradient stop's colour values and style.
 fn stop_color(style: f64, comps: &[V], names: &mut Names) -> Option<(Color, Option<Named>)> {
     let nums: Vec<f32> = comps.iter().filter_map(V::num).map(|v| v as f32).collect();
+    let unit = |v: f32| v.clamp(0.0, 1.0);
     let tail = |n: usize| nums.get(nums.len().checked_sub(n)?..);
     Some(match style as i64 {
         0 => (Color::gray(1.0 - unit(*nums.last()?)), None),

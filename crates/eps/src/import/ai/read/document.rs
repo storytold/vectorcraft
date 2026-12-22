@@ -348,15 +348,16 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
 /// layers aren't read: the swatches its PDF part has are the defaults (#4036). They come as
 /// [`read`] makes them, with pattern swatches only for the patterns in `patterns` and those the
 /// editing data defines, which are named apart from `patterns` ([`beside`]); `None` when the
-/// palette is empty or reading stops before it. `names` reads their names and keeps the notes on
-/// those the swatches take.
-pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> Option<PaletteSwatches> {
+/// palette is empty or reading stops before it. Art the patterns give no color is black in the
+/// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
+/// keeps the notes on those the swatches take.
+pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
     // The palette, the gradients and the patterns it names come before the art, so an error in the
     // art leaves them read.
     let _ = r.run();
-    r.settle_definitions(&mut []);
+    r.settle_definitions(mode, &mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     let mut known = patterns.to_vec();
     known.extend(defined.iter().cloned());
@@ -407,10 +408,10 @@ pub struct Brushes {
 
 /// The brushes of the editing data `data`, for a file whose layers aren't read (a brush library
 /// has none), as [`read`] makes them, with the patterns of the editing data their art paints with,
-/// named apart from `patterns` ([`beside`]) as [`palette`] names them. `None` when the file has no
-/// brush objects or reading stops before them. `names` reads their names and keeps the notes on
-/// those it brings in.
-pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> Option<Brushes> {
+/// named apart from `patterns` ([`beside`]) as [`palette`] names them. `mode`: as [`palette`] takes
+/// it. `None` when the file has no brush objects or reading stops before them. `names` reads their
+/// names and keeps the notes on those it brings in.
+pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<Brushes> {
     // Brush objects are plug-in objects: data without one isn't read again.
     memchr::memmem::find(data, b"BeginPluginObject")?;
     let mut r = Reader::with_names(data, names.encoding);
@@ -418,8 +419,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
     let (mut lib, unread) = r.brush_library()?;
-    r.count_brush_art_colors(&lib);
-    r.settle_definitions(&mut lib);
+    r.settle_definitions(mode, &mut lib);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
         for a in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -477,12 +477,13 @@ pub struct GraphicStyles {
 /// those the list names before reading stops, and none when the data has no style list or lists no
 /// style this reads. `visible_space` is the transform to an EPS's interpreted page, when present.
 /// `pattern_placement_known` allows reusable patterns when the visible pages have a common basis.
-/// If a nonempty style list yields no styles, the result carries the reader's warning. `names`
-/// reads the style names and keeps the notes on them.
+/// `mode`: as [`palette`] takes it. If a nonempty style list yields no styles, the result carries
+/// the reader's warning. `names` reads the style names and keeps the notes on them.
 pub fn graphic_styles(
     data: &[u8],
     large_canvas: bool,
     page: &[PatternDef],
+    mode: ColorMode,
     visible_space: Option<Affine>,
     pattern_placement_known: bool,
     names: &mut obj::Names,
@@ -525,7 +526,7 @@ pub fn graphic_styles(
             }
         }
     }
-    r.settle_definitions(&mut []);
+    r.settle_definitions(mode, &mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), page);
     let mut pending = Vec::new();
     for paint in styles.iter_mut().flat_map(|style| style.appearance.items.iter_mut().map(|item| item.paint_mut())) {
@@ -630,7 +631,8 @@ pub struct Symbols {
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none. `names` reads their names and keeps the notes on those it brings in.
+/// are none. Art they give no color is black in the color mode the header gives, or else in that of
+/// `visible`. `names` reads their names and keeps the notes on those it brings in.
 pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
     let mut r = Reader::with_names(data, names.encoding);
@@ -644,6 +646,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     }
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
+    r.settle_definitions(visible.color_mode, &mut []);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links: HashMap<NodeId, u32> = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
     if !links.is_empty() {
@@ -651,7 +654,6 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
         }
     }
-    r.settle_definitions(&mut []);
     let mut shown = Document::new(1.0, 1.0);
     shown.symbols = std::mem::take(&mut r.doc.symbols);
     let mut images = std::collections::BTreeMap::new();
@@ -1450,8 +1452,10 @@ impl<'a> Reader<'a> {
     }
 
     /// [`settle_black`] in the symbols and patterns read and in the art of the brushes `lib`, for a
-    /// file whose layers aren't read.
-    fn settle_definitions(&mut self, lib: &mut [vectorcraft_brush::Brush]) {
+    /// file whose layers aren't read. Their colors don't count toward the color mode, so without a
+    /// header that gives it, it is `mode`, that of the document they go to.
+    fn settle_definitions(&mut self, mode: ColorMode, lib: &mut [vectorcraft_brush::Brush]) {
+        self.color_model.get_or_insert(mode == ColorMode::Cmyk);
         let black = default_black(self.color_mode());
         self.doc.map_paints(&mut |p| settle_black(p, black));
         for n in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -1619,6 +1623,12 @@ impl<'a> Reader<'a> {
         if let Some(author) = self.author.take() {
             doc.metadata.author = author;
         }
+        // Before the styles, which objects are linked to by the colors they end up with.
+        let black = default_black(doc.color_mode);
+        doc.map_paints(&mut |p| settle_black(p, black));
+        for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
+            vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
+        }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
         let (styles, ids, warning) = self.graphic_styles(to_doc);
         self.warnings.extend(warning);
@@ -1649,11 +1659,6 @@ impl<'a> Reader<'a> {
             for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
                 vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
             }
-        }
-        let black = default_black(doc.color_mode);
-        doc.map_paints(&mut |p| settle_black(p, black));
-        for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
-            vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
         let mut warnings = self.warnings;
         if let Some((lib, unread)) = brushes {
