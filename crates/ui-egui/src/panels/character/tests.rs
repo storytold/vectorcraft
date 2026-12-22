@@ -3624,7 +3624,9 @@ fn underline_targets_the_same_characters_after_a_dialog_preview_reflows_text() {
         assert_eq!(&text.plain_text(), expected);
         let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
         assert_eq!(underlined_bytes, end - start);
-        assert!(vectorcraft_text::edit::slice_runs(&text.runs, start, end).iter().all(|run| run.style.underline));
+        let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+        assert!(!selected.is_empty(), "the selected character is still in the frame");
+        assert!(selected.iter().all(|run| run.style.underline));
     }
 }
 
@@ -3658,8 +3660,12 @@ fn underline_formats_the_visible_range_when_the_dialog_preview_keeps_the_edit_in
     let text = story_frame(&app, a);
     let underlined_bytes: usize = text.runs.iter().filter(|run| run.style.underline).map(|run| run.text.len()).sum();
     assert_eq!(underlined_bytes, end - start);
-    assert!(vectorcraft_text::edit::slice_runs(&text.runs, start, end).iter().all(|run| run.style.underline));
-    assert!(story_frame(&app, b).runs.iter().all(|run| !run.style.underline));
+    let selected = vectorcraft_text::edit::slice_runs(&text.runs, start, end);
+    assert!(!selected.is_empty(), "the selected characters are still in the frame");
+    assert!(selected.iter().all(|run| run.style.underline));
+    let other = &story_frame(&app, b).runs;
+    assert!(!other.is_empty(), "the other frame still has text");
+    assert!(other.iter().all(|run| !run.style.underline));
 }
 
 #[test]
