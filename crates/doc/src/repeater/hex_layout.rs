@@ -106,18 +106,22 @@ impl RepeaterGrid {
     /// Make the cell the size of a copy at 100 percent Content, with no room around it, for source
     /// art measuring `source` in [`Self::source_frame`]. `wide` and `tall` say which extents hold: the
     /// copy fits inside them, and with neither it is scaled by `scale`. A side where the art has no
-    /// length keeps its extent. The cell stays as it is when it already matches up to rounding, or when
-    /// the size would not be finite and above 0.
-    pub fn fit_cell(&mut self, source: Rect, wide: bool, tall: bool, scale: f64) {
+    /// length keeps its extent. The cell stays as it is when it already matches up to rounding. Returns
+    /// false, and leaves the cell, when the size would not be finite and above 0.
+    #[must_use]
+    pub fn fit_cell(&mut self, source: Rect, wide: bool, tall: bool, scale: f64) -> bool {
         let held = |held: bool, extent: f64| if held { extent } else { f64::INFINITY };
         let fitted = fit(Vec2::new(held(wide, self.extent_w), held(tall, self.extent_h)), source.size());
         let scale = if fitted.is_finite() { fitted } else { scale };
         let side = |length: f64, extent: f64| if length > 0.0 { length * scale } else { extent };
         let (w, h) = (side(source.width(), self.extent_w), side(source.height(), self.extent_h));
-        if ![w, h].iter().all(|side| side.is_finite() && *side > 0.0) || (close(self.extent_w, w, w) && close(self.extent_h, h, h)) {
-            return;
+        if ![w, h].iter().all(|side| side.is_finite() && *side > 0.0) {
+            return false;
         }
-        (self.extent_w, self.extent_h) = (w, h);
+        if !close(self.extent_w, w, w) || !close(self.extent_h, h, h) {
+            (self.extent_w, self.extent_h) = (w, h);
+        }
+        true
     }
 
     /// Whether `space` and `shift` are this grid's, up to rounding.
@@ -256,6 +260,17 @@ mod tests {
         let before = grid.clone();
         grid.follow_hex();
         assert_eq!(grid, before);
+    }
+
+    /// A width of 1 for art 1e-200 by 1e200 would need a height of 1e400.
+    #[test]
+    fn a_cell_too_large_to_represent_is_not_fitted() {
+        let mut grid = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 1.0, 1.0));
+        let before = grid.clone();
+        assert!(!grid.fit_cell(Rect::new(0.0, 0.0, 1e-200, 1e200), true, false, 1.0));
+        assert_eq!(grid, before);
+        assert!(grid.fit_cell(Rect::new(0.0, 0.0, 2.0, 4.0), true, false, 1.0));
+        assert_eq!((grid.extent_w, grid.extent_h), (1.0, 2.0));
     }
 
     #[test]

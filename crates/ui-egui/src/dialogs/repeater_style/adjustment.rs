@@ -44,7 +44,7 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
     let dialog = HostedParamDialog::new(&ctx, KEY, initial, move |values| {
         ParamDialog::new(KEY, tl!("Repeater Adjustment"), fields.clone()).previews_on(true, canvas).values(Bind::bound(values))
     });
-    let extents = Extents { seen: Extents::of(&opened), edited: [false; 2] };
+    let extents = Extents { seen: Extents::of(&opened), typed: [None, None] };
     let preview = Preview { opened, live: Arc::default(), extents: Arc::new(Mutex::new(extents)) };
     let (apply, close) = (preview.clone(), preview.live.clone());
     let commit = move |app: &mut VectorcraftApp, result: &ParamResult| {
@@ -135,12 +135,13 @@ fn opening(fields: &[Param], values: &Map<String, Value>) -> DialogFields {
 /// The options of the Extent rows.
 const EXTENTS: [&str; 2] = ["extentW", "extentH"];
 
-/// The last values of the Extent rows and which rows were edited. With a hex grid on, the last
-/// edited row sets the cell size and the other follows it.
+/// The values the Extent rows showed at the last pass, and the ones that were typed into them. The rows show the
+/// previewed cell, which a hex grid fits inside the typed values, and the typed values with Preview off. An edit made with a hex grid on sets the cell's size
+/// alone, so it drops the other typed value.
 #[derive(Default)]
 struct Extents {
     seen: [Option<Value>; 2],
-    edited: [bool; 2],
+    typed: [Option<Value>; 2],
 }
 
 impl Extents {
@@ -157,27 +158,30 @@ fn hex_on(values: &Map<String, Value>) -> bool {
 impl Preview {
     /// The params that give the Repeater `node` the dialog's values that differ from the opening ones. An option at its
     /// opening value stays out, so an edit a command makes to it while the dialog is open is kept. The values of the
-    /// rows that the Hex Grid choice hides and extents that were never edited stay out. An edited extent
-    /// always sets the cell size with a hex grid on.
+    /// rows that the Hex Grid choice hides stay out too. An extent goes in as it was typed, and with a hex grid on also
+    /// at its opening value, since the preview can change the cell's size.
     fn params(&self, node: NodeId, fields: &DialogFields) -> Value {
         let mut params = json_of(&[], fields);
         let hex = hex_on(&params);
-        let mut hidden = if hex { vec!["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"] } else { vec!["hexGap"] };
+        let hidden: &[&str] = if hex { &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"] } else { &["hexGap"] };
         let mut extents = self.extents.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Extents::of(&params);
         for i in 0..EXTENTS.len() {
             if now[i] != extents.seen[i] {
                 if hex {
-                    extents.edited = [false; 2];
+                    extents.typed = [None, None];
                 }
-                extents.edited[i] = true;
+                extents.typed[i].clone_from(&now[i]);
                 if hex {
                     break;
                 }
             }
         }
         extents.seen = now;
-        hidden.extend(EXTENTS.iter().enumerate().filter(|(i, _)| !extents.edited[*i]).map(|(_, key)| *key));
+        for (key, typed) in EXTENTS.iter().zip(&extents.typed) {
+            params.remove(*key);
+            params.extend(typed.clone().map(|typed| ((*key).to_owned(), typed)));
+        }
         params.retain(|key, value| {
             !hidden.contains(&key.as_str()) && (self.opened.get(key) != Some(value) || (hex && EXTENTS.contains(&key.as_str())))
         });
@@ -185,20 +189,35 @@ impl Preview {
         Value::Object(params)
     }
 
-    /// Shows the previewed cell of the Repeater `node` in the unedited Extent rows, and in both rows when a hex grid
-    /// fits the cell inside two edited extents.
+    /// Shows the previewed cell of the Repeater `node` in the Extent rows.
     fn show_cell(&self, app: &VectorcraftApp, node: NodeId) {
-        let (Some(host), Some(ctx)) = (app.dialogs(), app.ui_ctx.as_ref()) else { return };
         let Some(NodeKind::Repeat(spec)) = app.session.active().and_then(|state| state.doc.node(node)).map(|node| &node.kind) else { return };
         let RepeatKind::Repeater(grid) = &spec.kind else { return };
-        let cell = [grid.extent_w, grid.extent_h];
+        self.show(app, [grid.extent_w, grid.extent_h].map(|side| Some(json!(side))));
+    }
+
+    /// Shows the typed extents in the Extent rows, and the opening ones in the rows without a typed one.
+    fn show_typed(&self, app: &VectorcraftApp) {
+        let mut sides = self.extents.lock().unwrap_or_else(PoisonError::into_inner).typed.clone();
+        for (side, key) in sides.iter_mut().zip(EXTENTS) {
+            *side = side.take().or_else(|| self.opened.get(key).cloned());
+        }
+        self.show(app, sides);
+    }
+
+    /// Sets the Extent rows to `sides`, without counting that as an edit.
+    fn show(&self, app: &VectorcraftApp, sides: [Option<Value>; 2]) {
+        let (Some(host), Some(ctx)) = (app.dialogs(), app.ui_ctx.as_ref()) else { return };
         host.with(|host| {
             let values = |host: &DialogHost| host.get_by_id::<HostedParamDialog>(dialog_id(KEY)).map(|dialog| json_of(&[], dialog.fields()));
             let mut extents = self.extents.lock().unwrap_or_else(PoisonError::into_inner);
-            let fitted = extents.edited == [true; 2] && values(host).is_some_and(|values| hex_on(&values));
-            for (i, key) in EXTENTS.into_iter().enumerate().filter(|(i, _)| extents.seen[*i].is_some() && (fitted || !extents.edited[*i])) {
-                // The row keeps its value when it does not take this one.
-                let _ = host.set_json_field(ctx, dialog_id(KEY), key, json!(cell[i]));
+            for ((key, seen), side) in EXTENTS.into_iter().zip(&extents.seen).zip(sides) {
+                if let (Some(seen), Some(side)) = (seen, side)
+                    && seen.as_f64() != side.as_f64()
+                {
+                    // The row keeps its value when it does not take this one.
+                    let _ = host.set_json_field(ctx, dialog_id(KEY), key, side);
+                }
             }
             if let Some(values) = values(host) {
                 extents.seen = Extents::of(&values);
@@ -217,6 +236,8 @@ pub(super) fn pump(app: &mut VectorcraftApp, node: NodeId, preview: Preview) {
         let mut live = std::mem::take(&mut *preview.live.lock().unwrap_or_else(PoisonError::into_inner));
         if let Some(Ok(_)) = live.run(app, on, "Repeater Adjustment", COMMAND, &params) {
             preview.show_cell(app, node);
+        } else if !on {
+            preview.show_typed(app);
         }
         live.keep_outside_edits(app);
         *preview.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
@@ -387,8 +408,29 @@ mod tests {
         set(&mut panel, "hexGrid", json!("auto"));
         assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(20.0)));
         assert_eq!((panel.value("Extent W").as_deref(), panel.value("Extent H").as_deref()), (Some("40 pt"), Some("20 pt")));
+        // The typed height comes back with the hex grid off.
+        set(&mut panel, "hexGrid", json!("none"));
+        assert_eq!((option(&panel, "extentH"), panel.value("Extent H").as_deref()), (json!(40.0), Some("40 pt")));
+        set(&mut panel, "hexGrid", json!("auto"));
         ok(&mut panel);
         assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(20.0)));
+    }
+
+    /// With Preview off the rows show the extents that OK applies.
+    #[test]
+    fn turning_the_preview_off_shows_the_typed_extents() {
+        let mut panel = adjusting(json!({}));
+        set(&mut panel, "extentW", json!(40.0));
+        set(&mut panel, "extentH", json!(40.0));
+        set(&mut panel, "hexGrid", json!("auto"));
+        assert_eq!(panel.value("Extent H").as_deref(), Some("20 pt"));
+        panel.click_role("Preview", craft::ui::contract::Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!((option(&panel, "extentH"), panel.value("Extent H").as_deref()), (json!(10.0), Some("40 pt")));
+        set(&mut panel, "hexGrid", json!("none"));
+        assert_eq!(panel.value("Extent H").as_deref(), Some("40 pt"));
+        ok(&mut panel);
+        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(40.0)));
     }
 
     #[test]

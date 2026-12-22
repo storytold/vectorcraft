@@ -929,6 +929,9 @@ fn refreshed_backdrop(
     Ok(result.map(Arc::new))
 }
 
+/// Why a hex grid is refused when the cell that fits the shapes has a side that is 0 or not finite.
+const HEX_CELL_SIZE: &str = "the cell that fits the shapes is too large or too small for a hex grid";
+
 /// The bounds of `spec`'s shapes that a hex grid with the options `grid` fits its cell to. Shapes without any are an
 /// error.
 fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<Rect> {
@@ -941,7 +944,9 @@ fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document, 
     if geometry.hex.is_some() {
         let source = hex_source(spec, geometry, doc, cmd)?;
         let scale = geometry.cell_scale(source);
-        geometry.fit_cell(source, true, true, scale);
+        if !geometry.fit_cell(source, true, true, scale) {
+            return Err(bad(cmd, HEX_CELL_SIZE));
+        }
         geometry.follow_hex();
     }
     Ok(())
@@ -983,12 +988,15 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
     if sets("fixedTileCount") && n.fixed_tile_count {
         return Err(bad(cmd, "fixedTileCount cannot be on with hexGrid"));
     }
-    // The angle, the geometry and its options can turn the frame the art is measured in.
-    if chosen.is_none() && gap.is_none() && n.source_frame() == old.source_frame() && !["extentW", "extentH", "angle"].into_iter().any(sets) {
+    // The options of a geometry can turn the frame the art is measured in.
+    let fits = ["extentW", "extentH", "angle", "geometry"];
+    if chosen.is_none() && gap.is_none() && n.source_frame() == old.source_frame() && !fits.into_iter().any(sets) {
         return Ok(());
     }
     let scale = old.cell_scale(hex_source(spec, old, doc, cmd)?);
-    n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale);
+    if !n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale) {
+        return Err(bad(cmd, HEX_CELL_SIZE));
+    }
     let gap = gap.unwrap_or_else(|| old.hex.map_or(0.0, |hex| hex.gap));
     n.hex = Some(HexGrid { layout, gap });
     if n.hex_side().is_some_and(|side| gap <= -side) {
