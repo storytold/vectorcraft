@@ -1,6 +1,7 @@
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
+use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
@@ -1305,7 +1306,8 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (name.unwrap_or_default(), None)
         }
         StatusBarShow::DateTime => {
-            let (text, next) = date_time_now();
+            let dates = app.host.i18n().map_or_else(|| crate::i18n::shared().dates(), craft::i18n::I18n::dates);
+            let (text, next) = date_time_now(&dates);
             (text, Some(next))
         }
         StatusBarShow::Undos => {
@@ -1331,33 +1333,24 @@ pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
     vectorcraft_color::cms::canonical_name(name).to_string()
 }
 
-/// `[year, month, day, hour, minute, second]` as the info field shows it: `2026-11-15 14:03`.
-pub(super) fn date_time_label([y, mo, d, h, mi, _]: [i64; 6]) -> String {
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+/// The info field's date and time, in the host's formatting region and to the minute.
+pub(super) fn date_time_label(dates: &DateFormat, at: DateTime) -> String {
+    dates.format(at, DateStyle::DATE_TIME)
 }
 
 /// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
 #[cfg(not(target_arch = "wasm32"))]
-fn date_time_now() -> (String, u64) {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
-    let parts = [
-        i64::from(now.year()),
-        i64::from(now.month()),
-        i64::from(now.day()),
-        i64::from(now.hour()),
-        i64::from(now.minute()),
-        i64::from(now.second()),
-    ];
-    (date_time_label(parts), 60 - u64::from(now.second().min(59)))
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let now = DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    (date_time_label(dates, now), 60 - u64::from(now.second))
 }
 
 /// The web build reads no time zone, so it shows the date and time in UTC.
 #[cfg(target_arch = "wasm32")]
-fn date_time_now() -> (String, u64) {
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
     let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let parts = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
-    (format!("{} UTC", date_time_label(parts)), 60 - u64::try_from(parts[5].clamp(0, 59)).unwrap_or(0))
+    let now = DateTime::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), TimeZone::Utc);
+    (format!("{} UTC", date_time_label(dates, now)), 60 - u64::from(now.second))
 }
 
 /// The status message in the interface language. While it is the error of the last script run

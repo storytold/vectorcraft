@@ -4723,6 +4723,9 @@ fn mesh_create_uses_an_rgb_images_profile_when_separating_its_colors() {
 #[test]
 fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     use vectorcraft_color::cms;
+    if !super::in_own_process("tests::live::mesh_create_warns_when_the_cmyk_image_uses_a_different_profile") {
+        return;
+    }
     let mut s = session();
     s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
     let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
