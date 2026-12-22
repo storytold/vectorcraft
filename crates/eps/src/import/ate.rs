@@ -528,6 +528,10 @@ struct Para {
     /// After First, Before Last, Hyphen Limit, Hyphenation Zone (pt) and Hyphenate Capitalized
     /// Words. A value that can't be read, or is out of its range, keeps the default.
     hyphenation: HyphenationOptions,
+    /// Keys 17, 18 and 19, in the order of Paragraph panel menu › Justification…: Word Spacing,
+    /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
+    /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
+    spacing: [Option<[f64; 3]>; 3],
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
     /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
     /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
@@ -1234,6 +1238,12 @@ impl Texts {
             space_after: num("5"),
             hyphenate: !matches!(pick("9"), Some(Val::Bool(false))),
             auto_leading: pick("7").and_then(Val::num).filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0),
+            // The length first: a run that leaves the key out inherits its style's list, so a long
+            // one isn't walked again for every run.
+            spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
+                Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
             hyphenation: {
                 let d = HyphenationOptions::default();
                 let count = |k: &str, lo: f64, hi: f64, or: u32| {
@@ -2500,10 +2510,21 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         // (" 120.5 mm " reads "mm 120.5"); without the key, from its first strong letter.
         direction: p.rtl.then_some(ParaDirection::RightToLeft),
         style_name: p.style_name.clone(),
-        justification: JustificationOptions {
+        justification: {
+            let d = JustificationOptions::default();
             // Rounded, so the file's 1.2 is the default 120% exactly.
-            auto_leading: p.auto_leading.map_or(JustificationOptions::default().auto_leading, |a| (a * 1e6).round() / 1e4),
-            ..JustificationOptions::default()
+            let pct = |share: f64| (share * 1e6).round() / 1e4;
+            let [word, letter, glyph] = p.spacing;
+            let mut j = JustificationOptions {
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                ..d
+            };
+            // Out of range or out of order, as `text.setFormat` would refuse them.
+            j.keep_in_range();
+            j
         },
         kinsoku: p.kinsoku.unwrap_or_default(),
         kinsoku_type: p.kinsoku_type.unwrap_or_default(),
