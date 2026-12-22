@@ -1067,7 +1067,8 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// leaves the instance's art out. A live object that would make more objects than live evaluation
 /// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. An instance whose art its
 /// symbol's 9-slice guides would cut into more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
-/// stays as it is. Type at the inline depth limit keeps its glyph outlines. Artwork left out by any
+/// stays as it is, and so does one nested more than [`vectorcraft_doc::depth::MAX_DEPTH`] symbols
+/// deep. Type at the inline depth limit keeps its glyph outlines. Artwork left out by any
 /// of these limits records a dropped graphic ([`INLINES_DROPPED`]).
 fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
@@ -1145,8 +1146,8 @@ thread_local! {
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
     /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
-    /// mask in one, out ([`placed_inline`], [`noting_refusals`], [`note_inlines_past_depth`]) since
-    /// [`with_complete_inlines`] last cleared it.
+    /// mask in one, out ([`placed_inline`], [`noting_refusals`], [`note_inlines_past_depth`],
+    /// [`note_inline_instance_past_depth`]) since [`with_complete_inlines`] last cleared it.
     static INLINES_DROPPED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1154,6 +1155,14 @@ thread_local! {
 fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
     let t = doc.inline_resolved(t);
     if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+        INLINES_DROPPED.set(true);
+    }
+}
+
+/// Record a dropped graphic ([`INLINES_DROPPED`]) for a symbol instance at the depth limit of nested
+/// symbols, when it is in an inline graphic being placed ([`InlineFrame`]).
+fn note_inline_instance_past_depth() {
+    if INLINES.get().0 > 0 {
         INLINES_DROPPED.set(true);
     }
 }
@@ -1482,10 +1491,15 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
 /// it is the symbol's art with the live objects and instances inside it given as their art in turn
 /// ([`resolved`]); `None` for an instance of a symbol in `shown` (one that holds an instance of
 /// itself), for every instance once `shown` holds [`vectorcraft_doc::depth::MAX_DEPTH`] symbols,
-/// and for an instance whose symbol's art `nodes` cannot take ([`SymbolNodes::charge`]).
+/// and for an instance whose symbol's art `nodes` cannot take ([`SymbolNodes::charge`]). In an
+/// inline graphic, the depth limit records a dropped graphic ([`note_inline_instance_past_depth`]).
 fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return outline(n) };
-    if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
+    if shown.contains(symbol) {
+        return None;
+    }
+    if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+        note_inline_instance_past_depth();
         return None;
     }
     let art = outline(n).filter(|art| nodes.charge(art))?;
@@ -5651,6 +5665,32 @@ mod inline_frame_tests {
             n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
             assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
             assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+        }
+    }
+
+    /// Symbols nested past [`vectorcraft_doc::depth::MAX_DEPTH`] in an inline graphic leave a live
+    /// instance that the type's effects do not reshape, so the art is not complete.
+    #[test]
+    fn an_inline_instance_past_the_symbol_depth_limit_is_incomplete() {
+        let depth = vectorcraft_doc::depth::MAX_DEPTH;
+        for (nested, complete) in [(depth, true), (depth + 1, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            doc.symbols.push(Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false });
+            for i in 0..nested {
+                let kind = NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY };
+                let art = Arc::new(Node::new(doc.alloc_id(), kind));
+                doc.symbols.push(Symbol { name: format!("S{}", i + 1), art, dynamic: false });
+            }
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(format!("S{nested}")), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            let mut live = 0;
+            reshape(Some(&doc), &n, None).unwrap().walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(live, usize::from(!complete), "{nested} nested");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
+            assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
         }
     }
 

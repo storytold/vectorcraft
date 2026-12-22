@@ -19292,8 +19292,8 @@ Roughen, reshapes their art with the letters as the canvas draws it, and the gra
 instances. Random Transform effects in that art, opacity masks included, are applied before its objects get ids of their
 own. Create Outlines and Expand refuse and leave the type editable when that art has more objects than the inline art
 limit, when the 9-slice guides of a symbol in it would cut the symbol's art into more objects than the canvas draws, when
-inline graphics nest deeper than the canvas draws them, or when a random Transform on an object other than a path in it
-cannot be applied. In the clipping path of a group or layer, such
+symbols in it nest more than 32 deep, when inline graphics nest deeper than the canvas draws them, or when a random
+Transform on an object other than a path in it cannot be applied. In the clipping path of a group or layer, such
 type also goes on clipping by its glyphs alone on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
 Type without glyphs or frame paint is removed, except type that clips a group or layer.
