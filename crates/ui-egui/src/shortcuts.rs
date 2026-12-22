@@ -442,7 +442,8 @@ fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Optio
     let offset = |value: f64, sign: f32| {
         let grid = value / step;
         let line = grid.round();
-        let on_line = (grid - line).abs() <= 1e-9;
+        let tolerance = (f64::EPSILON * grid.abs()).clamp(1e-9, 0.25);
+        let on_line = (grid - line).abs() <= tolerance;
         let target = if sign == 0.0 {
             return 0.0;
         } else if on_line {

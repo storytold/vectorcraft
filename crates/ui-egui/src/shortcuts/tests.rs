@@ -1601,6 +1601,27 @@ fn optional_grid_nudge_moves_a_direct_selected_anchor_without_its_neighbors() {
     assert_eq!(anchors(&app)[0], (10.0, 23.0));
 }
 
+#[test]
+fn optional_grid_nudge_steps_past_large_aligned_coordinates() {
+    let mut app = new_app();
+    let id = app.session.execute("path.create", &json!({"d": "M263877.686 23 L263878 35"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 1, "gridSubdivisions": 1000, "snapKeyboardNudgesToGrid": true}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    let ctx = ready(&mut app);
+    let anchor_x = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("path expected");
+        };
+        path.subpaths[0].anchors[0].p.x
+    };
+    for (key, expected) in [(Key::ArrowRight, 263877.687), (Key::ArrowLeft, 263877.686)] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert!((anchor_x(&app) - expected).abs() < 1e-9);
+    }
+}
+
 /// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one
 /// increment, one undo step each.
 #[test]
