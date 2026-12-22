@@ -102,7 +102,7 @@ pub fn spot_color(doc: &Document, name: &str) -> Option<Color> {
     swatch_ink(doc.swatch(name)?).map(|c| doc.linked_color(c, true))
 }
 
-/// The ink colour `swatch` stores when it is a spot swatch of a solid colour with a plate of its
+/// The ink color `swatch` stores when it is a spot swatch of a solid color with a plate of its
 /// own; `None` for any other swatch and for one named like a process plate.
 pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
     swatch.paint.color().filter(|_| swatch.spot && process_plate(&swatch.name).is_none())
