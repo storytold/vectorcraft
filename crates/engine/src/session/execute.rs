@@ -919,10 +919,12 @@ impl Session {
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;

@@ -761,3 +761,19 @@ fn a_run_that_is_put_back_leaves_the_repeater_new_ones_start_from() {
     assert_eq!(s.repeater_last, before, "the plug-in run's put-back");
     assert!(std::sync::Arc::ptr_eq(&before_doc, &s.doc().unwrap().doc), "the plug-in run restores the document");
 }
+
+#[test]
+fn a_command_that_panics_leaves_the_repeater_new_ones_start_from() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    let before = s.repeater_last.clone();
+    shapes(&mut s);
+    let run = s.run_guarded("test.panic", |s| {
+        s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap();
+        assert_ne!(s.repeater_last, before, "the make is remembered until the panic");
+        panic!("after the make")
+    });
+    assert!(matches!(run, Err(EngineError::Internal { msg, .. }) if msg.contains("after the make")));
+    assert_eq!(s.repeater_last, before);
+}

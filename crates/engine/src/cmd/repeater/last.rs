@@ -19,8 +19,9 @@ pub(crate) struct LastRepeater {
     /// document is closed or reverted, or when an Undo frees the id for reuse.
     node: Option<(u64, u64, NodeId)>,
     /// Its settings in Copy Repeater Geometry form, captured by [`of`] and kept current by
-    /// [`refresh`] while it is still bound to a Repeater in the document being read.
-    geometry: Box<RepeaterGrid>,
+    /// [`refresh`] while it is still bound to a Repeater in the document being read. Shared, so
+    /// the copies that rollbacks keep cost no copy of the settings.
+    geometry: Arc<RepeaterGrid>,
     /// The node `geometry` was read from. [`follow`] does not copy the settings again while the
     /// document still holds this node.
     settings_node: Weak<Node>,
@@ -52,7 +53,7 @@ pub(crate) fn of(s: &Session, ids: &[NodeId]) -> Option<LastRepeater> {
         let node = st.doc.node_arc(*id)?;
         Some(LastRepeater {
             node: Some((st.uid, st.reverts, *id)),
-            geometry: Box::new(settings(node)?),
+            geometry: Arc::new(settings(node)?),
             settings_node: Arc::downgrade(node),
             missing_in: Weak::new(),
         })
@@ -86,7 +87,7 @@ fn follow(last: &mut LastRepeater, doc: &Arc<Document>) {
             return;
         }
         if let Some(now) = settings(node) {
-            *last.geometry = now;
+            last.geometry = Arc::new(now);
             last.settings_node = Arc::downgrade(node);
             return;
         }
