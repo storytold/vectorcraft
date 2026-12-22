@@ -177,6 +177,36 @@ native wording review, layout checks and a web Devanagari font remain. [Notes](l
 
 Gujarati interface follow-up (2026-11-14): the catalog and zero/one plural rule are implemented. The original 4,286 rows remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages are translated (2026-12-02, machine-assisted, native review pending). Since 2026-12-02 the web fetches Noto Sans Gujarati when the interface needs it, so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not.
 
+## Open work snapshot (2026-12-22 UTC)
+
+The issue tracker had 1,115 open VectorCraft issues and 360 open pull requests at
+the time of this review. The `dotCooCoo` account had 70 open VectorCraft pull
+requests and eight open Craft Libs pull requests. These are repository activity
+counts. An open pull request is in progress until it merges. See the
+[feature assessment](target-app-parity.md#current-status-review-2026-12-22)
+for the behavior of the nine requests audited individually.
+
+The following table lists the open VectorCraft pull requests from that account
+in the snapshot. Two were drafts (#13127 and #13272). Counts include fixes,
+performance work and maintenance as well as features. A pull request can cover
+several behaviors, so this list is a work ledger and supplies no parity score.
+
+| Area | Open PRs | Pull requests |
+|---|---:|---|
+| Selection, geometry, guides and live objects | 20 | [#13003](https://github.com/storytold/vectorcraft/pull/13003), [#13099](https://github.com/storytold/vectorcraft/pull/13099), [#13100](https://github.com/storytold/vectorcraft/pull/13100), [#13103](https://github.com/storytold/vectorcraft/pull/13103), [#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13129](https://github.com/storytold/vectorcraft/pull/13129), [#13145](https://github.com/storytold/vectorcraft/pull/13145), [#13147](https://github.com/storytold/vectorcraft/pull/13147), [#13248](https://github.com/storytold/vectorcraft/pull/13248), [#13287](https://github.com/storytold/vectorcraft/pull/13287), [#13297](https://github.com/storytold/vectorcraft/pull/13297), [#13306](https://github.com/storytold/vectorcraft/pull/13306), [#13308](https://github.com/storytold/vectorcraft/pull/13308), [#13320](https://github.com/storytold/vectorcraft/pull/13320), [#13326](https://github.com/storytold/vectorcraft/pull/13326), [#13358](https://github.com/storytold/vectorcraft/pull/13358), [#13361](https://github.com/storytold/vectorcraft/pull/13361), [#13431](https://github.com/storytold/vectorcraft/pull/13431), [#13497](https://github.com/storytold/vectorcraft/pull/13497), [#13502](https://github.com/storytold/vectorcraft/pull/13502) |
+| Type, fonts and script-facing text controls | 16 | [#13020](https://github.com/storytold/vectorcraft/pull/13020), [#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13102](https://github.com/storytold/vectorcraft/pull/13102), [#13108](https://github.com/storytold/vectorcraft/pull/13108), [#13111](https://github.com/storytold/vectorcraft/pull/13111), [#13126](https://github.com/storytold/vectorcraft/pull/13126), [#13141](https://github.com/storytold/vectorcraft/pull/13141), [#13148](https://github.com/storytold/vectorcraft/pull/13148), [#13156](https://github.com/storytold/vectorcraft/pull/13156), [#13173](https://github.com/storytold/vectorcraft/pull/13173), [#13206](https://github.com/storytold/vectorcraft/pull/13206), [#13443](https://github.com/storytold/vectorcraft/pull/13443), [#13449](https://github.com/storytold/vectorcraft/pull/13449), [#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13491](https://github.com/storytold/vectorcraft/pull/13491), [#13501](https://github.com/storytold/vectorcraft/pull/13501) |
+| Color, swatches, appearance and clipboard profiles | 9 | [#13012](https://github.com/storytold/vectorcraft/pull/13012), [#13072](https://github.com/storytold/vectorcraft/pull/13072), [#13133](https://github.com/storytold/vectorcraft/pull/13133), [#13172](https://github.com/storytold/vectorcraft/pull/13172), [#13254](https://github.com/storytold/vectorcraft/pull/13254), [#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456), [#13498](https://github.com/storytold/vectorcraft/pull/13498), [#13500](https://github.com/storytold/vectorcraft/pull/13500) |
+| File exchange, export and flattening | 7 | [#13030](https://github.com/storytold/vectorcraft/pull/13030), [#13110](https://github.com/storytold/vectorcraft/pull/13110), [#13122](https://github.com/storytold/vectorcraft/pull/13122), [#13139](https://github.com/storytold/vectorcraft/pull/13139), [#13202](https://github.com/storytold/vectorcraft/pull/13202), [#13244](https://github.com/storytold/vectorcraft/pull/13244), [#13325](https://github.com/storytold/vectorcraft/pull/13325) |
+| Panels, canvas and preferences | 6 | [#13094](https://github.com/storytold/vectorcraft/pull/13094), [#13123](https://github.com/storytold/vectorcraft/pull/13123), [#13124](https://github.com/storytold/vectorcraft/pull/13124), [#13138](https://github.com/storytold/vectorcraft/pull/13138), [#13222](https://github.com/storytold/vectorcraft/pull/13222), [#13495](https://github.com/storytold/vectorcraft/pull/13495) |
+| Plug-in host and build maintenance | 12 | [#13071](https://github.com/storytold/vectorcraft/pull/13071), [#13092](https://github.com/storytold/vectorcraft/pull/13092), [#13127](https://github.com/storytold/vectorcraft/pull/13127), [#13140](https://github.com/storytold/vectorcraft/pull/13140), [#13144](https://github.com/storytold/vectorcraft/pull/13144), [#13253](https://github.com/storytold/vectorcraft/pull/13253), [#13259](https://github.com/storytold/vectorcraft/pull/13259), [#13272](https://github.com/storytold/vectorcraft/pull/13272), [#13413](https://github.com/storytold/vectorcraft/pull/13413), [#13455](https://github.com/storytold/vectorcraft/pull/13455), [#13496](https://github.com/storytold/vectorcraft/pull/13496), [#13499](https://github.com/storytold/vectorcraft/pull/13499) |
+
+The open shared-library pull requests were [craft-libs#10395](https://github.com/storytold/craft-libs/pull/10395), [craft-libs#10396](https://github.com/storytold/craft-libs/pull/10396), [craft-libs#10397](https://github.com/storytold/craft-libs/pull/10397), [craft-libs#10398](https://github.com/storytold/craft-libs/pull/10398), [craft-libs#10399](https://github.com/storytold/craft-libs/pull/10399), [craft-libs#10400](https://github.com/storytold/craft-libs/pull/10400), [craft-libs#10417](https://github.com/storytold/craft-libs/pull/10417), [craft-libs#10418](https://github.com/storytold/craft-libs/pull/10418). Shared fixes take effect in VectorCraft after a merge and adoption of their
+revision in VectorCraft's official dependency pin.
+
+The [live VectorCraft list](https://github.com/storytold/vectorcraft/pulls?q=is%3Apr+is%3Aopen+author%3AdotCooCoo)
+and [live Craft Libs list](https://github.com/storytold/craft-libs/pulls?q=is%3Apr+is%3Aopen+author%3AdotCooCoo)
+provide current status. The recorded counts may change as work lands.
+
 ## Current focus
 
 1. **Interaction-fidelity pass** (G1) by tool, from [ui-parity.md](ui-parity.md): Pen and Curvature, Direct
@@ -190,7 +220,7 @@ Gujarati interface follow-up (2026-11-14): the catalog and zero/one plural rule 
 
 - **Then:** advanced type (G4) and the Illustrator 2026 additions (G13), then 3D (G3), each with a plan in
   `plan/` before coding.
-- **Alongside:** close the one stubbed menu item (Effect › 3D and Materials › Materials…); run `vectorcraft-cli perf` on an idle machine and fix any
+- **Alongside:** complete the material catalog currently in review ([#13072](https://github.com/storytold/vectorcraft/pull/13072)); run `vectorcraft-cli perf` on an idle machine and fix any
   budget missed (G15).
 - **Beta:** G1, G9, G10, G11, G12, the corpus part of G8, type core, macOS pen pressure and the perf budgets
   (~170–270 h one agent, ~50–80 h with 4–6 agents).

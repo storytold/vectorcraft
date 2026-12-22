@@ -290,6 +290,74 @@ the work list made from it. Deep areas have their own checklists: [UI and intera
 [file formats](file-format-parity.md), [hardware](hardware-parity.md), [languages](localization-parity.md),
 [effects](effects-parity.md) and [type](type-parity.md).
 
+## Current status review (2026-12-22)
+
+This review records the current main branch and work still in pull requests.
+A merge makes a behavior part of main. Release availability and successful
+runtime validation need their own evidence.
+
+### Requested feature cohort
+
+Seven of the following nine tracked reports are closed (**7 of 9, 77.8%**).
+Six closed reports name their merged implementation directly. The seventh,
+timed Hold shortcuts, is present in the current shortcut controls and
+[command documentation](mcp.md). Two reports remain open with partial
+implementations.
+
+| Request | Status on main | Remaining scope |
+|---|---|---|
+| [#11238](https://github.com/storytold/vectorcraft/issues/11238), Blend Options and Make Blend | Merged [#11297](https://github.com/storytold/vectorcraft/pull/11297), closed | Blend opens the options with a live preview and OK makes the blend. |
+| [#11075](https://github.com/storytold/vectorcraft/issues/11075), solo separation ink color | Merged [#11711](https://github.com/storytold/vectorcraft/pull/11711), closed | A single ink appears in its own color. |
+| [#10857](https://github.com/storytold/vectorcraft/issues/10857), app-wide transparency grid | Partial, [#11977](https://github.com/storytold/vectorcraft/pull/11977) merged | Appearance override exists; default visibility remains in open contributor PR [#10358](https://github.com/storytold/vectorcraft/pull/10358). |
+| [#11180](https://github.com/storytold/vectorcraft/issues/11180), Select by Path | Merged [#11304](https://github.com/storytold/vectorcraft/pull/11304), closed | Select by Path tool exists. |
+| [#10724](https://github.com/storytold/vectorcraft/issues/10724), circle pie angle guide | Merged [#11621](https://github.com/storytold/vectorcraft/pull/11621), closed | A dragged pie widget shows angle ticks and snaps to them. |
+| [#10485](https://github.com/storytold/vectorcraft/issues/10485), timed Hold shortcuts | Closed; current implementation and [#11985](https://github.com/storytold/vectorcraft/pull/11985) documentation | Preference enables timed Hold shortcuts alongside ordinary key mappings. |
+| [#9180](https://github.com/storytold/vectorcraft/issues/9180), polygon and star edge length | Merged [#11643](https://github.com/storytold/vectorcraft/pull/11643), closed | Polygon and star size can be specified by edge length. |
+| [#8255](https://github.com/storytold/vectorcraft/issues/8255), smart connectors | Merged [#11968](https://github.com/storytold/vectorcraft/pull/11968), closed | Connectors attach to shapes and symbol instances. |
+| [#6410](https://github.com/storytold/vectorcraft/issues/6410), live SVG and XML editor | Partial, [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940) merged | The SVG Source panel edits IDs, classes, ordinary path geometry and opacity. Broader native document editing through XML remains to be designed. |
+
+This closure rate measures these nine requests only. The headline breadth,
+depth and readiness figures below use different denominators and remain the
+last recorded estimates. A fresh scored pass across the complete feature-area
+matrix is required before changing those figures or the remaining-hour estimates.
+
+### Other changes now on main
+
+- The object context menu includes Expand and Expand Appearance
+  ([#13419](https://github.com/storytold/vectorcraft/pull/13419)). Its available
+  actions follow selection eligibility.
+- Quick Actions has a separate dockable panel
+  ([#13351](https://github.com/storytold/vectorcraft/pull/13351)), and menu
+  toggles can use fixed labels with checkmarks
+  ([#13343](https://github.com/storytold/vectorcraft/pull/13343)). Artboard
+  Properties exposes Guide Label color
+  ([#13454](https://github.com/storytold/vectorcraft/pull/13454)).
+- Retype can open its panel from the Type and context menus
+  ([#13461](https://github.com/storytold/vectorcraft/pull/13461)) and rank
+  installed fonts for readable raster lettering
+  ([#13471](https://github.com/storytold/vectorcraft/pull/13471)). The ranking
+  feature uses the existing matching workflow.
+- Settings exports include the date in suggested filenames
+  ([#13331](https://github.com/storytold/vectorcraft/pull/13331)); a web user can
+  add font files for the current browser session
+  ([#13217](https://github.com/storytold/vectorcraft/pull/13217)).
+- The Attributes flyout activation
+  ([#13423](https://github.com/storytold/vectorcraft/pull/13423)) and shortcut
+  editor compact layout ([#13485](https://github.com/storytold/vectorcraft/pull/13485))
+  have corrective commits on main. The Locate Object offscreen regression
+  ([#13466](https://github.com/storytold/vectorcraft/pull/13466),
+  [#13492](https://github.com/storytold/vectorcraft/pull/13492)) is also present;
+  the original user report remains open for confirmation.
+
+### In progress
+
+The [roadmap's open work snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc)
+lists open first-party PRs separately from merged behavior. Work in progress
+includes the material catalog, variable CFF2 font exports, CMYK preview
+improvements, font menu preferences, symbol and blend editing, and plug-in host
+and file exchange work. These items do not increase the measured cohort or any
+scored dimension until their behavior is validated and incorporated into main.
+
 ## Headline
 
 | Number | Value | Kind |

@@ -20,6 +20,23 @@ blocking it ([Alpha gate](docs/roadmap.md#alpha-gate)).
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
 
+## Current status review (2026-12-22 UTC)
+
+Seven of nine tracked feature requests are closed; the transparency grid
+default visibility and full SVG/XML editing requests remain partially
+implemented. Recent main merges include the standalone Quick Actions panel,
+canvas context Expand actions, guide-label color in Properties, and raster font
+ranking in Retype. The [feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+identifies each issue and its associated merged or open pull request. The
+[open work snapshot](docs/roadmap.md#open-work-snapshot-2026-12-22-utc) records
+first-party PRs in review, including remaining material, font, clipboard,
+interface and geometry work.
+
+The headline percentages and time estimates below are the existing scored
+assessment. The nine-request closure count measures a different set of
+features. A new full-area assessment and current-build verification are needed
+to revise readiness, breadth, depth and time estimates.
+
 ## Headline numbers
 
 | | Value | Kind |
