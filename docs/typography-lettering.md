@@ -6,7 +6,7 @@
 - **Custom lettering:** convert text to vector outlines and reshape the letters for a title or logo.
 - **Reusable font files:** Create Font turns character artboards into TTF, OTF and other font formats.
 
-The lettering steps apply to editable type and outlined artwork. Current VectorCraft also supports the Create Font workflow below. Desktop builds use installed system fonts and bundled fonts. For your own font files, use the `Fonts` folder inside the VectorCraft settings folder (for example, `~/.config/vectorcraft/Fonts` on Linux). In portable mode this is `VectorCraftData/Fonts` beside the application. The web app uses deployment fonts and supports adding font files until the page reloads. Add them again after a reload to keep text using those fonts.
+The lettering steps apply to editable type and outlined artwork. Current VectorCraft also supports the Create Font workflow below. Desktop builds use installed system fonts and bundled fonts. For your own font files, use the `Fonts` folder inside the VectorCraft settings folder (for example, `~/.config/vectorcraft/Fonts` on Linux). In portable mode this is `VectorCraftData/Fonts` beside the application when there is no non-empty `VECTORCRAFT_CONFIG_DIR` override and `VECTORCRAFT_NO_PREFS` is unset. A non-empty configuration-directory override uses its `Fonts` subfolder. With `VECTORCRAFT_NO_PREFS` set and no override, the platform settings folder’s `Fonts` subfolder is used. The web app uses deployment fonts and supports adding font files until the page reloads. Add them again after a reload to keep text using those fonts.
 
 ## Getting started with the Type Tool
 
