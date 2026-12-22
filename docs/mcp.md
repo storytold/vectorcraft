@@ -14026,8 +14026,9 @@ for example "no brush selected".
 In `ui.brushOptions`, art, scatter and pattern brushes in Hue Shift mode show a live brush preview. With
 the Key Color eyedropper active, click the preview artwork to sample its source color and return to the previous tool.
 
-Edit › Keyboard Shortcuts and `shortcuts.list` leave out a command with no default shortcut when a key press cannot
-run it: no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
+`shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
+cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
+default shortcut, no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
 
 - a query with a menu path, such as `swatch.unused`;
 - a command with a menu path whose params doc has a required field (one with no `?` and no `=` default), such as
@@ -14050,14 +14051,17 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `links.placementOptions`, `links.unembed`, `livePaint.gapOptions`, `object.blend.createSpine`,
   `object.blend.setEasing`, `object.intertwine.arrange`, `object.objectsOnPath.options`, `object.puppetWarp.pins`,
   `object.repeater.geometry.apply`, `object.setBounds`, `object.setLiveShape`, `object.setOverprint`,
-  `object.setProps`, `object.slice.select`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`,
-  `paint.setStroke`, `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
+  `object.setProps`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`, `paint.setStroke`,
+  `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
   `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`, `stroke.setAdvanced`,
   `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle`, `threeD.mapArt` and `type.ruby`;
+- `object.slice.select` and `variable.highlight`, which clear the choice when they run without a slice or a variable
+  (Select › Object › Slices, `select.object.slices`, selects the slices). The Command Palette leaves them out too, and
+  `toolbar.addCommand` refuses them. A toolbar saved with a button for one loads without the button;
 - `symbol.new`, which the Symbols panel's New Symbol button and its New Symbol… menu item run through the Symbol
   Options dialog.
 
-They list such a command while the user has changed its shortcut (`overridden: true` in `shortcuts.list`), and
+They list such a command while the user has given it a shortcut (`overridden: true` in `shortcuts.list`), and
 `shortcuts.set` can change or clear it. When every menu bar item that runs a command gives it the same params, a
 shortcut for that command runs what a click on the item runs: Object › Path › Clean Up…, Print Ink Fixes… and Edit ›
 Find and Replace… open their dialogs. When another command asks for the values that such a command needs, a shortcut on
@@ -14066,9 +14070,9 @@ the command that needs them runs the one that asks: `swatch.library.save` opens 
 DXF, `document.save` runs File › Save, and `links.unembed` asks where to write the selected embedded images (the web
 downloads them). When the command that asks is not available, nothing opens and the status bar says why. While the
 Home screen covers the document, a shortcut on a command that acts on the document does nothing. A shortcut on any
-other command that these two lists name, such as `object.align`, runs nothing, and the status bar says that the
-command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-`edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
+other command that these two lists name, such as `object.align` or `object.slice.select`, runs nothing, and the status
+bar says that the command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`,
+`assets.settings.set`, `edit.undoGroup.begin`, `edit.undoGroup.end`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
@@ -14169,8 +14173,8 @@ have are drawn in another font the app has loaded, when one has them. The layout
 
 The CSV file is UTF-8 with a byte order mark, with CRLF line ends and fields quoted as
 [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180.txt) describes. Its header row is `Group,Command,Shortcut` in every
-UI language. Each row the dialog lists has one record, in the sheet's groups and with names and shortcuts in the UI
-language, and a row with no shortcut has an empty Shortcut field. A field that starts with `=`, `+`, `-` or `@` and has
+UI language. Each row `shortcuts.list` gives for the set has one record, in the sheet's groups and with names and
+shortcuts in the UI language, and a row with no shortcut has an empty Shortcut field. A field that starts with `=`, `+`, `-` or `@` and has
 more after it, or that starts with a tab or a carriage return, starts with an apostrophe (`'`).
 
 ```json
@@ -21696,8 +21700,12 @@ flips of the Transform panel and the Properties panel's Transform section send i
 and `patterns` (true for `pattern` and `both`) to `object.setBounds`, `object.rotate`, `object.shear` and
 `object.reflect`; agents pass those switches themselves. Until then (`default`, also after `prefs.reset`) they send
 neither, so pattern tiles follow `transformPatternTiles`, and the menu checks Transform Both while it is on and
-Transform Object Only while it is off. Use Registration Point for Symbol is the
-`useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
+Transform Object Only while it is off. With `objects` false and `patterns` true, a transform command moves the tiles
+of the pattern fills and strokes of type's characters too, and so does `pattern.transform`. Both also move the tiles
+in the art of the opacity masks that move with an object, and generated art keeps the move when
+`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects in that mask art. With
+`objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
+Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
 (after a flip the art's top-left corner is the box's top-right one), give `reference` as the box's point nearest it
 and turn, shear and flip about it (`origin`). Show on Shape Creation is the `showOnShapeCreation` preference (off

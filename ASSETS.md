@@ -977,7 +977,6 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-select-point-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Object › Point Text Objects, on a custom toolbar |
 | `assets/icons/dc-select-same-layers.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Object › All on Same Layers, on a custom toolbar |
 | `assets/icons/dc-select-similar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select Similar Objects from the Command Palette, on a custom toolbar |
-| `assets/icons/dc-select-slices.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select Slices (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-select-stray-points.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Object › Stray Points, on a custom toolbar |
 | `assets/icons/dc-select-text-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Object › All Text Objects, on a custom toolbar |
 | `assets/icons/dc-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -1150,7 +1149,6 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-variable-bind.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Bind Variable (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-variable-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Delete Variable (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-variable-graph.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Make Graph Dynamic (a Command Palette command), on a custom toolbar |
-| `assets/icons/dc-variable-highlight.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Highlight Variable (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-variable-image.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Make Image Dynamic (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-variable-lock.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's Lock Variables (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-variable-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Variables panel's New Variable… (a Command Palette command), on a custom toolbar |
