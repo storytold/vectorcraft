@@ -137,7 +137,22 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
         render_annotations: false,
         ..Default::default()
     };
-    Ocgs::read(pdf).show_all(&mut settings);
+    let ocgs = Ocgs::read(pdf);
+    ocgs.show_all(&mut settings);
+    if pages_paint_in_icc_cmyk(pdf, &settings) {
+        return true;
+    }
+    // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
+    // membership): an import has it as the file shows it.
+    if ocgs.list.is_empty() {
+        return false;
+    }
+    ocgs.set_interpreter_visibility(&mut settings, false);
+    pages_paint_in_icc_cmyk(pdf, &settings)
+}
+
+/// [`paints_in_icc_cmyk`] of the art the interpreter draws with `settings`.
+fn pages_paint_in_icc_cmyk(pdf: &Pdf, settings: &InterpreterSettings) -> bool {
     let cache = InterpreterCache::new();
     let mut probe = Probe { seen: HashSet::new(), nested: 0, found: false };
     for page in pdf.pages().iter() {

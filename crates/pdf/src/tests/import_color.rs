@@ -1214,25 +1214,28 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
     let shading = format!(
         "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >> >> >>"
     );
-    // The art, the page's other resources, an object they name, the catalog, whether it is painted.
+    // Two groups, the second off, and a membership shown while any of them is off.
+    let (on, any_off) = ("<< /Type /OCG /Name (On) >>".to_string(), format!("<< /Type /OCMD /OCGs [{} 0 R {} 0 R] /P /AnyOff >>", f + 1, f + 2));
+    let one_off = format!("/OCProperties << /OCGs [{0} 0 R {1} 0 R] /D << /Order [{0} 0 R {1} 0 R] /OFF [{1} 0 R] >> >> ", f + 1, f + 2);
+    // The art, the page's other resources, objects they name, the catalog, whether it is painted.
     let cases = [
-        ("unused", device.to_string(), String::new(), group.clone(), "", false),
+        ("unused", device.to_string(), String::new(), vec![group.clone()], "", false),
         (
             "image",
             format!("{device} q 10 0 0 10 20 0 cm /Im0 Do Q"),
             format!("/XObject << /Im0 {} 0 R >>", f + 1),
-            stream(&format!("{image} {space}"), "00FFFF00>"),
+            vec![stream(&format!("{image} {space}"), "00FFFF00>")],
             "",
             false,
         ),
-        ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), group.clone(), "", true),
-        ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), group.clone(), "", true),
-        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), shading, "", true),
+        ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), vec![group.clone()], "", true),
+        ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), vec![group.clone()], "", true),
+        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading], "", true),
         (
             "pattern cell",
             "/Pattern cs /P0 scn 0 0 10 10 re f".into(),
             format!("/Pattern << /P0 {} 0 R >>", f + 1),
-            stream(&cell_dict(&format!("/ColorSpace << /CS0 {space} >>")), "/CS0 cs 0 1 1 0 scn 0 0 3 3 re f"),
+            vec![stream(&cell_dict(&format!("/ColorSpace << /CS0 {space} >>")), "/CS0 cs 0 1 1 0 scn 0 0 3 3 re f")],
             "",
             true,
         ),
@@ -1240,14 +1243,23 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
             "layer that is off",
             "/OC /MC0 BDC /CS0 cs 0 1 1 0 scn 0 0 10 10 re f EMC".into(),
             format!("/Properties << /MC0 {} 0 R >>", f + 1),
-            group,
+            vec![group.clone()],
             off.as_str(),
             true,
         ),
+        (
+            "art shown while a layer is off",
+            "/OC /MC0 BDC /CS0 cs 0 1 1 0 scn 0 0 10 10 re f EMC".into(),
+            format!("/Properties << /MC0 {} 0 R >>", f + 3),
+            vec![on, group.clone(), any_off],
+            one_off.as_str(),
+            true,
+        ),
     ];
-    for (what, content, resources, object, catalog, painted) in cases {
+    for (what, content, resources, objects, catalog, painted) in cases {
         let page = PdfPage { resources: format!("/ColorSpace << /CS0 {space} >> {resources}"), ..PdfPage::new(100.0, 50.0, &content) };
-        let file = pdf_with_catalog(&[page], &[&profile, &object], catalog, None);
+        let extra: Vec<&str> = std::iter::once(&profile).chain(&objects).map(String::as_str).collect();
+        let file = pdf_with_catalog(&[page], &extra, catalog, None);
         let imported = import(&file).unwrap().color_profiles.cmyk;
         assert_eq!(imported.is_some(), painted, "{what}: the import");
         let (mut other, mut notes) = (Document::new(1.0, 1.0), vec![]);
