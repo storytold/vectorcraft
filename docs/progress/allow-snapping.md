@@ -1,4 +1,4 @@
 # Allow Snapping
 
 Preferences › Smart Guides and the Control bar's Snapping menu include **Allow Snapping** (`allowSnapping`), on by default. Use the switch to suspend or resume the selected snapping modes.
-If snapping does not resume during a drag, start a new drag.
+Move the pointer after changing the setting during a drag to update the preview. If snapping does not resume, start a new drag.

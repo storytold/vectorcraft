@@ -14773,8 +14773,9 @@ default view) and to the mouse; they change what the tools show and how far a ta
 Guides change where a snapped point lands:
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
-  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. If snapping
-  does not resume during a drag, start a new drag.
+  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
+  pointer after changing this setting during a drag to update the preview before releasing. If snapping
+  does not resume, start a new drag.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
