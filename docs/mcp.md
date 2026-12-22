@@ -11053,7 +11053,7 @@ Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group
 named Symbol Set with one symbol instance per copy of each shape, where Expand puts the copy. These rules are
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
-shape; a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. The
+shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. The
 shapes themselves are then only in their symbols. A hidden or locked shape gives hidden or locked instances. The boundary,
 which a Repeater does not draw, stays as a hidden object directly behind the set, or behind the outermost object the set
 is in (a group, a blend, another Repeat). With Clipped Content on, the Repeater becomes a clip group that holds the
@@ -11064,8 +11064,8 @@ does not color in full (gradients, patterns, images, brushes) or that has a stai
 which stains do not change. In a knockout group, each instance knocks out as one object.
 Undo brings the Repeater back in one step. The command returns `ids`, the sets, which are then selected, and `symbols`,
 the names of the new symbols. A target that is not a Repeater, that is locked or hidden, that contains another target,
-that draws no copies, or that is in a clipping path is refused, as is a Repeater whose set would have more objects than
-Expand may make.
+that draws no copies, or that is in a clipping path is refused. So is a call that places more objects than one Expand may
+place: the limit counts the instances and the group around each copy, over all the targets together.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
 shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
 the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
