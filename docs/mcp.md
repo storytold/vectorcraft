@@ -605,6 +605,8 @@ that are identical, such as matching outlines, and keep their own names and
 character maps. The collection can be at most 128 MiB. When a drawing cannot be
 exported, the error names its style.
 
+A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
+
 `document.exportFontCollection` accepts `format` as `ttc` or `otc`, an optional
 `documents` array of zero-based open drawing indices in face order, `path` and
 `acknowledgeLoss`. Without `documents`, it uses the open drawings of the active
@@ -10662,7 +10664,9 @@ direction of the text around it and the line's reordering places it.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
-where the layout puts it.
+where the layout puts it. The type's geometry effects and its perspective plane reshape the graphics with the letters,
+on the canvas and in exports. The effects take their reference box from the letters and the type's painted frame,
+without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 
 ## Flatten Transparency
 
@@ -10987,6 +10991,12 @@ The layout options, template areas and samples save with the document.
 While the selected targets or their repeat kinds differ from those Repeat Options opened on, Preview skips the edit
 and OK keeps the dialog open and asks you to reopen it.
 
+The Repeater panel's footer shows the Make, Release, Options… and Expand buttons whether or not a Repeater is selected.
+Make is dimmed when Make Repeater would refuse the selection. A Repeater that would go past the canvas range is
+refused after the click, with the reason in the status bar.
+Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
+During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
+or is dimmed with "Finish the active edit first." if there is no result.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
 Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
@@ -11012,6 +11022,11 @@ the presets go back to what they were before the batch.
 with `repeaterLastSettings` off, in a saved step or in a call from a running filter plug-in. Without `data`, saved
 steps and calls from a running filter plug-in use defaults. For other calls the preference chooses between the
 last settings and the defaults. Call options apply over any starting settings. A saved step reads a null `data` as omitted.
+The Repeater panel menu runs these commands on the Repeater the panel shows. Save Geometry Style… and Save Geometry
+Preset… ask for a name and save the geometry under it, Apply Geometry Style and Apply Geometry Preset list the saved
+names, and Copy Geometry and Paste Geometry copy and paste the geometry.
+After Undo, Redo or a canceled edit in the document the name dialog opened on, OK keeps the dialog open and asks to
+reopen it.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
@@ -19335,7 +19350,7 @@ Clipping type without glyphs becomes an empty clipping path and goes on hiding t
 Clipping type remains editable if Create Outlines cannot apply all the geometry effects needed for its painted outlines.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
-`type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
+`type.retype` (Type › Retype to Editable Text) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
 an available font. With `tolerance` (0 to 0.05), a shape of at most 8 contours that is no glyph exactly becomes a
 glyph it is close to when its leftover distance from that glyph, relative to the shape's outline spread (the root
 mean square distance of its sampled outline points from their center), is at most the
@@ -20225,7 +20240,10 @@ default) its fonts join the document's, replacing a font of the same name, as on
 only returns them. Opening a `.vccomposite` file imports it.
 
 Type › Composite Fonts… (shown with Show East Asian Options) opens the Composite Fonts dialog on the document's fonts:
-Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. New adds a
+Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. Units
+shows those numeric attributes in percent (the default) or in Q, using VectorCraft's fixed display reference of 13 Q
+per 100%. Switching the display unit preserves the stored percentages, and Q edits convert to the same percentages
+and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
 one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
@@ -20793,6 +20811,8 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 `leading` (points; null for Auto leading or a single line) and `area`.
 
 ## Retype panel
+
+In the open window, `ui.retype` opens **Type › Retype**, also available in the context menu for supported artwork and the Properties quick action. Opening the panel leaves the selected artwork unchanged. Find Matching Fonts runs the font search described below.
 
 `type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type

@@ -346,7 +346,7 @@ fn row_states(st: &DocState) -> RowStates {
     RowStates {
         picked: picked(st),
         locked: vars.locked,
-        highlighted_bound: highlighted.as_deref().is_some_and(|h| !vars.objects_of(h).is_empty()),
+        highlighted_bound: highlighted.as_deref().is_some_and(|h| vars.bindings.values().any(|names| names.contains(h))),
         highlighted,
         any_bound: !vars.bindings.is_empty(),
         has_variables: !vars.variables.is_empty(),

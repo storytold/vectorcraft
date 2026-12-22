@@ -761,7 +761,8 @@ fn status_bar_and_readouts(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
 }
 
 /// The status bar shown alone over `app`, in a window 1200 points wide.
-fn status_shown(app: crate::VectorcraftApp) -> Shown {
+fn status_shown(mut app: crate::VectorcraftApp) -> Shown {
+    super::status_bar::test_readout_region(&mut app, "en-US");
     Shown::new(app, egui::vec2(1200.0, 300.0), status_bar_and_readouts)
 }
 
@@ -825,6 +826,67 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
     bar.app().perf.render_ms = 1000000.0;
     bar.settle();
     assert!(bar.find("render 1000000.0 ms").is_some(), "screen readers receive the complete value: {:?}", bar.names());
+}
+
+/// The displayed numbers and samples follow the region independently of the English interface and document units.
+#[test]
+fn status_readouts_use_regional_numbers_without_changing_document_values() {
+    let mut bar = status_readout_app();
+    {
+        let mut app = bar.app();
+        super::status_bar::test_readout_region(&mut app, "de-DE");
+        app.hover_doc = Some(craft_geom::Point::new(7.25, -0.001));
+        app.perf = crate::Perf { render_ms: 1.5, frame_ms: 4.3, fps: 60.4, ..Default::default() };
+    }
+    let readout_pos = |texts: &[StatusText]| ["X:", "Y:", "render", "ui "].map(|prefix| status_text(texts, prefix).at.x);
+    let german = status_readout_frame(&mut bar);
+    assert_eq!(status_text(&german, "X:").text, "X: 7,25 pt");
+    assert_eq!(status_text(&german, "Y:").text, "Y: 0,00 pt", "no negative zero");
+    assert_eq!(status_text(&german, "render").text, "render 1,5 ms");
+    assert_eq!(status_text(&german, "ui ").text, "ui 4,3 ms");
+    assert!(german.iter().any(|t| t.text == "60 fps"));
+    bar.app().hover_doc = Some(craft_geom::Point::new(78.5, -12.5));
+    let moved = status_readout_frame(&mut bar);
+    assert_eq!(readout_pos(&german), readout_pos(&moved), "regional samples keep the readout positions fixed");
+    let pointer = bar.app().hover_doc;
+    let unit = bar.app().session.general_unit();
+    super::status_bar::test_readout_region(&mut bar.app(), "ar-EG");
+    let arabic = status_readout_frame(&mut bar);
+    assert!(status_text(&arabic, "X:").text.contains("٧٨٫٥٠"));
+    assert!(status_text(&arabic, "render").text.contains("١٫٥"));
+    assert!(arabic.iter().any(|t| t.text == "٦٠ fps"));
+    assert_eq!(bar.app().hover_doc, pointer);
+    assert_eq!(bar.app().session.general_unit(), unit);
+    let reserved_x = bar.find(&status_text(&arabic, "X:").text).expect("X readout exposes its reserved room").rect.width();
+    bar.app().run("view.statusBarShow", json!({"show": "undos"})).unwrap();
+    let format = craft::i18n::Format::from_tag("ar-EG");
+    assert_eq!(bar.app().host.language_code(), "en");
+    let sample = super::status_bar::pointer_sample(&format);
+    assert!(sample.contains("٨٨٨٨٫٨٨"), "the reservation sample uses Arabic digits and decimal separator: {sample:?}");
+    let german_sample = super::status_bar::pointer_sample(&craft::i18n::Format::from_tag("de-DE"));
+    assert!(german_sample.contains("8888,88"), "the reservation sample uses the German decimal separator: {german_sample:?}");
+    let expected = {
+        let app = bar.app();
+        let history = &app.session.active().unwrap().history;
+        format!("Undos: {}  Redos: {}", format.integer(history.undo.len() as u64), format.integer(history.redo.len() as u64))
+    };
+    assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == expected));
+
+    // Measure the localized sample as a real Text in the same fixture and type role.
+    let reference = format!("X: {sample} {}", unit.suffix());
+    let shown = reference.clone();
+    bar.draw(move |_, ui| {
+        use craft::ui::contract::{Show as _, ShowContainer as _};
+        use craft::ui::display::{Shade, Text};
+        use craft::ui::layout_components::Row;
+        use craft::ui::style::TypeRole;
+        Row::new().show(ui, |ui, _| {
+            Text::new(shown.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(shown.clone()).show(ui);
+        });
+    });
+    bar.settle();
+    let reference_width = bar.find(&reference).expect("localized sample is visible").rect.width();
+    assert!((reserved_x - reference_width).abs() <= 1.0, "Arabic X reserves {reserved_x} pt, its localized sample measures {reference_width} pt");
 }
 
 /// The status message stays where it is as the pointer enters the canvas and leaves it, and the coordinates show only
@@ -1345,20 +1407,28 @@ fn the_status_bar_info_field_shows_the_chosen_readout() {
     }
     assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == untagged), "an unavailable profile: the working space");
 
+    // The date follows the host's region, independently of the English interface language.
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{CalendarDate, DateFormat, DateStyle, DateTime, I18n, Region, TimeZone};
+    use std::sync::Arc;
+    let dates = DateFormat::new(&Region::from_tag("de-DE"));
+    let english_dates = DateFormat::new(&Region::from_tag("en-US"));
+    // English is a built-in source language, so this host needs no external language catalogs.
+    let (i18n, problems) = I18n::from_owned([], &[]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_dates(dates.clone());
+    bar.app().host =
+        Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
+    assert_eq!(bar.app().host.language_code(), "en");
     bar.app().run("view.statusBarShow", json!({"show": "dateTime"})).unwrap();
+    let now = || DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    let before = dates.format(now(), DateStyle::DATE_TIME);
     let texts = status_readout_frame(&mut bar);
-    let is_date = |s: &str| {
-        let b = s.as_bytes();
-        b.len() == 16
-            && b.iter().enumerate().all(|(i, c)| match i {
-                4 | 7 => *c == b'-',
-                10 => *c == b' ',
-                13 => *c == b':',
-                _ => c.is_ascii_digit(),
-            })
-    };
-    assert!(texts.iter().any(|t| is_date(&t.text)), "a date and time: {texts:?}");
-    assert_eq!(super::date_time_label([2026, 3, 7, 9, 5, 59]), "2026-03-07 09:05");
+    let after = dates.format(now(), DateStyle::DATE_TIME);
+    assert!(texts.iter().any(|t| t.text == before || t.text == after), "a regional date and time: {texts:?}");
+    let sample = DateTime { date: CalendarDate::new(2026, 3, 7).unwrap(), hour: 9, minute: 5, second: 59 };
+    assert_eq!(super::date_time_label(&dates, sample), dates.format(sample, DateStyle::DATE_TIME));
+    assert_ne!(super::date_time_label(&dates, sample), super::date_time_label(&english_dates, sample), "date order and clock follow the region");
 
     // Without a document the field shows a dash, which can still be clicked.
     {

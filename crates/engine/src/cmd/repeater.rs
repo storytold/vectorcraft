@@ -1015,7 +1015,12 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     Ok(())
 }
 
-fn make(s: &mut Session, p: &Value) -> Result<Value> {
+/// What Make Repeater (`object.repeater.make`) makes from `p` before it edits the document: the outermost objects it
+/// wraps (`p`'s `ids`, else the selected objects, less the template group `templateId` names), the boundary they fill
+/// (`p`'s `boundary`, else the largest path or compound path among them, the backmost of equals) and the Repeater's
+/// grid. Last come the starting settings the preference supplied, for the journal; `None` when it supplied none.
+/// An error gives the reason it cannot make a Repeater.
+fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGrid, Option<RepeaterGrid>)> {
     const C: &str = "object.repeater.make";
     let mut roots = roots(s, p, C)?;
     if let Some(template) = template_id(p, C)? {
@@ -1071,7 +1076,6 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grid = start.unwrap_or_else(|| RepeaterGrid::for_source(source_bounds));
     // When the settings come from the preference and none of the shapes matches an area of their
     // template, the make uses the Grid geometry with the other settings.
-    let mut regridded = None;
     if preferred
         && given(p, "geometry").is_none()
         && p.get("templateId").is_none()
@@ -1080,8 +1084,8 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     {
         grid.geometry = RepeaterGeometry::Grid;
         grid.template = None;
-        regridded = Some(stores::geometry_packet(&grid));
     }
+    let supplied = preferred.then(|| grid.clone());
     apply(p, &mut grid, doc, C)?;
     let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
@@ -1117,16 +1121,58 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if copies.is_none() {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
-    if let Some(packet) = regridded {
-        s.note_journal("data", packet);
+    Ok((roots, boundary, grid, supplied))
+}
+
+/// Whether Make Repeater (`object.repeater.make`) can make a Repeater from the selection with its default options,
+/// else the reason it refuses. It runs the command's checks (`make_plan`), then wraps the selection and writes back
+/// any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]). These edits
+/// run on a copy of the document. Only the command itself checks that the result stays within the canvas range.
+pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
+    let (roots, boundary, grid, _) = make_plan(s, &json!({})).map_err(|err| match err {
+        crate::EngineError::BadParams { msg, .. } => msg,
+        err => err.to_string(),
+    })?;
+    let st = s.doc().map_err(|err| err.to_string())?;
+    let mut staged = (*st.doc).clone();
+    let id = staged.alloc_id();
+    wrap_repeater(&mut staged, id, &roots, boundary, grid).map_err(|err| err.to_string())?;
+    if staged.symbol_edit.is_some() {
+        super::symboledit::sync(&st.doc, &mut staged, &mut super::textwrap::WrapRefreshBudget::new()).map_err(|err| err.to_string())?;
+    }
+    if staged.mask_edit.is_some() {
+        super::maskedit::sync(&mut staged);
+    }
+    if staged.too_deep(Some(&st.doc)) {
+        return Err(crate::TOO_DEEP.into());
+    }
+    Ok(())
+}
+
+/// Wraps `roots` in the new Repeater `id` laid out by `grid`, its shapes first and `boundary` last, as Make Repeater
+/// does ([`Document::wrap`]).
+fn wrap_repeater(
+    d: &mut Document,
+    id: NodeId,
+    roots: &[NodeId],
+    boundary: NodeId,
+    grid: RepeaterGrid,
+) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
+    d.wrap(roots, |nodes| {
+        let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
+        source.extend(last);
+        Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
+    })
+}
+
+fn make(s: &mut Session, p: &Value) -> Result<Value> {
+    let (roots, boundary, grid, supplied) = make_plan(s, p)?;
+    if let Some(settings) = supplied {
+        s.note_journal("data", stores::geometry_packet(&settings));
     }
     let id = s.edit("Make Repeater", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |nodes| {
-            let (mut source, last): (Vec<Arc<Node>>, Vec<Arc<Node>>) = nodes.into_iter().partition(|n| n.id != boundary);
-            source.extend(last);
-            Node::new(id, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }))
-        })?;
+        wrap_repeater(d, id, &roots, boundary, grid)?;
         sel.set([id]);
         Ok(id)
     })?;

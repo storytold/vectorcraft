@@ -8,7 +8,7 @@ use vectorcraft_doc::repeater::RepeaterGrid;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
 use super::super::{Result, Session, given};
-use super::stores::{copied, geometry_packet, packet_geometry};
+use super::stores::{copied, packet_geometry};
 
 /// The Repeater made, changed or released last ([`crate::Prefs::repeater_last_settings`]).
 /// During a preview, and for a command run directly inside an open interaction other than a
@@ -128,9 +128,9 @@ pub(crate) fn refresh(s: &mut Session) {
 /// Repeater. The interaction's remembered Repeater takes precedence when available during a
 /// preview or a command run directly in the interaction. The make reads its current settings from
 /// the document as it stands during the command, or uses the stored settings if the Repeater is
-/// unavailable. When the preference supplies settings, the journal records them as `data`.
+/// unavailable. When the preference supplies settings, `make` records them in the journal as `data`.
 /// Saved steps and makes called by a running filter plug-in use defaults without `data`.
-pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
+pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = given(p, "data") {
         let mut geometry = copied(packet_geometry(packet, command)?);
         super::apply_backdrop_numbers(p, &mut geometry.backdrop, command)?;
@@ -151,7 +151,7 @@ pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<
         None
     };
     let Some(last) = tentative.or(s.repeater_last.as_ref()) else { return Ok(None) };
-    let geometry = last
+    Ok(last
         .node
         .and_then(|(uid, reverts, id)| {
             let doc = &s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc;
@@ -161,7 +161,5 @@ pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<
             doc.node(id)
         })
         .and_then(settings)
-        .unwrap_or_else(|| last.geometry.as_ref().clone());
-    s.note_journal("data", geometry_packet(&geometry));
-    Ok(Some(geometry))
+        .or_else(|| Some(last.geometry.as_ref().clone())))
 }

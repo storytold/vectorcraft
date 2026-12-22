@@ -131,6 +131,13 @@ fn paste(s: &mut Session, params: &Value) -> Result<Value> {
     apply_geometry(s, params, geometry, PASTE)
 }
 
+impl Session {
+    /// Whether Copy Repeater Geometry has put geometry in the session clipboard for Paste Repeater Geometry.
+    pub fn has_repeater_geometry(&self) -> bool {
+        self.repeater_geometry_clipboard.is_some()
+    }
+}
+
 /// Check the copied geometry format and deserialize its geometry as a Repeater grid.
 pub(super) fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
     if packet["format"] != FORMAT {

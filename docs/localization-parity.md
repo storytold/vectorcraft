@@ -17,14 +17,56 @@ translation never fails a test or a build: the interface shows the English text 
 `cargo xtask ci` prints the untranslated report (`cargo xtask i18n-report` alone), which lists per language the
 strings missing from each catalog with the `complete_menus` flag and the messages missing from each language in
 the `COMPLETE_MESSAGES` list. Every non-English language marked "full" has the flag, and all of them except
-Bosnian are in the list. No language has help content: there is no translated (or
-English) in-app help, and the docs are English.
+Bosnian are in the list. Discover presents translated tool and command labels where the interface catalog has them. The built-in Learn tutorial titles, skill paths and steps still use English on main, and the docs are English. Pending #13529 connects Home, Learn and Discover tutorials to the interface catalog and includes all 50 unique Spanish tutorial strings. Other languages keep the English fallback until their catalog rows are translated.
 
 **Native review:** every catalog was written clean-room from the English meaning, most of it by agents
 (`bflatastic`), with community contributors adding or correcting (German by `dwetscher`, Japanese and Traditional
 Chinese by `imachus`). Georgian and the original Gujarati catalog are recorded as reviewed by native speakers; the contributor approved all 387 later Gujarati additions on 2026-11-14.
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
+
+## Current catalog inventory (2026-12-22 UTC)
+
+The 32 app-local non-English TSV catalogs on main at `b7b35a61d17` contain the following nonempty translation rows. Comments and blank rows are excluded. Each plural record counts as one row, regardless of how many forms it contains. Total includes other contexts such as ordinary labels and command identifiers. These figures measure catalog size. The untranslated report is required to establish the current missing-string denominator. The historical coverage and native-review measurements below remain as recorded.
+
+| Language code | Total rows | `@msg` | `@msgplural` | `@plural` |
+|---|---:|---:|---:|---:|
+| `ar` | 12,867 | 5,643 | 56 | 50 |
+| `bg` | 9,010 | 2,161 | 56 | 49 |
+| `bs` | 8,080 | 1,262 | 51 | 48 |
+| `ca` | 9,171 | 2,288 | 56 | 49 |
+| `cs` | 10,893 | 4,064 | 56 | 49 |
+| `da` | 11,034 | 4,140 | 56 | 49 |
+| `de` | 10,558 | 4,064 | 56 | 48 |
+| `el` | 9,137 | 2,304 | 56 | 49 |
+| `es` | 10,850 | 4,059 | 61 | 49 |
+| `fa` | 12,357 | 5,365 | 56 | 49 |
+| `fi` | 9,208 | 2,307 | 56 | 49 |
+| `fr` | 10,915 | 4,069 | 61 | 48 |
+| `gu` | 10,891 | 4,946 | 56 | 18 |
+| `he` | 13,578 | 5,828 | 56 | 49 |
+| `hi` | 10,627 | 3,692 | 56 | 49 |
+| `hu` | 10,900 | 4,064 | 56 | 49 |
+| `id` | 9,165 | 2,271 | 56 | 49 |
+| `it` | 10,579 | 4,063 | 56 | 48 |
+| `ja` | 10,636 | 4,059 | 56 | 48 |
+| `ka` | 11,276 | 4,256 | 56 | 49 |
+| `ko` | 10,570 | 4,061 | 56 | 48 |
+| `nl` | 10,974 | 4,069 | 56 | 49 |
+| `pl` | 10,784 | 4,064 | 56 | 49 |
+| `pt-br` | 10,993 | 4,067 | 56 | 49 |
+| `ru` | 11,303 | 4,269 | 56 | 49 |
+| `sv` | 13,595 | 5,743 | 56 | 50 |
+| `ta` | 11,075 | 4,075 | 56 | 49 |
+| `tr` | 10,909 | 4,067 | 56 | 49 |
+| `uk` | 10,576 | 4,061 | 56 | 48 |
+| `vi` | 8,826 | 2,300 | 56 | 48 |
+| `zh-hans` | 11,136 | 4,058 | 56 | 48 |
+| `zh-hant` | 10,948 | 4,057 | 56 | 48 |
+
+The previously cited translation PRs #7116, #7211, #7330, #7378 and #7405 have merged. The missing-message figures in their historical language rows were recorded at different dates and should not be read as a current audit. PR #13441 (translated swatch and keyboard shortcut set names) and contributor PR #6170 (Norwegian Bokmål) are open as of this snapshot and are excluded from the counts above.
+
+Current interface direction follows the language by default, with explicit Left to Right and Right to Left overrides under Preferences › User Interface › Direction. The whole-app regression `direction_follows_the_language_unless_set` checks Arabic, Persian, Hebrew and English, including the common widget layout. The earlier STD-I18N-001 shell-mirroring gap is now partially addressed. Native review and per-surface layout verification remain necessary.
 
 ## The thirteen key languages
 
@@ -36,19 +78,19 @@ Chinese by `imachus`). Georgian and the original Gujarati catalog are recorded a
 | Hindi | `hi` | 8,782 rows (2026-11-13): 3,014 `@msg`, 47 `@msgplural`, 41 `@plural`; the untranslated report on main `f793044f83` (2026-11-14) lists 676 missing rows for it: 608 in its own section and 68 that every checked language lacks | menus, dialogs, tooltips and scanned messages; contributor-approved loanword terminology; agent wording pass | UI and document text shape with HarfRust; installed desktop Devanagari fallback, or a `Deva` craft-fonts face; the web fetches Noto Sans Devanagari when the interface needs it | contributor terminology review; 2026-11-13 wording pass on messages and longer labels, and a word-sense pass on short labels, with a glossary-term test; wider proofread welcome | complete catalog, machine-assisted draft | reported missing rows, native review and layout |
 | Gujarati | `gu` | 4,673 rows (2026-11-14): original 4,286 unchanged; all 387 additions contributor-reviewed and approved | menus, dialogs, status and error messages (messages machine-assisted, review pending) | installed Gujarati fonts on desktop; optional `Gujr` craft-fonts fallback (Noto Sans Gujarati, in the pinned CI/release fonts); the web fetches Noto Sans Gujarati when the interface needs it | original catalog reviewed by a native speaker; all 387 later additions approved by the contributor, with 11 wording corrections | original rows and the 387 additions contributor-reviewed; the 2026-12-02 messages and labels machine-assisted, native review pending | native review of the messages |
 | Tamil | `ta` | 11,075 rows (2026-12-12): 4,075 `@msg`, 56 `@msgplural`, 49 `@plural`; every row the German, French, Spanish and Italian catalogs all have (2026-12-08) | menus, dialogs, tooltips and scanned messages; 5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted ([notes](localization-ta.md)) | installed Tamil fonts on desktop; optional `Taml` craft-fonts fallback (Noto Sans Tamil, in the pinned CI/release fonts); the web fetches Noto Sans Tamil when the interface needs it | reviewed in the running app by native speakers (Radhika and Mohan Raj); the 1,275 rows added on 2026-11-22 were reviewed the same day; the 167 rows the European catalogs gained were reviewed by a native speaker on 2026-12-08, and so were the 13 rows main's tests asked for; a native speaker revised the words for Arc, Arch, Bow, Curve, Fold, processor and app on 2026-12-12 | complete catalog, AI-assisted | — |
-| Arabic | `ar` | 12,865 rows (counted 2026-12-06 on `main` at `b4eaab3759`): 5,643 `@msg`, 56 `@msgplural` and 50 `@plural` rows with the six CLDR forms; the rows of `storytold/craft-i18n`'s `locales/ar/common.tsv` and `locales/ar/vectorcraft.tsv`, plus the `@msgplural` rows and rows for interface text that catalog does not list yet; in `COMPLETE_MESSAGES` | menus, dialogs, tooltips, status and error messages | labels shape with HarfRust and order each label's text by the Unicode bidirectional algorithm; the window layout stays left to right (full shell mirroring pending STD-I18N-001); installed desktop Arabic fallback, or the `Arab` craft-fonts face (Noto Sans Arabic); the web fetches Noto Sans Arabic before the first frame, and a web build without it does not offer Arabic; document text: existing bidirectional layout and paragraph direction | no | complete catalog, not reviewed by a native speaker | native review and right-to-left layout |
+| Arabic | `ar` | 12,865 rows (counted 2026-12-06 on `main` at `b4eaab3759`): 5,643 `@msg`, 56 `@msgplural` and 50 `@plural` rows with the six CLDR forms; the rows of `storytold/craft-i18n`'s `locales/ar/common.tsv` and `locales/ar/vectorcraft.tsv`, plus the `@msgplural` rows and rows for interface text that catalog does not list yet; in `COMPLETE_MESSAGES` | menus, dialogs, tooltips, status and error messages | labels shape with HarfRust and order each label's text by the Unicode bidirectional algorithm; the root layout follows the language's direction by default, with an explicit Left to Right or Right to Left override (STD-I18N-001); installed desktop Arabic fallback, or the `Arab` craft-fonts face (Noto Sans Arabic); the web fetches Noto Sans Arabic before the first frame, and a web build without it does not offer Arabic; document text: existing bidirectional layout and paragraph direction | no | complete catalog, not reviewed by a native speaker | native review and per-surface right-to-left layout checks |
 | French | `fr` | 9,166 rows, 3,436 of them `@msg` and 48 `@msgplural` (counted 2026-11-13): the untranslated report lists 178 missing messages for it | all | Latin | no | full | — (review) |
-| Portuguese | `pt-br` | 9,378 rows, 3,563 of them `@msg` and 48 `@msgplural` (counted 2026-11-13): the untranslated report lists 55 missing messages for it, which open #7116, #7211, #7330, #7378 and #7405 translate; one/other plurals | all | Latin | contributor is a Brazilian Portuguese speaker; further native review welcome | full | — (review) |
+| Portuguese | `pt-br` | 9,378 rows, 3,563 of them `@msg` and 48 `@msgplural` (counted 2026-11-13): the untranslated report lists 55 missing messages for it, with subsequent merged PRs #7116, #7211, #7330, #7378 and #7405 referenced in the historical record; one/other plurals | all | Latin | contributor is a Brazilian Portuguese speaker; further native review welcome | full | — (review) |
 | Indonesian | `id` | 7,553 rows, 1,682 of them `@msg` and 49 `@msgplural` (counted 2026-11-15 on `main` at `df984b2a02`): in `COMPLETE_MESSAGES`, and the untranslated report lists 50 missing menu strings, 35 `tl!` literals, 11 undo labels and 1,929 messages for it, the same sets as for Danish; one plural form | most dialogs and tooltips; status and error messages partial | Latin | no | full | — (review) |
-| Japanese | `ja` | 4,004 / 4,020 (99.6%) | partial (3,562 `@msg` and 49 `@msgplural` rows, counted 2026-11-14: the untranslated report lists 98 messages without a Japanese row, 77 of which every complete-message language lacks; open #7116 and #7211 translate 35 of them) | CJK UI font as above; Japanese IME; vertical type partial; Japanese crop marks and composition settings | no | full | — (review) |
-| German | `de` | 3,952 / 4,020 (98%; menus, literals and messages complete when counted) | all (3,563 `@msg` and 48 `@msgplural` rows, counted 2026-11-13: the untranslated report lists 52 missing messages for it, which open #7116, #7211 and #7378 translate) | Latin | contributor-written, not reviewed | full | — (review) |
+| Japanese | `ja` | 4,004 / 4,020 (99.6%) | partial (3,562 `@msg` and 49 `@msgplural` rows, counted 2026-11-14: the untranslated report lists 98 messages without a Japanese row, 77 of which every complete-message language lacks; merged #7116 and #7211 addressed 35 of them) | CJK UI font as above; Japanese IME; vertical type partial; Japanese crop marks and composition settings | no | full | — (review) |
+| German | `de` | 3,952 / 4,020 (98%; menus, literals and messages complete when counted) | all (3,563 `@msg` and 48 `@msgplural` rows, counted 2026-11-13: the untranslated report lists 52 missing messages for it, with subsequent merged PRs #7116, #7211 and #7378 referenced in the historical record) | Latin | contributor-written, not reviewed | full | — (review) |
 | Korean | `ko` | 4,870 rows (counted 2026-10-21): menus, `tl!` literals and messages complete when counted; one plural form | all (3,438 `@msg` and 48 `@msgplural` rows, counted 2026-11-13: the untranslated report lists 39 missing messages for it) | Hangul from an installed system font on the desktop (Apple SD Gothic Neo, Malgun Gothic, Noto Sans CJK KR…); the web build fetches NanumGothic from craft-fonts when the interface needs it; IME path exists | no (AI-drafted) | full | — (review) |
 | Vietnamese | `vi` | 7,654 rows, 1,968 of them `@msg` and 51 `@msgplural` (counted 2026-11-17 on `main` at `ee60c51fd9`); one plural form | dialogs and tooltips all; messages partial (the untranslated report lists 1,974 messages without a Vietnamese row) | Latin with Vietnamese diacritics (stacked marks attach in precomposed, decomposed and keyboard forms, #4491; glyph tests pass) | contributor is a Vietnamese speaker; AI-assisted draft, further native review welcome | full | — (review) |
 
 **Historical 12-language score: ~82%** (equal weights: 100 + 85 + 100 + 0 + 0 + 100 + 100 + 100 + 100 + 98 + 100 + 100, over 12).
 **To `full` for the twelve in that score: ~50–85 h** (historical estimate, not re-scored here). Hindi now has
 a catalog that the tests count as complete, and UI shaping; its remaining work is the rows the
-untranslated report lists for it, native review and layout checking. Arabic has a catalog that the tests count as complete; it still needs native review and a right-to-left interface layout. Each new Latin-script catalog is ~4,000 rows; the existing ones were written in a few agent hours each
+untranslated report lists for it, native review and layout checking. Arabic has a catalog that the tests count as complete; it still needs native review and per-surface right-to-left layout checks. Each new Latin-script catalog is ~4,000 rows; the existing ones were written in a few agent hours each
 plus review. Native-speaker review is human work and isn't in the hours.
 
 ## Other shipped languages
@@ -106,8 +148,7 @@ dialog rows such as Character Style Options › Tsume) use the shared reader (st
 
 ## Not done in any language
 
-Locale-aware number and date formats, a right-to-left interface, translated help, and a Traditional Chinese UI
-font for the web build.
+Locale-aware number and date display formats remain incomplete on main. Pending #13536 adopts the shared formatting region for the status-bar date and time while retaining desktop local time and web UTC. Pending #13539 applies regional number formatting to status-bar coordinates, timings, FPS and Undo/Redo counts, preserving document units, precision and readout width samples. Formatting coverage for other display surfaces remains outstanding. Learn and Discover tutorial localization remains outstanding on main. Pending #13529 provides the localization support and Spanish catalog; remaining language translations and the current hosted checks are still outstanding. The tool and command search labels already use the interface catalog. Full per-surface right-to-left layout verification and Traditional Chinese web font coverage remain open. Track CJK coverage with #2689. Native review requirements remain as recorded for each language.
 
 ## Revision history
 
