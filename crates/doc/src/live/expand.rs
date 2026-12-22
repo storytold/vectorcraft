@@ -75,8 +75,11 @@ impl Hooks<'_> {
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
     }
 
+    /// The hooks for a member of a container. A clipping path (`is_clip`) and everything in it
+    /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
-        self.child().with_clipping(|clipping| clipping || is_clip)
+        let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
+        if is_clip { Self { appearance: hooks.clip_appearance, pattern: None, ..hooks } } else { hooks }
     }
 
     /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])?
@@ -317,9 +320,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let clips = n.clips();
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden = w.hidden || (index >= geometry_children && (w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let is_clip = index == 0 && clips;
-                let hooks = w.hooks.member(is_clip);
-                let hooks = if is_clip { Hooks { appearance: hooks.clip_appearance, pattern: None, ..hooks } } else { hooks };
+                let hooks = w.hooks.member(index == 0 && clips);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
         }
