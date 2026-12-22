@@ -57,6 +57,19 @@ pub(super) struct PairSpacing {
     priority: u8,
 }
 
+/// Adjustment ranges for a line boundary already measured at its desired spacing.
+pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advance: f64) -> Option<PairSpacing> {
+    let class = class(glyph)?;
+    let rule = if start { set.spacing(MojikumiClass::LineStart, class)? } else { set.spacing(class, MojikumiClass::LineEnd)? };
+    let [minimum, desired, maximum] = rule.ems().map(|value| value * glyph.spacing_em);
+    [minimum, desired, maximum, advance].into_iter().all(f64::is_finite).then(|| PairSpacing {
+        change: 0.0,
+        stretch: (maximum - desired).max(0.0),
+        shrink: (desired - minimum).max(0.0).min(advance.max(0.0)),
+        priority: rule.priority(),
+    })
+}
+
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
 /// so it can be removed when those characters end up on different lines.
 pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
@@ -166,6 +179,28 @@ mod tests {
         assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);
         assert_eq!(fit_pairs(&pairs, 15.0), [Some(4.0), Some(2.0), None, Some(4.0), Some(0.0)]);
         assert_eq!(fit_pairs(&pairs, -7.0), [Some(-1.0), Some(-2.0), None, Some(-4.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn justified_mojikumi_line_edges_share_room_in_priority_order() {
+        use MojikumiClass::{LineEnd, LineStart, WesternDigit, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        let width = line.x1 - line.x0 + 5.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.justify = Justify::JustifyAll;
+        text.para.justification.single_word = SingleWordJustify::FullJustify;
+        let mut set = MojikumiSet::new("Edge priority".into(), Mojikumi::None);
+        set.set_spacing(LineStart, WesternLetter, MojikumiSpacing::new(0, 0, 100, 0).unwrap());
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 0, 300, 1).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 2);
+        assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 2.0).abs() < 0.01);
+        assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 3.0).abs() < 0.01);
     }
 
     #[test]

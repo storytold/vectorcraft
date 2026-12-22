@@ -677,6 +677,8 @@ struct LineJustification {
     squeeze: f64,
     fit: LineFit,
     custom_gaps: Vec<Option<f64>>,
+    custom_start: f64,
+    custom_end: f64,
     start_x: f64,
     after: Vec<Option<usize>>,
     /// The warichu glyphs drawn inside a block already started, by offset from the line's first
@@ -1211,8 +1213,8 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     };
     let width = natural + kashidas.iter().map(|k| k.1).sum::<f64>();
     let pushed_in = line.position.pushed_in && paragraph.regions.is_some() && width > room + EPS;
-    let custom_gaps = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
-        let eligible: Vec<_> = (line.index..line.body)
+    let (custom_gaps, custom_start, custom_end) = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
+        let mut eligible: Vec<_> = (line.index..line.body)
             .map(|j| {
                 if free(j) && !held.contains(&j) && after.get(j - line.index).copied().flatten() == Some(j + 1) {
                     pairs.get(j).copied().flatten()
@@ -1221,9 +1223,24 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
                 }
             })
             .collect();
-        mojikumi::fit_pairs(&eligible, room - width)
+        let edges = para.mojikumi_set.as_ref().map_or([None, None], |set| {
+            let start = (!paragraph.rtl && line.index < line.trimmed && free(line.index) && !held.contains(&line.index))
+                .then(|| mojikumi::edge_spacing(set, &sg[line.index], true, sg[line.index].adv))
+                .flatten();
+            let end = line
+                .trimmed
+                .checked_sub(1)
+                .filter(|&j| j >= line.index && free(j) && !held.contains(&j))
+                .and_then(|j| mojikumi::edge_spacing(set, &sg[j], false, sg[j].adv - line.end_trim));
+            [start, end]
+        });
+        eligible.extend(edges);
+        let mut fitted = mojikumi::fit_pairs(&eligible, room - width);
+        let end = fitted.pop().flatten().unwrap_or(0.0);
+        let start = fitted.pop().flatten().unwrap_or(0.0);
+        (fitted, start, end)
     } else {
-        vec![]
+        (vec![], 0.0, 0.0)
     };
     let controlled = |j: usize| custom_gaps.get(j - line.index).is_some_and(Option::is_some);
     for (offset, gap) in custom_gaps.iter().enumerate() {
@@ -1233,7 +1250,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             cjk_gaps -= usize::from(is_cjk(j));
         }
     }
-    let width = width + custom_gaps.iter().flatten().sum::<f64>();
+    let width = width + custom_gaps.iter().flatten().sum::<f64>() + custom_start + custom_end;
     let (mut per_space, mut per_gap, mut per_cjk) = (0.0, 0.0, 0.0);
     let mut fit = LineFit::default();
     let mut squeeze = 0.0;
@@ -1305,7 +1322,23 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             _ => line.ax1 + line.opt_r - width,
         }
     };
-    LineJustification { per_space, per_gap, per_cjk, squeeze, fit, custom_gaps, start_x, after, begun, kashidas, last_tab, trailing, fixed }
+    LineJustification {
+        per_space,
+        per_gap,
+        per_cjk,
+        squeeze,
+        fit,
+        custom_gaps,
+        custom_start,
+        custom_end,
+        start_x,
+        after,
+        begun,
+        kashidas,
+        last_tab,
+        trailing,
+        fixed,
+    }
 }
 
 /// Indices of measured glyphs after a tab, in drawing order. An all-whitespace line has
@@ -1498,9 +1531,10 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
         let glyph = if glyph_index == first { repeat.as_ref().unwrap_or(glyph) } else { glyph };
-        let mut advance = glyph.adv;
+        let start_gap = if glyph_index == index { justification.custom_start } else { 0.0 };
+        let mut advance = glyph.adv + start_gap;
         if glyph_index + 1 == trimmed {
-            advance -= line.end_trim;
+            advance += justification.custom_end - line.end_trim;
         }
         // Glyph scaling a justified line adds to the glyph (1: none).
         let mut scale = 1.0;
@@ -1535,8 +1569,11 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let y = line.position.baseline - align_shift(glyph, cx.style_at(glyph.byte).char_align, line_em, cx.vertical);
         // A glyph scaled to fill the line keeps its Insert Aki before it at its width.
         let aki = if scale != 1.0 && glyph.aki_shift.is_finite() { glyph.aki_shift * (1.0 - scale) } else { 0.0 };
-        let transform =
-            if scale != 1.0 { Affine::translate((x + aki, y)) * Affine::scale_non_uniform(scale, 1.0) } else { Affine::translate((x, y)) };
+        let transform = if scale != 1.0 {
+            Affine::translate((x + aki + start_gap, y)) * Affine::scale_non_uniform(scale, 1.0)
+        } else {
+            Affine::translate((x + start_gap, y))
+        };
         if glyph_index < paragraph.marker {
             let at = cx.out.glyphs.len();
             marker_glyphs = Some(marker_glyphs.map_or(at..at + 1, |range: Range<usize>| range.start.min(at)..range.end.max(at + 1)));
