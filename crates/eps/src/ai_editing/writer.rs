@@ -175,6 +175,12 @@ pub(super) struct Writer<'a> {
     /// The document → art space.
     to_art: Affine,
     cms: Arc<Cms>,
+    /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
+    pub(super) mask_canvas_scale: f64,
+    /// Ordinary expanded symbol artwork already has reduced stroke and effect lengths.
+    expanded_mask_art: bool,
+    /// Expanded pattern tiles already reach layer units through to_art.
+    pattern_mask_art: bool,
     pub(super) body: String,
     pub(super) warnings: Vec<String>,
     /// The lock and hidden state (`A`, `Xw`) the last operators set; `None` at a layer's start.
@@ -400,6 +406,9 @@ impl<'a> Writer<'a> {
         Self {
             doc,
             to_art,
+            mask_canvas_scale: 1.0,
+            expanded_mask_art: false,
+            pattern_mask_art: false,
             grad_space: to_art,
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
             canvas: Affine::new([1.0, 0.0, 0.0, -1.0, origin.0, origin.1]) * to_art,
@@ -897,7 +906,7 @@ impl<'a> Writer<'a> {
                     .mask
                     .as_ref()
                     .filter(|m| m.clip && !m.invert && !m.disabled && self.nest < MAX_NEST)
-                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &m.art));
+                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &self.mask_art_in_layer(m)));
                 if let Some(b) = masked {
                     self.shown.push(b.to_path(0.1));
                 }
@@ -952,7 +961,9 @@ impl<'a> Writer<'a> {
                         art.name = None;
                         self.nest += 1;
                         self.drawn += 1;
+                        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                         self.node(&art);
+                        self.expanded_mask_art = expanded_mask_art;
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
@@ -1217,6 +1228,27 @@ impl<'a> Writer<'a> {
         id
     }
 
+    fn reduces_mask(&self, mask: &OpacityMask) -> bool {
+        !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+    }
+
+    /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
+    fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
+        let mut art = mask.art.clone();
+        if self.reduces_mask(mask) && !self.pattern_mask_art {
+            Arc::make_mut(&mut art).transform(
+                Affine::scale(1.0 / self.mask_canvas_scale),
+                vectorcraft_doc::Scaling {
+                    strokes: !self.expanded_mask_art,
+                    effects: Some(vectorcraft_effects::scale_effect),
+                    patterns: true,
+                    ..Default::default()
+                },
+            );
+        }
+        art
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
@@ -1231,20 +1263,16 @@ impl<'a> Writer<'a> {
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
-        let shown;
-        let art = if m.art.visible {
-            &m.art
-        } else {
-            let mut a = (*m.art).clone();
-            a.visible = true;
-            shown = Arc::new(a);
-            &shown
-        };
+        let reduced = self.reduces_mask(m);
+        let mut art = self.mask_art_in_layer(m);
+        if !art.visible {
+            Arc::make_mut(&mut art).visible = true;
+        }
         // A plain group of two or more objects, or of none, is the group the art is read into. A group
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object.
         let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(art) == Xy::PLAIN
+            && Xy::of(&art) == Xy::PLAIN
             && art.visible
             && !art.locked
             && art.name.as_deref().is_none_or(str::is_empty)
@@ -1252,7 +1280,7 @@ impl<'a> Writer<'a> {
             && !self.styled.contains_key(&art.id);
         let members = match art.children() {
             Some(c) if plain && c.len() != 1 => c.as_slice(),
-            _ => std::slice::from_ref(art),
+            _ => std::slice::from_ref(&art),
         };
         self.nest += 1;
         self.hidden += 1;
@@ -1281,6 +1309,9 @@ impl<'a> Writer<'a> {
         self.body.push_str("%_X+\n%_(Art) ,\n");
         for (key, on) in [("Clipping", m.clip), ("Inverted", m.invert), ("Disabled", m.disabled), ("Linked", m.linked)] {
             let _ = writeln!(self.body, "%_{} /Bool ({key}) ,", u8::from(on));
+        }
+        if reduced {
+            let _ = writeln!(self.body, "%_1 /Bool ({}) ,", super::COMPACT_UNLINKED_MASK);
         }
         self.body.push_str("%_; (AI9_Mask) ,\n");
         // The dictionary ends with the state before it, except the transparency its art set last.
@@ -1629,9 +1660,11 @@ impl<'a> Writer<'a> {
                 self.instance_space *= *xf;
                 self.nest += 1;
                 self.drawn += 1;
+                let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
                     self.state(locked, hidden);
@@ -1855,7 +1888,9 @@ impl<'a> Writer<'a> {
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
+                let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                 self.node(&art_node);
+                self.expanded_mask_art = expanded_mask_art;
                 self.drawn -= 1;
                 self.nest -= 1;
             }

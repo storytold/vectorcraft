@@ -374,8 +374,12 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
-    /// Source pixels reserved for Rasterize band plans in this frame.
-    banded_pixels: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
+    /// shared draws included.
+    band_pixels: fx::BandPixels,
+    /// Shared draw charges in the draw being recorded ([`Self::record_band_pixels`]), keyed by
+    /// the unique number of each pattern tile or shared Rasterize image draw.
+    band_shared: fx::SharedCharges,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// Knockout elements drawn once per pass that hold what is being drawn (see

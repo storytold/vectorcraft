@@ -5,7 +5,8 @@ use vectorcraft_doc::cancel;
 use crate::PageFonts;
 
 use super::build::{
-    PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, reid_page_art, scale_symbol_art,
+    PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
+    scale_symbol_art,
 };
 use super::slots::LAYERS_UNREAD;
 use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Vec2, ai};
@@ -337,6 +338,7 @@ pub fn layered_ai_from(
     }
     match built {
         Ok((mut done, notes)) => {
+            clear_compact_masks(&mut done);
             done.setup.bleed = visible.setup.bleed;
             if let Some((_, crop)) = comparison
                 && let [board] = done.artboards.as_mut_slice()

@@ -1,4 +1,4 @@
-use super::raster::{BandRasterRequest, ViewCrop};
+use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
@@ -44,8 +44,10 @@ pub(crate) struct Kept {
     pub(super) frame: Option<(Affine, f64)>,
     /// The kept pixels in live and opacity-normalized draws, respectively.
     images: [std::cell::RefCell<Option<KeptImage>>; 2],
-    /// What making each of them charged the frame's allowances.
+    /// The symbols that making each of them charged.
     works: [std::cell::Cell<RasterWork>; 2],
+    /// The band pixels that making each of them charged.
+    bands: [std::cell::RefCell<KeptBands>; 2],
     /// The charge of each of them in this draw, once it is made or a reused raster that holds it
     /// has charged it.
     charges: [std::cell::Cell<Option<ImageCharge>>; 2],
@@ -55,10 +57,31 @@ pub(crate) struct Kept {
     pub(super) shared: bool,
 }
 
+/// The band pixels of a [`Kept`] image.
+#[derive(Clone, Default)]
+pub(super) struct KeptBands {
+    /// The charge, with the image's own pixels as a shared draw.
+    pub(super) pixels: BandPixels,
+    /// The number of that shared draw, when the image plans bands.
+    pub(super) draw: Option<u64>,
+}
+
 impl Kept {
     /// Keep an image for the passes that draw the effects after a split.
     pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64)>) -> Self {
-        Self { window, frame, images: Default::default(), works: Default::default(), charges: Default::default(), shared: false }
+        Self { window, frame, ..Self::empty(false) }
+    }
+
+    fn empty(shared: bool) -> Self {
+        Self {
+            window: Rect::ZERO,
+            frame: None,
+            images: Default::default(),
+            works: Default::default(),
+            bands: Default::default(),
+            charges: Default::default(),
+            shared,
+        }
     }
 
     /// The pixels kept for this opacity mode.
@@ -66,9 +89,14 @@ impl Kept {
         &self.images[usize::from(coverage_opacity)]
     }
 
-    /// What making the image of this opacity mode charged.
+    /// The symbols that making the image of this opacity mode charged.
     pub(super) fn work(&self, coverage_opacity: bool) -> &std::cell::Cell<RasterWork> {
         &self.works[usize::from(coverage_opacity)]
+    }
+
+    /// The band pixels that making the image of this opacity mode charged.
+    pub(super) fn bands(&self, coverage_opacity: bool) -> &std::cell::RefCell<KeptBands> {
+        &self.bands[usize::from(coverage_opacity)]
     }
 
     /// The charge of the image of this opacity mode in this draw.
@@ -90,6 +118,7 @@ impl Kept {
             {
                 *target.borrow_mut() = Some(grid);
                 self.work(mode).set(source.work(mode).get());
+                *self.bands(mode).borrow_mut() = source.bands(mode).borrow().clone();
             }
             // A reused raster can hold the charge of an image that no placement has drawn.
             if self.charge(mode).get().is_none()
@@ -102,7 +131,7 @@ impl Kept {
 
     /// A [`Kept`] for the placements of one path's Rasterize image (`shared`).
     pub(super) fn for_placements() -> Self {
-        Kept { window: Rect::ZERO, frame: None, images: Default::default(), works: Default::default(), charges: Default::default(), shared: true }
+        Self::empty(true)
     }
 }
 

@@ -151,7 +151,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                let (charge, cropped) = (e.charge, e.view.map(|v| v.served(f.view)));
+                let (charge, cropped) = (e.charge.clone(), e.view.map(|v| v.served(f.view)));
                 let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, false, false);
                 self.repeat_raster_work(content, &charge);
                 left_out_at = charge.left_out_at();
