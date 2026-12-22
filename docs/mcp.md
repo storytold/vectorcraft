@@ -4034,7 +4034,7 @@ left out.
 
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
-undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects` and `typeAreas` in
+undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
 `object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
@@ -7013,6 +7013,7 @@ Any other id is an error naming that value, and the key is left unchanged.
 A null `id` is an error too.
 A click with the Selection tool on a selected top-level object, while two or more objects are selected or ruler guides are selected with it, runs `select.key {id}`, and a click on the key object again runs `select.key {}`.
 On a single selected object with no ruler guide selected, or on a group selected with only its own members, `select.key` sets no key.
+The Selection tool also sets or clears the key object with Alt-click. Holding Alt during a move drag copies the selection. The drag can start on unselected artwork and select it before copying. An Alt-drag that starts a resize transforms the original artwork and reflows eligible area type without scaling its text.
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
 Aligning to the artboard moves the selected guides to its edges or center too.
 Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
@@ -12135,6 +12136,22 @@ run that takes its own paint with `splitStroke` in `shapeBuilder.merge`), so the
 steps between the pieces. `object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are VectorCraft's own rules.
 
+`object.transform`, `object.move`, `object.nudge`, `object.setBounds`, `object.scale`, `object.rotate`,
+`object.reflect`, `object.shear` and `object.distort` take `drawn` too, for whole objects. With it the matrix, the
+offset, the origin, the corners, the bounds and the bounding box's angle are those of what the canvas shows, for a key,
+an object inside a key, and any mix of them with other objects, in one undo step. Without it they are in stored
+coordinates. The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
+`drawn`. A key moved off the line the spine ends with lands where it is sent, and the blend then aligns it to the
+spine again, which follows its keys. For a recorded matrix, `object.transformAgain` reuses the recorded `drawn`
+option unless the caller overrides it.
+`object.distort` does not replace that transform. The selection's
+bounding box and its handles, the fields of Transform, Properties and the Control bar, the sizes in `info.readout` and
+`addon.units.selectionSize`, an enclosing marquee, the Enclosing Lasso and the edges that Smart Guides and Snap to Grid
+line up all go by the art where the canvas shows it. The tools, the panels, the transform dialogs and the arrow keys
+send `drawn` when a blend draws a selected object away from where it is stored. The `selectionBounds` of
+`inspect_document` and Transform Each take a key, or an object inside one, at its stored place.
+These are VectorCraft's own rules.
+
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
 the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
@@ -13005,8 +13022,8 @@ the colour bars are process, spot and black-tint patches. Layers whose Print opt
 {printable: false}`) are left out unless `includeNonPrinting` (or `createLayers`) is on.
 
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
-objects that reach the trim edge (within 0.5 pt) on a side whose bleed is more than 0.5 pt but end before the bleed
-edge, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
+objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
+is more than 0.5 pt, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
 visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
 layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
 itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
@@ -13018,6 +13035,10 @@ without Include Bleed. With Include Bleed the page's trim is the artboard and th
 warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
 Document Setup raises the bleed on a side, the status bar counts the objects that stop short of the new bleed on the
 sides OK raised, on every artboard.
+
+When `document.exportPdf` exports an artboard with a positive bleed, the same check also warns if
+the measured bounds of artwork centered on another artboard reach that bleed without crossing
+the trim. Artwork on a page excluded from the export can trigger the warning.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportPdf","params":{"path":"/tmp/press.pdf","preset":"Press Quality","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}}}
@@ -14561,7 +14582,11 @@ click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
 on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
 (off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
 button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
-on neither side; off, the menu opens under the + button), `displayPrintSize` (on by
+on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
+menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
+and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
+For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -14643,6 +14668,15 @@ There `prefs.set` still stores the value without changing tab titles. Its reply 
 the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` adds the same array to that preference's
 row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
 Import Preferences… in the Preferences window shows that warning in the status bar.
+
+With `menuToggleCheckmarks` on, a checkmark means the named item is visible for Show Edges, Show Template,
+Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
+Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Artboards, Show Rulers,
+Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
+Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
+checked when perspective rulers are enabled. They appear while the perspective grid is visible.
+Outline is checked in Outline view. Global Rulers is checked when the document uses global rulers.
+Lock Guides is checked when guides are locked. Lock Grid in the Perspective Grid submenu is checked when that grid is locked.
 
 `monitorProfileDisplay` (Preferences › User Interface › Canvas › Use Monitor Profile for Canvas, on by default; desktop app)
 converts the canvas from sRGB into the ICC profile of the display that shows most of the main window, as the last
@@ -15358,6 +15392,9 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
+Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
+choices carry forward unless the new document starts with a customized Default Graphic Style.
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -15530,14 +15567,15 @@ The shipped Film & Video profile starts its documents with View › Show Transpa
 The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
 setting applies to its documents.
 
-A profile also sets the default fill and stroke of its documents (VectorCraft's own rule). When the profile's Default
-Graphic Style differs from the shipped one (white fill, 1 pt black stroke, with the shipped colors converted to the
-document's color mode), `file.new` resets new art to that style's fills, strokes and effects, at full opacity and not
-linked to the style, and `paint.default` (Default Fill and Stroke) gives the defaults and the selected art the same
-look; type still gets a black fill and no stroke. With the shipped style, `file.new` leaves the fill and stroke as they
-were. For example, to start with no fill and a 0.25 pt red stroke: edit the profile with `file.newProfiles.edit`, draw a
-path with that fill and stroke, select it, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the
-path and save.
+A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
+strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
+sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
+every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
+for new type.
+With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
+color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
+with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 
 A built-in preset names its category's profile in `file.newPresets` (`profile`). Saved and Recent presets keep the
 profile of the preset they were made from. `file.new {profile: "Print"}` picks a profile for any settings, and
@@ -15571,7 +15609,8 @@ with the defaults.
   attributes, with the profile's colors converted to the document's color mode and the swatches, patterns, symbols and
   brushes they paint with added. A composite font of the profile that those attributes name replaces the document's
   composite font of that name, as `type.compositeFonts.import` does. A category without a file gives the shipped
-  defaults. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
+  defaults. A profile with the shipped Default Graphic Style, including an older copy, uses the destination
+  document's native white fill and 1 pt black stroke. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
   [Normal Character Style] take the new definitions and keep their overrides. New art then starts as `paint.default`
@@ -18870,7 +18909,8 @@ square to the page. `object.rotateBoundingBox {angle}` turns the selection's box
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with
 different angles get one shared angle, and the objects inside them keep their angle relative to them. A path of a
 compound path selected on its own turns or squares only its own box. A box already at the angle adds no undo step.
-`object.resetBoundingBox` squares the box again without moving the art. It also squares every
+The angles are those of the canvas: a key that a blend turns, and an object inside it, gets the box angle that the
+canvas shows at the angle asked for. `object.resetBoundingBox` squares the box again without moving the art. It also squares every
 object inside the selected ones: the children of groups, compound paths, clip groups, blends, envelopes, repeats and
 intertwines, and the art of linked opacity masks (an unlinked mask's art keeps its angle). Ungroup, Release Clipping
 Mask, Release Compound Path, Blend Expand, Release Envelope, Release Repeat, Release Intertwine and Release Opacity Mask
@@ -20715,10 +20755,13 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 ## Retype panel
 
-`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text. It compares each selected path
+`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches. When two versions of a font are loaded,
+compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
+matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
+When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
@@ -20726,11 +20769,11 @@ name. `count` is a whole number from 1 to 96 (default 10); any other value is an
 font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
 `truncated` is true when shapes past the limits of `type.retype` were left out. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
-listed. The command does not change the document and records no undo step. With no path or compound path selected it
-is an error. `type.retypeFonts` also compares the installed fonts that are not
+listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
+is an error. For outlines, `type.retypeFonts` also compares the installed fonts that are not
 loaded yet, as described under Retype installed fonts, and reads every installed file within those limits, so one
 search can read up to 2 GiB; the fonts that match are loaded and ranked with the others while the list holds fewer
-than 96 fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
+than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 

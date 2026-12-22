@@ -27,7 +27,7 @@ use crate::panels::{artboards, transform};
 /// Edit Artboards (the Artboard tool): a Transform section with the active artboard's reference
 /// point, position and size (a new W or H, preset or orientation goes to every selected artboard,
 /// in one undo step), its preset and orientation, and Move and Scale Artwork with Artboard; then an
-/// Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill
+/// Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill and Guide Label
 /// (also for every selected artboard), New Artboard and Delete Artboard; and Quick Actions:
 /// Rearrange All and Exit back to the Selection tool.
 pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -60,6 +60,7 @@ pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             });
             artboard_fill_row(app, ui, i, ab.color);
+            crate::dialogs::artboard_guide_label::row(app, ui, i, ab.guide_label);
         }
         Grid::new(&HALVES).show(ui, |ui, _| {
             if Button::new(tl!("New Artboard")).sizing(Sizing::FillWidth).show(ui).clicked() {

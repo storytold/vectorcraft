@@ -404,6 +404,9 @@ pub struct Prefs {
     /// and there is more room before; a menu that fits on neither side opens under or over the + button's row. Off by default,
     /// the menu opens under the + button.
     pub add_tool_menu_beside: bool,
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
+    /// The menu lists the tools directly by default.
+    pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -412,6 +415,8 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
+    /// Use fixed labels with checkmarks for menu rows that toggle a state.
+    pub menu_toggle_checkmarks: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -966,10 +971,12 @@ impl Default for Prefs {
             tool_group_labels: false,
             tool_strips_in_row: false,
             add_tool_menu_beside: false,
+            add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
+            menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),

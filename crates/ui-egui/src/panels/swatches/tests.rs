@@ -2223,6 +2223,28 @@ fn selecting_art_scrolls_to_its_swatch() {
     app.ui.swatches_panel = model;
 }
 
+#[test]
+fn unchanged_art_selection_keeps_the_panels_selection() {
+    let mut app = app();
+    let first = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let second = app.run("shape.rectangle", json!({"x": 60, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [first, second.clone()]})).unwrap();
+    let mut model = Model::default();
+    assert_eq!(model.focus(&app, Some("White")).as_deref(), Some("White"));
+    model.set_swatches(vec!["Red".into()]);
+    assert!(model.selection_is_current(&app));
+    assert_eq!(model.focus(&app, Some("White")), None);
+    assert_eq!(model.names(), vec!["Red"]);
+    assert_eq!(model.focus(&app, Some("Black")).as_deref(), Some("Black"));
+    assert_eq!(model.names(), vec!["Red"]);
+
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    assert!(!model.selection_is_current(&app));
+    assert_eq!(model.focus(&app, Some("Black")).as_deref(), Some("Black"));
+    assert!(model.names().is_empty());
+    assert!(model.selection_is_current(&app));
+}
+
 /// Deselecting art keeps its swatch highlighted (not the White new art gets) until the paints for
 /// new art change; selecting other art highlights its swatch.
 #[test]
