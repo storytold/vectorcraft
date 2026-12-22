@@ -13,6 +13,7 @@
 //! them ([`image_rows`]): Outline Object follows the outline of the image's opaque area
 //! ([`opaque_area`]).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -1063,7 +1064,9 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// `None` when the art has more objects than `frame`, the placement limit
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
-/// leaves the instance's art out. Each of these records a dropped graphic ([`INLINES_DROPPED`]).
+/// leaves the instance's art out. A live object that would make more objects than live evaluation
+/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. Each of these records a
+/// dropped graphic ([`INLINES_DROPPED`]).
 fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
     // A spent frame takes nothing more, so the art is not counted for it.
@@ -1093,7 +1096,11 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         _ => outline_text(m),
     };
     let nodes = SymbolNodes::default();
+    let refusals = vectorcraft_doc::live::generation_refusals();
     let mut graphic = evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes);
+    if vectorcraft_doc::live::generation_refusals() != refusals {
+        INLINES_DROPPED.set(true);
+    }
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
     if nodes.spent() {
@@ -1409,7 +1416,8 @@ impl SymbolNodes {
 /// turn, except an instance of a symbol that holds an instance of itself, of a symbol nested
 /// more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep, or whose art would take `nodes` past
 /// [`SYMBOL_ART_MAX_NODES`], which stays as it is. With [`outline_text`], symbol instances stay as
-/// they are.
+/// they are. Type in the clipping path of a clip group that an envelope maps is outlined without its
+/// inline graphics, laid out with the room they take, so the group clips to its letters.
 pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, n, outline, nodes, &[])
 }
@@ -1422,8 +1430,16 @@ pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNo
 
 /// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first.
 fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
-    let inner = |m: &Node| art_of(doc, m, outline, nodes, shown);
-    let mut art = vectorcraft_doc::live::expand_deep_hooks(n, Hooks { outline: Some(&inner), symbols: doc, ..Default::default() });
+    let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
+        // The letters keep the room their inline graphics take at the current size of the symbols.
+        NodeKind::Text(t) if clipping && t.runs.iter().any(|r| r.inline.is_some()) => match doc.map(|d| d.inline_resolved(t)) {
+            Some(Cow::Owned(t)) => outline_text(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
+            _ => outline_text(m),
+        },
+        _ => art_of(doc, m, outline, nodes, shown),
+    };
+    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, ..Default::default() };
+    let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     instances_as_art(doc, &mut art, outline, nodes, shown);
     art
 }
@@ -3890,7 +3906,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         // The effects before the Transform effect that it keeps, each raster effect following the
         // geometry effects before it that moved the geometry ([`crate::raster::without_geometry`],
         // [`crate::Carry::hide_skipped`]) unless held back.
-        let mut ran = std::borrow::Cow::Borrowed(before);
+        let mut ran = Cow::Borrowed(before);
         if carry.skipped() {
             carry.hide_skipped(ran.to_mut());
         }
@@ -5453,6 +5469,87 @@ mod inline_frame_tests {
         let mut graphics = 0;
         each_inline(&outline_art(Some(&doc), &n, None).unwrap(), &mut |_| graphics += 1);
         assert_eq!(graphics, 0);
+    }
+
+    /// Type "H" with an inline graphic of a symbol whose art is an arc envelope of `content`, and a
+    /// symbol "Wide" of a rectangle, 40 × 10 pt. The bounds of the graphics are not resolved.
+    fn type_with_envelope(content: impl FnOnce(&mut Document) -> Node) -> (Document, Node) {
+        let mut doc = Document::new(100.0, 100.0);
+        let wide = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+        let content = vec![Arc::new(content(&mut doc))];
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 5.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content,
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(doc.alloc_id(), envelope);
+        doc.symbols.push(Symbol { name: "Envelope".into(), art: Arc::new(envelope), dynamic: false });
+        let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+        text.runs.push(TextRun::inline(InlineArt::new("Envelope"), CharStyle::default()));
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        (doc, n)
+    }
+
+    /// Clipping type in an envelope in an inline graphic clips to its letters, not to the inline
+    /// graphics it holds, alone and in a group that clips. The letters after a graphic keep the room
+    /// its symbol takes.
+    #[test]
+    fn clipping_type_in_an_inline_envelope_clips_to_its_letters() {
+        for grouped in [false, true] {
+            let (doc, n) = type_with_envelope(|doc| {
+                let mut text = TextObject::point(Point::new(0.0, 40.0), "H", CharStyle { size: 40.0, ..Default::default() });
+                let last = text.runs[0].clone();
+                text.runs.extend([TextRun::inline(InlineArt::new("Wide"), CharStyle::default()), last]);
+                let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+                if grouped {
+                    clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+                }
+                let shape = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(shape)]);
+                group.set_clips(true);
+                group
+            });
+            let art = outline_art(Some(&doc), &n, None).unwrap();
+            let mut clips = vec![];
+            art.walk(&mut |c| {
+                if c.clips() {
+                    clips.push(c.children().unwrap()[0].clone());
+                }
+            });
+            let [clip] = &clips[..] else { panic!("one clip group, not {}", clips.len()) };
+            let (mut letters, mut graphics) = (vec![], 0);
+            clip.walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    letters.push(c.geometric_bounds().unwrap());
+                }
+                graphics += usize::from(c.extras().inline_art);
+            });
+            assert_eq!((letters.len(), graphics), (2, 0), "grouped: {grouped}");
+            // A graphic of unknown size would take 12 pt, less than half a letter.
+            let gap = letters[1].x0 - letters[0].x1;
+            assert!(gap > letters[0].width(), "grouped: {grouped}, {letters:?}");
+        }
+    }
+
+    /// A live object in an inline graphic that makes more objects than live evaluation takes is left
+    /// out, so the art is not complete.
+    #[test]
+    fn inline_live_art_past_the_generation_limit_is_incomplete() {
+        let (doc, mut n) = type_with_envelope(|doc| {
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+        });
+        n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+        for (limit, complete) in [(1, false), (1000, true)] {
+            let within = |build: &dyn Fn() -> Option<Node>| vectorcraft_doc::live::with_generation_budget(limit, build).is_some();
+            assert!(within(&|| reshape(Some(&doc), &n, None)), "limit {limit}");
+            assert_eq!(within(&|| reshape_with_complete_inlines(Some(&doc), &n, None)), complete, "limit {limit}");
+            assert_eq!(within(&|| expand_outlined(Some(&doc), &n, None)), complete, "limit {limit}");
+        }
     }
 }
 
