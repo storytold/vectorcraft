@@ -453,9 +453,9 @@ impl FontDb {
         self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
     }
 
-    /// Does an installed face of `family` that isn't loaded rank nearer `style` than the loaded
-    /// face `stand_in` ([`StyleAsked`], as [`Self::find`] and [`FontDb::closest_style`] rank
-    /// faces)? Never once the family is recorded as read since the last rescan
+    /// Does an installed face of `family` whose style name isn't loaded rank nearer `style` than
+    /// the loaded face `stand_in` ([`StyleAsked`], as [`Self::find`] and [`FontDb::closest_style`]
+    /// rank faces)? Never once the family is recorded as read since the last rescan
     /// ([`Self::load_family_for_style`]), so a family whose files were all read, but whose nearest
     /// face doesn't load as cataloged, isn't read again for each lookup. While one of its files
     /// can't be read, the family is read again at each lookup that ranks an unloaded face nearer.
@@ -471,13 +471,13 @@ impl FontDb {
         let asked = StyleAsked::new(style);
         let catalog = self.catalog();
         let rank = |f: &FaceInfo| asked.rank(f.width, f.weight, f.italic, &f.style);
+        // Among the installed faces whose style isn't loaded: one whose style is loaded is left to
+        // the loaded face, as Find Font leaves it ([`FontDb::closest_style`]).
+        let loaded: std::collections::HashSet<String> =
+            self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)).map(|f| norm(&f.style)).collect();
         let faces = catalog.styles(family);
-        let Some(nearest) = faces.iter().min_by(|a, b| rank_order(&rank(a), &rank(b))) else { return false };
-        if rank_order(&rank(nearest), &asked.face_rank(stand_in)).is_ge() {
-            return false;
-        }
-        let ns = norm(&nearest.style);
-        !self.read_faces().iter().any(|f| f.family.eq_ignore_ascii_case(family) && norm(&f.style) == ns)
+        let unloaded = faces.iter().filter(|f| !loaded.contains(&norm(&f.style)));
+        unloaded.min_by(|a, b| rank_order(&rank(a), &rank(b))).is_some_and(|nearest| rank_order(&rank(nearest), &asked.face_rank(stand_in)).is_lt())
     }
 
     /// Load the installed files of `family` on this thread, and record them as all loaded (as

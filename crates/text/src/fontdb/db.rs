@@ -354,8 +354,8 @@ impl FontDb {
             consider(asked.face_rank(f), &f.style);
             loaded.insert(super::names::norm(&f.style));
         }
-        // A cataloged face whose style is loaded is left to the loaded face: a lookup doesn't load
-        // the family for it ([`FontDb::nearer_unloaded`]), so it isn't the face drawn.
+        // A cataloged face whose style is loaded is left to the loaded face, as a lookup leaves it
+        // when it decides whether to load the family ([`FontDb::nearer_unloaded`]).
         for f in self.catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
             consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }

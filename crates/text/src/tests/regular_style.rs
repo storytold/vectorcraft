@@ -188,8 +188,32 @@ fn find_font_names_no_cataloged_face_whose_style_is_loaded() {
     let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
     assert_eq!(db.add_font(condensed_book), 1, "the test face loads");
     assert_eq!(db.add_font(light()), 1, "the test face loads");
+    let named = db.closest_style(FAMILY);
     let drawn = db.face(FAMILY, "").map(|f| f.style.clone());
-    assert_eq!(db.closest_style(FAMILY), drawn, "Find Font names the face drawn");
+    assert_eq!(named, drawn, "Find Font names the face drawn");
+    assert_eq!(drawn.as_deref(), Some("Light"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The installed face nearest a style-less request after one whose style is loaded is loaded and
+/// drawn, and Find Font names it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_nearest_installed_face_whose_style_isnt_loaded_is_drawn() {
+    let dir = std::env::temp_dir().join(format!("vc-regular-style-next-nearest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    std::fs::write(dir.join("WidthtestSans.ttf"), book()).expect("the test face is written");
+    std::fs::write(dir.join("WidthtestSans-Light.ttf"), light()).expect("the test face is written");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+    let extra_light = face(&[(1, FAMILY), (2, "ExtraLight"), (4, "Widthtest Sans ExtraLight"), (6, "WidthtestSans-ExtraLight")], 200, 5);
+    assert_eq!(db.add_font(condensed_book), 1, "the test face loads");
+    assert_eq!(db.add_font(extra_light), 1, "the test face loads");
+    let named = db.closest_style(FAMILY);
+    let drawn = db.face(FAMILY, "").map(|f| f.style.clone());
+    assert_eq!(named, drawn, "Find Font names the face drawn");
+    assert_eq!(db.closest_style(FAMILY), drawn, "and still does once the family is loaded");
     assert_eq!(drawn.as_deref(), Some("Light"));
     let _ = std::fs::remove_dir_all(dir);
 }
