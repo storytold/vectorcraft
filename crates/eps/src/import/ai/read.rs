@@ -760,6 +760,8 @@ struct Reader<'a> {
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// Groups made around one legacy text slot with its own state.
+    legacy_slot_groups: HashSet<NodeId>,
     /// [`Structure::xml_ids`].
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
@@ -1009,6 +1011,7 @@ impl<'a> Reader<'a> {
             painted_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            legacy_slot_groups: HashSet::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
             story_slots: HashMap::new(),

@@ -93,10 +93,11 @@ impl Reader<'_> {
 
     /// The dictionary closed: its art `children`, with the clipping paths at `clips` among them, takes
     /// its place, hidden and locked as the object is. One group, text object or compound path with no
-    /// transparency of its own is the object itself; other art, and none, goes into a group, so that
-    /// the name, the opacity mask and the transparency written after the dictionary are those of the
-    /// whole and not of what is before it. Clipping paths stay where they clip what is around the
-    /// object.
+    /// transparency of its own is the object itself.
+    /// Other art, and none, goes into a group, so that the name, the opacity mask and the transparency
+    /// written after the dictionary are those of the whole and not of what is before it. Clipping
+    /// paths stay where they clip what is around the object. When more than one node stays in place,
+    /// a name, mask or transparency after the object is not kept.
     pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
         let hidden = self.obj_hidden;
         if !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id)) {
@@ -111,6 +112,9 @@ impl Reader<'_> {
                 return Err(format!("it has more than {MAX_NODES} objects"));
             }
             let id = self.doc.alloc_id();
+            if matches!(art.as_slice(), [n] if slot_of(n.name.as_deref()).is_some()) {
+                self.legacy_slot_groups.insert(id);
+            }
             self.mark_whole(&art, id);
             let group = Node::new(id, NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false });
             if hidden {
@@ -126,9 +130,8 @@ impl Reader<'_> {
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
         parent.clips.extend(clips.into_iter().map(|c| at + c));
+        self.after_object = art.len() == 1;
         parent.children.append(&mut art);
-        // What follows is this object's, not that of the last one in it.
-        self.after_object = true;
         self.mesh_ended = false;
         self.layer_state = None;
         (self.mesh_undo, self.container_undo) = (None, None);
@@ -158,9 +161,10 @@ impl Reader<'_> {
     /// Note such text with no art to show for it. In art that is used only when it is whole (a
     /// symbol's, a pattern's, an opacity mask's) it is unread; elsewhere the other art stays.
     fn legacy_text_left_out(&mut self, hidden: bool) {
-        if self.symbol.is_some() {
-            self.left_out_of_symbol();
-        } else if self.pattern.is_some() || self.in_mask() || hidden || self.gs.hidden || !self.shown() {
+        if self.definition_art_left_out(LEGACY_TEXT_KIND, hidden) {
+            return;
+        }
+        if hidden || self.gs.hidden || !self.shown() {
             self.unreadable(LEGACY_TEXT_KIND, hidden);
         } else {
             self.warn(LEGACY_TEXT_LEFT_OUT);

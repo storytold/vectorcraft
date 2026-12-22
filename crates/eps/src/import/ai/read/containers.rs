@@ -155,6 +155,24 @@ impl<'a> Reader<'a> {
         // A clipping group (`q` … `Q`) with no clipping path whose last object is type: that type is
         // its clipping path, as Illustrator writes a clipping mask of type made from the text
         // document (`/AI11Text`), which has no `W`. The slot is filled later ([`clip_by_type`]).
+        // A legacy text slot used as the clipping text must be a direct child.
+        if matches!(kind, Kind::Clip)
+            && clips.is_empty()
+            && let Some(last) = kids.last_mut()
+            && self.legacy_slot_groups.remove(&last.id)
+            && let NodeKind::Group { children, .. } = &last.kind
+            && let [slot] = children.as_slice()
+            && slot_of(slot.name.as_deref()).is_some()
+            && !super::is_look_slot(slot.name.as_deref())
+        {
+            let mut slot = slot.as_ref().clone();
+            slot.visible &= last.visible;
+            slot.locked |= last.locked;
+            if self.hidden_ids.remove(&last.id) {
+                self.hidden_ids.insert(slot.id);
+            }
+            *last = slot;
+        }
         let type_clip = match kids.last() {
             Some(last) if matches!(kind, Kind::Clip) && clips.is_empty() && !super::is_look_slot(last.name.as_deref()) => {
                 slot_of(last.name.as_deref()).map(|_| last.id)
@@ -679,7 +697,12 @@ impl<'a> Reader<'a> {
             "ForeignObject" => self.foreign_art(&o)?,
             LEGACY_TEXT => self.legacy_text(children, clips)?,
             // A dictionary of another type that holds art: left out, but not silently.
-            ty if children.iter().any(holds_art) && !hidden && !self.gs.hidden && self.shown() => self.warn(&art_left_out(ty)),
+            ty if children.iter().any(holds_art) => {
+                let what = art_left_out(ty);
+                if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.shown() {
+                    self.warn(&format!("{what} was left out"));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -709,6 +732,18 @@ impl<'a> Reader<'a> {
                 self.reid(Arc::make_mut(c));
             }
         }
+    }
+
+    /// Mark omitted art in a definition that needs complete artwork.
+    pub(super) fn definition_art_left_out(&mut self, what: &str, hidden: bool) -> bool {
+        if self.symbol.is_some() {
+            self.left_out_of_symbol();
+        } else if self.pattern.is_some() || self.in_mask() {
+            self.unreadable(what, hidden);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Note something the data has that isn't read: an error on a layer that shows, left out of a
@@ -1230,10 +1265,10 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
 /// A node and its index among its siblings.
 type Indexed = (usize, Node);
 
-/// The note for art left out with its dictionary, whose type `ty` the reader doesn't know.
+/// The kind of art left out with its dictionary, whose type `ty` the reader doesn't know.
 fn art_left_out(ty: &str) -> String {
     let ty: String = ty.chars().take(24).collect();
-    format!("art in a part of the file that VectorCraft doesn't know (`{ty}`) was left out")
+    format!("art in a part of the file that VectorCraft doesn't know (`{ty}`)")
 }
 
 /// The note for clipping paths too many to nest that were read as one ([`Reader::clip_intersection`]).

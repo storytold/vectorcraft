@@ -5292,6 +5292,51 @@ fn a_clipping_path_in_text_that_was_never_updated_clips_its_group() {
     }
 }
 
+#[test]
+fn text_that_was_never_updated_can_clip_its_group() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let slot = format!("0 0.5 0 0 0 Xy\n{}", slot_object(4));
+    for block in [slot.clone(), never_updated(&slot)] {
+        let r = read_ok(&layer(&format!("q\n{square}{block}Q\n")));
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{a:#?}") };
+        let children = group.children().unwrap();
+        let [_, last] = children.as_slice() else { panic!("{children:#?}") };
+        assert_eq!(r.type_clips.get(&group.id), Some(&last.id), "{block}");
+        assert_eq!(slot_of(last.name.as_deref()), Some(Some(4)));
+        assert_eq!(last.opacity, 0.5);
+    }
+}
+
+#[test]
+fn text_that_was_never_updated_before_other_clipping_group_art_keeps_both_states() {
+    let slot = never_updated(&format!("0 0.5 0 0 0 Xy\n{}", slot_object(4)));
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let r = read_ok(&layer(&format!("q\n{slot}0 0.75 0 0 0 Xy\n6 () XW\n{square}Q\n")));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let [wrapper, path] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    let [text] = wrapper.children().unwrap().as_slice() else { panic!("{wrapper:#?}") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }));
+    assert!(r.type_clips.is_empty());
+    assert_eq!(slot_of(text.name.as_deref()), Some(Some(4)));
+    assert_eq!((wrapper.opacity, text.opacity), (0.75, 0.5));
+}
+
+#[test]
+fn a_name_after_text_with_several_clipping_group_members_is_left_out() {
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let clipper = format!("{}h W n\n", rect_path(2.0, 2.0, 28.0, 8.0));
+    let block = never_updated(&format!("{clipper}{}", square(20.0)));
+    let name = "%_/ArtDictionary :\n%_(Heading) /String (AIArtName) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{}{block}{name}Q\n", square(0.0))));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{group:#?}") };
+    assert_eq!(children.len(), 3);
+    assert!(group.name.is_none() && children.iter().all(|n| n.name.is_none()), "{group:#?}");
+}
+
 /// A text object's painted frame keeps its paint there, as it does outside such text.
 #[test]
 fn the_painted_frame_of_a_text_object_in_text_that_was_never_updated_keeps_its_paint() {
@@ -5313,6 +5358,33 @@ fn text_that_was_never_updated_with_no_art_is_noted() {
         let r = read_ok(&layer(&format!("1 Xw\n{object}0 Xw\n{square}")));
         assert!(r.warnings.is_empty() && r.hidden_unread.contains("text of an older format version"), "{object}: {:?}", r.warnings);
     }
+}
+
+#[test]
+fn text_that_was_never_updated_with_no_art_in_a_symbol() {
+    for (block, count) in [(String::new(), 1), (never_updated(""), 0)] {
+        let defs = symbols(&symbol("Dot", &(dot() + &block), 5));
+        let r = read_ok(&format!("{defs}{}", layer(&dot())));
+        assert_eq!(r.doc.symbols.len(), count);
+    }
+}
+
+#[test]
+fn text_that_was_never_updated_with_no_art_in_a_pattern() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 8.0, 8.0));
+    for (block, count) in [(String::new(), 1), (never_updated(""), 0)] {
+        let pattern = format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 8 8\n{square}{block}E\n%AI3_EndPattern\n");
+        let r = read_ok(&format!("{pattern}{}", layer(&dot())));
+        assert_eq!(r.doc.patterns.len(), count);
+    }
+}
+
+#[test]
+fn text_that_was_never_updated_with_no_art_in_an_opacity_mask_is_unread() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{square}{}X+\n(Art) ,\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n", never_updated(""));
+    let r = read_ok(&layer(&format!("u\n{square}{}U\n", on_hidden_lines(&mask))));
+    assert_unread(&r, "text of an older format version");
 }
 
 /// The old text's data with no `~>` hides neither the art after it nor what follows the object, on
@@ -5353,6 +5425,47 @@ fn art_in_an_unknown_dictionary_is_noted() {
     for quiet in [format!("1 Xw\n/ArtFrob :\nX=\n{square}X+\n;\n"), "/ArtFrob :\n1 /Version ,\n;\n".into()] {
         let r = read_ok(&layer(&quiet));
         assert!(r.warnings.is_empty(), "{quiet}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn art_in_an_unknown_dictionary_in_an_opacity_mask_is_unread() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{square}/ArtFrob :\nX=\n{square}X+\n;\nX+\n(Art) ,\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n");
+    let kind = "art in a part of the file that VectorCraft doesn't know (`ArtFrob`)";
+    let masked = format!("{square}{}", on_hidden_lines(&mask));
+    let e = read(stream(&layer(&masked)).as_bytes()).unwrap_err();
+    assert!(e.contains(kind), "{e}");
+    let r = read_ok(&layer(&format!("u\n{masked}U\n")));
+    assert_unread(&r, kind);
+    assert!(r.hidden_unread.is_empty() && r.warnings.is_empty());
+
+    let disabled = masked.replace("%_1 /Bool (Linked) ,\n", "%_1 /Bool (Linked) ,\n%_1 /Bool (Disabled) ,\n");
+    for body in [disabled.clone(), format!("u\n{disabled}U\n")] {
+        let r = read_ok(&layer(&body));
+        assert!(r.unread.is_empty() && r.warnings.is_empty());
+        assert!(r.hidden_unread.contains(kind), "{:?}", r.hidden_unread);
+    }
+}
+
+#[test]
+fn art_in_an_unknown_dictionary_in_a_symbol_is_unread() {
+    let unknown = format!("/ArtFrob :\nX=\n{}X+\n;\n", dot());
+    for (block, count) in [("", 1), (unknown.as_str(), 0)] {
+        let defs = symbols(&symbol("Dot", &(dot() + block), 5));
+        let r = read_ok(&format!("{defs}{}", layer(&dot())));
+        assert_eq!(r.doc.symbols.len(), count);
+    }
+}
+
+#[test]
+fn art_in_an_unknown_dictionary_in_a_pattern_is_unread() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 8.0, 8.0));
+    let unknown = format!("/ArtFrob :\nX=\n{square}X+\n;\n");
+    for (block, count) in [("", 1), (unknown.as_str(), 0)] {
+        let pattern = format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 8 8\n{square}{block}E\n%AI3_EndPattern\n");
+        let r = read_ok(&format!("{pattern}{}", layer(&dot())));
+        assert_eq!(r.doc.patterns.len(), count);
     }
 }
 
@@ -11395,6 +11508,21 @@ fn an_envelope_straight_in_an_envelope_s_block_opens_live_inside_it() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
+#[test]
+fn text_that_was_never_updated_straight_in_an_envelope_s_block_opens_inside_it() {
+    let (shape, _, drawn) = flat_mesh();
+    let block = never_updated(&envelope_content());
+    let r = read_ok(&layer(&bare_block_envelope(&shape, &block, &drawn)));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Envelope { .. }), "{:?}", r.warnings);
+    let (content, ..) = live_envelope(&a[0]);
+    assert_eq!(content.len(), 1, "{content:#?}");
+    // The plain group around the path is unwrapped when the envelope is built.
+    assert!(matches!(content[0].kind, NodeKind::Path { .. }), "{content:#?}");
+    assert_eq!(fill(&content[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+}
+
 /// An object's own dictionary straight in an envelope's block, with no group around them, names it
 /// there.
 #[test]
@@ -14620,6 +14748,16 @@ fn a_malformed_multi_layer_mask_is_an_error() {
     let outside = format!("Mb\nMd\n{}{path}{sq}MB\n{END7}", begin7("A", 1));
     let e = read(mask_stream7(&outside).as_bytes()).unwrap_err();
     assert!(e.contains("mask"), "{e}");
+}
+
+#[test]
+fn a_multi_layer_mask_cannot_cross_the_end_of_text_that_was_never_updated() {
+    let block = never_updated(&format!("{}{}", mask_start(), masked(15.0)));
+    // Open two groups after the dictionary so MB is at the depth where Mb was.
+    // The crossing must be caught at X+, before MB can end the mask.
+    let body = format!("{}{block}u\nu\n{}MB\nU\nU\n{END7}", begin7("A", 1), masked(30.0));
+    let e = read(mask_stream7(&body).as_bytes()).unwrap_err();
+    assert_eq!(e, "a group crosses a multi-layer mask");
 }
 
 /// A clipping path painted among the masked objects clips its whole layer, as outside a mask.
