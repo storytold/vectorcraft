@@ -2523,7 +2523,8 @@ mod tests {
             _ => panic!("the mask keeps its symbol instance"),
         };
         let profiled = widened(&uneven, Some(&outlines));
-        assert!(profiled.children().expect("a group").iter().all(|c| c.children().is_some()), "the profile outlines the strokes");
+        let outlined: Vec<bool> = profiled.children().expect("a group").iter().map(|c| c.children().is_some()).collect();
+        assert_eq!(outlined, [true, true], "the profile outlines the strokes");
         assert_eq!(placed(profiled), placed(widened(&uneven, None)), "the instance goes with the art as it was");
         let clip = |n: Node| n.children().expect("a group")[0].clone();
         assert_eq!(clip(widened(&clipped, Some(&outlines))), clip(widened(&clipped, None)), "the clipping path and its mask");
