@@ -3461,10 +3461,19 @@ mod tests {
         let mut d = Document::new(200.0, 200.0);
         masked_symbol(&mut d);
         let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
-        n.extras_mut().symbol_overrides =
-            vec![crate::SymbolOverride { path: vec![], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
-        let v = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
-        assert!(near(v, Rect::new(-0.5, -0.5, 110.5, 10.5)), "{v:?}");
+        let overrides = vec![crate::SymbolOverride { path: vec![], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        // The same group outside a symbol, whose stroke is measured along the square and grows the
+        // box of the clip group by the farthest it can reach.
+        let mut painted = (*d.symbols[0].art).clone();
+        crate::symbol_overrides::apply(&mut painted, &overrides);
+        n.extras_mut().symbol_overrides = overrides;
+        let boxes = d.symbol_boxes();
+        let expected = painted.visual_bounds_with(&boxes).unwrap();
+        let v = n.visual_bounds_with(&boxes).unwrap();
+        assert!(near(v, expected), "{v:?}, expected {expected:?}");
+        // The 1 pt stroke is drawn along the square and the clipping frame.
+        let drawn = Rect::new(-0.5, -0.5, 110.5, 10.5);
+        assert!(holds(v, drawn), "{v:?} holds {drawn:?}");
     }
 
     #[test]
