@@ -1846,6 +1846,24 @@ fn a_proportional_side_drag_reaches_the_marked_size_of_either_dimension() {
     assert!((got.width() - 100.0).abs() < 1e-6, "{got:?}");
 }
 
+/// A drag past the opposite edge lands on the marked size, but not with Use Preview Bounds on,
+/// where the strokes of the flipped art leave the box off it.
+#[test]
+fn a_flipped_visual_box_takes_no_marked_size() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let bx = OrientedBox::aligned(Rect::new(200.0, 100.0, 300.0, 200.0));
+    for (preview_bounds, width) in [(false, 160.0), (true, 161.0)] {
+        let c = ToolContext { preview_bounds, snap_size_reference: Some([160.0, 0.0]), smart_guides: false, ..cx(&d, &s, &p) };
+        let a = scale_for_drag(bx.rect, Handle::Right, Point::new(39.0, 150.0), false, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Right, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - width).abs() < 1e-6 && (got.x1 - 200.0).abs() < 1e-6, "preview {preview_bounds}: {got:?}");
+    }
+}
+
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
 /// objects; hiding them stops both.
 #[test]

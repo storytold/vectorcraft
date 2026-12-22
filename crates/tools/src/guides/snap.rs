@@ -319,7 +319,11 @@ impl PointSnap {
             let mark = (!pixel && cx.alignment_guides).then(|| (cx.tol(34.0), cx.smart_guide_color));
             return Targets::grid_lines(moved, step, mark).snap_scale(bx, handle, a, proportional, from_center, tolerance);
         }
+        // A drag that flips the visual box (Use Preview Bounds) scales by a matrix, which leaves
+        // strokes and effects off the size.
+        let [sx, _, _, sy, _, _] = a.as_coeffs();
         if self.size_reference
+            && (!cx.preview_bounds || (sx > 0.0 && sy > 0.0))
             && let Some(size) = cx.snap_size_reference
             && let Some((marked, held)) = snap_marked_size(bx.rect, handle, a, proportional, from_center, size, cx.tol(cx.snapping_tolerance))
         {

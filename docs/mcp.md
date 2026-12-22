@@ -14832,9 +14832,9 @@ Guides change where a snapped point lands:
   returns them as `{width, height}`; `select.clearSizeReference` clears them. When a corner lands on only one of the
   two, the other side still snaps to the art while Smart Guides or Snap to Point is on. The mark is not saved with
   the file and is not an undo step. It has no effect with `allowSnapping` off, with Snap to Grid or Pixel Preview on,
-  or while Snap to Pixel applies to scaling. With Use Preview Bounds on, Free Transform
-  also skips a dimension in which strokes or effects make the visual box differ from the geometric one, except in a
-  proportional resize with Scale Strokes & Effects on.
+  or while Snap to Pixel applies to scaling. With Use Preview Bounds on, a resize
+  that flips the selection skips it too, and Free Transform skips a dimension in which strokes or effects make the
+  visual box differ from the geometric one, except in a proportional resize with Scale Strokes & Effects on.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
