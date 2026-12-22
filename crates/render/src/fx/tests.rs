@@ -2545,6 +2545,62 @@ fn kept_rasters_name_the_images_there_was_no_room_to_decode() {
     assert_eq!(crate::image_known_decodable(&blob), None, "it may be decoded once there is room");
 }
 
+/// An image that there is no room to decode, with a drop shadow, a blur or both: the rasters kept
+/// without it are made again when there is more room, and then show what a new renderer draws. With
+/// the same room the blurred content is drawn from the raster kept.
+#[test]
+fn rasters_that_left_out_an_image_are_made_again_when_there_is_more_room() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 6, "y": 6, "blur": 1, "color": "#0000ff"}));
+    let blur = ("blur.gaussian", json!({"radius": 4.0}));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let mut run = 0;
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+        let names = effects.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let (frames, last, new) = with_fonts_unchanged(|| {
+            // Each run has an image that nothing has decoded.
+            run += 1;
+            let mut png = vec![];
+            image::RgbaImage::from_pixel(40, 40, image::Rgba([181, 64, run, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let blob = ImageBlob::new("image/png", png);
+            let mut d = Document::new(100.0, 100.0);
+            d.images.insert("clay".into(), blob.clone());
+            let im = ImageObject {
+                key: "clay".into(),
+                width: 40,
+                height: 40,
+                xf: Affine::translate((30.0, 30.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let mut r = Renderer::new();
+            let mut last = vec![];
+            // The image takes 6,400 bytes as RGBA.
+            let frames = [0, 0, 6_399, 6_399, 6_400].map(|room| {
+                crate::with_decode_room(room, || {
+                    let (before, decodes) = (crate::decode_failures(), crate::image_decodes());
+                    last = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+                    (crate::image_decodes() > decodes, crate::DecodeFailures::since(before).no_room_for(&blob))
+                })
+            });
+            (frames, last, Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels)
+        });
+        assert_eq!(frames.map(|(_, named)| named), [true, true, true, true, false], "{names:?}");
+        // A shadow alone leaves the image itself to be drawn, and decoded, in every frame.
+        if names.contains(&"blur.gaussian") {
+            assert_eq!(frames.map(|(decoded, _)| decoded), [true, false, true, false, true], "{names:?}");
+        }
+        assert!(last == new, "{names:?}: the last frame shows the image and its effects");
+    }
+}
+
 /// A group with a drop shadow, a blur or both, holding a square and an image that there is no room
 /// to decode. Given another image there is no room for, it draws the same pixels, so while
 /// interacting its rasters are moved: a frame that draws them names the new image only

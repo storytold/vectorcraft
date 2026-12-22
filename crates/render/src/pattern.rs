@@ -112,7 +112,8 @@ struct TileEntry {
     sy: f64,
     pixmap: Arc<Pixmap>,
     /// The images in the art that failed to decode while the tile was drawn: each frame that draws
-    /// from the tile counts them again ([`crate::paint::DecodeFailures::count_again`]).
+    /// from the tile counts them again ([`crate::paint::DecodeFailures::count_again`]). The tile is
+    /// drawn again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
     failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
@@ -577,6 +578,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && same_art(&e.art, &def.art)
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
+                        && !e.failed.has_more_room()
                 })
                 .map(|e| {
                     (
@@ -630,7 +632,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
-            let before = crate::paint::decode_failures();
+            let (before, room) = (crate::paint::decode_failures(), crate::paint::decode_room());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
@@ -655,7 +657,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             };
             keep_marks(editor_marks);
             *contour_fallbacks += fallbacks;
-            let failed = crate::paint::DecodeFailures::since(before);
+            let failed = crate::paint::DecodeFailures::since(before).in_room(room);
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
             }

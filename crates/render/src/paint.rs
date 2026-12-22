@@ -267,6 +267,12 @@ fn fits_beside(bytes: u64, pinned: u64) -> bool {
     DECODE_ROOM.with(std::cell::Cell::get).map_or(bytes.saturating_add(pinned) <= 2 * MAX_DECODE_ALLOC, |room| bytes <= room)
 }
 
+/// How many bytes of decoded pixels there is room for now, beside the images paints hold
+/// ([`fits_beside`]).
+pub(crate) fn decode_room() -> u64 {
+    DECODE_ROOM.with(std::cell::Cell::get).unwrap_or_else(|| (2 * MAX_DECODE_ALLOC).saturating_sub(crate::images::store().pinned_bytes() as u64))
+}
+
 /// Runs `f` with room for `bytes` of decoded pixels on this thread, in place of what the images
 /// paints hold leave, for tests of what a draw does with the images that do not fit.
 #[doc(hidden)]
@@ -789,6 +795,9 @@ pub struct DecodeFailures {
     count: u64,
     /// The content keys of the images there was no room for.
     no_room: Vec<Arc<str>>,
+    /// For a raster kept in a cache without an image there was no room for, the room its draw had
+    /// ([`Self::in_room`]).
+    room: Option<u64>,
 }
 
 impl DecodeFailures {
@@ -799,7 +808,22 @@ impl DecodeFailures {
             return Self::default();
         }
         let no_room = NO_ROOM.with(|c| c.borrow().iter().filter(|(_, at)| **at > before).map(|(name, _)| name.clone()).collect());
-        Self { count, no_room }
+        Self { count, no_room, room: None }
+    }
+
+    /// These failures, of a raster whose draw started with `room` ([`decode_room`]) and is done, its
+    /// context dropped. The room kept is the lesser of that and the room now, so images that another
+    /// thread began to paint during the draw, and still paints, count as leaving less.
+    pub(crate) fn in_room(self, room: u64) -> Self {
+        let room = self.any_no_room().then(|| room.min(decode_room()));
+        Self { room, ..self }
+    }
+
+    /// Whether a kept raster made with these failures has to be drawn again: there was no room for
+    /// an image in it, and there is more room now than its draw had. With the same room or less the
+    /// raster is kept, so one whose images never fit together is not drawn each frame.
+    pub(crate) fn has_more_room(&self) -> bool {
+        self.any_no_room() && self.room.is_some_and(|room| decode_room() > room)
     }
 
     /// Whether an image failed to decode.

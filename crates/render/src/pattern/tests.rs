@@ -437,6 +437,43 @@ fn kept_tiles_name_the_images_there_was_no_room_to_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A tile kept without an image there was no room to decode is drawn again when there is more room,
+/// and only then: with the same room, or once it has the image, later frames draw the tile kept.
+#[test]
+fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let mut run = 0;
+    let (frames, colors, blue) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        // Each run has an image that nothing has decoded.
+        run += 1;
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(10, 10, image::Rgba([19, 71, run, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("pine".into(), blob.clone());
+        let im =
+            ImageObject { key: "pine".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let mut colors = vec![];
+        // The image takes 400 bytes as RGBA.
+        let frames = [0, 0, 399, 399, 400, 0].map(|room| {
+            crate::with_decode_room(room, || {
+                let (before, drawn) = (crate::decode_failures(), tiles_rasterized());
+                colors.push(frame(&mut r, &d, 1.0).pixel(5, 5));
+                (tiles_rasterized() - drawn, crate::DecodeFailures::since(before).no_room_for(&blob))
+            })
+        });
+        (frames, colors, run)
+    });
+    assert_eq!(frames, [(1, true), (0, true), (1, true), (0, true), (1, false), (0, false)]);
+    let (paper, image) = ([255; 4], [19, 71, blue, 255]);
+    assert_eq!(colors, [paper, paper, paper, paper, image, image]);
+}
+
 /// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
 #[test]
 fn kept_tiles_report_a_stroke_lobe_fallback() {
