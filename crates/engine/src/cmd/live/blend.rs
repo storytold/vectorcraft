@@ -861,8 +861,9 @@ const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path"
 
 const REPLACE_SPINE_NO_LENGTH: &str = "Replace Spine: the selected path has no length";
 
-/// The blend and separate selected path that Replace Spine will use, or why it cannot run. The
-/// path is refused when it has no length for the keys to spread along, as one of a single anchor.
+/// The blend and separate path that Replace Spine will use, the first of each in the selection, or
+/// why it cannot run. That path is refused when it has no length for the keys to spread along, as
+/// one of a single anchor has none; a later selected path does not take its place.
 fn replace_spine_targets(s: &Session) -> std::result::Result<(NodeId, NodeId), &'static str> {
     let blends = selected_of(s, is_blend);
     let (Some(&blend), Some(st)) = (blends.first(), s.active()) else { return Err(REPLACE_SPINE_SELECTION) };

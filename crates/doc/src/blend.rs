@@ -11363,6 +11363,8 @@ mod tests {
             ("one anchor", PathData::single(line(&[p])), false),
             ("one closed anchor", PathData::single(SubPath::polyline(&[p], true)), false),
             ("anchors on one point", PathData::single(line(&[p, p, p])), false),
+            ("anchors too close to tell apart", PathData::single(line(&[p, Point::new(100.0 + 1e-10, 300.0)])), false),
+            ("anchors a millionth of a point apart", PathData::single(line(&[p, Point::new(100.0 + 1e-6, 300.0)])), true),
             ("one anchor, then a line", PathData { subpaths: vec![line(&[p]), line(&[p, q])] }, false),
             ("a line, then one anchor", PathData { subpaths: vec![line(&[p, q]), line(&[p])] }, true),
             ("a line whose length is in its last segment", PathData::single(line(&[p, p, q])), true),
