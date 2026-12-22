@@ -661,6 +661,7 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
     let conv = mode_converter(mode, intent, grays);
     let changed = convert_colors(d, &conv, initialize_dimension_inks);
     convert_style_colors(d, &conv);
+    convert_normal_character_color(d, &conv);
     changed
 }
 
@@ -1330,6 +1331,14 @@ fn convert_setting_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Colo
         *c = conv(c);
     }
     convert_style_colors(d, conv);
+    convert_normal_character_color(d, conv);
+}
+
+/// Convert the document's implicit Normal Character Style color only for whole-document conversions.
+/// A clipboard's stand-in document has its own default, which is not a color carried by copied art.
+fn convert_normal_character_color(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color) {
+    let normal = conv(&d.normal_char_default_color.unwrap_or(Color::BLACK));
+    d.normal_char_default_color = (normal != Color::BLACK).then_some(normal);
 }
 
 /// The fill and stroke colors of `d`'s character and paragraph styles, converted with `conv`.
