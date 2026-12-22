@@ -1,6 +1,114 @@
 use super::*;
 use crate::testutil::*;
-use vectorcraft_doc::{Document, NodeKind, Selection};
+use vectorcraft_doc::{Appearance, Document, LiveShape, Node, NodeKind, Selection};
+
+fn insert_live_polygon(doc: &mut Document, sides: u32, scale: craft_geom::Affine) -> NodeId {
+    let shape = LiveShape::Polygon {
+        radius: 60.0,
+        sides,
+        xf: craft_geom::Affine::translate((200.0, 200.0)) * scale,
+        radii: vec![],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let id = doc.alloc_id();
+    let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
+    if let NodeKind::Path { live, .. } = &mut node.kind {
+        *live = Some(Box::new(shape));
+    }
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, node).unwrap();
+    id
+}
+
+fn live_polygon(sides: u32, scale: craft_geom::Affine) -> (Document, NodeId) {
+    let mut doc = Document::new(500.0, 500.0);
+    let id = insert_live_polygon(&mut doc, sides, scale);
+    (doc, id)
+}
+
+#[test]
+fn shift_rotation_step_uses_half_central_angle_for_equal_sided_live_polygons() {
+    for (sides, step) in [(3, 60.0), (4, 45.0), (6, 30.0)] {
+        let (doc, id) = live_polygon(sides, craft_geom::Affine::IDENTITY);
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        assert_eq!(polygon_shift_rotation_step(&context), step, "{sides} sides");
+    }
+}
+
+#[test]
+fn shift_rotates_a_selected_hexagon_by_its_shape_specific_step() {
+    let (doc, id) = live_polygon(6, craft_geom::Affine::IDENTITY);
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let bbox = shown_box(&context).unwrap();
+    let start = bbox.to_doc() * craft_geom::Point::new(bbox.rect.x0 - 8.0, bbox.rect.y0 - 8.0);
+    assert!(rotate_zone(&context, &bbox, start).is_some(), "the test press enters the selection rotate zone");
+    let center = rotate_pivot(&context, &bbox);
+    let angle = 16.0_f64.to_radians();
+    let target = center + (craft_geom::Affine::rotate(angle) * (start - center).to_point()).to_vec2();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut tool = SelectionTool::default();
+    tool.pointer(&context, &ev(PointerKind::Down, start.x, start.y).with_mods(shift));
+    let actions = tool.pointer(&context, &ev(PointerKind::Drag, target.x, target.y).with_mods(shift));
+    let cosine = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Preview(command, params) if command == "object.transform" => params["matrix"][0].as_f64(),
+            _ => None,
+        })
+        .expect("the drag previews the rotation");
+    assert!((cosine - 30.0_f64.to_radians().cos()).abs() < 1e-9, "the selected hexagon turns by 30°, not 45°");
+}
+
+#[test]
+fn shift_rotation_keeps_the_default_step_for_irregular_and_other_shapes() {
+    let (doc, id) = live_polygon(6, craft_geom::Affine::scale_non_uniform(2.0, 1.0));
+    let mut selection = Selection::default();
+    selection.set([id]);
+    assert_eq!(polygon_shift_rotation_step(&cx(&doc, &selection, &paint())), 45.0, "unequal sides");
+
+    let (doc, id) = crate::testutil::doc_with_live_rect();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    assert_eq!(polygon_shift_rotation_step(&cx(&doc, &selection, &paint())), 45.0, "rectangle");
+
+    let shape = LiveShape::Star {
+        r1: 60.0,
+        r2: 30.0,
+        points: 5,
+        xf: craft_geom::Affine::translate((200.0, 200.0)),
+        radii: vec![],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let mut doc = Document::new(500.0, 500.0);
+    let id = doc.alloc_id();
+    let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
+    if let NodeKind::Path { live, .. } = &mut node.kind {
+        *live = Some(Box::new(shape));
+    }
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, node).unwrap();
+    let mut selection = Selection::default();
+    selection.set([id]);
+    assert_eq!(polygon_shift_rotation_step(&cx(&doc, &selection, &paint())), 45.0, "star remains on default");
+}
+
+#[test]
+fn shift_rotation_keeps_the_default_step_for_mixed_polygon_selections() {
+    let mut doc = Document::new(500.0, 500.0);
+    let triangle = insert_live_polygon(&mut doc, 3, craft_geom::Affine::IDENTITY);
+    let hexagon = insert_live_polygon(&mut doc, 6, craft_geom::Affine::IDENTITY);
+    let mut selection = Selection::default();
+    selection.set([triangle, hexagon]);
+    assert_eq!(polygon_shift_rotation_step(&cx(&doc, &selection, &paint())), 45.0);
+}
 
 mod turned;
 
