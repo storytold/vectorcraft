@@ -684,6 +684,19 @@ fn repeated_pdf_style_keeps_the_same_family_and_face() {
     }
 }
 
+#[test]
+fn repeated_pdf_style_resolves_the_postscript_face() {
+    // With no fallback families, only the bundled face's PostScript name can match.
+    let f = crate::import_text::Families::of(&[]);
+    assert_eq!(f.resolve("HPDFAB+SourceSans3-Bold,Bold", None, false), ("Source Sans 3".to_string(), "Bold".to_string(), true));
+}
+
+#[test]
+fn repeated_pdf_style_preserves_the_longest_available_family() {
+    let f = crate::import_text::Families::of(&["Vctest Sans", "Vctest Sans Bold"]);
+    assert_eq!(f.resolve("VctestSans-Bold,Bold", None, false), ("Vctest Sans Bold".to_string(), "Bold".to_string(), true));
+}
+
 /// A missing font's name is split only at a comma (`Arial,Bold`) or before the first part that is
 /// a style (`Family-BoldOblique`); otherwise the whole name is the family, so the missing font is
 /// reported as `Vcmissing Sans`, not `Vcmissing`.

@@ -1571,23 +1571,23 @@ impl Families {
     /// and slant `italic` when the name has no style; whether the family is available.
     pub fn resolve(&self, name: &str, weight: Option<u32>, italic: bool) -> (String, String, bool) {
         let name = crate::import_scan::without_subset_tag(name);
+        // LibHaru can repeat the style (DejaVuSans-Bold,Bold). Look up the face without
+        // the repetition, but keep the comma style if the face itself names a family.
+        let (name, family_style) = match name.rsplit_once(',') {
+            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix == style) && is_style(style) => (face, style),
+            _ => (name, ""),
+        };
         // An installed face of that exact PostScript name: its own family and style.
         if let Some((family, style)) = vectorcraft_text::FontDb::global().by_postscript_name(name) {
             return (family, style, true);
         }
-        // LibHaru can append the style twice (DejaVuSans-Bold,Bold). Keep the
-        // PostScript face name so both installed and missing families resolve normally.
-        let name = match name.rsplit_once(',') {
-            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix == style) && is_style(style) => face,
-            _ => name,
-        };
         // The longest part of the name before a hyphen (or the comma of `Arial,Bold`, ISO 32000-1
         // §9.6.3) that names an available family, the rest its style: a family can hold hyphens
         // (`Noto-Sans-Bold` is Noto Sans, Bold). The name is the file's: a few cuts from its end are
         // enough for any family, and each costs a pass over the name.
         let cuts = std::iter::once(name.len()).chain(name.rmatch_indices(['-', ',']).map(|(i, _)| i).take(16));
         for cut in cuts {
-            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(""));
+            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(family_style));
             if let Some(f) = [fam, strip_ps(fam)].iter().find_map(|f| self.0.get(&norm(f)).cloned()) {
                 return (f, style_of(style, weight, italic), true);
             }
