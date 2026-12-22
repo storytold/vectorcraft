@@ -1,13 +1,13 @@
 //! Desktop ambientCG actions. The network client is shared with other Craft apps; consent and
 //! document/library installation are VectorCraft policy.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use craft_material_source::{Client, Download, Encoding, Https, Material, Page, Resolution};
 use serde_json::{Value, json};
 use vectorcraft_doc::MaterialSource;
 
-use super::{CommandSpec, Result, Session, always, bad, cmd, formats, has_doc, install, name, switch_or};
+use super::{CommandSpec, Result, Session, always, bad, cmd, formats, has_doc, install, name, read_bounded, switch_or, text_param};
 
 const C: &str = "material.source";
 
@@ -29,7 +29,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Import AmbientCG Material",
             [],
             None,
-            "{assetId, title, dataBase64} import an already downloaded ambientCG ZIP with source credit → {name,warnings}",
+            "{assetId, title, path: ZIP file} or {assetId, title, dataBase64: ZIP bytes} import an already downloaded ambientCG ZIP with source credit → {name,warnings}",
             has_doc,
             import_download
         ),
@@ -91,7 +91,8 @@ pub fn prepare_download(material: &Material, selected: &Download, cancel: &Atomi
         return Err("The selected archive does not belong to this material".into());
     }
     let data = Client::new(Https::default()).download(selected, cancel).map_err(|e| e.to_string())?;
-    let imported = prepare_archive(material.id(), material.title(), data).map_err(|e| e.to_string())?;
+    let check = || if cancel.load(Ordering::Relaxed) { Err(craft_material_source::Error::Cancelled.to_string()) } else { Ok(()) };
+    let imported = prepare_archive(material.id(), material.title(), &data, check).map_err(|e| e.to_string())?;
     Ok(PreparedDownload { asset: material.id().into(), variant: variant(selected), imported })
 }
 
@@ -118,25 +119,31 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
         .find(|download| variant(download) == requested)
         .ok_or_else(|| bad(C, "This material has no such texture archive"))?;
     let data = client.download(selected, &cancel).map_err(|e| bad(C, e.to_string()))?;
-    let imported = prepare_archive(material.id(), material.title(), data)?;
+    let imported = prepare_archive(material.id(), material.title(), &data, || Ok(()))?;
     install(s, imported, None)
 }
 
 fn import_download(s: &mut Session, p: &Value) -> Result<Value> {
-    let encoded = name(p, "dataBase64")?;
-    if vectorcraft_format::base64_decoded_len(encoded) > craft_material_source::MAX_DOWNLOAD as u64 {
-        return Err(bad(C, "Material archive exceeds the download limit"));
-    }
-    let bytes = vectorcraft_format::base64_decode(encoded).ok_or_else(|| bad(C, "Invalid material archive data"))?;
-    let imported = prepare_archive(name(p, "assetId")?, name(p, "title")?, bytes)?;
+    let bytes = match (text_param(p, "path", C)?, text_param(p, "dataBase64", C)?) {
+        (Some(path), None) => read_bounded(path, craft_material_source::MAX_DOWNLOAD)?,
+        (None, Some(encoded)) => {
+            if vectorcraft_format::base64_decoded_len(encoded) > craft_material_source::MAX_DOWNLOAD as u64 {
+                return Err(bad(C, "Material archive exceeds the download limit"));
+            }
+            vectorcraft_format::base64_decode(encoded).ok_or_else(|| bad(C, "Invalid material archive data"))?
+        }
+        _ => return Err(bad(C, "give either path or dataBase64")),
+    };
+    let imported = prepare_archive(name(p, "assetId")?, name(p, "title")?, &bytes, || Ok(()))?;
     install(s, imported, None)
 }
 
-fn prepare_archive(asset: &str, title: &str, data: Vec<u8>) -> Result<formats::Imported> {
+/// `check` is asked before each texture is read; its error ends the import.
+fn prepare_archive(asset: &str, title: &str, data: &[u8], check: impl Fn() -> formats::ReadResult<()>) -> Result<formats::Imported> {
     if asset.is_empty() || asset.len() > 80 || !asset.bytes().all(|b| b.is_ascii_alphanumeric()) || !data.starts_with(b"PK\x03\x04") {
         return Err(bad(C, "Invalid ambientCG material asset"));
     }
-    let mut imported = formats::import(&format!("{asset}.zip"), data, |_| Err("Missing material texture".into())).map_err(|e| bad(C, e))?;
+    let mut imported = formats::import_zip(data, check).map_err(|e| bad(C, e))?;
     imported.preset.source = Some(MaterialSource {
         provider: "ambientCG".into(),
         asset_id: asset.into(),
@@ -163,11 +170,55 @@ mod tests {
     }
 
     #[test]
+    fn a_canceled_download_stops_before_its_next_texture_is_read() {
+        let mut zip = craft_zip::Writer::new();
+        for name in ["Clay005_Color.png", "Clay005_Roughness.png"] {
+            zip.add(name, &crate::cmd::materials::tests::png(), craft_zip::Compression::Stored).unwrap();
+        }
+        let archive = zip.finish().unwrap();
+        assert_eq!(prepare_archive("Clay005", "Clay", &archive, || Ok(())).unwrap().preset.surface.maps.len(), 2);
+        // Asked before the archive opens and before each of its two textures is read.
+        for allowed in [0, 1, 2] {
+            let asked = std::cell::Cell::new(0);
+            let check = || {
+                asked.set(asked.get() + 1);
+                if asked.get() > allowed { Err("canceled here".to_string()) } else { Ok(()) }
+            };
+            let error = prepare_archive("Clay005", "Clay", &archive, check).err().expect("a canceled import makes no material");
+            assert!(error.to_string().contains("canceled here"), "{error}");
+            assert_eq!(asked.get(), allowed + 1);
+        }
+    }
+
+    #[test]
+    fn a_downloaded_archive_imports_from_its_path_within_the_read_folders() {
+        let dir = vectorcraft_testkit::TempDir::new("ambientcg-import");
+        let file = dir.join("Clay005_2K-JPG.zip");
+        std::fs::write(&file, crate::cmd::materials::tests::texture_zip()).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+        let from_path = json!({"assetId":"Clay005","title":"Clay","path":path});
+        let roots = crate::file_access::AutomationRoots::new(&[&dir], &[]).unwrap();
+        let result = crate::file_access::confine(roots.as_ref(), || session.execute("material.source.import", &from_path)).unwrap();
+        let source = session.doc().unwrap().doc.material(result["name"].as_str().unwrap()).unwrap().source.clone().unwrap();
+        assert_eq!((source.provider.as_str(), source.asset_id.as_str()), ("ambientCG", "Clay005"));
+
+        let elsewhere = vectorcraft_testkit::TempDir::new("ambientcg-import-root");
+        let roots = crate::file_access::AutomationRoots::new(&[&elsewhere], &[]).unwrap();
+        assert!(crate::file_access::confine(roots.as_ref(), || session.execute("material.source.import", &from_path)).is_err());
+        let both = json!({"assetId":"Clay005","title":"Clay","path":path,"dataBase64":"UEsDBA=="});
+        assert!(session.execute("material.source.import", &both).is_err());
+        assert!(session.execute("material.source.import", &json!({"assetId":"Clay005","title":"Clay"})).is_err());
+        assert_eq!(session.doc().unwrap().doc.materials.len(), 1);
+    }
+
+    #[test]
     fn recorded_material_download_requires_new_consent() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width":100,"height":100})).unwrap();
         let archive = crate::cmd::materials::tests::texture_zip();
-        let imported = prepare_archive("Clay005", "Clay", archive).unwrap();
+        let imported = prepare_archive("Clay005", "Clay", &archive, || Ok(())).unwrap();
         session.prepared_material_source = Some(PreparedDownload { asset: "Clay005".into(), variant: "1K-JPG", imported });
         let params = json!({"assetId":"Clay005","variant":"1K-JPG","consent":true});
         session.set_replaying(true);
@@ -184,11 +235,11 @@ mod tests {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width":100,"height":100})).unwrap();
         let archive = crate::cmd::materials::tests::texture_zip();
-        let prepared = prepare_archive("Clay005", "Clay", archive.clone()).unwrap();
+        let prepared = prepare_archive("Clay005", "Clay", &archive, || Ok(())).unwrap();
         session.prepared_material_source = Some(PreparedDownload { asset: "Clay005".into(), variant: "1K-JPG", imported: prepared });
         assert!(session.execute("material.source.install", &json!({"assetId":"Clay006","variant":"1K-JPG","consent":true})).is_err());
         assert!(session.doc().unwrap().doc.materials.is_empty());
-        let prepared = prepare_archive("Clay005", "Clay", archive).unwrap();
+        let prepared = prepare_archive("Clay005", "Clay", &archive, || Ok(())).unwrap();
         session.prepared_material_source = Some(PreparedDownload { asset: "Clay005".into(), variant: "1K-JPG", imported: prepared });
         let result = session.execute("material.source.install", &json!({"assetId":"Clay005","variant":"1K-JPG","consent":true})).unwrap();
         let name = result["name"].as_str().unwrap();

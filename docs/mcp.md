@@ -9654,8 +9654,9 @@ See [the material library](three-d.md#material-library) for the file and renderi
   In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
   session, `material.export {name,format:zip,path}` saves the same portable library package.
   Recorded download steps require a new explicit download. Import the local archive for offline playback.
-- `material.source.import {assetId,title,dataBase64}` imports an already downloaded texture ZIP with ambientCG
-  source credit. It contacts no network endpoint.
+- `material.source.import {assetId,title,path | dataBase64}` imports an already downloaded texture ZIP with ambientCG
+  source credit. It contacts no network endpoint. `path` names a ZIP in the read folders. Use it for an archive that is too
+  large to send as `dataBase64` in one request.
 
 Search, preview and install send requests only after explicit consent and use the public ambientCG material
 source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
