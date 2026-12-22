@@ -1929,14 +1929,8 @@ mod tests {
             options: Default::default(),
             frame: Default::default(),
         };
-        let radial = RepeatKind::Radial {
-            instances: 2,
-            radius: 5.0,
-            center: Point::ORIGIN,
-            reverse_overlap: false,
-            start_angle: 0.0,
-            end_angle: 360.0,
-        };
+        let radial =
+            RepeatKind::Radial { instances: 2, radius: 5.0, center: Point::ORIGIN, reverse_overlap: false, start_angle: 0.0, end_angle: 360.0 };
         let mut text = TextObject::point(b.center(), "a", Default::default());
         text.type_path_paint = Some(Box::new(stroke()));
         // How many strokes of each scale, and how many after them keep their width.
