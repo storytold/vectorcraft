@@ -4,6 +4,7 @@
 use craft_geom::{Affine, Point, Rect};
 
 use super::{MAX_SLICE_DEPTH, NineSliceMap, finite, plain_paint};
+use crate::pattern::MaskScope;
 use crate::{Node, NodeKind, SymbolBoxes};
 
 /// The symbol instances in symbol art, and the objects that hold them, each measured once. Every
@@ -17,10 +18,10 @@ pub struct InstancePieces {
 /// An object of symbol art that holds instances, as [`NineSliceMap::place`] and
 /// [`NineSliceMap::place_unclipped`] place it. The boxes are geometric, in symbol space.
 enum Piece {
-    /// The art of an unlinked opacity mask, which stays where it is.
+    /// The art of an opacity mask that stays where it is ([`MaskScope::moves`]).
     Kept(Vec<Affine>),
     /// An object placed as one piece, with its instances and whether each moves with it: one in an
-    /// unlinked opacity mask does not.
+    /// opacity mask that stays does not.
     Whole { bounds: Option<Rect>, instances: Vec<(Affine, bool)> },
     /// An object whose opacity mask and members are placed one by one when it crosses a guide,
     /// unless the map clips and `whole_when_clipped` is set.
@@ -31,7 +32,7 @@ impl InstancePieces {
     /// The instances in symbol art `art`, measured by `boxes` as [`NineSliceMap::place_with`]
     /// measures them.
     pub fn of(art: &Node, boxes: &SymbolBoxes) -> Self {
-        let art = Piece::of(art, boxes, 0);
+        let art = Piece::of(art, MaskScope::default(), boxes, 0);
         let len = art.as_ref().map_or(0, Piece::len);
         Self { art, len }
     }
@@ -49,29 +50,30 @@ impl InstancePieces {
 }
 
 impl Piece {
-    /// `n` at nesting depth `depth`, following [`NineSliceMap::place_at`]; `None` when it holds no
-    /// instance.
-    fn of(n: &Node, boxes: &SymbolBoxes, depth: u32) -> Option<Self> {
+    /// `n`, whose masks move as `outer` says, at nesting depth `depth`, following
+    /// [`NineSliceMap::place_at`]; `None` when it holds no instance.
+    fn of(n: &Node, outer: MaskScope, boxes: &SymbolBoxes, depth: u32) -> Option<Self> {
         let path = matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Path { .. });
         let splits = depth < MAX_SLICE_DEPTH && (path || matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
         if !splits {
             let mut instances = vec![];
-            collect(n, true, &mut instances);
+            collect(n, outer, true, &mut instances);
             return (!instances.is_empty()).then(|| Self::Whole { bounds: n.geometric(Some(boxes)), instances });
         }
+        let scope = outer.at(n);
         let mut parts = vec![];
         if let Some(mask) = n.extras().mask.as_deref() {
-            if mask.linked {
-                parts.extend(Self::of(&mask.art, boxes, depth + 1));
+            if scope.moves(mask) {
+                parts.extend(Self::of(&mask.art, scope.mask_art(), boxes, depth + 1));
             } else {
                 let mut kept = vec![];
-                collect(&mask.art, false, &mut kept);
+                collect(&mask.art, scope.mask_art(), false, &mut kept);
                 if !kept.is_empty() {
                     parts.push(Self::Kept(kept.into_iter().map(|(xf, _)| xf).collect()));
                 }
             }
         }
-        parts.extend(n.children().into_iter().flatten().filter_map(|c| Self::of(c, boxes, depth + 1)));
+        parts.extend(n.children().into_iter().flatten().filter_map(|c| Self::of(c, scope, boxes, depth + 1)));
         (!parts.is_empty()).then(|| Self::Split { bounds: n.geometric(Some(boxes)), parts, whole_when_clipped: path && !plain_paint(n) })
     }
 
@@ -93,17 +95,18 @@ impl Piece {
     }
 }
 
-/// Add the instances in `n` to `out`, each with whether it moves with the object: `moves`, unless
-/// it is in an unlinked opacity mask.
-fn collect(n: &Node, moves: bool, out: &mut Vec<(Affine, bool)>) {
+/// Add the instances in `n`, in the scope `outer`, to `out`, each with whether it moves with the
+/// object: `moves`, unless it is in an opacity mask that stays ([`MaskScope::moves`]).
+fn collect(n: &Node, outer: MaskScope, moves: bool, out: &mut Vec<(Affine, bool)>) {
+    let scope = outer.at(n);
     if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
         out.push((*xf, moves));
     }
     if let Some(mask) = n.extras().mask.as_deref() {
-        collect(&mask.art, moves && mask.linked, out);
+        collect(&mask.art, scope.mask_art(), moves && scope.moves(mask), out);
     }
     for c in n.children().into_iter().flatten() {
-        collect(c, moves, out);
+        collect(c, scope, moves, out);
     }
 }
 
@@ -177,13 +180,13 @@ mod tests {
     /// [`NineSliceMap::instance_transforms`].
     fn placed_instances(n: &Node) -> Vec<Affine> {
         let mut out = vec![];
-        collect(n, true, &mut out);
+        collect(n, MaskScope::default(), true, &mut out);
         out.into_iter().map(|(xf, _)| xf).collect()
     }
 
     /// The transforms match clipped and unclipped placement, for instances in one cell and across
-    /// the guides, in groups, compound paths, live objects, linked and unlinked masks, and art past
-    /// the slicing depth.
+    /// the guides, in groups, compound paths, live objects, graphs, linked and unlinked masks, and
+    /// art past the slicing depth.
     #[test]
     fn instances_are_placed_as_in_the_placed_art() {
         let mut d = Document::new(400.0, 400.0);
@@ -217,6 +220,17 @@ mod tests {
             let (shown, mask) = (dot(&mut d, 20.0, 70.0), pair(&mut d));
             members.push(masked(shown, mask, linked));
         }
+        // A graph's design copies move their unlinked masks along, in one cell and across the guides.
+        let mut copies = vec![];
+        for (r, design) in [(across, true), (across, false), (Rect::new(2.0, 2.0, 12.0, 12.0), true)] {
+            let (bar, mask) = (path(&mut d, r, Paint::solid(Color::BLACK)), pair(&mut d));
+            let mut copy = masked(bar, mask, false);
+            copy.extras_mut().graph_design_art = design;
+            copies.push(copy);
+        }
+        let mut graph = group(&mut d, copies);
+        graph.extras_mut().graph = Some(Box::default());
+        members.push(graph);
         let live = pair(&mut d);
         members.push(Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(live)] }));
         // An instance in an object without a box takes the map of the cell at the origin.

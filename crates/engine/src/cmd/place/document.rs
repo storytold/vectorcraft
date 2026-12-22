@@ -179,7 +179,24 @@ fn opened_document_art(
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
-    let mut l = fileio::load(name, bytes)?;
+    // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
+    // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
+    let l = Box::new(fileio::load(name, bytes)?);
+    loaded_art(l, &file, bytes, base, page, bounding, cmd)
+}
+
+/// The art of the document `l`, read from the file `file` (`bytes`), as [`opened_document_art`]
+/// gives it.
+#[inline(never)]
+fn loaded_art(
+    mut l: Box<fileio::Loaded>,
+    file: &str,
+    bytes: &[u8],
+    base: Option<LinkBase<'_>>,
+    page: u32,
+    bounding: bool,
+    cmd: &str,
+) -> Result<DocumentArt> {
     // Its linked images show their files; its placed documents stay as they are, unless their
     // stored bytes are lost, when resolving reads their files, which can place this one again.
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links

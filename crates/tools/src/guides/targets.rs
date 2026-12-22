@@ -379,19 +379,6 @@ fn radial_touches(seg: &PathSeg, center: Point) -> Vec<(Point, Vec2)> {
     sampled.chain(touch_params(seg, center, true)).map(|t| (seg.eval(t), seg_direction(seg, t))).collect()
 }
 
-/// Along axis `x`, does dragging `handle` move the box's minimum edge (true) or maximum (false)?
-fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
-    let (ax, ay) = handle.axes();
-    if x && !ax || !x && !ay {
-        return None;
-    }
-    if x {
-        Some(matches!(handle, Handle::Left | Handle::TopLeft | Handle::BottomLeft))
-    } else {
-        Some(matches!(handle, Handle::Top | Handle::TopLeft | Handle::TopRight))
-    }
-}
-
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
@@ -1385,7 +1372,7 @@ impl Targets {
         if !self.tangent || !finite || r < 0.0 || tol <= 0.0 {
             return None;
         }
-        if self.nearest_point(p, tol).is_some() || self.crossing(p, tol).is_some() {
+        if self.has_point_near(p, tol) || self.crossing(p, tol).is_some() {
             return None;
         }
         // The corner snapped onto a point or a crossing: it lies on one, not merely near.
@@ -1469,15 +1456,19 @@ impl Targets {
     /// The anchor or centre nearest `p`, within `tol`.
     /// Is a target point (an anchor, a centre) within `tol` of `p`?
     pub(crate) fn has_point_near(&self, p: Point, tol: f64) -> bool {
-        self.nearest_point(p, tol).is_some()
+        within(&self.points, |q| q.0.x, p.x, tol).iter().any(|(q, _)| q.distance(p) <= tol)
     }
 
     pub(super) fn nearest_point(&self, p: Point, tol: f64) -> Option<(Point, Kind)> {
         within(&self.points, |q| q.0.x, p.x, tol)
             .iter()
             .copied()
-            .filter(|(q, _)| q.distance(p) <= tol)
-            .min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)))
+            .filter_map(|hit| {
+                let distance = hit.0.distance(p);
+                (distance <= tol).then_some((hit, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(hit, _)| hit)
     }
 
     /// Slide `q`, on the line through `at` along `dir` (beyond `at` only, for a `ray`), to where
@@ -1660,7 +1651,12 @@ impl Targets {
 
     /// Snap a ruler guide at `v` (the x of a vertical one, the y of a horizontal one) into line
     /// with the nearest edge, centre or anchor within `tol`: where it goes, and a label there.
+    #[cfg(test)]
     pub fn snap_guide(&self, vertical: bool, v: f64, tol: f64) -> (f64, Vec<Overlay>) {
+        self.snap_guide_hit(vertical, v, tol).unwrap_or((v, vec![]))
+    }
+
+    pub(crate) fn snap_guide_hit(&self, vertical: bool, v: f64, tol: f64) -> Option<(f64, Vec<Overlay>)> {
         let along = |q: &Point| if vertical { q.x } else { q.y };
         let lines = if vertical { &self.xs } else { &self.ys };
         let best = lines_near(lines, v, tol)
@@ -1669,17 +1665,14 @@ impl Targets {
             .chain(self.points.iter().map(|(q, k)| (along(q), *q, *k)))
             .filter(|(t, ..)| (t - v).abs() <= tol)
             .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()));
-        match best {
-            Some((t, from, k)) => (t, self.label(from, k.label()).into_iter().collect()),
-            None => (v, vec![]),
-        }
+        best.map(|(t, from, k)| (t, self.label(from, k.label()).into_iter().collect()))
     }
 
     /// Snap a dragged point that carries others along at `offsets` (a resize handle and the
     /// bleed edge beyond it): onto an anchor or centre near the point itself, otherwise into line
     /// with targets, each axis on whichever of them comes nearest.
     pub fn snap_point_with(&self, p: Point, offsets: &[Vec2], tol: f64) -> (Point, Vec<Overlay>) {
-        if self.nearest_point(p, tol).is_some() {
+        if self.has_point_near(p, tol) {
             return self.snap_point(p, tol);
         }
         let rects: Vec<Rect> = std::iter::once(Vec2::ZERO).chain(offsets.iter().copied()).map(|o| Rect::from_points(p + o, p + o)).collect();
@@ -1701,16 +1694,23 @@ impl Targets {
     /// at the anchor or center, else to where the nearest target line or ruler guide crosses the
     /// line, at most twice `tol` away ([`Self::slide`]). Returns where it goes and the guides.
     pub(crate) fn snap_point_along(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>) {
+        let (q, guides, _) = self.snap_point_along_hit(p, dir, tol);
+        (q, guides)
+    }
+
+    /// [`Self::snap_point_along`], and whether the point landed on a target, also when it was
+    /// already there and its guides do not show.
+    pub(crate) fn snap_point_along_hit(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>, bool) {
         let l2 = dir.hypot2();
         if !l2.is_finite() || l2 <= 1e-18 {
-            return (p, vec![]);
+            return (p, vec![], false);
         }
         if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (p + dir * ((q - p).dot(dir) / l2), self.label(q, k.label()).into_iter().collect());
+            return (p + dir * ((q - p).dot(dir) / l2), self.label(q, k.label()).into_iter().collect(), true);
         }
         match self.slide(p, dir, p, tol, false) {
-            Some((q, from)) => (q, self.lined_up(q, from)),
-            None => (p, vec![]),
+            Some((q, from)) => (q, self.lined_up(q, from), true),
+            None => (p, vec![], false),
         }
     }
 
@@ -1727,7 +1727,7 @@ impl Targets {
 
     /// [`Self::snap_rects_along`] for a slide of `within` (the least and the most way along
     /// `dir`), also saying whether anything lined up or was spaced evenly.
-    fn slide_rects_along(&self, rects: &[Rect], dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn slide_rects_along(&self, rects: &[Rect], dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
         let len = dir.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (Vec2::ZERO, vec![], false);
@@ -2055,16 +2055,16 @@ impl Targets {
     /// and that is not `taken` (x, y) already, the edge or centre of `r` nearest a guide running
     /// past it within `tol` goes onto it (#5746). Returns the shift, the guides (none when nothing
     /// lines up) and whether a guide held the grabbed point.
-    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool, bool) {
         let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
         // The grabbed point near an angled ruler guide lands on it.
         if !held.contains(&true)
             && let Some(q) = self.on_ruler_line(p, tol)
         {
-            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true);
+            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, true);
         }
         let mut d = q - p;
-        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true)) };
+        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held.contains(&true)) };
         // The guide upright (`vertical`) or level nearest one of `vs`, running past `r` across.
         let nearest = |vertical: bool, vs: [f64; 3]| {
             let (c, half) =
@@ -2091,7 +2091,7 @@ impl Targets {
         if lined && !held.contains(&true) {
             ov.extend(self.label(p + d, "align"));
         }
-        (d, ov, held.contains(&true))
+        (d, ov, held.contains(&true), lined || held.contains(&true))
     }
 
     /// [`Self::snap_moved_to_rulers`] for a selection a move Shift keeps to its line (through the
@@ -2099,6 +2099,7 @@ impl Targets {
     /// guide runs past within `tol` goes onto it by sliding along the line, the way needing the
     /// shortest slide winning and at most twice `tol` (a line nearly parallel to a guide would
     /// carry the selection far to meet it). Returns the shift along the line and the guides.
+    #[cfg(test)]
     pub(crate) fn snap_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64) -> (Vec2, Vec<Overlay>) {
         let (s, ov, _) = self.slide_moved_along_to_rulers(p, r, dir, tol, (f64::NEG_INFINITY, f64::INFINITY));
         (s, ov)
@@ -2106,7 +2107,7 @@ impl Targets {
 
     /// [`Self::snap_moved_along_to_rulers`] for a slide of `within` (the least and the most way
     /// along `dir`), also saying whether the bounds lined up with a guide.
-    fn slide_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn slide_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
         let len = dir.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (Vec2::ZERO, vec![], false);
@@ -2174,6 +2175,21 @@ impl Targets {
         from_center: bool,
         tol: f64,
     ) -> (Affine, Vec<Overlay>) {
+        let (out, guides, _) = self.snap_scale_edges_hit(bx, edges, handle, a, proportional, from_center, tol);
+        (out, guides)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snap_scale_edges_hit(
+        &self,
+        bx: &OrientedBox,
+        edges: Option<(Rect, bool)>,
+        handle: Handle,
+        a: Affine,
+        proportional: bool,
+        from_center: bool,
+        tol: f64,
+    ) -> (Affine, Vec<Overlay>, bool) {
         type Hit = Option<(f64, Point)>;
         // Where a snap lands: in line with a target's x and/or y, or on an anchor or centre.
         type Snap = (Hit, Hit, Option<(Point, Kind)>, Handle);
@@ -2279,6 +2295,7 @@ impl Targets {
         }
         let mut out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
         let (hit_x, hit_y, on, snapped_handle) = snap;
+        let mut hit = hit_x.is_some() || hit_y.is_some() || on.is_some();
         if let Some((step, reach, color)) = self.grid_resize_mark {
             let point = to_doc * at(nx, ny, snapped_handle);
             // The one-parameter solver records one winning axis. Its other candidates can
@@ -2304,13 +2321,23 @@ impl Targets {
                 })
             };
             let marks = [aligned(hit_x, true).map(|p| (p, Vec2::new(0.0, reach))), aligned(hit_y, false).map(|p| (p, Vec2::new(reach, 0.0)))];
-            return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect());
+            return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect(), hit);
         }
         if let Some((q, k)) = on {
-            return (out, self.label(q, k.label()).into_iter().collect());
+            return (out, self.label(q, k.label()).into_iter().collect(), true);
+        }
+        let mut marks = vec![];
+        if !self.boxes.is_empty() && !from_center {
+            let resize = Resize { bx, edges, origin, handle, proportional };
+            let ([x, y], spaced) = self.space_resize(&resize, [nx, ny], [hit_x.is_some(), hit_y.is_some()], tol);
+            if !spaced.is_empty() {
+                hit = true;
+                (nx, ny, out) = (x, y, resize.scale([x, y]));
+                marks.extend(spaced.into_iter().flat_map(|(page_x, gaps)| gaps.into_iter().flat_map(move |g| self.gap_marks(g, page_x, tol))));
+            }
         }
         // The lines run from the target's own point across the resized box, on the page.
-        let mut nr = landed(out);
+        let nr = landed(out);
         let mut ov = vec![];
         if let Some((x, from)) = hit_x {
             ov.extend(self.line(Point::new(x, from.y.min(nr.y0)), Point::new(x, from.y.max(nr.y1))));
@@ -2321,38 +2348,121 @@ impl Targets {
         if hit_x.is_some() || hit_y.is_some() {
             ov.extend(self.label(to_doc * at(nx, ny, handle), "align"));
         }
-        if !self.boxes.is_empty() && !from_center {
-            let aligned = [hit_x.is_some(), hit_y.is_some()];
-            for (is_x, lined_up) in [(true, aligned[0]), (false, aligned[1])] {
-                if lined_up {
-                    continue;
-                }
-                let Some(moves_min) = resize_moves_min_edge(handle, is_x) else { continue };
-                if let Some((shift, gaps)) = self.even_spacing(nr, is_x, tol) {
-                    let (lo, hi) = span(&nr, is_x);
-                    let len = hi - lo;
-                    let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
-                    if let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len) {
-                        let (ax, ay) = handle.axes();
-                        if is_x {
-                            nx *= f;
-                            if proportional && ay {
-                                ny *= f;
-                            }
-                        } else {
-                            ny *= f;
-                            if proportional && ax {
-                                nx *= f;
-                            }
-                        }
-                        out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
-                        nr = landed(out);
-                        ov.extend(gaps.into_iter().flat_map(|g| self.gap_marks(g, is_x, tol)));
-                    }
-                }
+        ov.extend(marks);
+        (out, ov, hit)
+    }
+
+    /// Spacing Guides for the resize `to` at the scale `n`: on each page axis (x, y) not already
+    /// `lined_up`, the dragged edge goes where it leaves equal gaps. A proportional resize has one
+    /// scale for both axes, so the first axis lined up or spaced sets it. Returns the scale, and
+    /// the axes spaced.
+    fn space_resize(&self, to: &Resize, mut n: [f64; 2], lined_up: [bool; 2], tol: f64) -> ([f64; 2], Vec<SpacedAxis>) {
+        let mut spaced: Vec<SpacedAxis> = vec![];
+        for (page_x, taken) in [(true, lined_up[0]), (false, lined_up[1])] {
+            if taken || (to.proportional && (lined_up.contains(&true) || !spaced.is_empty())) {
+                continue;
             }
+            let Some((m, gaps)) = self.space_resized_axis(to, n, page_x, tol) else { continue };
+            // The second spacing can change which boxes overlap the first axis's row.
+            if let Some((first_x, first)) = spaced.first_mut() {
+                let Some(held) = self.resize_gaps(to, m, *first_x, tol) else { continue };
+                *first = held;
+            }
+            n = m;
+            spaced.push((page_x, gaps));
         }
-        (out, ov)
+        (n, spaced)
+    }
+
+    /// The scale that carries the dragged edge of `to` from where the scale `n` puts it to equal
+    /// gaps along the page's x axis (`page_x`) or y axis, and those gaps. Of the shifts within
+    /// `tol`, the nearest that keeps the edge on its side of the other one and leaves the box with
+    /// equal gaps wins; one may not, as when the other edge moves too.
+    fn space_resized_axis(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<([f64; 2], Vec<[f64; 3]>)> {
+        let axis = to.axis(page_x)?;
+        let (edge, still) = to.edge(n, axis, page_x);
+        let scale = |shift: f64| {
+            let f = (edge + shift - still) / (edge - still);
+            let mut m = n;
+            m[axis] *= f;
+            if to.proportional {
+                m[1 - axis] *= f;
+            }
+            (f.is_finite() && f > 0.0).then_some(m)
+        };
+        let holds = |shift: f64| scale(shift).is_some_and(|m| self.resize_gaps(to, m, page_x, tol).is_some());
+        let (shift, _) = self.resize_shift(to.landed(n), page_x, edge < still, tol, &holds)?;
+        let m = scale(shift)?;
+        Some((m, self.resize_gaps(to, m, page_x, tol)?))
+    }
+
+    /// The equal gaps that the box of `to` already has at the scale `n`.
+    fn resize_gaps(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<Vec<[f64; 3]>> {
+        let (edge, still) = to.edge(n, to.axis(page_x)?, page_x);
+        self.resize_shift(to.landed(n), page_x, edge < still, tol, &|shift| shift.abs() <= 1e-6).map(|(_, gaps)| gaps)
+    }
+
+    /// How far to move only the minimum (`moves_min`) or the maximum edge of the resized box `r`
+    /// along one page axis for equal gaps, and the gaps then. Of the shifts within `tol`, the
+    /// nearest that keeps the edge on its side of the other one and that `accept` takes wins.
+    fn resize_shift(&self, r: Rect, page_x: bool, moves_min: bool, tol: f64, accept: &dyn Fn(f64) -> bool) -> Option<(f64, Vec<[f64; 3]>)> {
+        let (lo, hi) = span(&r, page_x);
+        let fits = |shift: f64| (if moves_min { lo + shift < hi } else { hi + shift > lo }) && accept(shift);
+        self.spacing_shift(r, page_x, tol, Some(moves_min), Some(&fits))
+    }
+}
+
+/// The equal gaps of a page axis that a resize spaced (`true`: x).
+type SpacedAxis = (bool, Vec<[f64; 3]>);
+
+/// A resize of the box `bx` by `handle` about `origin`, whose `edges` line up in its place
+/// ([`Targets::snap_scale_edges`]). A scale is one along the box's own x and y.
+struct Resize<'a> {
+    bx: &'a OrientedBox,
+    edges: Option<(Rect, bool)>,
+    origin: Point,
+    handle: Handle,
+    proportional: bool,
+}
+
+impl Resize<'_> {
+    /// The scale `n` in the box's own frame.
+    fn scale(&self, [x, y]: [f64; 2]) -> Affine {
+        Affine::translate(self.origin.to_vec2()) * Affine::scale_non_uniform(x, y) * Affine::translate(-self.origin.to_vec2())
+    }
+
+    /// The box whose edges line up, on the page, at the scale `n`.
+    fn landed(&self, n: [f64; 2]) -> Rect {
+        scale_landed(self.bx, self.edges, self.scale(n))
+    }
+
+    /// The box's own axis (0: x, 1: y) that runs along the page's x axis (`page_x`) or y axis.
+    /// None when the handle does not drag an edge along it, and for a box turned to neither, whose
+    /// bounds on the page follow both of its axes.
+    fn axis(&self, page_x: bool) -> Option<usize> {
+        let [a, b, c, d, _, _] = self.bx.to_doc().as_coeffs();
+        let along = if page_x { [a, c] } else { [b, d] };
+        let axis = match along.map(|v| v.abs() > 1e-9) {
+            [true, false] => 0,
+            [false, true] => 1,
+            _ => return None,
+        };
+        let (ax, ay) = self.handle.axes();
+        [ax, ay][axis].then_some(axis)
+    }
+
+    /// Where the edge that the handle drags is along the page's x axis (`page_x`) or y axis at the
+    /// scale `n`, and where a scale of 0 along the box's `axis` puts it: the edge is on one side of
+    /// that place, and on the other once the drag has flipped the box.
+    fn edge(&self, n: [f64; 2], axis: usize, page_x: bool) -> (f64, f64) {
+        let (v, off) = scale_lands(self.bx.rect, self.edges, self.origin, self.handle);
+        let along = |[x, y]: [f64; 2]| {
+            let p = self.bx.to_doc() * (self.origin + Vec2::new(x * v.x, y * v.y) + off);
+            if page_x { p.x } else { p.y }
+        };
+        let mut still = n;
+        still[axis] = 0.0;
+        (along(n), along(still))
     }
 }
 
@@ -2364,21 +2474,6 @@ fn scale_lands(r: Rect, edges: Option<(Rect, bool)>, origin: Point, h: Handle) -
         Some((g, false)) => (h.pos(g) - origin, Vec2::ZERO),
         None => (h.pos(r) - origin, Vec2::ZERO),
     }
-}
-
-/// What the scale `out` of `bx` is multiplied by along x (`is_x`) or y for the box whose edges
-/// line up to go from length `len` to `new_len` ([`Targets::snap_scale_edges`]). When the margins
-/// between `bx` and those edges keep their size, the scale multiplies `bx`'s own length, which
-/// changes by as much. None for a length that would collapse.
-fn spacing_factor(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine, is_x: bool, len: f64, new_len: f64) -> Option<f64> {
-    let scaled = if matches!(edges, Some((_, true))) {
-        let (lo, hi) = span(&(bx.to_doc() * out).transform_rect_bbox(bx.rect), is_x);
-        hi - lo
-    } else {
-        len
-    };
-    let grown = scaled + new_len - len;
-    (len > 1e-9 && new_len > 1e-9 && scaled > 1e-9 && grown > 1e-9).then(|| grown / scaled)
 }
 
 /// The box whose edges line up ([`Targets::snap_scale_edges`]), on the page, after the scale `out`

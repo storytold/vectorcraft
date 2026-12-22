@@ -31,12 +31,12 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::text::{HexField, LinkMode, LinkedFields, LinkedLayout};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_doc::setup::{GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED, bleed_in_range, language_quotes};
 use vectorcraft_doc::{CanvasKind, ColorMode, DocSetup, GridSize, Quotes, Unit};
 use vectorcraft_engine::cmd::colormgmt::doc_profiles;
 use vectorcraft_engine::cmd::fileio::pdf;
 
+use super::color_context::OwnerProfiles;
 use crate::VectorcraftApp;
 
 pub(super) const KIND: &str = "documentSetup";
@@ -53,8 +53,14 @@ const GRID_KEYS: [&str; 2] = ["gridColors.0", "gridColors.1"];
 const WORKING_RGB: &str = "Working RGB (don't tag)";
 const WORKING_CMYK: &str = "Working CMYK (don't tag)";
 
-/// The transform the grid preview shows its colours through.
-type Display = Option<Arc<DisplayTransform>>;
+/// What the grid rows show their colors through.
+#[derive(Clone)]
+struct GridView {
+    /// The grid preview's monitor transform.
+    display: Option<Arc<DisplayTransform>>,
+    /// The document's profiles.
+    profiles: OwnerProfiles,
+}
 
 /// Open Document Setup on the active document's settings.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -73,18 +79,21 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Value::Object(map) = fields else { return Err("document.setup reported no settings".into()) };
     let presets: Vec<String> = app.session.flattener_presets().into_iter().map(|p| p.name).collect();
     let display = app.display_profile.transform(app.session.prefs.monitor_profile_display);
+    let profiles = OwnerProfiles::of_active(app);
+    let grid = GridView { display, profiles: profiles.clone() };
     // The tabs are built again when the interface language changes while the dialog is open.
-    let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), display.clone())));
+    let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), grid.clone())));
     let dialog = HostedPropertiesDialog::new(KIND, dialog_fields(flatten(map)), move |values| {
         let lang = crate::i18n::current();
         let mut built = built.lock().unwrap_or_else(PoisonError::into_inner);
         if built.0 != lang {
-            *built = (lang, tabs(mode, setup.clone(), presets.clone(), display.clone()));
+            *built = (lang, tabs(mode, setup.clone(), presets.clone(), grid.clone()));
         }
         PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values).collection_body(false)
     });
-    super::host::open_held(app, dialog, |app, fields| confirm(app, fields).map(|_| ())).ok_or("no window to show the dialog in")?;
+    let id = super::host::open_held(app, dialog, |app, fields| confirm(app, fields).map(|_| ())).ok_or("no window to show the dialog in")?;
     app.document_setup_source = Some(source);
+    app.color_dialogs.bind(id, source.0, profiles);
     Ok(Value::Null)
 }
 
@@ -254,10 +263,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// The four tabs. `setup` is the document's setting, which a grid field that holds no valid value
 /// falls back to; `mode` is the document's color mode.
-fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<PropertiesTab> {
+fn tabs(mode: ColorMode, setup: DocSetup, presets: Vec<String>, grid: GridView) -> Vec<PropertiesTab> {
     vec![
         PropertiesTab::new(tl!("General"), general()).key(TABS[0]),
-        PropertiesTab::new(tl!("Transparency"), transparency(setup, presets, display)).key(TABS[1]),
+        PropertiesTab::new(tl!("Transparency"), transparency(setup, presets, grid)).key(TABS[1]),
         PropertiesTab::new(tl!("Type"), typography()).key(TABS[2]),
         PropertiesTab::new(tl!("Color"), color(mode)).key(TABS[3]),
     ]
@@ -364,13 +373,13 @@ fn edit_artboards_row(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut Cust
 }
 
 /// The Transparency tab: the grid, its preview under its settings, paper simulation and the flattener.
-fn transparency(setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<PropertyRow> {
+fn transparency(setup: DocSetup, presets: Vec<String>, grid: GridView) -> Vec<PropertyRow> {
     let sizes = GridSize::ALL.iter().map(|g| (g.id().to_string(), tl!(g.label()).to_string()));
     vec![
         section(tl!("Transparency Grid")),
         choice("gridSize", tl!("Grid Size:"), sizes),
-        PropertyRow::field(grid_colors_row(setup.clone()).companions(GRID_KEYS)),
-        PropertyRow::field(grid_preview_row(setup, display)),
+        PropertyRow::field(grid_colors_row(setup.clone(), grid.profiles.clone()).companions(GRID_KEYS)),
+        PropertyRow::field(grid_preview_row(setup, grid)),
         check("simulatePaper", tl!("Simulate Colored Paper")),
         section(tl!("Export and Clipboard Transparency Flattener Settings")),
         choice(
@@ -394,54 +403,57 @@ fn grid_preset_name(pair: [Color; 2]) -> &'static str {
 /// The Grid Colors menu and the two colors' swatches and hex fields. A preset name in the fields
 /// (any case, as `document.setup` takes it) becomes the preset's two colors, which the hex fields
 /// and the Color Picker edit one at a time; editing either makes them Custom.
-fn grid_colors_row(setup: DocSetup) -> Param {
-    Param::custom("gridColors", tl!("Grid Colors:"), move |ui, fields, cx| {
-        fold_picked(fields, &setup);
-        let preset = json_map(fields)
-            .get("gridColors")
-            .and_then(Value::as_str)
-            .and_then(|n| GRID_COLOR_PRESETS.iter().find(|(p, _)| p.eq_ignore_ascii_case(n)).map(|(_, pair)| *pair));
-        if let Some(pair) = preset {
-            fields.set("gridColors", entries_value(pair));
-        }
-        let resolved = grid_colors(&json_map(fields), &setup);
-        let menu: Vec<Entry<String>> =
-            GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), tl!(n).to_string())).collect();
-        let mut picked = None;
-        let (mut wells, mut edits) = ([None; 2], [None; 2]);
-        let shown = Stack::new().show(ui, |ui, _| {
-            picked =
-                Select::new(tl!("Grid Colors:"), Bind::given(grid_preset_name(resolved).to_string()), &menu).show(ui).events.committed().cloned();
-            Row::new().show(ui, |ui, _| {
-                for (i, color) in resolved.iter().enumerate() {
-                    let number = (i + 1).to_string();
-                    let template = tl!("Grid Colors: {number}");
-                    let name = if template == "Grid Colors: {number}" {
-                        // Keep the translated prefix for catalogs that have yet to add the complete label.
-                        format!("{} {number}", tl!("Grid Colors:"))
-                    } else {
-                        crate::i18n::fmt(template, &[("number", &number)])
-                    };
-                    let [r, g, b, _] = color.to_rgba8(1.0);
-                    let srgb = box_color(color);
-                    wells[i] = Swatch::new(name.clone(), srgb).well().show(ui).clicked.then_some(srgb);
-                    edits[i] = HexField::hex(name, Bind::given(Rgba::rgb(r, g, b))).show(ui).events.committed().copied();
-                }
-            });
+fn grid_colors_row(setup: DocSetup, profiles: OwnerProfiles) -> Param {
+    Param::custom("gridColors", tl!("Grid Colors:"), move |ui, fields, cx| profiles.scoped(|| grid_colors_cells(ui, fields, cx, &setup)))
+}
+
+/// The cells of [`grid_colors_row`].
+fn grid_colors_cells(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext, setup: &DocSetup) -> egui::Response {
+    fold_picked(fields, setup);
+    let preset = json_map(fields)
+        .get("gridColors")
+        .and_then(Value::as_str)
+        .and_then(|n| GRID_COLOR_PRESETS.iter().find(|(p, _)| p.eq_ignore_ascii_case(n)).map(|(_, pair)| *pair));
+    if let Some(pair) = preset {
+        fields.set("gridColors", entries_value(pair));
+    }
+    let resolved = grid_colors(&json_map(fields), setup);
+    let menu: Vec<Entry<String>> =
+        GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), tl!(n).to_string())).collect();
+    let mut picked = None;
+    let (mut wells, mut edits) = ([None; 2], [None; 2]);
+    let shown = Stack::new().show(ui, |ui, _| {
+        picked = Select::new(tl!("Grid Colors:"), Bind::given(grid_preset_name(resolved).to_string()), &menu).show(ui).events.committed().cloned();
+        Row::new().show(ui, |ui, _| {
+            for (i, color) in resolved.iter().enumerate() {
+                let number = (i + 1).to_string();
+                let template = tl!("Grid Colors: {number}");
+                let name = if template == "Grid Colors: {number}" {
+                    // Keep the translated prefix for catalogs that have yet to add the complete label.
+                    format!("{} {number}", tl!("Grid Colors:"))
+                } else {
+                    crate::i18n::fmt(template, &[("number", &number)])
+                };
+                let [r, g, b, _] = color.to_rgba8(1.0);
+                let srgb = box_color(color);
+                wells[i] = Swatch::new(name.clone(), srgb).well().show(ui).clicked.then_some(srgb);
+                edits[i] = HexField::hex(name, Bind::given(Rgba::rgb(r, g, b))).show(ui).events.committed().copied();
+            }
         });
-        if let Some((_, pair)) = picked.and_then(|n| GRID_COLOR_PRESETS.iter().find(|(p, _)| *p == n)) {
-            fields.set("gridColors", entries_value(*pair));
+    });
+    if let Some((_, pair)) = picked.and_then(|n| GRID_COLOR_PRESETS.iter().find(|(p, _)| *p == n)) {
+        fields.set("gridColors", entries_value(*pair));
+    }
+    for (i, (well, edit)) in wells.into_iter().zip(edits).enumerate() {
+        if let Some(srgb) = well {
+            cx.pick_color(GRID_KEYS[i], srgb);
         }
-        for (i, (well, edit)) in wells.into_iter().zip(edits).enumerate() {
-            if let Some(srgb) = well {
-                cx.pick_color(GRID_KEYS[i], srgb);
-            }
-            if let Some(Rgba([r, g, b, _])) = edit {
-                set_grid_entry(fields, &setup, i, &Color::rgb8(r, g, b));
-            }
+        if let Some(Rgba([r, g, b, _])) = edit {
+            // The field shows and takes display colors.
+            set_grid_entry(fields, setup, i, &Color::from_display_rgb([r, g, b].map(|v| f32::from(v) / 255.0)));
         }
-        shown.output
-    })
+    }
+    shown.output
 }
 
 /// Takes the colors the Color Picker answered into their entries of the pair. When the dialog holds
@@ -487,10 +499,11 @@ fn entries_value(pair: [Color; 2]) -> FieldValue {
 /// canvas's transparency grid cell size: the first color in the top-left cell. It shows the grid
 /// whatever Simulate Colored Paper and View › Show Transparency Grid are, and changes nothing in
 /// the document.
-fn grid_preview_row(setup: DocSetup, display: Display) -> Param {
+fn grid_preview_row(setup: DocSetup, grid: GridView) -> Param {
     Param::custom("gridPreview", "", move |ui, fields, _| {
         let (size, colors) = preview_grid(&json_map(fields), &setup);
-        let colors = colors.map(|c| crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c)));
+        let colors = grid.profiles.scoped(|| colors.map(|c| crate::panels::c32(&c)));
+        let colors = colors.map(|c| crate::display_profile::color32(grid.display.as_deref(), c));
         crate::canvas::transparency_grid_preview(tl!("Transparency Grid"), size, colors).show(ui)
     })
 }
@@ -584,10 +597,9 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
-    for (key, label, kind, working) in
-        [("rgbProfile", tl!("RGB:"), ProfileKind::Rgb, WORKING_RGB), ("cmykProfile", tl!("CMYK:"), ProfileKind::Cmyk, WORKING_CMYK)]
-    {
-        rows.push(choice(key, label, crate::panels::separations::profile_entries(kind, Some(working))));
+    let profiles = crate::panels::separations::rgb_cmyk_profile_entries([Some(WORKING_RGB), Some(WORKING_CMYK)]);
+    for ((key, label), entries) in [("rgbProfile", tl!("RGB:")), ("cmykProfile", tl!("CMYK:"))].into_iter().zip(profiles) {
+        rows.push(choice(key, label, entries));
     }
     rows
 }
@@ -909,6 +921,144 @@ mod tests {
         assert_eq!(dialog_grid(&panel.app()), ["#123456", LIGHT[1]].map(hex).to_vec());
         panel_ok(&mut panel);
         assert_eq!(panel.app().session.active().unwrap().doc.setup.grid_colors, ["#123456", LIGHT[1]].map(hex));
+    }
+
+    /// The Transparency tab of a Display P3 document whose first grid color is `first`, drawn in the panel harness.
+    fn wide_space_grid(first: &str) -> Panel {
+        let mut panel = undrawn_wide_space_grid(first);
+        panel.frame();
+        panel.frame();
+        panel
+    }
+
+    /// [`wide_space_grid`] before the dialog's first pass.
+    fn undrawn_wide_space_grid(first: &str) -> Panel {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        app.run("swatch.new", json!({"name": "Setup blue", "color": "#336699"})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        app.run("document.setup", json!({"gridColors": [first, "#cccccc"]})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1280.0, 1100.0));
+        panel.app().run("file.documentSetup", json!({})).unwrap();
+        set(&panel.app(), panel.ctx(), "tab", json!("Transparency"));
+        panel
+    }
+
+    /// The color that the hex field of the first grid color shows.
+    fn first_grid_hex(panel: &Panel) -> Option<Color> {
+        panel.value_role("Grid Colors: 1", Role::TEXT_INPUT).and_then(|value| Color::from_hex(&value))
+    }
+
+    /// With another drawing in front, the grid colors keep showing through the profile of the drawing the dialog opened
+    /// on, and a picker opened from one of them lists that drawing's swatches.
+    #[test]
+    fn grid_colors_show_through_their_own_drawings_profile() {
+        use crate::tests::panel_harness::{behind_an_srgb_drawing, previews_of};
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_colors_show_through_their_own_drawings_profile") {
+            return;
+        }
+        let mut panel = undrawn_wide_space_grid("#2a7b9d");
+        let [own, front] = behind_an_srgb_drawing(&mut panel.app(), hex("#2a7b9d"));
+        // The grid preview draws a texture of 2 × 2 cells, uploaded when the dialog first draws it.
+        let uploads: Vec<_> = (0..4).flat_map(|_| panel.paint_at(1.0).1).collect();
+        let tiles: Vec<_> = uploads
+            .iter()
+            .map(|(_, delta)| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image
+            })
+            .filter(|image| image.size == [2, 2])
+            .map(|image| image.pixels.clone())
+            .collect();
+        assert!(tiles.contains(&tile(&own.to_hex(), "#cccccc")), "the grid preview: {tiles:?}");
+        assert!(!tiles.contains(&tile(&front.to_hex(), "#cccccc")), "the grid preview: {tiles:?}");
+        assert_eq!([own, front].map(|color| previews_of(&mut panel, color) > 0), [true, false], "the grid color's swatch");
+        assert_eq!(first_grid_hex(&panel), Some(own));
+
+        panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+        panel.frame();
+        let picker = panel.app().dialogs().unwrap().with(|h| h.get::<ColorPickerDialog>().map(craft::ui::dialog::StackDialog::id));
+        let picker = picker.expect("the grid color opens the Color Picker");
+        let ctx = panel.ctx().clone();
+        panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+        panel.frame();
+        assert!(panel.shows("Setup blue"), "the picker lists the swatches of the drawing the dialog opened on");
+    }
+
+    /// When the drawing the dialog opened on closes, even before the dialog's first pass, the grid color keeps showing
+    /// through that drawing's profile, and a picker opened from it reads its RGB numbers through the same profile.
+    #[test]
+    fn a_grid_colors_picker_keeps_the_closed_drawings_profile() {
+        use crate::tests::panel_harness::behind_an_srgb_drawing;
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_keeps_the_closed_drawings_profile") {
+            return;
+        }
+        let mut panel = undrawn_wide_space_grid("#608090");
+        let [own, _] = behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
+        panel.app().run("swatch.new", json!({"name": "Front blue", "color": "#336699"})).unwrap();
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        assert_eq!(panel.app().session.documents().len(), 1, "only the front drawing is left");
+        panel.frame();
+        panel.frame();
+        assert_eq!(first_grid_hex(&panel), Some(own), "the dialog keeps the closed drawing's color");
+
+        panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+        panel.frame();
+        let channels = ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(channels, ["96", "128", "144"], "the grid color's numbers in the closed drawing's RGB space");
+
+        let picker = panel.app().dialogs().unwrap().with(|h| h.get::<ColorPickerDialog>().map(craft::ui::dialog::StackDialog::id));
+        let picker = picker.expect("the grid color opens the Color Picker");
+        let ctx = panel.ctx().clone();
+        panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Front blue"), "the picker omits the front drawing's swatches");
+    }
+
+    /// A Color Picker open on a grid color keeps its RGB numbers when another drawing comes in front, and once the
+    /// dialog's drawing has closed.
+    #[test]
+    fn an_open_grid_color_picker_keeps_its_own_drawings_numbers() {
+        use crate::tests::panel_harness::behind_an_srgb_drawing;
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::an_open_grid_color_picker_keeps_its_own_drawings_numbers") {
+            return;
+        }
+        let mut panel = wide_space_grid("#608090");
+        panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+        panel.frame();
+        let channels = |panel: &Panel| ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(channels(&panel), ["96", "128", "144"], "its drawing is in front");
+        behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
+        panel.frame();
+        panel.frame();
+        assert_eq!(channels(&panel), ["96", "128", "144"], "behind another drawing");
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(channels(&panel), ["96", "128", "144"], "once its drawing has closed");
+    }
+
+    /// A hex code typed into a grid color's field is the color the field then shows, also where the document's RGB space
+    /// gives those numbers another color.
+    #[test]
+    fn a_typed_grid_color_is_the_color_it_shows() {
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::a_typed_grid_color_is_the_color_it_shows") {
+            return;
+        }
+        let mut panel = wide_space_grid("#ffffff");
+        panel.click_role("Grid Colors: 1", Role::TEXT_INPUT);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("2a7b9d");
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(dialog_grid(&panel.app())[0].to_hex(), "#2a7b9d");
+        panel_ok(&mut panel);
+        assert_eq!(panel.app().session.active().unwrap().doc.setup.grid_colors[0].to_hex(), "#2a7b9d");
     }
 
     /// The bleed fields line up in their two columns whatever their captions' widths: Bottom starts where Top does,
@@ -1465,6 +1615,9 @@ mod tests {
 
     #[test]
     fn grid_picker_preserves_display_rgb_in_working_space() {
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_picker_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };

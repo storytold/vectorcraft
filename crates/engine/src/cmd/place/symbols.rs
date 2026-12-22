@@ -13,7 +13,7 @@ use std::sync::Arc;
 use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::pattern::{place_unlinked_masks, transform_pattern_paints};
+use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
 };
@@ -43,7 +43,7 @@ pub(super) fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) 
     let mut fitter = Fitter::new(src, &placement);
     let mut shows = Shows::default();
     for n in nodes.iter() {
-        fitter.shows(n, false, &mut shows);
+        fitter.shows(n, MaskScope::default(), false, &mut shows);
     }
     let shown = fitter.resolve_all(&shows, Affine::IDENTITY, None, 0);
     if fitter.too_many {
@@ -198,7 +198,8 @@ struct Shown {
     /// The symbol's place in the document's list; `None` for one it does not have.
     index: Option<usize>,
     xf: Affine,
-    /// Whether it is in an unlinked opacity mask, which an instance of the art does not place.
+    /// Whether it is in an opacity mask that an instance of the art does not place: an unlinked one
+    /// outside a graph's design copies ([`MaskScope`]).
     unplaced: bool,
 }
 
@@ -335,7 +336,7 @@ impl<'a> Fitter<'a> {
             return shows.clone();
         }
         let mut shows = Shows::default();
-        self.shows(&self.src.symbols[index].art, false, &mut shows);
+        self.shows(&self.src.symbols[index].art, MaskScope::default(), false, &mut shows);
         let shows = Rc::new(shows);
         self.read.insert(index, shows.clone());
         shows
@@ -383,18 +384,20 @@ impl<'a> Fitter<'a> {
         !self.too_many
     }
 
-    /// Add what `n` shows to `out`; `unplaced` when it is in an unlinked opacity mask.
-    fn shows(&self, n: &Node, unplaced: bool, out: &mut Shows) {
+    /// Add what `n`, in the scope `outer`, shows to `out`; `unplaced` when it is in an opacity mask
+    /// that an instance of the art does not place.
+    fn shows(&self, n: &Node, outer: MaskScope, unplaced: bool, out: &mut Shows) {
+        let scope = outer.at(n);
         out.nodes += 1;
-        out.changes = out.changes || self.placement.changes(n);
+        out.changes = out.changes || self.placement.changes(n, scope);
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             out.instances.push(Shown { index: self.index.get(symbol.as_str()).copied(), xf: *xf, unplaced });
         }
         if let Some(mask) = n.extras().mask.as_deref() {
-            self.shows(&mask.art, unplaced || !mask.linked, out);
+            self.shows(&mask.art, scope.mask_art(), unplaced || !scope.moves(mask), out);
         }
         for c in n.children().into_iter().flatten() {
-            self.shows(c, unplaced, out);
+            self.shows(c, scope, unplaced, out);
         }
     }
 
@@ -558,9 +561,10 @@ impl Placement {
         if (w - 1.0).abs() > 1e-9 || (h - 1.0).abs() > 1e-9 { (w, h) } else { (1.0, 1.0) }
     }
 
-    /// Whether [`Self::place`] changes object `n` of a symbol's art itself.
-    fn changes(&self, n: &Node) -> bool {
-        n.extras().mask.as_ref().is_some_and(|mask| !mask.linked)
+    /// Whether [`Self::place`] changes object `n` of a symbol's art itself, `scope` being the scope
+    /// of its mask.
+    fn changes(&self, n: &Node, scope: MaskScope) -> bool {
+        n.extras().mask.as_ref().is_some_and(|mask| !scope.moves(mask))
             || has_tiles(&n.appearance.items)
             || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|ap| has_tiles(&ap.items)))
             || overrides_tiles(n)
@@ -577,9 +581,9 @@ impl Placement {
     }
 
     /// Place what symbol art `art` draws in the file's coordinates. Its other geometry stays: the
-    /// instances place it.
+    /// instances place it, the unlinked masks of a graph's design copies included.
     fn place(&self, art: &mut Node) {
-        place_unlinked_masks(art, self.m, Scaling::default());
+        place_unlinked_masks(art, self.m, Scaling::default(), MaskScope::default());
         each_mut(art, &mut |n| {
             transform_pattern_paints(n, self.m);
             place_override_tiles(n, self.m);
@@ -688,6 +692,50 @@ mod tests {
         let mask = &inner.extras().mask.as_ref().unwrap().art;
         assert_eq!(mask.geometric_bounds(), Some(Rect::new(30.0, 40.0, 50.0, 60.0)));
         assert_eq!(fill_xf(mask), m);
+    }
+
+    /// The instances of a symbol place the unlinked mask of a graph's copy of a design with the copy,
+    /// so it does not take the placement a second time. The unlinked mask of another object in the
+    /// graph takes it once, and a symbol with masks on design copies only stays as it is.
+    #[test]
+    fn unlinked_masks_of_graph_design_copies_in_symbol_art_stay() {
+        let mut d = Document::new(100.0, 100.0);
+        let dot = square(&mut d, Paint::solid(Color::BLACK));
+        symbol(&mut d, "Dot", dot);
+        let mut masked = |design: bool| {
+            let mut bar = square(&mut d, Paint::solid(Color::BLACK));
+            let shape = square(&mut d, Paint::solid(Color::BLACK));
+            let shown = instance(&mut d, "Dot");
+            let mut mask = OpacityMask::new(Node::group(d.alloc_id(), vec![Arc::new(shape), Arc::new(shown)]), true);
+            mask.linked = false;
+            bar.extras_mut().mask = Some(Box::new(mask));
+            bar.extras_mut().graph_design_art = design;
+            Arc::new(bar)
+        };
+        let (only, copy, other) = (masked(true), masked(true), masked(false));
+        for (name, members) in [("Copies", vec![only]), ("Mixed", vec![copy, other])] {
+            let mut graph = Node::group(d.alloc_id(), members);
+            graph.extras_mut().graph = Some(Box::default());
+            symbol(&mut d, name, graph);
+        }
+        let before = d.symbols[1].clone();
+        let m = Affine::new([2.0, 0.0, 0.0, 2.0, 30.0, 40.0]);
+        {
+            let placement = Placement::of(m).unwrap();
+            let shows = Fitter::new(&d, &placement).read_symbol(2);
+            assert_eq!(shows.instances.iter().map(|s| s.unplaced).collect::<Vec<_>>(), [false, true]);
+        }
+        let mut nodes = vec![instance(&mut d, "Copies"), instance(&mut d, "Mixed")];
+
+        fit(&mut d, &mut nodes, m);
+
+        assert_eq!((shows(&nodes[0]), shows(&nodes[1])), ("Copies", "Mixed"));
+        assert_eq!(d.symbols.iter().find(|s| s.name == "Copies"), Some(&before));
+        let shapes = art(&d, "Mixed").children().unwrap().iter().map(|n| {
+            let mask = &n.extras().mask.as_ref().unwrap().art;
+            mask.children().unwrap()[0].geometric_bounds().unwrap()
+        });
+        assert_eq!(shapes.collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(30.0, 40.0, 50.0, 60.0)]);
     }
 
     /// Effects scale even in symbols nested more deeply than the object depth limit.
@@ -1036,7 +1084,7 @@ mod tests {
             let mut fitter = Fitter::new(&d, &placement);
             let mut shown = Shows::default();
             for n in &nodes {
-                fitter.shows(n, false, &mut shown);
+                fitter.shows(n, MaskScope::default(), false, &mut shown);
             }
             let copies = fitter.resolve_all(&shown, Affine::IDENTITY, None, 0);
             assert!(copies.iter().all(|copy| *copy == Some(0)));
