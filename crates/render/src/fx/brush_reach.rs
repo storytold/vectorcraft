@@ -53,7 +53,7 @@ struct SymbolBrushBounds {
     reach: f64,
 }
 
-type FileBrushKey = (*const Document, *const Node, usize);
+type FileBrushKey = (*const Document, *const Node, usize, u32);
 type BrushMeasurement = (Option<Rect>, f64);
 // The retained read keeps both source addresses valid for the lifetime of the cache.
 type FileBrushes = RefCell<HashMap<FileBrushKey, (Arc<ReadDocument>, BrushMeasurement)>>;
@@ -72,7 +72,7 @@ struct Measure<'a, 'd> {
     inline_depth: Cell<u32>,
     /// Source brush bounds and reach, one per symbol and set of appearance changes in this document.
     symbol_brushes: RefCell<HashMap<String, Vec<SymbolBrushBounds>>>,
-    /// Source brush bounds and reach of placed files, shared across documents at each nesting depth.
+    /// Source brush bounds and reach of placed files, shared across documents at each placed document and inline nesting depth.
     file_brushes: &'a FileBrushes,
 }
 
@@ -188,7 +188,7 @@ impl Measure<'_, '_> {
                 let (b, reach) = if exact {
                     self.file_brush_bounds(&read)
                 } else {
-                    let key = (Arc::as_ptr(&read.doc), Arc::as_ptr(&read.art), self.depth);
+                    let key = (Arc::as_ptr(&read.doc), Arc::as_ptr(&read.art), self.depth, self.inline_depth.get());
                     let cached = self.file_brushes.borrow().get(&key).map(|(_, b)| *b);
                     if let Some(b) = cached {
                         b
