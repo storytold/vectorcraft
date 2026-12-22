@@ -10,7 +10,9 @@
 //! exporters add a file format that `document.export` writes, and importers one that
 //! `document.open` reads (`fileio::plugin_formats`); a panel answers the events of its panel with
 //! `plugin.panelEvent`, its commands run as one `command.batch` (only those [`panel_may_run`]
-//! lets it run, with no file access).
+//! lets it run, with no file access). A script runs an installed object filter with `plugin.run`,
+//! as part of the run's one undo step, and no other command here
+//! ([`crate::script::refused_to_scripts`]).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
 //! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
