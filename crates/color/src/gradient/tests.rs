@@ -144,6 +144,23 @@ fn a_span_in_inks_keeps_the_inks_at_its_ends() {
     assert_eq!(g.span_in_inks(0.25, 0.75), g.span(0.25, 0.75), "a Perceptual gradient mixes in display colors");
 }
 
+/// An off-center midpoint keeps the amounts of ink too, whether the piece starts there, ends there
+/// or runs past it.
+#[test]
+fn a_span_in_inks_keeps_the_inks_at_a_midpoint() {
+    let cmyk = |m, k| Color::cmyk(0.0, m, 0.0, k);
+    for [a, half, b] in [[cmyk(1.0, 0.0), cmyk(0.5, 0.5), cmyk(0.0, 1.0)], [0.0, 0.5, 1.0].map(Color::gray)] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+        g.stops[0].midpoint = 0.25;
+        let colors = |s: Gradient| s.stops.iter().map(|s| s.color).collect::<Vec<_>>();
+        assert_eq!(colors(g.span_in_inks(0.25, 1.0)), [half, b], "from the midpoint");
+        assert_eq!(colors(g.span_in_inks(1.0, 0.25)), [b, half], "back to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 0.25)), [a, half], "up to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 1.0)), [a, half, b], "past the midpoint");
+        assert_eq!(colors(g.span(0.25, 1.0))[0], Color::lerp(&a, &b, 0.5), "a piece in display colors mixes in them");
+    }
+}
+
 /// `SpotMix::Inks` separates the stops of a document drawn in CMYK, whatever model they are in.
 #[test]
 fn two_spot_inks_overlap_in_the_given_inks() {
