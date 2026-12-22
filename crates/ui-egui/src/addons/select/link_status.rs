@@ -4,6 +4,7 @@
 //! selected and what was left out. Everything goes through `addon.select.byLinkStatus`; the dialog
 //! lists what `links.list` reports.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, keyed};
@@ -314,7 +315,9 @@ pub(crate) struct Fields {
 pub(crate) struct LinkStatusDialog {
     pub(crate) fields: Fields,
     /// The rows as `links.list` lists them, read once when the dialog opened.
-    pub(crate) rows: Vec<Value>,
+    rows: Vec<Value>,
+    /// The matching display rows, reused for the same search, Show choice and language.
+    visible: Option<VisibleRows>,
 }
 
 /// Opens the dialog on every image and placed document in the layer tree, those selected chosen, All
@@ -325,10 +328,10 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let list = app.session.execute("links.list", &json!({})).unwrap_or_default();
     let rows = canvas_rows(&list);
-    let selected: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    let selected: HashSet<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
     let ids = rows.iter().filter_map(|r| r["id"].as_u64()).filter(|id| selected.contains(id)).collect();
     let fields = Fields { ids, show: "all".into(), search: String::new(), zoom: true };
-    app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows }));
+    app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows, visible: None }));
     Ok(json!({ "dialog": KIND }))
 }
 
@@ -369,6 +372,14 @@ struct Line {
     format: String,
 }
 
+struct VisibleRows {
+    search: String,
+    show: String,
+    folder: Folder,
+    lang: crate::i18n::Lang,
+    lines: Vec<Line>,
+}
+
 /// The tick that flips a row in a toggle edit of the table's check column: `Update`, `Set` and
 /// `Commit` all carry the cell's new state, so a sweep and a press read alike.
 fn ticked(edit: &EditEvent<ToggleEdit<u64>>) -> Option<&ToggleEdit<u64>> {
@@ -382,38 +393,49 @@ fn ticked(edit: &EditEvent<ToggleEdit<u64>>) -> Option<&ToggleEdit<u64>> {
 
 /// The dialog's rows: the search, the Show filter, a table of the images shown (a check, name,
 /// status, format), All / None with the count chosen, and Zoom to Selection.
-fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
+fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value], visible: &mut Option<VisibleRows>) {
     TextField::search(label(tl!("Search images")), Bind::bound(&mut fields.search)).show(ui);
     let shows: Vec<Entry<String>> = SHOW.iter().map(|&(value, text)| Entry::new(value.to_owned(), label(tl!(text)))).collect();
     Field::new(label(tl!("Show:"))).show(ui, |ui, _| {
         Select::new(label(tl!("Show:")), Bind::bound(&mut fields.show), &shows).show(ui);
     });
-    let visible = shown(rows, &fields.search, &fields.show, &Env::of(ui).folder());
-    let lines: Vec<Line> = visible
-        .iter()
-        .filter_map(|r| {
-            Some(Line {
-                id: r["id"].as_u64()?,
-                name: r["name"].as_str().unwrap_or_default().to_owned(),
-                status: status_label(command_status(r)),
-                format: r["format"].as_str().unwrap_or_default().to_owned(),
-            })
+    let folder = Env::of(ui).folder();
+    let lang = crate::i18n::current();
+    if visible.as_ref().is_some_and(|held| held.search != fields.search || held.show != fields.show || held.folder != folder || held.lang != lang) {
+        *visible = None;
+    }
+    let lines = &visible
+        .get_or_insert_with(|| VisibleRows {
+            search: fields.search.clone(),
+            show: fields.show.clone(),
+            folder,
+            lang,
+            lines: shown(rows, &fields.search, &fields.show, &folder)
+                .into_iter()
+                .filter_map(|r| {
+                    Some(Line {
+                        id: r["id"].as_u64()?,
+                        name: r["name"].as_str().unwrap_or_default().to_owned(),
+                        status: status_label(command_status(r)),
+                        format: r["format"].as_str().unwrap_or_default().to_owned(),
+                    })
+                })
+                .collect(),
         })
-        .collect();
-    let ids: Vec<u64> = lines.iter().map(|line| line.id).collect();
-    let on = fields.ids.clone();
+        .lines;
+    let on: HashSet<_> = fields.ids.iter().copied().collect();
     let columns = vec![
         ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::sweepable()),
         ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)),
         ColumnSpec::new(STATUS, label(tl!("Status")), ColumnWidth::Content),
         ColumnSpec::new(FORMAT, label(tl!("Format")), ColumnWidth::Content),
     ];
-    let source = keyed(&ids, |id| *id).with_toggled(|id, column| *column == CHECK && on.contains(id));
+    let source = keyed(lines, |line| line.id).with_toggled(|line, column| *column == CHECK && on.contains(&line.id));
     let out = Table::<u64>::new(label(tl!("Select by Link Status")), columns)
         .select(SelectMode::None)
         .empty(label(tl!("No images match.")))
         .max_rows(LIST_ROWS)
-        .show_items(ui, &source, &mut |id, item| match lines.iter().find(|line| line.id == *id) {
+        .show_items(ui, &source, &mut |id, item| match lines.get(item.at) {
             Some(line) => ListRow::new(line.name.clone())
                 .cells(item.cells())
                 .toggle(ToggleCell::check(CHECK, ToggleState::of(on.contains(id)), "{row}"))
@@ -430,9 +452,11 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(label(tl!("All"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, true);
         }
         if Button::new(label(tl!("None"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, false);
         }
         let count = crate::i18n::fmt(tl!("Chosen: {n} of {total}"), &[("n", &fields.ids.len().to_string()), ("total", &rows.len().to_string())]);
@@ -449,12 +473,12 @@ impl StackDialog for LinkStatusDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Fields>> {
-        let LinkStatusDialog { fields, rows } = self;
+        let LinkStatusDialog { fields, rows, visible } = self;
         let can = !fields.ids.is_empty();
         let shown = FormDialog::new(label(tl!("Select by Link Status")), Bind::bound(fields)).ok_label(label(tl!("Select"))).ok_enabled(can).show(
             ui,
             |ui, _, fields| {
-                body(ui, fields, rows);
+                body(ui, fields, rows, visible);
                 !fields.ids.is_empty()
             },
         );

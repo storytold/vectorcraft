@@ -153,6 +153,26 @@ fn transparent_bitmap() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true }
 }
 
+/// The display background is never part of a transparent Bitmap's ink-composition source.
+#[test]
+fn a_cmyk_bitmap_cutoff_is_independent_of_the_display_background() {
+    use vectorcraft_color::cms::lab::srgb_to_lab;
+    for gray in 110..=145u8 {
+        let lab = srgb_to_lab([f32::from(gray) / 255.0; 3]);
+        let top = Color::Lab { l: lab.l, a: lab.a, b: lab.b };
+        let mut d = doc(ColorMode::Cmyk, Some(Color::WHITE), top, Blend::Normal, 1.0);
+        let layer = d.layers[0].id;
+        Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[1]).appearance.effects.push(transparent_bitmap());
+        let render = |background| {
+            let opts = RenderOptions { background, artboards: false, ..Default::default() };
+            Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10)[0] < 128
+        };
+        // The drawing has its own opaque white backing, so the outer canvas color cannot
+        // determine whether this lightness lies above or below the bitmap cutoff.
+        assert_eq!(render(None), render(Some([gray, gray, gray, 255])), "gray {gray}");
+    }
+}
+
 /// In an RGB document, the ink planes of a CMYK export hold ink where a transparent Bitmap effect
 /// is black on the canvas and none where it is clear: the cutoff reads screen colors in both.
 #[test]

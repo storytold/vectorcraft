@@ -11,7 +11,6 @@ impl Letters {
             return Err("Use a binary font format to preserve named glyphs.".into());
         }
         match format {
-            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
             "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
@@ -41,7 +40,9 @@ pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
         "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
-        "otf" if letters.len() + letters.named_glyphs.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
+        "otf" if !letters.plan.is_variable() && letters.len() + letters.named_glyphs.len() > 64609 => {
+            Err("Use at most 64,609 mapped glyphs for OTF export.".into())
+        }
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
@@ -205,6 +206,108 @@ pub(crate) fn cubic_outline_and_bounds(path: &BezPath) -> Result<(BezPath, Bbox)
     Ok((outline, bounds))
 }
 
+pub(crate) fn transformed_cubic_outline_and_bounds(default: &BezPath, transformed: &BezPath) -> Result<(BezPath, Bbox), String> {
+    let rounded = rounded_cubic(transformed)?;
+    let mut outline = BezPath::new();
+    for (index, ((original, unrounded), contour)) in default.subpaths().zip(transformed.subpaths()).zip(rounded.subpaths()).enumerate() {
+        let area = original.area();
+        let keeps_winding = |points: &[PathEl]| area == 0. || (area * points.area() > 0.);
+        let has_fill = |points: &[PathEl]| crate::font_design::has_fill(&BezPath::from_vec(points.to_vec()));
+        if keeps_winding(contour) && (contour.area() != 0. || !has_fill(original)? || has_fill(contour)?) {
+            outline.extend(contour.iter().copied());
+            continue;
+        }
+        // A different rounding phase can retain a contour's fill and winding.
+        let unrounded = BezPath::from_vec(unrounded.to_vec());
+        let recovered = cubic_rounding_phases(&unrounded)
+            .take(32)
+            .find_map(|phase| {
+                let (outline, _) = cubic_outline_and_bounds(&(craft_geom::Affine::translate((phase, 0.)) * &unrounded)).ok()?;
+                if !keeps_winding(outline.elements()) {
+                    return None;
+                }
+                let trial: BezPath = transformed
+                    .subpaths()
+                    .zip(rounded.subpaths())
+                    .enumerate()
+                    .flat_map(|(i, (source, target))| {
+                        let area = target.area();
+                        if i == index {
+                            outline.elements()
+                        } else if area == 0. || area * source.area() < 0. {
+                            source
+                        } else {
+                            target
+                        }
+                    })
+                    .copied()
+                    .collect();
+                check_cubic_topology(transformed, &trial).ok()?;
+                Some(outline)
+            })
+            .ok_or("A variable OTF contour cannot preserve its fill or winding on the font grid.")?;
+        outline.extend(recovered.iter());
+    }
+    check_cubic_topology(default, &outline)?;
+    let bounds = measured_cubic_bounds(&outline)?;
+    Ok((outline, bounds))
+}
+
+pub(crate) fn check_cubic_topology(before: &BezPath, after: &BezPath) -> Result<(), String> {
+    use craft_geom::{FillRule, PathData};
+
+    if before == after {
+        return Ok(());
+    }
+    let winding_counts = |path: &BezPath| {
+        let shape = craft_pathops::try_normalize(&PathData::from_bezpath(path), FillRule::NonZero)
+            .map_err(|error| format!("The variable OTF contours could not be checked.\n{error}"))?;
+        Ok::<_, String>(shape.to_bezpath().subpaths().fold([0, 0], |mut counts, contour| {
+            let area = contour.area();
+            if area != 0. {
+                counts[usize::from(area < 0.)] += 1;
+            }
+            counts
+        }))
+    };
+    let changed = || "A variable OTF contour cannot preserve its fill or winding on the font grid.".to_owned();
+    if winding_counts(before)? != winding_counts(after)? {
+        return Err(changed());
+    }
+    for (before, after) in before.subpaths().zip(after.subpaths()) {
+        if before != after && winding_counts(&BezPath::from_vec(before.to_vec()))? != winding_counts(&BezPath::from_vec(after.to_vec()))? {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
+fn cubic_rounding_phases(path: &BezPath) -> impl Iterator<Item = f64> {
+    let mut edges = vec![-0.5, 0., 0.5];
+    for element in path.iter() {
+        let mut edge = |p: Point| edges.push((-p.x).rem_euclid(1.) - 0.5);
+        match element {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => edge(p),
+            PathEl::CurveTo(a, b, p) => {
+                edge(a);
+                edge(b);
+                edge(p);
+            }
+            PathEl::QuadTo(a, p) => {
+                edge(a);
+                edge(p);
+            }
+            PathEl::ClosePath => {}
+        }
+    }
+    edges.sort_unstable_by(f64::total_cmp);
+    edges.dedup();
+    let mut phases: Vec<_> = edges.windows(2).map(|pair| f64::midpoint(pair[0], pair[1])).collect();
+    phases.extend(edges);
+    phases.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    phases.into_iter().filter(|phase| *phase != 0.)
+}
+
 fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
     if !crate::font_design::has_fill(path)? {
         return Err("Remove stray points and collapsed contours.".into());
@@ -223,10 +326,16 @@ pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borro
 }
 
 pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox, Vec<u8>), String> {
+    let (positioned, bounds) = positioned_cubic_outline(path, offset)?;
+    Ok((bounds, charstring(&positioned, width)?))
+}
+
+pub(crate) fn positioned_cubic_outline(path: &BezPath, offset: i32) -> Result<(BezPath, Bbox), String> {
     // Quantize before translating so crossing the origin preserves the glyph's width.
     let rounded = rounded_cubic(path)?;
-    let positioned = position_outline(&rounded, offset)?;
-    Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
+    let positioned = if offset == 0 { rounded } else { position_outline(&rounded, offset)?.into_owned() };
+    let bounds = measured_cubic_bounds(&positioned)?;
+    Ok((positioned, bounds))
 }
 
 pub(crate) fn cff_data(glyphs: Vec<(String, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
@@ -490,6 +599,77 @@ mod tests {
         assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn cubic_topology_rejects_rounding_away_a_lobe_of_a_crossing_contour() -> Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L4,100 L0,100 L0.4,0 Z").map_err(|error| error.to_string())?;
+        let rounded = rounded_cubic(&path)?;
+        assert!(check_cubic_topology(&path, &rounded).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_keeps_thin_and_reversing_contours() -> Result<(), String> {
+        for triangle in ["M0,0 L1,1 L4,3 Z", "M0,0 L1,2 L3,5 Z"] {
+            let path = BezPath::from_svg(triangle).map_err(|error| error.to_string())?;
+            let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+            let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+            assert!(rounded.area() * path.area() > 0., "the rounded contour keeps its original winding: {triangle}");
+        }
+        let path = BezPath::from_svg("M0,0 L1,2 L1,3 Z").map_err(|error| error.to_string())?;
+        let transformed = craft_geom::Affine::new([1., 0., 12_f64.to_radians().tan(), 1., 0., 0.]) * &path;
+        let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+        assert!(rounded.area() * path.area() > 0., "the slanted contour keeps its original winding");
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_a_counter_that_cannot_reopen() {
+        let mut path = Rect::new(1., 0., 4., 100.).to_path(0.1);
+        path.extend(Rect::new(2., 10., 3., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_a_counter_that_touches_the_outer_outline() {
+        let mut path = Rect::new(2., 0., 5., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 10., 4., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_recovers_an_enclosed_counter() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 20., 100.).to_path(0.1);
+        path.extend(Rect::new(2., 10., 3., 90.).to_path(0.1).reverse_subpaths());
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        let (rounded, _) = transformed_cubic_outline_and_bounds(&path, &transformed)?;
+        assert!([1.5, 2.5].into_iter().any(|x| rounded.winding(Point::new(x, 50.)) == 0));
+        assert_ne!(rounded.winding(Point::new(10., 50.)), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_refuses_two_components_that_touch() {
+        let mut path = Rect::new(0., 0., 2., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 0., 10., 100.).to_path(0.1));
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
+    }
+
+    #[test]
+    fn transformed_cubic_rounding_detects_a_split_and_a_join_in_the_same_glyph() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 2., 100.).to_path(0.1);
+        path.extend(Rect::new(3., 0., 10., 100.).to_path(0.1));
+        path.extend(
+            BezPath::from_svg("M0,200 L5,200 L5,250 L3,250 L3,350 L5,350 L5,400 L0,400 L0,350 L2,350 L2,250 L0,250 Z")
+                .map_err(|error| error.to_string())?,
+        );
+        let transformed = craft_geom::Affine::scale_non_uniform(0.75, 1.) * &path;
+        assert!(transformed_cubic_outline_and_bounds(&path, &transformed).is_err());
         Ok(())
     }
 

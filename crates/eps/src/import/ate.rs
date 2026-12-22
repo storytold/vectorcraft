@@ -762,9 +762,9 @@ pub(crate) fn record_version(v: &str) -> Option<&str> {
     (!v.is_empty() && v.len() <= MAX_FONT_VERSION).then_some(v)
 }
 
-/// A font as type is set in it: family, style and the version it names
-/// ([`super::text::document_font`]).
-type Font = (String, String, Option<String>);
+/// A font as type is set in it: family, style, the version it names and the PostScript name it
+/// keeps ([`super::text::document_font_kept`]).
+type Font = (String, String, Option<String>, Option<String>);
 
 /// A font of a text document's font list, as its record (a `CoolTypeFont`) names it.
 #[derive(Debug, Default)]
@@ -785,9 +785,9 @@ struct DocFont {
 
 impl DocFont {
     /// The font type set in this record's font takes: the installed copy it names
-    /// ([`super::text::document_font`]).
+    /// ([`super::text::document_font_kept`]).
     fn font(&self) -> &Font {
-        self.font.get_or_init(|| super::text::document_font(&self.name, self.version.as_deref(), self.widths.as_deref()))
+        self.font.get_or_init(|| super::text::document_font_kept(&self.name, self.version.as_deref(), self.widths.as_deref()))
     }
 }
 
@@ -2517,7 +2517,8 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
 /// `to_text` (the document → its text space), where they stay as the document has them, and its
 /// swatch colours linked to their swatches.
 fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
-    let (family, style, version) = s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None));
+    let (family, style, version, postscript) =
+        s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
     let paint = |color: Option<Color>, styled: &Option<Paint>| match (color, styled) {
         // A pattern that can't be placed (the type's text space out of range) keeps the colour.
@@ -2534,6 +2535,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         font_family: family,
         font_style: style,
         font_version: version,
+        font_postscript: postscript,
         size: s.size * scale,
         // Auto leading stays auto: the layout gives each line the paragraph's share of the largest
         // type on it, as the file's own layout does ("The largest leading value in a line of type
