@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
-use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
@@ -11,12 +11,11 @@ use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, i
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::oncanvas::{holding, stored_offset};
-use super::super::switch_or;
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
-    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param,
+    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
 };
 
 // ---------- Gradient mesh ----------
@@ -1004,18 +1003,76 @@ fn image_mesh_samples(
     Ok((samples, warning.into_iter().chain(bpc_skipped.then_some(CMYK_BPC_WARNING)).collect()))
 }
 
+/// Fail an edit of points of the objects `ids` if their bounds or any grid point or handle end
+/// lie outside the canvas's coordinate range or are not finite. The bounds can miss interior grid points.
+/// `Session::edit` checks the selected objects alone, and a command can name others. The edits of a
+/// top object's outline check its points themselves ([`check_outline_points`]).
+pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let grids_in_range = ids.iter().filter_map(|id| d.node(*id)).all(|n| match &n.kind {
+        NodeKind::Mesh(m) => m.points.iter().all(|q| in_range(q.p) && q.handles.iter().all(|h| in_range(q.p + *h))),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { points, handles, .. } => {
+                points.iter().copied().all(in_range) && points.iter().zip(handles).all(|(p, hs)| hs.iter().all(|h| in_range(*p + *h)))
+            }
+            _ => true,
+        },
+        _ => true,
+    });
+    if !grids_in_range || !crate::sanity::objects_in_range(d, ids) {
+        return Err(out_of_range(cmd));
+    }
+    Ok(())
+}
+
+/// Is `p` finite and inside the canvas's coordinate range?
+fn in_range(p: Point) -> bool {
+    let limit = crate::coord_limit();
+    p.x.abs() <= limit && p.y.abs() <= limit
+}
+
+fn out_of_range(cmd: &str) -> EngineError {
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::coord_limit()))
+}
+
+/// The anchors and handle ends ([`live::outline_handles`]) of a top object's outline `path` that
+/// are not [`in_range`], by the anchor's number and `None` for the anchor or its handle's number.
+fn far_outline_points(path: &PathData) -> BTreeMap<(usize, Option<usize>), Point> {
+    let mut far = BTreeMap::new();
+    let anchors = path.subpaths.iter().flat_map(|sp| sp.anchors.iter().enumerate().map(move |(i, a)| (live::outline_handles(sp, i), a)));
+    for (number, ([to_next, to_previous, ..], a)) in anchors.enumerate() {
+        let ends = [(Some(0), a.h_out, to_next != Vec2::ZERO), (Some(1), a.h_in, to_previous != Vec2::ZERO)];
+        let points = std::iter::once((None, a.p, true)).chain(ends);
+        far.extend(points.filter(|(_, p, there)| *there && !in_range(*p)).map(|(handle, p, _)| ((number, handle), p)));
+    }
+    far
+}
+
+/// Fail an edit that puts an anchor or handle end of a top object's outline `path` outside the
+/// canvas's coordinate range: the curve's bounds can miss a handle end. The points that were
+/// outside `before` it ([`far_outline_points`]), as a path's handles can be, may stay there.
+fn check_outline_points(path: &PathData, before: &BTreeMap<(usize, Option<usize>), Point>, cmd: &str) -> Result<()> {
+    let stayed = far_outline_points(path).iter().all(|(of, p)| before.get(of) == Some(p));
+    if stayed { Ok(()) } else { Err(out_of_range(cmd)) }
+}
+
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh
 /// envelope's grid too (see [`edit_grid`]).
 fn with_mesh<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, envelopes: bool, f: impl FnOnce(&mut GradientMesh) -> Result<T>) -> Result<T> {
     let id = object_param(p, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
-    s.edit(label, move |d, _| edit_grid(d, id, cmd, envelopes, f))
+    s.edit(label, move |d, _| {
+        let result = edit_grid(d, id, cmd, envelopes, f)?;
+        check_edited_mesh_bounds(d, &[id], cmd)?;
+        Ok(result)
+    })
 }
 
 /// The grid an edit of envelope `n`'s points starts from: a mesh envelope's own grid, or a warp's
-/// grid ([`live::warp_grid`]), which the edit turns into a mesh envelope. `None` for other nodes.
+/// grid ([`live::warp_grid`]), which the edit turns into a mesh envelope. An error while its contents
+/// are edited. `None` for other nodes.
 pub(super) fn envelope_edit_grid(n: &Node, cmd: &str) -> Option<Result<GradientMesh>> {
-    let NodeKind::Envelope { kind, .. } = &n.kind else { return None };
+    let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return None };
     match &**kind {
+        EnvelopeKind::Mesh { .. } | EnvelopeKind::Warp { .. } if *editing => Some(Err(contents_edited(cmd))),
         EnvelopeKind::Mesh { rows, cols, points, handles } => {
             Some(live::envelope_grid(*rows, *cols, points, handles).ok_or_else(|| bad(cmd, "the envelope's mesh is malformed")))
         }
@@ -1100,12 +1157,156 @@ fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut Gr
     Ok(r)
 }
 
+/// Is `n` a top object envelope, whose outline's anchors the point commands edit?
+pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
+}
+
+/// A top object envelope's outline and the anchors its corners lie on.
+type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
+
+/// The error of an edit of an envelope's points while its contents are edited.
+pub(super) fn contents_edited(cmd: &str) -> EngineError {
+    bad(cmd, "the envelope's contents are being edited: finish Edit Contents first")
+}
+
+/// The outline of top object envelope `n`, to edit; refused while its contents are edited.
+fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
+    let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    if *editing {
+        return Err(contents_edited(cmd));
+    }
+    Ok((path, corners))
+}
+
+/// An edit of one anchor of a top object's outline, given its envelope's id.
+type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
+
+/// Run `f` on anchors `points` of top object envelope `n`'s outline
+/// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
+/// outside the coordinate range).
+fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
+    let id = n.id;
+    let (path, corners) = outline_mut(n, cmd)?;
+    let far = far_outline_points(path);
+    live::reshape_outline(path, corners, |path| {
+        let pairs = live::outline_anchor_pairs(path, points);
+        if pairs.len() != points.len() {
+            return Err(bad(cmd, "index out of range"));
+        }
+        for (si, ai) in pairs {
+            f(id, path.anchor_mut(si, ai).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+        }
+        check_outline_points(path, &far, cmd)
+    })
+}
+
+/// Remove anchors `points` from the outline of top object envelope `id`, which stays a top object
+/// envelope ([`live::remove_outline_anchors`]).
+fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    if !d.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
+    let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    if points.last().is_some_and(|i| *i >= path.anchor_count()) {
+        return Err(bad(cmd, "index out of range"));
+    }
+    let far = far_outline_points(path);
+    // The numbers the anchors left have now. A subpath that would keep one anchor goes whole.
+    let (mut kept, mut start) = (vec![], 0);
+    for sp in &path.subpaths {
+        let end = start + sp.anchors.len();
+        let left: Vec<usize> = (start..end).filter(|i| !points.contains(i)).collect();
+        if left.len() >= 2 || left.len() == sp.anchors.len() {
+            kept.extend(left);
+        }
+        start = end;
+    }
+    if live::remove_outline_anchors(path, corners, points) {
+        let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
+        if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
+            return Err(out_of_range(cmd));
+        }
+        check_edited_mesh_bounds(d, &[id], cmd)
+    } else {
+        Err(bad(cmd, format!("a top object's outline keeps at least {} anchor points", live::MIN_OUTLINE_ANCHORS)))
+    }
+}
+
+/// Remove points `points` of object `id`: the interior mesh lines through them on a gradient mesh or
+/// a mesh or warp envelope (a warp becomes a mesh envelope), or those anchors of a top object
+/// envelope's outline ([`remove_anchors`]). Fails when there is no line to remove, when too few anchors would
+/// be left, and while an envelope's contents are edited.
+pub(in crate::cmd) fn remove_points(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    if d.node(id).is_some_and(is_top_object) {
+        return remove_anchors(d, id, points, cmd);
+    }
+    edit_grid(d, id, cmd, true, |m| {
+        if points.last().is_some_and(|i| *i >= m.points.len()) {
+            return Err(bad(cmd, "index out of range"));
+        }
+        if m.remove_lines_through(points) { Ok(()) } else { Err(bad(cmd, "only interior mesh lines can be deleted")) }
+    })?;
+    check_edited_mesh_bounds(d, &[id], cmd)
+}
+
+/// Place anchor `index` of top object envelope `id`'s outline, or the end of its `handle`, at `q`
+/// (one undo step; none when it is there already). Handles on an open outline's straight closing
+/// segment are refused. `p.independent` as in `object.mesh.movePoint`.
+pub(super) fn place_outline_point(
+    s: &mut Session,
+    id: NodeId,
+    (index, handle): (usize, Option<usize>),
+    q: Point,
+    p: &Value,
+    cmd: &str,
+) -> Result<()> {
+    let independent = switch_or(p, "independent", false, cmd)?;
+    let place = |n: &mut Node| {
+        let (path, corners) = outline_mut(n, cmd)?;
+        let far = far_outline_points(path);
+        live::reshape_outline(path, corners, |path| {
+            let past = || bad(cmd, "index out of range");
+            let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
+            let sp = path.subpaths.get_mut(si).ok_or_else(past)?;
+            match handle {
+                Some(h) if live::set_outline_handle(sp, ai, h, q, independent) => {}
+                Some(0 | 1) => return Err(bad(cmd, "an open outline has no handle on its straight closing segment")),
+                Some(_) => {
+                    return Err(bad(cmd, "an anchor of a top object's outline has only handle 0 (to the next anchor) and 1 (to the one before)"));
+                }
+                None => {
+                    let a = sp.anchors.get_mut(ai).ok_or_else(past)?;
+                    a.translate(q - a.p);
+                    a.p = q;
+                }
+            }
+            check_outline_points(path, &far, cmd)
+        })
+    };
+    let doc = &s.doc()?.doc;
+    if !doc.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
+    let mut edited = doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let before = edited.kind.clone();
+    place(&mut edited)?;
+    if edited.kind == before {
+        return Ok(());
+    }
+    s.edit("Move Envelope Point", |d, _| {
+        place(d.node_mut(id).ok_or(EngineError::NoNode(id))?)?;
+        check_edited_mesh_bounds(d, &[id], cmd)
+    })
+}
+
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
@@ -1133,20 +1334,33 @@ fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     Ok(merged.into_iter().collect())
 }
 
-/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an index out of range
-/// fails it, changing nothing); with `envelopes`, on warp and mesh envelopes' points too. When `f`
-/// changes no point, nothing changes and no undo step is recorded.
+/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
+/// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
+/// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
+/// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
     items: &[(NodeId, BTreeSet<usize>)],
     cmd: &str,
     label: &str,
-    envelopes: bool,
+    anchors: Option<AnchorEdit>,
     mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
+    let envelopes = anchors.is_some();
     let doc = &s.doc()?.doc;
     let mut changes = false;
     for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = doc.node(*id).filter(|n| is_top_object(n))
+        {
+            if !doc.is_editable(*id) {
+                return Err(bad(cmd, "the object is hidden or locked"));
+            }
+            let mut edited = n.clone();
+            edit_anchors(&mut edited, points, cmd, anchors)?;
+            changes |= edited.kind != n.kind;
+            continue;
+        }
         let mut m = grid_to_edit(doc, *id, cmd, envelopes)?;
         for i in points {
             let q = m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?;
@@ -1160,6 +1374,12 @@ fn with_points(
     }
     s.edit(label, |d, _| {
         for (id, points) in items {
+            if let Some(anchors) = anchors
+                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+            {
+                edit_anchors(n, points, cmd, anchors)?;
+                continue;
+            }
             edit_grid(d, *id, cmd, envelopes, |m| {
                 for i in points {
                     f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
@@ -1167,7 +1387,8 @@ fn with_points(
                 Ok(())
             })?;
         }
-        Ok(())
+        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+        check_edited_mesh_bounds(d, &ids, cmd)
     })
 }
 
@@ -1221,7 +1442,7 @@ pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
-    with_points(s, &items, C, "Mesh Point Color", false, |_, pt| {
+    with_points(s, &items, C, "Mesh Point Color", None, |_, pt| {
         if let Some(c) = &paint {
             pt.set_paint(c);
         }
@@ -1239,6 +1460,12 @@ pub(super) fn mesh_move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let handle = handle_param(p, C)?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        place_outline_point(s, id, (index, handle), q, p, C)?;
+        return ok();
+    }
+    // A mesh's handles are always independent.
+    switch_or(p, "independent", false, C)?;
     if warp_point_stays(&s.doc()?.doc, id, index, handle, q, C)? {
         return ok();
     }
@@ -1282,10 +1509,15 @@ pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
     // The move as each mesh is stored.
     let offsets: BTreeMap<NodeId, Vec2> = items.iter().map(|(id, _)| (*id, if drawn { stored_offset(doc, *id, d) } else { d })).collect();
+    let offset = |id: NodeId| offsets.get(&id).copied().unwrap_or(d);
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(offset(id));
+        Ok(())
+    };
     // `Session::edit` refuses a move past the canvas's coordinate range.
     let edit = |s: &mut Session| {
-        with_points(s, &items, C, "Move Mesh Points", true, |id, pt| {
-            pt.p += offsets.get(&id).copied().unwrap_or(d);
+        with_points(s, &items, C, "Move Mesh Points", Some(&anchors), |id, pt| {
+            pt.p += offset(id);
             Ok(())
         })
     };
@@ -1349,9 +1581,9 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.deletePoint";
     let index = index_param(p, "index", C)?;
-    with_mesh(s, p, C, "Delete Mesh Point", true, |m| {
-        if m.remove_point_lines(index) { Ok(()) } else { Err(bad(C, "only interior mesh lines can be deleted")) }
-    })?;
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    let label = if s.doc()?.doc.node(id).is_some_and(is_top_object) { "Delete Anchor Point" } else { "Delete Mesh Point" };
+    s.edit(label, |d, _| remove_points(d, id, &BTreeSet::from([index]), C))?;
     ok()
 }
 

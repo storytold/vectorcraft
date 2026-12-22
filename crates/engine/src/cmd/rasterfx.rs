@@ -762,8 +762,8 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
 /// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
-/// is grouped with the image under its id, name and transparency, and the clip group's clipping
-/// path does not clip the image.
+/// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
+/// the group shown and unlocked, and the clip group's clipping path does not clip the image.
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
@@ -772,6 +772,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             let mut inner = m.clone();
             inner.id = d.alloc_id();
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
+            (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
             // Knockout is between the object's own parts (a blend's steps): it stays with them,
             // so the image doesn't knock out the art over it.
