@@ -143,8 +143,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                ui.glyphs_panel.clone(),
-                ui.glyphs_font.clone(),
+                borrowed(ctx, "glyphs-panel-settings", &ui.glyphs_panel),
+                borrowed(ctx, "glyphs-panel-font", &ui.glyphs_font),
                 ui.glyphs_marked,
                 session.tool_wants_text(),
                 prefs.show_character_alternates,
