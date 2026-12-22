@@ -1969,7 +1969,10 @@ fn printed_boxes(n: &Arc<Node>) -> (Vec<[i64; 4]>, Vec<Arc<Node>>) {
 fn a_layers_appearance_is_written_without_its_template_sublayers() {
     let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
     let copies = serde_json::json!({"moveH": 5, "copies": 2});
-    for look in [None, Some(half), Some(copies)] {
+    // Each look and the template's blue square as the canvas shows it: in its place, scaled about the
+    // center of all the layer's art, (45, 35), and the copy farthest from the original.
+    let looks = [(None, [6000, 4000, 8000, 6000]), (Some(half), [5250, 3750, 6250, 4750]), (Some(copies), [7000, 4000, 9000, 6000])];
+    for (look, blue) in looks {
         for in_symbol in [false, true] {
             let read = |drawn: bool| {
                 let mut doc = Document::new(100.0, 80.0);
@@ -1990,7 +1993,8 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
             }
             let [notes] = kept.as_slice() else { panic!("{look:?}, in a symbol {in_symbol}: {} layers that don't print", kept.len()) };
             assert!(notes.is_template() && notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
-            assert!(!notes.children().unwrap().is_empty(), "{look:?}, in a symbol {in_symbol}: the template's art");
+            let held: Vec<_> = notes.children().unwrap().iter().flat_map(|c| printed_boxes(c).0).collect();
+            assert_eq!(held, [blue], "{look:?}, in a symbol {in_symbol}: the template's art");
         }
     }
 }
@@ -2024,7 +2028,8 @@ fn template_sublayers_inside_a_template_layer_keep_their_art() {
     doc.layers = vec![Arc::new(around)];
     let mut found = [vec![], vec![]];
     boxes(&baked(&doc).unwrap().layers[0], false, &mut found);
-    let (green, blue) = (found[0].last().unwrap(), found[1].last().unwrap());
+    // The green square comes before the layer's fill, which also paints the shape of the blue one.
+    let (green, blue) = (found[0].first().unwrap(), found[1].last().unwrap());
     let apart = [blue[0] - green[0], blue[1] - green[1]];
     assert!((apart[0] - 25.0).abs() < 1e-6 && (apart[1] - 15.0).abs() < 1e-6, "the squares at half their distance: {apart:?}");
 
@@ -2051,9 +2056,9 @@ fn template_sublayers_inside_a_template_layer_keep_their_art() {
         assert!(!art.is_empty(), "{look:?}, in a filled layer {in_filled}: the layer's art");
         assert_eq!(art, without, "{look:?}, in a filled layer {in_filled}: the layer's appearance");
         assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}, in a filled layer {in_filled}: the template sublayer's art");
-        if look.is_none() {
-            assert_eq!(notes, [[60.0, 40.0, 80.0, 60.0]]);
-        }
+        // The Transform scales the square about the center of all the layer's art, (45, 35).
+        let blue = if look.is_none() { [60.0, 40.0, 80.0, 60.0] } else { [52.5, 37.5, 62.5, 47.5] };
+        assert_eq!(notes, [blue], "{look:?}, in a filled layer {in_filled}: the template sublayer's square");
     }
 }
 
@@ -2072,7 +2077,9 @@ fn a_template_sublayer_in_an_intertwine_object_keeps_its_art() {
     let baked = baked(&doc).unwrap();
     let held = baked.node(id).unwrap().children().unwrap();
     assert_eq!(held.iter().map(|n| n.id).collect::<Vec<_>>(), ids);
-    assert!(held[1].is_template() && held[1].visible && held[1].children().unwrap().len() == 1, "the template sublayer's art");
+    assert!(held[1].is_template() && held[1].visible, "the template sublayer");
+    let art: Vec<_> = held[1].children().unwrap().iter().map(|n| n.geometric_bounds()).collect();
+    assert_eq!(art, [Some(Rect::new(60.0, 40.0, 80.0, 60.0))], "the template sublayer's art");
 }
 
 /// The objects of a template sublayer that is put back have ids that no other object has, and the

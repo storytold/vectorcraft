@@ -1118,18 +1118,17 @@ fn an_eps_carries_its_template_sublayers_for_editing() {
 fn an_editing_copy_with_template_sublayers_matches_the_page() {
     use vectorcraft_doc::{Document, Node};
 
-    // The boxes of the paths that print, and how many paths the layer `Notes` holds.
-    fn read(n: &Node, boxes: &mut Vec<[i64; 4]>, notes: &mut Option<usize>) {
-        if n.name.as_deref() == Some("Notes") {
-            let held = n.children().map_or(0, Vec::len);
-            *notes = Some(notes.unwrap_or(0) + held);
-        } else {
-            if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
-                boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
-            }
-            for c in n.children().into_iter().flatten() {
-                read(c, boxes, notes);
-            }
+    // The boxes of the paths that print, to a tenth of a point, and those of the paths in the layer
+    // `Notes`, which is a template layer.
+    fn read(n: &Node, in_notes: bool, boxes: &mut [Vec<[i64; 4]>; 2]) {
+        let notes = n.name.as_deref() == Some("Notes");
+        assert!(!notes || n.is_template(), "Notes stays a template layer");
+        let in_notes = in_notes || notes;
+        if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
+            boxes[usize::from(in_notes)].push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            read(c, in_notes, boxes);
         }
     }
     let open = |doc: &Document, format: &str| {
@@ -1144,14 +1143,22 @@ fn an_editing_copy_with_template_sublayers_matches_the_page() {
             let r = load::load_with("a.ai", &bytes, &opts).unwrap();
             (r.doc, r.warnings)
         };
-        let (mut boxes, mut held) = (vec![], None);
-        doc.layers.iter().for_each(|l| read(l, &mut boxes, &mut held));
-        (boxes, held, notes)
+        let mut boxes = [vec![], vec![]];
+        doc.layers.iter().for_each(|l| read(l, false, &mut boxes));
+        let [printed, held] = boxes;
+        (printed, held, notes)
     };
     for look in LOOKS {
+        // The green square, which the page scales about its own center, and the template's blue one,
+        // which the canvas scales about the center of both, (45, 35).
+        let (green, blue) = if look == "fill" { ([100, 100, 300, 300], [600, 400, 800, 600]) } else { ([150, 150, 250, 250], [525, 375, 625, 475]) };
         for format in ["ai", "eps"] {
             let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| open(&dressed_layer(look, s).0, format));
-            assert_eq!(template.1, Some(1), "{look}, {format}: the layers are used, {:?}", template.2);
+            // The layers are used. An EPS can come in on another page origin, so the blue square is
+            // measured from the green one.
+            let (x, y) = template.0.first().map_or((0, 0), |b| (b[0] - green[0], b[1] - green[1]));
+            let held: Vec<_> = template.1.iter().map(|b| [b[0] - x, b[1] - y, b[2] - x, b[3] - y]).collect();
+            assert_eq!(held, [blue], "{look}, {format}: the template's art, {:?}", template.2);
             assert_eq!(template.0, empty.0, "{look}, {format}: the art that prints");
             // A note says how much the layers differ from the page.
             assert_eq!(template.2, empty.2, "{look}, {format}: the template adds no difference");
