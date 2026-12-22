@@ -17,15 +17,14 @@
 //! embeds, and where the Import PDF Text As preference is).
 //!
 //! Use for This Document uses the fonts in the folder next to the document from there, while it is
-//! open; the module `beside` has its fields.
+//! open. See `beside` for its fields.
 //!
-//! On the desktop, Download gets the fonts that the built-in font list has under the same names from
-//! the internet; the module `download` has its fields.
+//! On the desktop, Download gets fonts from the internet using the built-in font list. See `download` for its fields.
 //!
-//! Confirming runs Find Fonts if `discard` is set. Otherwise it acts on `download` or `stopDownload` when requested,
-//! uses the fonts next to the document when `useForDocument` is set, or searches `searchFolder` when set. With none of
-//! those requests, confirming adds the chosen files when Add Fonts is enabled. A download, stop, or search keeps the
-//! dialog open.
+//! Confirming runs Find Fonts if `discard` is set. Otherwise it handles `download` or `stopDownload`, then
+//! `useForDocument`, then `searchFolder`. With none of those requests, confirming adds the chosen files if
+//! Add Fonts is enabled. Starting or stopping a download or starting a search keeps the dialog open. The dialog
+//! closes if no fonts are missing by the time the download would start.
 //!
 //! The dialog has no app, so what needs one (a search, a download, Find Font, adding or using the files) is
 //! the answer it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
@@ -232,9 +231,9 @@ impl MissingFontsDialog {
 }
 
 /// Checks an automation confirm before the host takes the dialog's answer.
-pub(crate) fn check_confirm(app: &VectorcraftApp, host: &DialogHost, params: &Value) -> Result<(), String> {
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &mut DialogHost, params: &Value) -> Result<(), String> {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
-    let Some(dialog) = host.get_by_id::<MissingFontsDialog>(id) else { return Ok(()) };
+    let Some(dialog) = host.get_mut_by_id::<MissingFontsDialog>(id) else { return Ok(()) };
     if dialog.state.discard {
         return Ok(());
     }

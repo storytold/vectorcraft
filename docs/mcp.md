@@ -21798,11 +21798,12 @@ folders more than 8 levels below the `Fonts` folder are skipped. The first 64 fo
 Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
 document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
 
-No command downloads a font. In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the
-missing fonts that the font list built into the app has under exactly the same family and style, or PostScript name, with
-their source and license, into the font store the Craft apps share. It makes no request before Download is pressed, and
-only the person using a Craft app turns font downloads on. `docs/control-protocol.md` lists the dialog's fields. These
-are VectorCraft's own rules. The web build downloads no fonts.
+In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
+list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
+into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
+font downloads on, with their own click. After that, a download starts when Download is pressed or when automation sets
+the dialog's `download` field and confirms it (`answer_dialog`). `docs/control-protocol.md` lists the dialog's fields.
+These are VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
 frame threaded with it) is drawn in a font that isn't available as named, as `text.missingFonts` reads them, opens a
