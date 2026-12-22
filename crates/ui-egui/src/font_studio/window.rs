@@ -1,6 +1,7 @@
 //! What the Create Font window shows: the sample and its preview, the settings on tabs, and the check and export row.
 
 use craft::theme::variant::Variant;
+use craft::ui::contract::FieldLayout;
 use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
 use serde_json::Value;
 
@@ -121,23 +122,19 @@ pub(super) struct Contents<'a> {
     pub(super) asked: Asked,
 }
 
+/// A narrow form puts its labels above the fields.
+fn fitted_field(ui: &egui::Ui, label: &'static str) -> Field<'static> {
+    let field = Field::new(label);
+    if ui.available_width() < NARROW_SELECT { field.layout(FieldLayout::Above) } else { field }
+}
+
 /// A text row with its label in the labels' column. → whether the text changed.
 fn text_row(ui: &mut egui::Ui, label: &'static str, value: &mut String) -> bool {
     let before = value.clone();
-    Field::new(label).show(ui, |ui, _| {
+    fitted_field(ui, label).show(ui, |ui, _| {
         TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
     });
     *value != before
-}
-
-/// A slider row for a whole number with its label in the labels' column. → whether the number changed.
-fn slider_row(ui: &mut egui::Ui, label: &'static str, value: &mut u16, max: u16) -> bool {
-    let mut number = f64::from(*value);
-    Field::new(label).show(ui, |ui, _| {
-        SliderField::new(label, Bind::bound(&mut number), 0.0..=f64::from(max)).step(1.0).layout(SliderFieldLayout::Inline).show(ui);
-    });
-    let number = number.round().clamp(0., f64::from(max)) as u16;
-    std::mem::replace(value, number) != number
 }
 
 impl Contents<'_> {
@@ -217,7 +214,7 @@ impl Contents<'_> {
         let label = self.tr("Sample");
         let hint = self.tr("The preview shows up to 80 characters per line and clips text at the right edge.");
         let before = self.s.sample.clone();
-        Field::new(label).show(ui, |ui, _| {
+        fitted_field(ui, label).show(ui, |ui, _| {
             let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(2).tab_inserts(false).escape_keeps().limit(None);
             sample.tooltip(hint).show(ui);
         });
@@ -251,6 +248,7 @@ impl Contents<'_> {
         let gaps = (PREVIEW_LINES - 1) as f32 * ui.spacing().item_spacing.y;
         let height = PREVIEW_LINES as f32 * line.y + gaps;
         egui::ScrollArea::vertical().id_salt("font-preview").max_height(height).min_scrolled_height(line.y).show(ui, |ui| {
+            let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
             ui.set_min_height(line.y);
             let Some(picture) = &live.shown else { return error(ui) };
             for (index, (image, text)) in picture.rows.iter().zip(&picture.lines).enumerate() {
@@ -317,7 +315,7 @@ impl Contents<'_> {
         self.asked.add = self.asked.add.or(add);
         self.import(ui);
         let mut changed = false;
-        ui.collapsing(tr("Glyph components and anchors"), |ui| {
+        section(ui, tr("Glyph components and anchors"), |ui| {
             for (caption, value) in [
                 ("Components (Á=A+´@300:720)", &mut self.s.features.components),
                 ("Base anchors (A=top:300:700)", &mut self.s.features.base_anchors),
@@ -339,7 +337,7 @@ impl Contents<'_> {
     fn import(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        egui::CollapsingHeader::new(tr("Import font outlines")).default_open(self.st.is_none()).show(ui, |ui| {
+        section_header(ui, tr("Import font outlines")).default_open(self.st.is_none()).show(ui, |ui| {
             let label = tr("Characters to import");
             ui.label(label);
             let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
@@ -367,7 +365,7 @@ impl Contents<'_> {
         let picked = self.picked;
         let s = &mut *self.s;
         let assign = &mut self.asked.assign;
-        ui.collapsing(tr("Assign glyph artboards"), |ui| {
+        section(ui, tr("Assign glyph artboards"), |ui| {
             ui.label(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order."));
             let label = tr("Characters to assign");
             ui.label(label);
@@ -430,18 +428,18 @@ impl Contents<'_> {
         let s = &mut *self.s;
         let mut changed = false;
         FieldGroup::new(tr("Spacing")).show(ui, |ui, _| {
-            changed |= slider_row(ui, tr("Baseline from top (1,000 units)"), s.baseline.get_or_insert(800), 1000);
+            changed |= captioned_slider(ui, s.baseline.get_or_insert(800), 0..=1000, tr("Baseline from top (1,000 units)"));
             let fitted = s.auto_space;
             Checkbox::new(Bind::bound(&mut s.auto_space)).label(tr("Fit margins to visible outlines")).show(ui);
             changed |= s.auto_space != fitted;
             if s.auto_space {
-                changed |= slider_row(ui, tr("Margin on each side"), &mut s.margin, 500);
+                changed |= captioned_slider(ui, &mut s.margin, 0..=500, tr("Margin on each side"));
             }
         });
         if s.auto_space && !s.features.glyph_metrics.is_empty() {
             ui.label(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins."));
         }
-        ui.collapsing(tr("Font metrics"), |ui| {
+        section(ui, tr("Font metrics"), |ui| {
             let baseline = s.baseline.unwrap_or(800) as i16;
             let metrics = &mut s.features.font_metrics;
             for (caption, field, initial, range) in [
@@ -450,7 +448,7 @@ impl Contents<'_> {
                 ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
                 ("X-height", &mut metrics.x_height, 500, 1..=16000),
             ] {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut enabled = field.is_some();
                     let toggle = ui.checkbox(&mut enabled, tr(caption));
                     if toggle.changed() {
@@ -462,11 +460,11 @@ impl Contents<'_> {
                     }
                 });
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = ui.label(tr("Line gap"));
                 changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = ui.label(tr("Space advance"));
                 changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
             });
@@ -477,7 +475,7 @@ impl Contents<'_> {
                 .announce(Politeness::Polite)
                 .show(ui);
         });
-        ui.collapsing(tr("Glyph metrics"), |ui| {
+        section(ui, tr("Glyph metrics"), |ui| {
             let label = tr("Character for custom metrics");
             ui.label(label);
             let character = TextField::new(label, Bind::bound(&mut s.metric_character)).limit(None).escape_keeps().show(ui).response.id;
@@ -494,7 +492,7 @@ impl Contents<'_> {
             egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
                     ui.push_id(*ch, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(ch.to_string());
                             let advance = ui.label(format!("{} {ch}", tr("Advance")));
                             let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
@@ -542,14 +540,16 @@ impl Contents<'_> {
         let mut changed = false;
         FieldGroup::new(tr("Kerning")).show(ui, |ui, _| {
             changed |= text_row(ui, tr("Kerning (AV -60, To -30)"), &mut s.pairs);
-            slider_row(ui, tr("Target gap"), s.gap.get_or_insert(50), 500);
         });
-        if Button::new(tr("Suggest Kerning")).show(ui).clicked() {
-            *action = Some("kern");
-        }
+        ui.horizontal_wrapped(|ui| {
+            slider_in_row(ui, s.gap.get_or_insert(50), 0..=500, tr("Target gap"));
+            if Button::new(tr("Suggest Kerning")).show(ui).clicked() {
+                *action = Some("kern");
+            }
+        });
         ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
         changed |= kerning_ui(ui, s, &st.doc, &FrameGlyphMapping::new(), lang);
-        ui.collapsing(tr("Apply kerning to groups"), |ui| {
+        section(ui, tr("Apply kerning to groups"), |ui| {
             let left = ui.label(tr("Left characters"));
             ui.text_edit_singleline(&mut s.kern_left).labelled_by(left.id);
             let right = ui.label(tr("Right characters"));
@@ -570,7 +570,7 @@ impl Contents<'_> {
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let s = &mut *self.s;
         let mut changed = false;
-        egui::CollapsingHeader::new(tr("Family style")).default_open(true).show(ui, |ui| {
+        section_header(ui, tr("Family style")).default_open(true).show(ui, |ui| {
             let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
             let style =
                 Select::new(tr("Style"), Bind::given(s.features.style), &entries).show(ui).events.committed().copied().unwrap_or(s.features.style);
@@ -584,7 +584,7 @@ impl Contents<'_> {
                 changed = true;
             }
             if matches!(style, Style::Italic | Style::BoldItalic) {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let label = ui.label(tr("Italic angle in degrees"));
                     changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
                 });
@@ -592,13 +592,13 @@ impl Contents<'_> {
             if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
                 ui.label(tr("Named weight instances"));
                 let weight = s.instance_weight.get_or_insert(700);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let weight_label = ui.label(tr("Weight"));
                     ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
                     let name_label = ui.label(tr("Style name"));
-                    ui.push_id((s.uid, "instance-name"), |ui| {
-                        ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
-                    });
+                    // An id scope here would limit the field to the rest of the row, so the field carries its own id.
+                    let name = egui::TextEdit::singleline(&mut s.instance_name).id_salt((s.uid, "instance-name"));
+                    ui.add(name).labelled_by(name_label.id);
                     if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
                         s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
                         changed = true;
@@ -620,7 +620,7 @@ impl Contents<'_> {
             }
             let mut remove = None;
             for (weight, name) in &s.features.weight_instances {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!("{weight} {name}"));
                     if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
                         remove = Some(*weight);
@@ -633,7 +633,7 @@ impl Contents<'_> {
             }
             let mut remove_master = None;
             for (weight, rules) in &s.features.intermediate_masters {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!("{weight} {rules}"));
                     if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
                         remove_master = Some(*weight);
@@ -646,7 +646,7 @@ impl Contents<'_> {
             }
             changed |= ui.checkbox(&mut s.features.width_axis, tr("Width axis")).changed();
             if s.features.width_axis {
-                changed |= ui.add(egui::Slider::new(&mut s.features.preview_width, 75..=100).text(tr("Preview width (%)"))).changed();
+                changed |= captioned_slider(ui, &mut s.features.preview_width, 75..=100, tr("Preview width (%)"));
             }
             let upright = matches!(s.features.style, Style::Regular | Style::Bold);
             changed |= ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
@@ -654,7 +654,7 @@ impl Contents<'_> {
                 ui.label(tr("The slant axis requires upright base outlines."));
             }
             if s.features.slant_axis {
-                changed |= ui.add(egui::Slider::new(&mut s.features.preview_slant, -12..=0).text(tr("Preview slant (degrees)"))).changed();
+                changed |= captioned_slider(ui, &mut s.features.preview_slant, -12..=0, tr("Preview slant (degrees)"));
             }
         });
         let layers = format!("{} · C@gradient", tr("Color layers (A=B#FF0000+C#0066FF)"));
@@ -663,7 +663,7 @@ impl Contents<'_> {
         changed |= ui.text_edit_singleline(&mut f.weight_masters).labelled_by(label.id).changed();
         if !f.weight_masters.is_empty() {
             ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2."));
-            changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
+            changed |= captioned_slider(ui, &mut f.preview_weight, 400..=900, tr("Preview weight"));
         }
         let label = ui.label(layers);
         changed |= ui.text_edit_singleline(&mut f.layers).labelled_by(label.id).changed();
@@ -686,9 +686,9 @@ impl Contents<'_> {
         let s = &mut *self.s;
         let action = &mut self.asked.action;
         let mut changed = false;
-        egui::CollapsingHeader::new(tr("OpenType features")).default_open(true).show(ui, |ui| {
+        section_header(ui, tr("OpenType features")).default_open(true).show(ui, |ui| {
             ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Import Feature File…")).clicked() {
                     *action = Some("fea-import");
                 }
@@ -706,9 +706,9 @@ impl Contents<'_> {
                 changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
             }
             if !f.alternates.is_empty() {
-                changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
+                changed |= captioned_slider(ui, &mut f.preview_alternate, 0..=32, tr("Preview alternate (0 for original)"));
             }
-            ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
+            section(ui, tr("Small caps, fractions and contextual alternates"), |ui| {
                 for (caption, rules) in [
                     ("Small caps (a=ᴀ)", &mut f.small_caps),
                     ("Fractions (1/2=½)", &mut f.fractions),
@@ -757,7 +757,7 @@ impl Contents<'_> {
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let metadata = &mut self.s.features.metadata;
         let mut changed = false;
-        egui::CollapsingHeader::new(tr("Font metadata")).default_open(true).show(ui, |ui| {
+        section_header(ui, tr("Font metadata")).default_open(true).show(ui, |ui| {
             for (caption, value) in [
                 ("Version (for example 1.025)", &mut metadata.version),
                 ("Designer", &mut metadata.designer),
@@ -826,7 +826,8 @@ impl Contents<'_> {
         let action = &mut self.asked.action;
         let format = s.export_format.unwrap_or(EXPORTS[0]);
         let entries = EXPORTS.map(|ext| Entry::new(ext, tr(export_name(ext))));
-        Row::new().wrap(true).show(ui, |ui, _| {
+        let narrow = ui.available_width() < NARROW_SELECT;
+        let actions = |ui: &mut egui::Ui, action: &mut Option<&'static str>| {
             if Button::new(tr("Save Settings")).show(ui).clicked() {
                 *action = Some("settings");
             }
@@ -836,13 +837,25 @@ impl Contents<'_> {
             if Button::new(tr("Spacing proof")).show(ui).clicked() {
                 *action = Some("spacing");
             }
-            if let Some(picked) = Select::new(tr("Export format"), Bind::given(format), &entries).show(ui).events.committed() {
+        };
+        let mut export = |ui: &mut egui::Ui, action: &mut Option<&'static str>| {
+            let formats = Select::new(tr("Export format"), Bind::given(format), &entries);
+            if let Some(picked) = fitted_select(ui, formats).show(ui).events.committed() {
                 s.export_format = Some(*picked);
             }
             if Button::new(tr("Export")).variant(Variant::PRIMARY).show(ui).clicked() {
                 *action = Some(format);
             }
-        });
+        };
+        if narrow {
+            ui.horizontal_wrapped(|ui| actions(ui, action));
+            export(ui, action);
+        } else {
+            Row::new().wrap(true).show(ui, |ui, _| {
+                actions(ui, action);
+                export(ui, action);
+            });
+        }
     }
 
     /// What the last check, export or suggestion did, and what went wrong.

@@ -8,10 +8,10 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce,
+    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
 };
 use craft::ui::dialog::Dialog;
-use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -331,7 +331,7 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
 fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
     let tr = |text| crate::i18n::tr(lang, text);
     let mut changed = false;
-    ui.collapsing(tr("Unicode variation sequences"), |ui| {
+    section(ui, tr("Unicode variation sequences"), |ui| {
         ui.label(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph."));
         TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
         TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
@@ -363,7 +363,7 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         }
         let mut remove = None;
         for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
                 ui.label(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph"))));
                 if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
@@ -384,7 +384,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
     if studio.features.layers.trim().is_empty() && studio.features.palettes.is_empty() {
         return false;
     }
-    ui.collapsing(tr("Color palettes"), |ui| {
+    section(ui, tr("Color palettes"), |ui| {
         studio.refresh_palette_colors(doc);
         let Some(cache) = studio.palette_colors.as_ref() else { return };
         let colors = &cache.colors;
@@ -404,7 +404,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                 for (index, layer) in layers.iter().enumerate() {
                     let occurrence = layers[..index].iter().filter(|previous| *previous == layer).count();
                     ui.push_id((ch, layer, occurrence), |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(*layer);
                             let number = index + 1;
                             let glyph = ch.to_string();
@@ -479,7 +479,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             features.preview_palette = selected;
             changed = true;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(count < 15 && !colors.is_empty(), egui::Button::new(tr("Add palette"))).clicked() {
                 features.palettes.push(Default::default());
                 features.preview_palette = count + 1;
@@ -505,7 +505,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("#{key}"));
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
@@ -566,7 +566,7 @@ fn metric_label(metric: Metric) -> &'static str {
 fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&'static str>, lang: crate::i18n::Lang) -> bool {
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     let mut changed = false;
-    ui.collapsing(tr("Linked glyph metrics"), |ui| {
+    section(ui, tr("Linked glyph metrics"), |ui| {
         ui.label(tr("Linked values update when you set a link or select Update linked metrics."));
         let target_label = tr("Target character");
         ui.label(target_label);
@@ -832,6 +832,7 @@ impl Studio {
             && revision != self.revision
         {
             self.revision = revision;
+            self.master_view.invalidate(revision);
             self.drop_preview();
             self.clear_specimen_notice();
         }
@@ -1509,10 +1510,11 @@ fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, la
         let label = format!("{} — {} ({}, {})", family, style, face.index + 1, format);
         Entry::new(Some(face.index), label).enabled(face.format.is_some())
     }));
-    if let Some(&choice) = Select::new(tr("Font collection face"), Bind::given(pending.selected), &entries).show(ui).events.committed() {
+    let faces = Select::new(tr("Font collection face"), Bind::given(pending.selected), &entries);
+    if let Some(&choice) = fitted_select(ui, faces).show(ui).events.committed() {
         pending.selected = choice;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if Button::new(tr("Import selected face")).enabled(pending.selected.is_some()).show(ui).clicked() {
             Some(true)
         } else if Button::new(tr("Cancel")).show(ui).clicked() {
@@ -1535,7 +1537,8 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
             let format = face.sfnt_format.map(|format| format.extension()).unwrap_or_else(|| tr("Unsupported outlines"));
             Entry::new(Some(face.index), format!("{family} — {style} ({}, {format})", face.index + 1)).enabled(face.sfnt_format.is_some())
         }));
-        if let Some(&face) = Select::new(tr("Font collection face"), Bind::given(pending.face), &entries).show(ui).events.committed()
+        let faces = Select::new(tr("Font collection face"), Bind::given(pending.face), &entries);
+        if let Some(&face) = fitted_select(ui, faces).show(ui).events.committed()
             && face != pending.face
         {
             pending.select_face(face);
@@ -1551,7 +1554,7 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
     } else {
         tr("Import selected characters")
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if Button::new(import_label).enabled(pending.face.is_some() && !pending.chosen.is_empty()).show(ui).clicked() {
             Some(true)
         } else if Button::new(tr("Cancel")).show(ui).clicked() {
@@ -1561,6 +1564,61 @@ fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, 
         }
     })
     .inner
+}
+
+/// The header of a section of the dialog. A long title wraps to the width of the dialog; the plain text of an egui
+/// collapsing header never wraps, and in a narrow dialog it would widen the body past the view.
+fn section_header(ui: &egui::Ui, title: &str) -> egui::CollapsingHeader {
+    let width = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
+    let title = egui::WidgetText::from(title).into_galley(ui, Some(egui::TextWrapMode::Wrap), width, egui::TextStyle::Button);
+    egui::CollapsingHeader::new(title)
+}
+
+/// A closed section with [`section_header`] over `body`.
+fn section<R>(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui) -> R) {
+    section_header(ui, title).show(ui, body);
+}
+
+/// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
+/// The dialog keeps its height when a drag narrows it, and under this width the wrapped rows push the open sections
+/// below its bottom edge.
+const LEAST_DIALOG_WIDTH: f32 = 400.;
+
+/// The width under which a select with long entries takes the width of its dialog and cuts a longer face.
+const NARROW_SELECT: f32 = 360.;
+
+/// `select`, as wide as its widest entry, or as the dialog in a narrow dialog: an entry can hold a font's or a set's name.
+fn fitted_select<'a, T: craft::behavior::Value>(ui: &egui::Ui, select: Select<'a, T>) -> Select<'a, T> {
+    if ui.available_width() < NARROW_SELECT { select.sizing(Sizing::FillWidth) } else { select }
+}
+
+/// Shows [`slider_in_row`] on a row of its own.
+fn captioned_slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, caption: &str) -> bool {
+    ui.horizontal_wrapped(|ui| slider_in_row(ui, value, range, caption)).inner
+}
+
+/// Adds a slider, its number field and `caption`, which names both, to a wrapping row, and returns whether the value
+/// changed: a step past an end of the range leaves the value and is no change. The caption wraps to the width of the
+/// dialog; the text of an egui slider never wraps, and in a narrow dialog it would widen the body past the view.
+fn slider_in_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: std::ops::RangeInclusive<N>, caption: &str) -> bool {
+    let before = *value;
+    let rail = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+    // A drag over the number changes it as fast as a drag along the rail; a key steps it by one.
+    let along_rail = (range.end().to_f64() - range.start().to_f64()) / f64::from(ui.spacing().slider_width);
+    let (key, dragging) =
+        ui.input(|input| (input.key_pressed(egui::Key::ArrowUp) || input.key_pressed(egui::Key::ArrowDown), input.pointer.any_down()));
+    let speed = if dragging && !key { along_rail } else { 1. };
+    let number = ui.add(egui::DragValue::new(value).range(range.clone()).speed(speed));
+    // The field limits a value it is given, not the step a key adds to it.
+    if *value < *range.start() {
+        *value = *range.start();
+    } else if *value > *range.end() {
+        *value = *range.end();
+    }
+    let label = ui.label(caption);
+    rail.labelled_by(label.id);
+    number.labelled_by(label.id);
+    *value != before
 }
 
 fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang: crate::i18n::Lang) {
@@ -1580,7 +1638,7 @@ fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang
     let count = pending.characters().len();
     let pages = count.div_ceil(PAGE).max(1);
     pending.page = pending.page.min(pages - 1);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if Button::new(tr("Previous")).enabled(pending.page > 0).show(ui).clicked() {
             pending.page -= 1;
         }
@@ -1617,7 +1675,7 @@ fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang
             }
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(format!("{} / 256 {}", pending.chosen.len(), tr("selected")));
         if Button::new(tr("Clear selection")).enabled(!pending.chosen.is_empty()).show(ui).clicked() {
             pending.chosen.clear();
@@ -1777,7 +1835,7 @@ fn coverage_ui(
     let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
     let mut jump = None;
     let mut add = None;
-    ui.collapsing(tr("Glyph coverage"), |ui| {
+    section(ui, tr("Glyph coverage"), |ui| {
         let label = ui.label(tr("Characters to check"));
         let coverage_input = ui.text_edit_singleline(&mut studio.coverage).labelled_by(label.id);
         if coverage_input.changed() {
@@ -1876,7 +1934,8 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         (GlyphFilter::WeightMastersClear, "Weight master families without findings"),
     ]
     .map(|(filter, label)| Entry::new(filter, tr(label)));
-    if let Some(&picked) = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries).show(ui).events.committed()
+    let filters = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries);
+    if let Some(&picked) = fitted_select(ui, filters).show(ui).events.committed()
         && picked != studio.glyph_filter
     {
         studio.glyph_filter = picked;
@@ -1965,7 +2024,8 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     if studio.character_set >= entries.len() {
         studio.character_set = 0;
     }
-    if let Some(&picked) = Select::new(tr("Character set"), Bind::given(studio.character_set), &entries).show(ui).events.committed() {
+    let sets = Select::new(tr("Character set"), Bind::given(studio.character_set), &entries);
+    if let Some(&picked) = fitted_select(ui, sets).show(ui).events.committed() {
         pick_character_set(studio, picked);
     }
     let label = tr("Character set name");
@@ -1980,7 +2040,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     }
     let valid = (exists || studio.character_sets.len() < MAX_CUSTOM_CHARACTER_SETS) && checked.is_ok();
     let custom = studio.character_set > CHARACTER_SETS.len();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let save = if exists { tr("Replace character set") } else { tr("Save as character set") };
         if Button::new(save).enabled(valid).show(ui).clicked() {
             save_character_set(studio);
@@ -2011,7 +2071,7 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
 }
 
 fn show_set_coverage(ui: &mut egui::Ui, glyphs: &[(char, usize)], custom: &std::collections::BTreeMap<String, String>, lang: crate::i18n::Lang) {
-    ui.collapsing(crate::i18n::tr(lang, "Character set coverage"), |ui| {
+    section(ui, crate::i18n::tr(lang, "Character set coverage"), |ui| {
         for row in character_set_coverage(glyphs, custom) {
             let name = if row.custom { row.name.as_str() } else { crate::i18n::tr(lang, &row.name) };
             let mapped = crate::i18n::tr(lang, "{mapped} of {total} mapped, {missing} missing")
@@ -2028,12 +2088,13 @@ fn glyph_page(ui: &mut egui::Ui, count: usize, page: &mut usize, lang: crate::i1
     let pages = count.div_ceil(PAGE_SIZE).max(1);
     *page = (*page).min(pages - 1);
     if pages > 1 {
-        ui.horizontal(|ui| {
+        // The notice takes the width it is offered, so it stands above the row instead of widening it.
+        let status = format!("{} {} / {pages}", crate::i18n::tr(lang, "Page"), *page + 1);
+        Notice::new(Tone::Neutral, status).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(*page > 0, egui::Button::new(crate::i18n::tr(lang, "Previous page"))).clicked() {
                 *page -= 1;
             }
-            let status = format!("{} {} / {pages}", crate::i18n::tr(lang, "Page"), *page + 1);
-            Notice::new(Tone::Neutral, status).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             if ui.add_enabled(*page + 1 < pages, egui::Button::new(crate::i18n::tr(lang, "Next page"))).clicked() {
                 *page += 1;
             }
@@ -2086,7 +2147,7 @@ fn matches_glyph(ch: char, filter: &str) -> bool {
 fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, mapping: &FrameGlyphMapping, lang: crate::i18n::Lang) -> bool {
     let tr = |message: &'static str| crate::i18n::tr(lang, message);
     let mut changed = false;
-    ui.collapsing(tr("Edit kerning pairs"), |ui| {
+    section(ui, tr("Edit kerning pairs"), |ui| {
         let Ok(mut pairs) = kerning_pairs(&studio.pairs) else {
             ui.label(tr("Correct the kerning rules before editing individual pairs."));
             return;
@@ -2219,6 +2280,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // A tool window: Tab and Shift+Tab move on past its first and last controls to the rest of the window.
     let width = s.min_dialog_width;
+    let least_width = width.max(LEAST_DIALOG_WIDTH);
     let fit_rect = s.fit_dialog_rect;
     let dialog = Dialog::new(crate::i18n::tr(lang, "Create Font").to_owned())
         .modeless()
@@ -2226,7 +2288,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         .initial_focus(Initial::Keep)
         .overlay(|overlay| {
             let focus = overlay.focus.trap(false);
-            overlay.focus(focus).min_size(egui::vec2(width, 0.)).fit_saved_layer_size_to_room(true)
+            overlay.focus(focus).min_size(egui::vec2(least_width, 0.)).fit_saved_layer_size_to_room(true)
         })
         .opened(Bind::bound(&mut open));
     // Settings that need more height than the dialog has make it taller from the same top left, or from where the user
@@ -5380,6 +5442,285 @@ mod tests {
             reset.interact_rect.expand(0.5).contains_rect(reset.rect) && reset.rect.expand(0.5).contains_rect(reset.interact_rect),
             "the Reset metrics interaction rect matches the unclipped rect within 0.5 points"
         );
+
+        // The footer actions stay reachable in the narrowed dialog.
+        for action in ["Save Settings", "Export"] {
+            panel.focus(action);
+            for _ in 0..6 {
+                panel.advance(0.1);
+                panel.frame();
+            }
+            assert!(panel.focused(action) && focused_shows_whole(&panel), "{action} scrolls into the narrowed dialog's view");
+        }
+    }
+
+    /// In a constrained window, the primary actions stay keyboard reachable and uncut.
+    #[test]
+    fn create_font_actions_fit_in_a_narrow_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.frame();
+
+        // The first control in the dialog's body.
+        panel.focus("Import font outlines");
+        assert!(panel.focused("Import font outlines"), "Import font outlines receives focus");
+        for action in ["Save Settings", "Check", "Spacing proof", "Export format", "Export"] {
+            let mut path = Vec::new();
+            for _ in 0..200 {
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                path.push(panel.focus_stop());
+                if panel.focused(action) {
+                    break;
+                }
+            }
+            panel.frame();
+            panel.frame();
+            assert!(panel.focused(action), "Tab reaches {action}, not {} through {path:#?}", panel.focus_stop());
+            assert!(focused_shows_whole(&panel), "{action} fits inside the narrow scroll view");
+        }
+        assert!(panel.rect("Export format").top() > panel.rect("Save Settings").top(), "the action row wraps");
+
+        // With every section open no row is wider than the dialog, and Tab goes through all the controls without losing
+        // the focus.
+        panel.exact_window(egui::vec2(320., 8000.)).frame();
+        panel.frame();
+        let mut app = panel.app();
+        let studio = app.ui.font_studio.as_mut().expect("Create Font is open");
+        studio.sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".into();
+        studio.pairs = "AA -60".into();
+        studio.auto_space = true;
+        studio.instance_name = "Semibold".into();
+        studio.features.weight_masters = "A=B".into();
+        studio.features.alternates = "A=B".into();
+        studio.features.layers = "A=B#FF0000".into();
+        studio.features.palettes = vec![Default::default()];
+        studio.features.preview_palette = 1;
+        studio.features.width_axis = true;
+        studio.features.preview_width = 90;
+        studio.features.slant_axis = true;
+        studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        drop(app);
+        panel.frame();
+        type TabControls = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str], &'static [&'static str]);
+        let tabs: [TabControls; 6] = [
+            (
+                "Glyphs",
+                &["Import font outlines", "Glyph components and anchors", "Assign glyph artboards", "Glyph coverage", "Character set coverage"],
+                &[],
+                &[
+                    "Characters to import",
+                    "Components (Á=A+´@300:720)",
+                    "Mark anchors (choose top or bottom)",
+                    "Family",
+                    "Characters to assign",
+                    "Characters to check",
+                    "Character set",
+                    "Character set name",
+                    "Find a glyph by character or code point",
+                    "Filter glyph artboards",
+                ],
+                &[],
+            ),
+            (
+                "Spacing",
+                &["Font metrics", "Glyph metrics", "Linked glyph metrics"],
+                &[],
+                &[
+                    "Baseline from top (1,000 units)",
+                    "Ascender",
+                    "Space advance",
+                    "Fit margins to visible outlines",
+                    "Margin on each side",
+                    "Character for custom metrics",
+                    "Set custom metrics",
+                    "Advance A",
+                    "Left bearing A",
+                    "Reset metrics A",
+                    "Target character",
+                    "Target metric",
+                    "Source character",
+                    "Source metric",
+                    "Scale",
+                    "Offset",
+                    "Set metric link",
+                ],
+                &["Baseline from top (1,000 units)", "Margin on each side"],
+            ),
+            (
+                "Kerning",
+                &["Edit kerning pairs", "Apply kerning to groups"],
+                &[],
+                &[
+                    "Target gap",
+                    "Suggest Kerning",
+                    "Kerning pair",
+                    "Kerning adjustment in font units",
+                    "Left characters",
+                    "Right characters",
+                    "Set all combinations",
+                ],
+                &["Target gap", "Kerning adjustment in font units"],
+            ),
+            (
+                "Style",
+                &["Color palettes"],
+                &["Family style"],
+                &[
+                    "Style",
+                    "Weight",
+                    "Style name",
+                    "Set instance",
+                    "Intermediate master rules at this weight (A=B)",
+                    "Width axis",
+                    "Preview width (%)",
+                    "Slant axis",
+                    "Preview slant (degrees)",
+                    "Weight masters (A=B)",
+                    "Preview weight",
+                    "Move A layer 1 up",
+                    "Move A layer 1 down",
+                    "Preview palette",
+                    "Add palette",
+                    "Remove palette",
+                    "Red #FF0000",
+                    "Green #FF0000",
+                    "Blue #FF0000",
+                    "Regular glyph",
+                    "Compare masters",
+                ],
+                &["Preview width (%)", "Preview slant (degrees)", "Preview weight"],
+            ),
+            (
+                "Features",
+                &["Small caps, fractions and contextual alternates", "Unicode variation sequences"],
+                &["OpenType features"],
+                &[
+                    "Import Feature File…",
+                    "Export Feature File…",
+                    "Alternates (A=BC)",
+                    "Preview alternate (0 for original)",
+                    "Small caps (a=ᴀ)",
+                    "Stylistic set",
+                    "Replacements (A=B)",
+                    "Preview small caps",
+                    "Variation base character (U+0041)",
+                    "Variation selector (U+FE00)",
+                    "Alternate glyph name",
+                    "Set variation sequence",
+                ],
+                &["Preview alternate (0 for original)"],
+            ),
+            ("Info", &[], &["Font metadata"], &["Version (for example 1.025)", "License text"], &[]),
+        ];
+        for (tab, closed, opened, controls, shared) in tabs {
+            open_tab(&mut panel, tab);
+            for section in closed {
+                panel.click(section);
+                panel.advance(1.);
+                panel.frame();
+                let floor = panel.app().ui.font_studio.as_ref().map(|studio| studio.min_dialog_width);
+                assert_eq!(floor, Some(0.), "the rows of {section} fit the dialog");
+            }
+            for section in opened {
+                let floor = panel.app().ui.font_studio.as_ref().map(|studio| studio.min_dialog_width);
+                assert_eq!(floor, Some(0.), "the rows of {section} fit the dialog");
+            }
+
+            panel.focus("Sample");
+            assert!(panel.focused("Sample"));
+            let mut path = vec!["Sample".to_owned()];
+            for _ in 0..250 {
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                path.push(panel.focus_name().unwrap_or_else(|| panel.focus_stop()));
+                assert!(focused_shows_whole(&panel), "every control holds the focus and shows whole: {path:#?}");
+                if panel.focused("Export") {
+                    break;
+                }
+            }
+            assert!(panel.focused("Export"), "Tab reaches the last action through {path:#?}");
+            for control in controls.iter().copied().chain(["Sample", "Save Settings", "Check", "Spacing proof", "Export format", "Export"]) {
+                assert!(path.iter().any(|stop| stop == control), "Tab stops at {control}: {path:#?}");
+            }
+            // A slider and its number field share a caption, and two sections have a kerning adjustment field.
+            for shared in shared {
+                assert_eq!(path.iter().filter(|stop| stop.as_str() == *shared).count(), 2, "Tab stops at both controls named {shared}: {path:#?}");
+            }
+        }
+
+        open_tab(&mut panel, "Style");
+        // The slider of the width axis and its number field follow the check box.
+        panel.focus("Width axis");
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        for (from, key, to) in
+            [(90, egui::Key::ArrowDown, 89), (90, egui::Key::ArrowUp, 91), (75, egui::Key::ArrowDown, 75), (100, egui::Key::ArrowUp, 100)]
+        {
+            if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+                studio.features.preview_width = from;
+                // The result of a glyph check, which a changed setting clears.
+                studio.mapped = "A".into();
+            }
+            panel.key(key, egui::Modifiers::NONE);
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().expect("Create Font is open");
+            assert_eq!(studio.features.preview_width, to, "{key:?} steps the width from {from} by one within its range");
+            assert_eq!(studio.mapped.is_empty(), from != to, "{key:?} from {from} clears the results only when the width changes");
+        }
+    }
+
+    /// In a constrained window, the Style name field of a named weight moves to its own line at the width of the Family
+    /// field instead of shrinking into the rest of the row.
+    #[test]
+    fn style_name_keeps_its_width_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.family = "Proof".into();
+            studio.instance_name = "Semibold".into();
+            studio.features.weight_masters = "A=B".into();
+        }
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.frame();
+        let family = panel.rect_role_with_value(Role::TEXT_INPUT, "Proof");
+        open_tab(&mut panel, "Style");
+        panel.frame();
+        let name = panel.rect_role_with_value(Role::TEXT_INPUT, "Semibold");
+        // The section's indent takes a little of the width.
+        assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
+    }
+
+    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog.
+    #[test]
+    fn color_palette_rows_wrap_in_a_narrow_dialog() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let doc = app.session.active().unwrap().doc.clone();
+        app.ui.font_studio = Some(Studio {
+            sequence: "AB".into(),
+            features: Features { layers: "A=B#FF0000".into(), palettes: vec![Default::default()], preview_palette: 1, ..Default::default() },
+            ..Default::default()
+        });
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut() {
+                edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN);
+            }
+        });
+        panel.room(egui::vec2(200., 1000.)).frame();
+        panel.click("Color palettes");
+        panel.advance(1.);
+        panel.frame();
+
+        for (first, last) in [("Move A layer 1 up", "Move A layer 1 down"), ("Red #FF0000", "Blue #FF0000")] {
+            let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
+            assert!(top(last) > top(first), "{last} wraps below {first}");
+        }
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
@@ -5613,9 +5954,17 @@ mod tests {
         assert!(panel.shows("Active glyph artboard B"));
     }
 
-    /// Opens the tab `name` of Create Font.
+    /// Opens the tab `name` of Create Font, from the More tabs menu when the window is too narrow to show it.
     pub(super) fn open_tab(panel: &mut crate::tests::panel_harness::Panel, name: &str) {
-        panel.click_role(name, craft::ui::contract::Role::TAB);
+        use craft::ui::contract::Role;
+
+        if panel.shows_role(name, Role::TAB) {
+            panel.click_role(name, Role::TAB);
+        } else {
+            panel.click("More tabs");
+            panel.frame();
+            panel.click_role(name, Role::MENU_ITEM);
+        }
         panel.advance(1.);
         panel.frame();
     }
@@ -5693,6 +6042,25 @@ mod tests {
         panel.app().session.active_mut().unwrap().revision += 1;
         panel.frame();
         assert!(!panel.shows_value("Select a point to show its correspondence."), "the old comparison is no longer displayed");
+        {
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            studio.perform_action(&mut app, "master-view");
+            app.ui.font_studio = Some(studio);
+        }
+        panel.frame();
+        assert!(panel.shows_value("Select a point to show its correspondence."));
+        {
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            app.session.active_mut().unwrap().revision += 1;
+            studio.perform_action(&mut app, "check");
+            assert_eq!(studio.revision, app.session.active().unwrap().revision);
+            app.ui.font_studio = Some(studio);
+        }
+        panel.frame();
+        assert!(!panel.shows_value("Select a point to show its correspondence."), "Check expires the old comparison");
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().audit.is_some(), "the outline report stays");
     }
 
     /// The Create Font dialog on a document with one glyph that has no outline issues.
