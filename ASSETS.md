@@ -486,6 +486,52 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-free-transform.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-free-transform-classic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Free Transform tool's 0.24 icon, shown by Tool Icons › Classic |
 | `assets/icons/dc-freeform-delete-point.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Delete Freeform Point (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-fx-3d-classic-extrude.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › 3D (Classic) › Extrude & Bevel (Classic)…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-classic-revolve.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › 3D (Classic) › Revolve (Classic)…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-classic-rotate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › 3D (Classic) › Rotate (Classic)…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-extrude.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › Extrude & Bevel…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-inflate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › Inflate…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-materials.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › Materials…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-revolve.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › Revolve…, on a custom toolbar |
+| `assets/icons/dc-fx-3d-rotate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › 3D and Materials › Rotate…, on a custom toolbar |
+| `assets/icons/dc-fx-apply-last.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Apply Last Effect, on a custom toolbar |
+| `assets/icons/dc-fx-brightness-contrast.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Brightness/Contrast…, on a custom toolbar |
+| `assets/icons/dc-fx-crop-marks.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Crop Marks, on a custom toolbar |
+| `assets/icons/dc-fx-curves.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Curves…, on a custom toolbar |
+| `assets/icons/dc-fx-desaturate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Desaturate, on a custom toolbar |
+| `assets/icons/dc-fx-drop-shadow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Drop Shadow…, on a custom toolbar |
+| `assets/icons/dc-fx-duotone.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Duotone…, on a custom toolbar |
+| `assets/icons/dc-fx-exposure.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Exposure…, on a custom toolbar |
+| `assets/icons/dc-fx-feather.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Feather…, on a custom toolbar |
+| `assets/icons/dc-fx-gallery.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Effect Gallery…, on a custom toolbar |
+| `assets/icons/dc-fx-glowing-edges.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Glowing Edges…, on a custom toolbar |
+| `assets/icons/dc-fx-hue-saturation.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Hue/Saturation…, on a custom toolbar |
+| `assets/icons/dc-fx-inner-glow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Inner Glow…, on a custom toolbar |
+| `assets/icons/dc-fx-invert-colors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Invert Colors, on a custom toolbar |
+| `assets/icons/dc-fx-last-effect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Last Effect…, on a custom toolbar |
+| `assets/icons/dc-fx-levels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Levels…, on a custom toolbar |
+| `assets/icons/dc-fx-outer-glow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Outer Glow…, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-add.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Add, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-crop.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Crop, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-divide.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Divide, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-exclude.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Exclude, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-hard-mix.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Hard Mix, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-intersect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Intersect, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-merge.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Merge, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-minus-back.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Minus Back, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-outline.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Outline, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-soft-mix.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Soft Mix, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-subtract.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Subtract, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-trap.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Trap…, on a custom toolbar |
+| `assets/icons/dc-fx-pathfinder-trim.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Pathfinder › Trim, on a custom toolbar |
+| `assets/icons/dc-fx-raster-settings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Document Raster Effects Settings…, on a custom toolbar |
+| `assets/icons/dc-fx-rasterize.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Rasterize…, on a custom toolbar |
+| `assets/icons/dc-fx-refresh-deferred.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Refresh Deferred Effects, on a custom toolbar |
+| `assets/icons/dc-fx-round-corners.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Round Corners…, on a custom toolbar |
+| `assets/icons/dc-fx-scribble.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Stylize › Scribble…, on a custom toolbar |
+| `assets/icons/dc-fx-shift-to-color.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Shift to Color…, on a custom toolbar |
+| `assets/icons/dc-fx-temperature-tint.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Adjustments › Temperature/Tint…, on a custom toolbar |
+| `assets/icons/dc-fx-vector-halftone.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Color Effects › Vector Halftone…, on a custom toolbar |
 | `assets/icons/dc-fx.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-fx-add-anchors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Path Effects › Add Anchors…, on a custom toolbar |
 | `assets/icons/dc-fx-close-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Path Effects › Close Path…, on a custom toolbar |
@@ -1049,6 +1095,22 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-style-library-open.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Graphic Style Libraries › Other Library…, on a custom toolbar |
 | `assets/icons/dc-style-library-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Graphic Style Libraries › Save Graphic Style Library…, on a custom toolbar |
+| `assets/icons/dc-svg-filter-apply.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Apply SVG Filter…, on a custom toolbar |
+| `assets/icons/dc-svg-filter-bevel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Bevel, on a custom toolbar |
+| `assets/icons/dc-svg-filter-emboss.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Emboss, on a custom toolbar |
+| `assets/icons/dc-svg-filter-glow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Glow, on a custom toolbar |
+| `assets/icons/dc-svg-filter-grain.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Grain, on a custom toolbar |
+| `assets/icons/dc-svg-filter-grayscale.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Grayscale, on a custom toolbar |
+| `assets/icons/dc-svg-filter-hard-shadow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Hard Shadow, on a custom toolbar |
+| `assets/icons/dc-svg-filter-heavy-blur.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Heavy Blur, on a custom toolbar |
+| `assets/icons/dc-svg-filter-hue-shift.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Hue Shift, on a custom toolbar |
+| `assets/icons/dc-svg-filter-import.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Import SVG Filter…, on a custom toolbar |
+| `assets/icons/dc-svg-filter-invert.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Invert, on a custom toolbar |
+| `assets/icons/dc-svg-filter-rough-edges.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Rough Edges, on a custom toolbar |
+| `assets/icons/dc-svg-filter-soft-blur.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Soft Blur, on a custom toolbar |
+| `assets/icons/dc-svg-filter-soft-shadow.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Soft Shadow, on a custom toolbar |
+| `assets/icons/dc-svg-filter-thicken.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Thicken, on a custom toolbar |
+| `assets/icons/dc-svg-filter-thin.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › SVG Filters › Thin, on a custom toolbar |
 | `assets/icons/dc-svg-in-browser.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show in Browser, for SVG export (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-swap.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-swap-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Swap Objects, on a custom toolbar |
