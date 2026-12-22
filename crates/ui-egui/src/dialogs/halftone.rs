@@ -40,6 +40,12 @@ pub(crate) struct Open {
     pub preview: LivePreview,
 }
 
+impl Open {
+    pub(crate) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.document.0)
+    }
+}
+
 /// Keeps `fields`, the values a Vector Halftone dialog (`live`: the live effect's) applied, for
 /// its next open under `key` until the app quits. Every row's value is kept, those of rows the
 /// choices hid included (Shape and Angle under a named style, Color under CMYK or Dot Color from
