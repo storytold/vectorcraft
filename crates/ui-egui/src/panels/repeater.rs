@@ -23,21 +23,36 @@ use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
 use super::attributes::side_name;
 use super::selection_len;
+use super::transform::turned_flip_icons;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
 pub const ID: &str = "repeater";
 
-/// The Grid layout's flips: (options key, label, icon).
-pub(crate) const FLIPS: [(&str, &str, &str); 4] = [
-    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", "flip-horizontal-2"),
-    ("flipRowsVertical", "Flip Alternate Rows Vertically", "flip-vertical-2"),
-    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", "flip-horizontal-2"),
-    ("flipColumnsVertical", "Flip Alternate Columns Vertically", "flip-vertical-2"),
+/// The Grid layout's flips: (options key, label, whether the flip is horizontal). The copies flip
+/// along the grid's axes. Each button shows the icon of the page axis nearest that flip for the
+/// grid's Angle ([`turned_flip_icons`]), as the Transform panel's flip buttons do for a turned selection.
+pub(crate) const FLIPS: [(&str, &str, bool); 4] = [
+    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true),
+    ("flipRowsVertical", "Flip Alternate Rows Vertically", false),
+    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", true),
+    ("flipColumnsVertical", "Flip Alternate Columns Vertically", false),
 ];
+
+/// The icon of the flip button that is `horizontal` (or vertical) for a grid turned by `angle` degrees.
+fn flip_icon(horizontal: bool, angle: f64) -> &'static str {
+    let [h, v] = turned_flip_icons(angle);
+    if horizontal { h } else { v }
+}
 
 #[cfg(test)]
 thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+thread_local! {
+    /// The (options key, icon) of each flip button the panel showed.
+    static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 fn selected(app: &mut VectorcraftApp) -> Option<Value> {
@@ -492,8 +507,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
             Row::new().show(ui, |ui, _| {
-                for (key, label, icon) in FLIPS {
+                for (key, label, horizontal) in FLIPS {
                     let label = tl!(label);
+                    let icon = flip_icon(horizontal, num("angle"));
+                    #[cfg(test)]
+                    SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().push((key, icon)));
                     let out = ToggleButton::new(label, Bind::given(flag(key))).icon(IconId::new(icon)).icon_only().tooltip(label).show(ui);
                     edits.extend(out.events.committed().map(|on| json!({ key: on })));
                 }
@@ -742,6 +760,80 @@ mod tests {
         assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
         panel.click("Clipped Content");
         assert_eq!(option(&panel, "clipped"), json!(false));
+    }
+
+    /// The grid of the selected Repeater.
+    fn grid(panel: &Panel) -> vectorcraft_doc::repeater::RepeaterGrid {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let grid = st.selection.objects.iter().find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
+            Some(vectorcraft_doc::NodeKind::Repeat(spec)) => match &spec.kind {
+                vectorcraft_doc::RepeatKind::Repeater(grid) => Some((**grid).clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        grid.unwrap()
+    }
+
+    /// Each flip button shows the icon of the page axis nearest the mirror its copies get: upright,
+    /// a horizontal flip mirrors alternate copies left to right; on a grid turned nearer a quarter
+    /// turn than upright, its mirror line is nearer horizontal, and the icons swap.
+    #[test]
+    fn each_flip_button_shows_the_mirror_its_copies_make() {
+        use craft_geom::{FillRule, Rect, shapes};
+        use vectorcraft_doc::repeater::repeater_transforms;
+        for angle in [0.0, 30.0, 90.0, -60.0] {
+            for (key, label, _) in FLIPS {
+                let mut panel = panel();
+                panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
+                panel.frame();
+                panel.click(label);
+                assert_eq!(option(&panel, key), json!(true), "{label} at {angle}°");
+                let source = Rect::new(0.0, 0.0, 20.0, 10.0);
+                let grid = vectorcraft_doc::repeater::RepeaterGrid { clipped: false, ..grid(&panel) };
+                let boundary = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+                let mirrors: Vec<&str> = repeater_transforms(&grid, source, &boundary, FillRule::NonZero)
+                    .iter()
+                    .filter(|m| m.determinant() < 0.0)
+                    // The icon set names its flip icons for the mirror line.
+                    .map(|m| if m.as_coeffs()[0] < 0.0 { "flip-vertical-2" } else { "flip-horizontal-2" })
+                    .collect();
+                SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+                panel.frame();
+                let shown = SHOWN_FLIP_ICONS.with(|shown| shown.borrow().clone());
+                let icon = shown.iter().find(|(k, _)| *k == key).map(|(_, icon)| *icon).unwrap();
+                assert!(!mirrors.is_empty(), "{label} at {angle}° mirrors some copies");
+                assert!(mirrors.iter().all(|m| *m == icon), "{label} at {angle}° shows {icon} but mirrors {mirrors:?}");
+            }
+        }
+    }
+
+    /// Typing a quarter turn into Angle swaps the four flip buttons' icons on the panel already shown.
+    #[test]
+    fn the_flip_icons_follow_an_angle_typed_into_the_panel() {
+        let mut panel = panel();
+        SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+        panel.frame();
+        SHOWN_FLIP_ICONS.with(|shown| {
+            let shown = shown.borrow();
+            assert!(shown.contains(&("flipRowsHorizontal", "flip-vertical-2")));
+            assert!(shown.contains(&("flipColumnsHorizontal", "flip-vertical-2")));
+            assert!(shown.contains(&("flipRowsVertical", "flip-horizontal-2")));
+            assert!(shown.contains(&("flipColumnsVertical", "flip-horizontal-2")));
+        });
+
+        panel.type_into("Angle", "90");
+        assert_eq!(option(&panel, "angle"), json!(90.0));
+        SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+        panel.frame();
+        SHOWN_FLIP_ICONS.with(|shown| {
+            let shown = shown.borrow();
+            assert!(shown.contains(&("flipRowsHorizontal", "flip-horizontal-2")));
+            assert!(shown.contains(&("flipColumnsHorizontal", "flip-horizontal-2")));
+            assert!(shown.contains(&("flipRowsVertical", "flip-vertical-2")));
+            assert!(shown.contains(&("flipColumnsVertical", "flip-vertical-2")));
+        });
     }
 
     #[test]

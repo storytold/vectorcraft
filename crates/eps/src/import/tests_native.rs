@@ -8263,6 +8263,72 @@ fn type_taken_from_the_page_keeps_its_frame_s_paint_once() {
     assert_eq!(text, 1, "{:?}", r.warnings);
 }
 
+/// The blue 1 pt stroke of the frame of [`paths_beside_a_page_frame`].
+const BLUE_FRAME: &str = "0 0 1 0 0 0 1 XA\n1 w";
+
+/// The paths of the document of the EPS of the page `page` and the text object of
+/// [`type_taken_from_the_page_keeps_its_frame_s_paint_once`], whose frame `paint` strokes, each with
+/// its first stroke's color and its anchor count; a frame's paint counts as a path.
+fn paths_beside_a_page_frame(paint: &str, page: &str) -> (Vec<(Option<vectorcraft_color::Color>, usize)>, Vec<String>) {
+    let at = [28.0, 48.0, 50.0, 62.0];
+    let object = framed_object(7, 0, at, paint, "s");
+    let art = native_with_text(&layer("Art", true, &object), &area_document("Other", at));
+    let r = import(&eps(page, &art)).unwrap();
+    let mut painted = vec![];
+    r.document.walk(|n| match n.kind {
+        NodeKind::Path { .. } => painted.push(n.clone()),
+        _ => painted.extend(n.type_path_shape()),
+    });
+    let paths = painted
+        .iter()
+        .map(|n| {
+            let NodeKind::Path { path, .. } = &n.kind else { panic!("{n:?}") };
+            (n.appearance.stroke_paint().color(), path.subpaths.iter().map(|s| s.anchors.len()).sum())
+        })
+        .collect();
+    (paths, r.warnings)
+}
+
+#[test]
+fn a_page_path_across_a_text_frame_s_box_stays_beside_its_paint() {
+    // GUARDS: every path of the page within half a point of the frame's box was taken for the page's
+    // drawing of the frame and left out, so a diagonal line corner to corner went.
+    let type_ = "0 setgray /Helvetica findfont 8 scalefont setfont 30 52 moveto (Page) show";
+    let frame = "0 0 1 setrgbcolor 1 setlinewidth 28 48 22 14 rectstroke";
+    let line = "0 0 1 setrgbcolor 1 setlinewidth 28 48 moveto 50 62 lineto stroke";
+    let (paths, warnings) = paths_beside_a_page_frame(BLUE_FRAME, &format!("{frame} {line} {type_}"));
+    let mut anchors: Vec<_> = paths.iter().map(|(_, n)| *n).collect();
+    anchors.sort_unstable();
+    assert_eq!(anchors, [2, 4], "the line and the frame once: {paths:?} {warnings:?}");
+    let blue = |c: &Option<vectorcraft_color::Color>| c.is_some_and(|c| c.to_rgb().iter().zip([0.0, 0.0, 1.0]).all(|(x, y)| (x - y).abs() < 0.01));
+    assert!(paths.iter().all(|(c, _)| blue(c)), "{paths:?}");
+}
+
+#[test]
+fn a_page_rectangle_on_a_text_frame_in_another_paint_stays() {
+    // GUARDS: a rectangle the page draws on the frame's outline in a paint the frame does not have is
+    // an object of its own, not the page's drawing of the frame.
+    let type_ = "0 setgray /Helvetica findfont 8 scalefont setfont 30 52 moveto (Page) show";
+    let frame = "0 0 1 setrgbcolor 1 setlinewidth 28 48 22 14 rectstroke";
+    let red = "1 0 0 setrgbcolor 1 setlinewidth 28 48 22 14 rectstroke";
+    let (paths, warnings) = paths_beside_a_page_frame(BLUE_FRAME, &format!("{frame} {red} {type_}"));
+    let near = |want: [f32; 3]| {
+        let is = |c: &Option<vectorcraft_color::Color>| c.is_some_and(|c| c.to_rgb().iter().zip(want).all(|(x, y)| (x - y).abs() < 0.01));
+        paths.iter().filter(|(c, n)| is(c) && *n == 4).count()
+    };
+    assert_eq!((paths.len(), near([0.0, 0.0, 1.0]), near([1.0, 0.0, 0.0])), (2, 1, 1), "{paths:?} {warnings:?}");
+}
+
+#[test]
+fn a_page_s_dashed_frame_written_as_a_longer_pattern_is_left_out() {
+    // GUARDS: `[2 2]` and `[2 2 2 2]` draw the same dashes; comparing the arrays as written kept the
+    // page's drawing of the dashed frame beside the frame's paint.
+    let type_ = "0 setgray /Helvetica findfont 8 scalefont setfont 30 52 moveto (Page) show";
+    let frame = "0 0 1 setrgbcolor 1 setlinewidth [2 2 2 2] 0 setdash 28 48 22 14 rectstroke [] 0 setdash";
+    let (paths, warnings) = paths_beside_a_page_frame(&format!("{BLUE_FRAME}\n[2 2] 0 d"), &format!("{frame} {type_}"));
+    assert_eq!(paths.len(), 1, "the frame once: {paths:?} {warnings:?}");
+}
+
 /// A variable library whose visibility variable `v_shown` names the object `box_1`.
 fn visibility_of_box_1() -> String {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};

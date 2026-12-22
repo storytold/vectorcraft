@@ -641,8 +641,8 @@ impl CompositeFontsDialog {
                 self.sample.insert("sample".into(), json!(on));
             }
         });
-        if shown && let Some(f) = self.fonts.get(self.selected).cloned() {
-            sample::show(ui, &mut self.sample, &f);
+        if shown && let Some(f) = self.fonts.get(self.selected) {
+            sample::show(ui, &mut self.sample, f);
         }
         if self.custom {
             self.custom_sets(ui);

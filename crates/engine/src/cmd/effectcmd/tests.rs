@@ -853,6 +853,100 @@ fn expand_appearance_bakes_geometry() {
     assert!(s.execute("effect.expandAppearance", &json!({})).is_err());
 }
 
+/// Type that is hidden or locked in a selected group stays so as the art Expand Appearance and
+/// Expand make of it for an effect of its own or of the group.
+#[test]
+fn expanding_grouped_type_with_an_effect_keeps_it_hidden_or_locked() {
+    let states = [(true, false), (false, false), (true, true), (false, true)];
+    for (command, on_group) in
+        [("effect.expandAppearance", false), ("object.expand", false), ("effect.expandAppearance", true), ("object.expand", true)]
+    {
+        let (mut s, _) = session_with_rect();
+        let texts = states.map(|_| s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi", "size": 36})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": texts})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let reshaped = if on_group { vec![group.0] } else { texts.to_vec() };
+        s.execute("effect.apply", &json!({"ids": reshaped, "effect": "path.offsetPath", "params": {"offset": 2}, "item": null})).unwrap();
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (id, (visible, locked)) in texts.iter().zip(states) {
+            let n = d.node_mut(NodeId(*id)).unwrap();
+            (n.visible, n.locked) = (visible, locked);
+        }
+        s.execute(command, &json!({})).unwrap();
+        let group = node(&s, group);
+        group.walk(&mut |c| {
+            assert!(
+                !matches!(c.kind, NodeKind::Text(_)) && c.appearance.effects.is_empty() && c.geometric_bounds().is_some(),
+                "{command}, effect on the group {on_group}: all expand"
+            );
+        });
+        let members = group.children().unwrap();
+        assert_eq!(members.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>(), states, "{command}, effect on the group {on_group}");
+    }
+}
+
+/// A locked path in a selected group stays locked as the art Expand Appearance and Expand make of
+/// its Transform copies, and the copies inside that art are unlocked, so unlocking the art unlocks
+/// all of it.
+#[test]
+fn expanding_transform_copies_of_a_locked_path_locks_only_the_art() {
+    let shadow = json!({"effect": "stylize.dropShadow", "params": {}});
+    let copies = json!({"effect": "distort.transform", "params": {"moveH": 120, "copies": 2}});
+    for command in ["effect.expandAppearance", "object.expand"] {
+        for effects in [vec![copies.clone()], vec![shadow.clone(), copies.clone()]] {
+            let (mut s, id) = session_with_rect();
+            for e in &effects {
+                s.execute("effect.apply", e).unwrap();
+            }
+            let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = true;
+            s.execute(command, &json!({})).unwrap();
+            let art = node(&s, id);
+            let label = format!("{command}, {} effects", effects.len());
+            assert!(art.locked && art.appearance.effects.iter().all(|e| e.id != "distort.transform"), "{label}");
+            let mut leaves = 0;
+            for c in art.children().unwrap() {
+                c.walk(&mut |c| {
+                    leaves += usize::from(c.children().is_none());
+                    assert!(!c.locked, "{label}: unlocking the art unlocks its copies");
+                });
+            }
+            assert!(leaves >= 3, "{label}: {leaves} pieces");
+            assert!(!node(&s, group).locked, "{label}");
+        }
+    }
+}
+
+/// A locked object in a selected group whose shadow becomes an image under its art stays locked as
+/// the group of the image and the art, and the art in that group is unlocked.
+#[test]
+fn expanding_the_shadow_of_a_locked_object_locks_only_the_group() {
+    // With a stroke the path becomes a group of its fill and stroke; without, one path.
+    for stroked in [true, false] {
+        let (mut s, id) = session_with_rect();
+        if !stroked {
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        }
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
+        let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = true;
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let art = node(&s, id);
+        assert!(art.locked && art.appearance.effects.is_empty(), "stroked {stroked}: {}", art.kind_label());
+        let members = art.children().unwrap();
+        assert!(members.iter().any(|c| matches!(c.kind, NodeKind::Image(_))), "stroked {stroked}: the shadow is an image");
+        assert_eq!(members.len(), if stroked { 3 } else { 2 }, "stroked {stroked}");
+        for c in members {
+            c.walk(&mut |c| assert!(!c.locked, "stroked {stroked}: unlocking the group unlocks its art"));
+        }
+    }
+}
+
 /// Each copy is an object of its own (#5612).
 #[test]
 fn expand_transform_copies_makes_a_group_of_the_copies() {

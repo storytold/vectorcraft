@@ -519,15 +519,22 @@ fn select_copies(app: &mut VectorcraftApp, all: &[usize], r: &Value) {
 
 /// Draw the artboard list and its commands, filling the space above a sized panel's footer.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let rows: Vec<PageListRow> =
-        app.session.active().map(|d| d.doc.artboards.iter().map(|a| PageListRow::new(a.name.clone()).locked(a.locked)).collect()).unwrap_or_default();
-    if rows.is_empty() {
+    let Some(st) = app.session.active().filter(|st| !st.doc.artboards.is_empty()) else {
         super::empty_state(ui, "dc-artboards", tl!("No document"), tl!("Open a document to see its artboards."));
         return;
+    };
+    // The rows describe document content, independent of the selection and view. Keep them for
+    // the document version, as the other library panels do.
+    thread_local! {
+        static ROWS: std::cell::RefCell<super::memo::Memo<vectorcraft_doc::Document, Vec<PageListRow>>> =
+            std::cell::RefCell::new(super::memo::Memo::default());
     }
+    let rows = ROWS.with(|m| {
+        m.borrow_mut().get(&st.doc, st.revision, || st.doc.artboards.iter().map(|a| PageListRow::new(a.name.clone()).locked(a.locked)).collect())
+    });
     let n = rows.len();
     let active = selected(app, n);
-    let uid = app.session.active().map_or(0, |d| d.uid);
+    let uid = st.uid;
     let anchor = app.ui.artboards_ui.anchor.filter(|(u, _)| *u == uid).map(|(_, row)| row);
     let mut picked = Selection::new(picked(app, n), Some(active), anchor);
     // Select All's keys with the rows focused are the app's ([`selects_all`]): every artboard with the Artboard tool,
