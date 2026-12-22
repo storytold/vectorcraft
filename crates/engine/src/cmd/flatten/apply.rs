@@ -236,7 +236,8 @@ fn plan_keeping(
             (plain, sc.outline_error.take())
         })
         .unzip();
-    sc.prepare_patterns();
+    // From here on, tiles are only looked at: the rasters draw `baked`.
+    sc.inspect_patterns();
     drop(reads);
     sc.refresh_image_alpha();
     let o = &sc.o;
@@ -1531,6 +1532,10 @@ struct BitmapReach {
     symbols: HashSet<String>,
     brushes: HashSet<(Option<Arc<str>>, String)>,
     placements: HashSet<String>,
+    /// The art being walked is drawn by a brush.
+    in_brush: bool,
+    /// A brush draws art with transparency.
+    see_through_brush: bool,
 }
 
 /// Whether a live effect can introduce resource references in its painted output.
@@ -1589,6 +1594,7 @@ fn walk_bitmap_nodes<'a>(
         if draws_bitmap_itself(n) {
             return true;
         }
+        seen.see_through_brush |= seen.in_brush && n.shows_own_transparency();
         if !seen.all_resources && can_paint_new_resources(n) {
             seen.all_resources = true;
             for p in &doc.patterns {
@@ -1681,7 +1687,9 @@ fn reaches_transparent_bitmap<'a>(
         return true;
     }
     // Keep each brush alive while its art is on the node worklist.
+    seen.in_brush = true;
     while let Some(brush) = brushes.pop() {
+        seen.see_through_brush |= matches!(brush.kind, vectorcraft_brush::BrushKind::Bristle(_));
         if walk_bitmap_nodes(doc, namespace, brush.art().into_iter(), seen, lookup, &mut brushes, &mut placements) {
             return true;
         }
@@ -1694,6 +1702,7 @@ fn reaches_transparent_bitmap<'a>(
         let found =
             reaches_transparent_bitmap(top, &source.doc, &namespace, std::iter::once(source.art.as_ref()), &mut inner, &BrushLookup::default());
         seen.placements = inner.placements;
+        seen.see_through_brush |= inner.see_through_brush;
         if found {
             return true;
         }
@@ -1734,8 +1743,10 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         }
         coverage_doc = sc.doc;
     }
-    // Expanded placements can expose effects in art that belongs to another document.
-    if uses_transparent_bitmap(&coverage_doc, &cover) {
+    // Expanded placements can expose effects in art that belongs to another document. Strokes that
+    // stay strokes, as under live objects, draw see-through brush art that `opaque` does not reach.
+    let mut seen = BitmapReach::default();
+    if reaches_transparent_bitmap(&coverage_doc, &coverage_doc, "", cover.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush {
         return (isolated_doc(doc, art.to_vec()), true);
     }
     // A tile can paint both the drawing and its opacity masks. The renderer normalizes
@@ -2382,7 +2393,7 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     let shown = doc.with_placed_art().into_owned();
     let mut sc = Scratch::new(shown.clone(), o.clone());
     let plain: Vec<Node> = shown.layers.iter().map(|l| sc.inspected_art(l)).collect();
-    sc.prepare_patterns();
+    sc.inspect_patterns();
     sc.refresh_image_alpha();
     plain
         .iter()
@@ -2461,7 +2472,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         return false;
     }
     let mut scratch = Scratch::new(reachable, o.clone());
-    scratch.prepare_patterns();
+    scratch.inspect_patterns();
     scratch.refresh_image_alpha();
     scratch
         .doc
