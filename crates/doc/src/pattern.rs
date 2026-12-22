@@ -2162,12 +2162,30 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        self.expand_with(doc, false, |_| true).unwrap_or_default()
+        self.expand_placed(self.placed_instances(doc), false, |_| true).unwrap_or_default()
     }
 
     /// The same expansion, reserving the cost of its output before cloning any source art.
     pub(crate) fn expand_bounded(&self, doc: Option<&Document>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.expand_with(doc, keep_source_ids, |instances| {
+        self.expand_placed_bounded(self.placed_instances(doc), keep_source_ids, reserve)
+    }
+
+    /// [`Self::expand_bounded`], keeping source ids, with each copy drawing `drawn` in place of the
+    /// repeated art ([`Self::repeated`]), one node for each source in the same order. The layout
+    /// still measures the repeated art, so every copy is placed as in the plain expansion.
+    pub(crate) fn expand_drawing_bounded(
+        &self,
+        doc: Option<&Document>,
+        drawn: Vec<Arc<Node>>,
+        reserve: impl FnOnce(usize) -> bool,
+    ) -> Option<Vec<Node>> {
+        let source = drawn.into_iter().chain(self.boundary().cloned()).collect();
+        Self { kind: self.kind.clone(), source }.expand_placed_bounded(self.placed_instances(doc), true, reserve)
+    }
+
+    /// [`Self::expand_placed`], reserving the cost of its output before cloning any source art.
+    fn expand_placed_bounded(&self, instances: Vec<RepeatInstance>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_placed(instances, keep_source_ids, |instances| {
             if instances.is_empty() {
                 return true;
             }
@@ -2179,7 +2197,7 @@ impl RepeatSpec {
                 total.saturating_add(copy)
             });
             // The clip path and its group. A compound boundary becomes one path that keeps only
-            // its own opacity mask ([`Self::expand_with`]).
+            // its own opacity mask ([`Self::expand_placed`]).
             let clipping = match (&self.kind, self.boundary()) {
                 (RepeatKind::Repeater(g), Some(b)) if g.clipped => match &b.kind {
                     NodeKind::Compound { .. } => b.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()).saturating_add(2),
@@ -2194,8 +2212,13 @@ impl RepeatSpec {
         })
     }
 
-    fn expand_with(&self, doc: Option<&Document>, keep_source_ids: bool, fits: impl FnOnce(&[RepeatInstance]) -> bool) -> Option<Vec<Node>> {
-        let instances = self.placed_instances(doc);
+    /// The source copied to each of `instances`; `None` when they do not fit.
+    fn expand_placed(
+        &self,
+        instances: Vec<RepeatInstance>,
+        keep_source_ids: bool,
+        fits: impl FnOnce(&[RepeatInstance]) -> bool,
+    ) -> Option<Vec<Node>> {
         if !fits(&instances) {
             return None;
         }

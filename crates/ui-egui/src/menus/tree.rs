@@ -356,6 +356,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ),
                         Sep,
                         c("Release", "object.repeat.release"),
+                        c("Convert to Symbol Set", "object.repeater.toSymbolSet"),
                         c("Options…", "object.repeat.options"),
                     ],
                 ),

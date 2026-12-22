@@ -206,6 +206,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("object.repeat.mirror", "dc-repeat-mirror"),
     ("object.repeater.make", "dc-repeater"),
     ("object.repeat.release", "dc-repeat-release"),
+    ("object.repeater.toSymbolSet", "dc-repeater-symbol-set"),
     ("object.intertwine.make", "dc-intertwine"),
     ("object.intertwine.edit", "dc-intertwine-edit"),
     ("object.intertwine.release", "dc-intertwine-release"),

@@ -249,7 +249,7 @@ pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
         .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
 }
 
-fn has_repeat(s: &Session) -> std::result::Result<(), String> {
+pub(super) fn has_repeat(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     super::edit::no_symbol_part(s)?;
     if selected_repeats(s).is_empty() { Err("select a repeat".into()) } else { Ok(()) }
@@ -1140,10 +1140,15 @@ fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
 }
 
 fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
-    let mut ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
+    let ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
     if ids.is_empty() {
         return Err(bad(command, "select a Repeat"));
     }
+    editable_repeats(s, ids, command)
+}
+
+/// `ids` without duplicates, or an error when one is not an editable Repeat or lies in another.
+pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str) -> Result<Vec<NodeId>> {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     let doc = &s.doc()?.doc;
@@ -1229,13 +1234,36 @@ impl<'a> RepeatExpansion<'a> {
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
     /// attributes ([`super::live::keep_own_look`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
-        let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
-            .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
+        self.placed_group(d, n, expanded, "Expand Repeat", tracked)
+    }
+
+    /// [`Self::copies`] with each copy drawing `drawn`, one node for each repeated source of `n`,
+    /// placed as the plain copies are. `label` starts the error of an expansion past the limit.
+    pub(super) fn copies_drawing(&mut self, d: &mut Document, n: &Node, drawn: Vec<Arc<Node>>, label: &str) -> Result<Node> {
+        let expanded = vectorcraft_doc::live::expanded_repeat_group_drawing(n, d, drawn, &mut self.copies_left);
+        self.placed_group(d, n, expanded, label, &mut HashMap::new())
+    }
+
+    fn placed_group(
+        &mut self,
+        d: &mut Document,
+        n: &Node,
+        expanded: Option<(Node, usize)>,
+        label: &str,
+        tracked: &mut HashMap<NodeId, Vec<NodeId>>,
+    ) -> Result<Node> {
+        let (mut group, _) = expanded.ok_or_else(|| EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit")))?;
         super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
         Ok(group)
+    }
+
+    /// Mark the Repeaters in `art` whose samples belong to this edit.
+    pub(super) fn mark_samples(&mut self, art: &Node) {
+        mark_materialized_samples(art, self.placed);
     }
 
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a

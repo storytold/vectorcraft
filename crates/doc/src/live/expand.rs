@@ -767,6 +767,21 @@ pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut
     })
 }
 
+/// [`expanded_repeat_group_charged`] with each copy drawing `drawn` in place of the repeated art:
+/// one node for each repeated source ([`crate::RepeatSpec::repeated`]), in the same order. The
+/// copies go where the repeated art places them. `None` for another number of nodes too.
+pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec<Arc<Node>>, left: &mut usize) -> Option<(Node, usize)> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    if drawn.len() != repeat.repeated().len() {
+        return None;
+    }
+    with_placement_work(left, || {
+        let group = expanded_group_from(n, || repeat.expand_drawing_bounded(Some(doc), drawn, PlacementBudget::reserve).unwrap_or_default());
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {

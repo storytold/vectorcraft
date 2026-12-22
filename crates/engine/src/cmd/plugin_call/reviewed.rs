@@ -414,6 +414,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.repeater.make",
     "object.repeater.options",
     "object.repeater.sources",
+    "object.repeater.toSymbolSet",
     "object.resetBoundingBox",
     "object.rotate",
     "object.rotateBoundingBox",

@@ -1,0 +1,386 @@
+//! Object › Repeat › Convert to Symbol Set: a Repeater as symbol instances that draw as its copies did.
+
+use craft_geom::{Affine, Point};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_engine::Session;
+
+const CONVERT: &str = "object.repeater.toSymbolSet";
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s
+}
+
+fn id_of(value: &Value) -> NodeId {
+    NodeId(value["id"].as_u64().unwrap())
+}
+
+fn rect(s: &mut Session, x: f64, y: f64, width: f64, height: f64) -> NodeId {
+    id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+}
+
+/// A Repeater of a 10 × 8 rectangle in a 100 × 100 one, with `options`: its id, and the ids of the boundary and the shape.
+fn repeater(s: &mut Session, options: &Value) -> (NodeId, NodeId, NodeId) {
+    let boundary = rect(s, 0.0, 0.0, 100.0, 100.0);
+    let shape = rect(s, 0.0, 0.0, 10.0, 8.0);
+    s.execute("select.set", &json!({"ids": [boundary.0, shape.0]})).unwrap();
+    let id = id_of(&s.execute("object.repeater.make", options).unwrap());
+    (id, boundary, shape)
+}
+
+fn node(s: &Session, id: NodeId) -> &Node {
+    s.doc().unwrap().doc.node(id).unwrap()
+}
+
+/// The one symbol set that converting the selected Repeater gives.
+fn convert(s: &mut Session) -> NodeId {
+    let ids = s.execute(CONVERT, &json!({})).unwrap()["ids"].clone();
+    let [id] = &ids.as_array().unwrap()[..] else { panic!("one set, not {ids}") };
+    let id = NodeId(id.as_u64().unwrap());
+    assert!(vectorcraft_engine::cmd::is_symbol_set(node(s, id)));
+    assert_eq!(s.doc().unwrap().selection.objects, [id], "the set is selected");
+    id
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn pixels(s: &Session) -> Vec<u8> {
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, Affine::IDENTITY, &Default::default()).pixels
+}
+
+/// Whether two renders are the same to within the rounding of the art's edges.
+fn draw_alike(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3)
+}
+
+/// The centers of the paths in the copies that Expand makes, in paint order.
+fn expanded_centers(s: &Session, id: NodeId, clipped: bool) -> Vec<Point> {
+    let copies = &node(s, id).children().unwrap()[usize::from(clipped)..];
+    copies.iter().flat_map(|copy| copy.children().unwrap()).map(|art| art.geometric_bounds().unwrap().center()).collect()
+}
+
+fn instance_centers(s: &Session, set: NodeId) -> Vec<Point> {
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    node(s, set).children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap().center()).collect()
+}
+
+/// The set has an instance where Expand puts each copy, in the same paint order. The drawing stays the same, the
+/// boundary is kept, and one undo gives the Repeater back.
+#[test]
+fn the_instances_are_where_expand_puts_the_copies() {
+    for clipped in [false, true] {
+        for layout in [json!({"shiftX": 50, "angle": 20}), json!({"geometry": "concentric", "radialOptions": {"gap": 12}})] {
+            let mut s = session();
+            let (id, boundary, _) = repeater(&mut s, &json!({}));
+            let mut options = layout.clone();
+            options["clipped"] = json!(clipped);
+            s.execute("object.repeater.options", &options).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let drawn = pixels(&s);
+            s.execute("object.repeat.expand", &json!({})).unwrap();
+            let expected = expanded_centers(&s, id, clipped);
+            assert!(expected.len() > 5, "{layout}: {} copies", expected.len());
+            s.execute("edit.undo", &json!({})).unwrap();
+
+            let steps = undo_steps(&s);
+            let set = convert(&mut s);
+            assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+            let centers = instance_centers(&s, set);
+            assert_eq!(centers.len(), expected.len(), "clipped {clipped}, {layout}");
+            for (at, expected) in centers.iter().zip(&expected) {
+                assert!(at.distance(*expected) < 1e-6, "clipped {clipped}, {layout}: {at:?} is not at {expected:?}");
+            }
+            assert!(draw_alike(&pixels(&s), &drawn), "clipped {clipped}, {layout}: the drawing changed");
+
+            let doc = &s.doc().unwrap().doc;
+            if clipped {
+                assert!(node(&s, id).clips(), "the Repeater is a clip group");
+                assert_eq!(doc.parent_of(set), Some(id));
+                assert!(node(&s, id).children().unwrap()[0].path_data().is_some(), "the boundary clips the set");
+            } else {
+                assert_eq!(set, id, "the set keeps the Repeater's id");
+                let (at, kept) = (doc.position(set).unwrap(), doc.position(boundary).unwrap());
+                assert_eq!((kept.0, kept.1 + 1), (at.0, at.1), "the boundary is directly behind the set");
+                assert!(!node(&s, boundary).visible, "the Repeater did not draw its boundary");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
+    }
+}
+
+/// The symbolism tools and Symbol Set Density change the set as they change a sprayed one.
+#[test]
+fn the_symbolism_tools_change_the_set() {
+    for clipped in [false, true] {
+        let mut s = session();
+        repeater(&mut s, &json!({"clipped": clipped}));
+        let set = convert(&mut s);
+        let spread = |s: &Session| {
+            let centers = instance_centers(s, set);
+            centers.iter().map(|c| c.distance(centers[0])).fold(0.0, f64::max)
+        };
+        let sized = s.execute("symbol.adjust", &json!({"tool": "size", "points": [[50, 50]], "radius": 100})).unwrap();
+        assert!(sized["count"].as_u64().unwrap() > 0, "clipped {clipped}: the Symbol Sizer changes instances");
+        let before = spread(&s);
+        // The recorded density counts, not `from`: from 5, 5 would leave the instances where they are.
+        s.execute("symbol.setDensity", &json!({"from": 10, "to": 5})).unwrap();
+        assert!((spread(&s) - before).abs() < 1e-6, "clipped {clipped}: the set has the density the sprayer gives");
+        s.execute("symbol.setDensity", &json!({"from": 5, "to": 9})).unwrap();
+        assert!(spread(&s) < before, "clipped {clipped}: a higher density packs the instances closer");
+    }
+}
+
+/// A shape becomes one new symbol under its name, and a symbol instance keeps its symbol, however many copies there are.
+#[test]
+fn shapes_become_symbols_and_instances_keep_theirs() {
+    let mut s = session();
+    let dot = rect(&mut s, 40.0, 0.0, 6.0, 6.0);
+    s.execute("symbol.new", &json!({"name": "Tile", "ids": [dot.0], "keepArt": true})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [dot.0]})).unwrap();
+    let (id, _, shape) = repeater(&mut s, &json!({}));
+    s.execute("object.repeater.editSources", &json!({"id": id.0, "action": "add", "symbol": "Tile"})).unwrap();
+    s.edit("Name the Shape", |d, _| {
+        d.node_mut(shape).unwrap().name = Some("Tile".into());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.repeater.options", &json!({"sourceSelection": "cycle", "clipped": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let drawn = pixels(&s);
+
+    let made = s.execute(CONVERT, &json!({})).unwrap();
+    assert_eq!(made["symbols"], json!(["Tile 2"]), "the shape's name, numbered past the symbol that has it");
+    let doc = &s.doc().unwrap().doc;
+    let names: Vec<_> = doc.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert_eq!(names, ["Tile", "Tile 2"]);
+    let used: Vec<_> = node(&s, id)
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.as_str(),
+            other => panic!("a symbol instance, not {other:?}"),
+        })
+        .collect();
+    assert_eq!(used[..4], ["Tile 2", "Tile", "Tile 2", "Tile"], "the sources take turns");
+    assert!(doc.node(shape).is_none(), "the shape is in its symbol only");
+    assert!(draw_alike(&pixels(&s), &drawn));
+}
+
+/// With Distorted on, the boundary's effects stay live on the set, or on the clip group around it.
+#[test]
+fn a_distorted_repeater_keeps_its_distortion() {
+    for clipped in [false, true] {
+        let mut s = session();
+        let (id, boundary, _) = repeater(&mut s, &json!({}));
+        s.edit("Boundary Effect", |d, _| {
+            d.node_mut(boundary).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({"moveH": 1000, "moveV": 1000, "random": true}),
+                visible: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.repeater.options", &json!({"ids": [id.0], "distorted": true, "clipped": clipped})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let bounds = |s: &Session| vectorcraft_render::painted_bounds(&s.doc().unwrap().doc, node(s, id)).unwrap();
+        let expected = bounds(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        convert(&mut s);
+        let actual = bounds(&s);
+        assert_eq!(node(&s, id).appearance.effects.len(), 1, "clipped {clipped}: one live effect");
+        let moved = [(actual.x0, expected.x0), (actual.y0, expected.y0), (actual.x1, expected.x1), (actual.y1, expected.y1)];
+        assert!(moved.iter().all(|(a, b)| (a - b).abs() < 1e-3), "clipped {clipped}: {actual:?}, not {expected:?}");
+    }
+}
+
+/// Colors sampled from the boundary carry over: as a stain the Symbol Stainer changes when a stain colors the whole
+/// symbol, otherwise as the sampled color.
+#[test]
+fn sampled_colors_carry_over() {
+    for gradient in [false, true] {
+        let mut s = session();
+        let (id, boundary, shape) = repeater(&mut s, &json!({"clipped": false}));
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ff0000"})).unwrap();
+        if gradient {
+            s.edit("Gradient", |d, _| {
+                let paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+                d.node_mut(shape).unwrap().appearance.fill_mut().unwrap().paint = vectorcraft_color::Paint::Gradient(Box::new(paint));
+                Ok(())
+            })
+            .unwrap();
+        }
+        s.execute("object.repeater.options", &json!({"ids": [id.0], "colorizer": "backdropContent"})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let drawn = pixels(&s);
+        let set = convert(&mut s);
+        assert!(draw_alike(&pixels(&s), &drawn), "gradient {gradient}: the copies keep the sampled color");
+        let copy = node(&s, set).children().unwrap()[0].clone();
+        assert_eq!(copy.extras().repeater_color.is_some(), gradient, "gradient {gradient}");
+        assert_eq!(copy.appearance.fill().is_some(), !gradient, "gradient {gradient}");
+        if !gradient {
+            let stain = json!({"tool": "stain", "shift": true, "color": "#0000ff", "points": [[50, 50]], "radius": 100, "intensity": 10});
+            assert!(s.execute("symbol.adjust", &stain).unwrap()["count"].as_u64().unwrap() > 0);
+            assert!(!draw_alike(&pixels(&s), &drawn), "the Symbol Stainer changes the color of the copies");
+        }
+    }
+}
+
+/// An unlinked opacity mask of a shape goes with each copy, as it does in the Repeater.
+#[test]
+fn unlinked_masks_go_with_the_copies() {
+    let mut s = session();
+    let (id, _, shape) = repeater(&mut s, &json!({"clipped": false}));
+    s.execute("paint.setFill", &json!({"ids": [shape.0], "color": "#000000"})).unwrap();
+    s.edit("Mask", |d, _| {
+        let mut art = d.node(shape).unwrap().clone();
+        art.id = d.alloc_id();
+        art.appearance.fill_mut().unwrap().paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE);
+        art.transform(Affine::scale_non_uniform(0.5, 1.0), false);
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.linked = false;
+        d.node_mut(shape).unwrap().extras_mut().mask = Some(Box::new(mask));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let drawn = pixels(&s);
+    convert(&mut s);
+    assert!(draw_alike(&pixels(&s), &drawn));
+}
+
+/// A hidden or locked shape gives hidden or locked instances of a symbol whose art is neither, so other instances of it show.
+#[test]
+fn a_hidden_or_locked_shape_gives_hidden_or_locked_instances() {
+    let mut s = session();
+    let (id, _, shape) = repeater(&mut s, &json!({"clipped": false}));
+    s.edit("Hide and Lock", |d, _| {
+        let n = d.node_mut(shape).unwrap();
+        (n.visible, n.locked) = (false, true);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let set = convert(&mut s);
+    let copy = &node(&s, set).children().unwrap()[0];
+    assert_eq!((copy.visible, copy.locked), (false, true));
+    let art = &s.doc().unwrap().doc.symbols[0].art;
+    assert_eq!((art.visible, art.locked), (true, false));
+}
+
+/// A threaded text frame that becomes a symbol leaves its thread.
+#[test]
+fn threaded_text_leaves_its_thread() {
+    let mut s = session();
+    let text = json!({"x": 10, "y": 10, "text": "One two three", "area": {"width": 30, "height": 20}});
+    let first = id_of(&s.execute("text.create", &text).unwrap());
+    let second = rect(&mut s, 60.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [first.0, second.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.text_threads.len(), 1);
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"ids": [first.0, boundary.0], "boundary": boundary.0, "clipped": false})).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.text_threads.len(), 1, "the frame is still threaded in the Repeater");
+    convert(&mut s);
+    assert!(s.doc().unwrap().doc.text_threads.is_empty(), "one frame is left, which is no thread");
+}
+
+/// A blend, a group or another Repeater that holds the Repeater holds the set in its place, with the bounds it had. The
+/// boundary, which reaches past the copies, goes behind that outermost object.
+#[test]
+fn the_boundary_goes_behind_the_object_that_holds_the_repeater() {
+    for (holder, params, size) in
+        [("object.blend.make", json!({}), 5.0), ("object.group", json!({}), 5.0), ("object.repeater.make", json!({"clipped": false}), 300.0)]
+    {
+        let mut s = session();
+        let (id, boundary, _) = repeater(&mut s, &json!({"clipped": false}));
+        s.execute("object.repeater.options", &json!({"geometry": "concentric", "radialOptions": {"gap": 30}})).unwrap();
+        let other = rect(&mut s, 40.0, 40.0, size, size);
+        s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+        let outer = id_of(&s.execute(holder, &params).unwrap());
+        let bounds = |s: &Session| node(s, outer).geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+        let (before, parts) = (bounds(&s), node(&s, outer).editing_children().len());
+        let ids = s.execute(CONVERT, &json!({"ids": [id.0]})).unwrap()["ids"].clone();
+        assert_eq!(ids, json!([id.0]), "{holder}");
+        assert_eq!(node(&s, outer).editing_children().len(), parts, "{holder}: the set is one part");
+        let after = bounds(&s);
+        let moved = [(after.x0, before.x0), (after.y0, before.y0), (after.x1, before.x1), (after.y1, before.y1)];
+        assert!(moved.iter().all(|(a, b)| (a - b).abs() < 1e-6), "{holder}: {after:?}, not {before:?}");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.parent_of(id), Some(outer), "{holder}");
+        let (at, kept) = (doc.position(outer).unwrap(), doc.position(boundary).unwrap());
+        assert_eq!((kept.0, kept.1 + 1), (at.0, at.1), "{holder}: the boundary is directly behind it");
+        assert!(!node(&s, boundary).visible, "{holder}");
+    }
+}
+
+/// Two Repeaters in one group are converted in one step, and both boundaries go behind the group.
+#[test]
+fn repeaters_in_one_group_are_converted_together() {
+    let mut s = session();
+    let (first, first_boundary, _) = repeater(&mut s, &json!({"clipped": false}));
+    let (second, second_boundary, _) = repeater(&mut s, &json!({"clipped": false}));
+    s.execute("select.set", &json!({"ids": [first.0, second.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let steps = undo_steps(&s);
+    let made = s.execute(CONVERT, &json!({"ids": [first.0, second.0]})).unwrap();
+    assert_eq!(made["ids"], json!([first.0, second.0]));
+    assert_eq!(made["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(undo_steps(&s), steps + 1);
+    let doc = &s.doc().unwrap().doc;
+    let at = doc.position(group).unwrap().1;
+    let kept = [first_boundary, second_boundary].map(|b| doc.position(b).unwrap());
+    assert_eq!(kept.map(|k| (k.0, k.1)), [(doc.parent_of(group), at - 2), (doc.parent_of(group), at - 1)]);
+}
+
+/// What the command cannot convert is an error that changes nothing: no target, a target that is no Repeater, a
+/// locked one, one in another, one that draws no copies, and the clipping path of a clip group.
+#[test]
+fn refusals_change_nothing() {
+    let refuse = |s: &mut Session, params: Value, why: &str| {
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(s));
+        let error = s.execute(CONVERT, &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{params}");
+        assert_eq!(undo_steps(s), steps, "{params}");
+    };
+    let mut s = session();
+    let (id, _, shape) = repeater(&mut s, &json!({"clipped": false}));
+    refuse(&mut s, json!({"ids": []}), "nothing selected");
+    refuse(&mut s, json!({"ids": [shape.0]}), "is not a Repeater");
+    refuse(&mut s, json!({"ids": "all"}), "must be an array");
+
+    let outline = rect(&mut s, 0.0, 0.0, 300.0, 300.0);
+    let outer = id_of(&s.execute("object.repeater.make", &json!({"ids": [id.0, outline.0], "boundary": outline.0})).unwrap());
+    refuse(&mut s, json!({"ids": [outer.0, id.0]}), "must not contain one another");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.repeater.options", &json!({"geometry": "concentric", "radialOptions": {"innerRadius": 75}})).unwrap();
+    refuse(&mut s, json!({"ids": [id.0]}), "draws no copies");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let set_locked = |s: &mut Session, locked: bool| Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = locked;
+    set_locked(&mut s, true);
+    refuse(&mut s, json!({"ids": [id.0]}), "must be editable");
+    set_locked(&mut s, false);
+
+    let clipped = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    s.edit("Clip", |d, _| {
+        let group = d.alloc_id();
+        d.wrap(&[id, clipped], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
+        Ok(())
+    })
+    .unwrap();
+    refuse(&mut s, json!({"ids": [id.0]}), "a clipping path can't become a symbol set");
+}
