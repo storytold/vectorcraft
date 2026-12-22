@@ -1219,11 +1219,14 @@ impl Session {
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
+        let mut unmapped_text_range = false;
         if let Some((shown_doc, _)) = shown.as_ref().filter(|_| outside_dialog && interaction.dialog_preview)
             && let Some(story) = self.stored_text_place(&interaction, shown_doc)
         {
             if let Some(place) = self.text_place_in_editing_frame(&interaction.doc, story) {
                 self.put_tool_text_place(place);
+            } else {
+                unmapped_text_range = story.1 != story.2;
             }
             interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
         }
@@ -1270,7 +1273,14 @@ impl Session {
                 held.paint.clone_from(&self.paint);
             }
         }
-        let r = f(self);
+        let edits_range = matches!(id, "paint.setFill" | "paint.setStroke")
+            && !["id", "ids"].iter().any(|key| params.get(*key).is_some_and(|value| !value.is_null()))
+            && params.get("defaultsOnly") != Some(&Value::Bool(true));
+        let r = if unmapped_text_range && edits_range {
+            Err(EngineError::Other(crate::tooling::TEXT_EDIT_OUTSIDE_ONE_FRAME.into()))
+        } else {
+            f(self)
+        };
         if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
             held.refused = true;
         }

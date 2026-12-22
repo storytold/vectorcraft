@@ -98,6 +98,8 @@ fn carried(s: &CharStyle) -> bool {
         font_family: s.font_family.clone(),
         font_style: s.font_style.clone(),
         font_version: s.font_version.clone(),
+        // Type that keeps a file's font name is written in the face it is drawn in.
+        font_postscript: s.font_postscript.clone(),
         size: s.size,
         leading: s.leading,
         tracking: s.tracking,

@@ -1311,7 +1311,8 @@ fn options() -> Options {
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
             Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
         ];
-        o.size = Some(egui::vec2(640.0, 560.0));
+        // Keep room for the set actions and the three editable binding rows when the dialog first opens.
+        o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
@@ -2808,8 +2809,11 @@ mod tests {
             .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Keyboard Shortcuts"))
             .and_then(|(_, n)| n.bounds())
             .expect("Keyboard Shortcuts dialog bounds");
-        assert!((640.0..=680.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
-        assert!((550.0..=600.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+        assert!((880.0..=920.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+        assert!((680.0..=720.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+        let import = nodes.iter().find(|(_, n)| n.label() == Some("Import…")).and_then(|(_, n)| n.bounds()).expect("Import button");
+        assert!(import.x1 > import.x0 && import.y1 > import.y0, "{import:?}");
+        assert!(import.x0 >= bounds.x0 && import.y0 >= bounds.y0 && import.x1 <= bounds.x1 && import.y1 <= bounds.y1, "{import:?} in {bounds:?}");
     }
 
     #[test]
@@ -2835,7 +2839,7 @@ mod tests {
                 let label = n.label()?;
                 (label.starts_with("Remove ") && label.ends_with(" from Duplicate")
                     || label.starts_with("Replace ") && label.ends_with(" for Duplicate")
-                    || label.starts_with("New shortcut:")
+                    || label.starts_with("New shortcut: ")
                     || label == "Assign")
                     .then(|| (label, n.bounds().unwrap()))
             })

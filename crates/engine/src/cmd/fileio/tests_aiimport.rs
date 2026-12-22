@@ -2946,6 +2946,37 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
     }
 }
 
+/// A `.ai` whose type names a font by a PostScript name no installed face has, where the family
+/// and style read from the name are an installed font of another PostScript name, keeps the name
+/// on its type and opens with a note naming it and the font it shows in, whichever way its editing
+/// data is read (#12937). A name that differs in punctuation alone is the installed font when the
+/// PDF part sets the characters at that font's widths, and the exact name is that font.
+#[test]
+fn ai_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Facegap Sans", "Bold", "1.0", "FacegapSansBold")).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.resolve("Facegap Sans", "Bold").unwrap().0;
+    let own = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = format!("{}: FacegapSans-Bold (Facegap Sans Bold)", vectorcraft_text::OTHER_FACES_NOTE);
+    let cases = [("FacegapSans-Bold", 1.25, Some("FacegapSans-Bold")), ("FacegapSans-Bold", 1.0, None), ("FacegapSansBold", 1.0, None)];
+    for (name, scale, kept) in cases {
+        let width = |c| own(c) * scale;
+        for (opts, page_width) in editing_copy_paths() {
+            let case = format!("{name}, kept {kept:?}, page {page_width}, {:?}", opts.crop);
+            let loaded = load_with("face.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{case}: {:?}", loaded.warnings);
+            let want: Vec<&str> = kept.map(|_| note.as_str()).into_iter().collect();
+            assert_eq!(font_notes(&loaded), want, "{case}");
+            let art = loaded.doc.layers[0].children().unwrap();
+            let Some(NodeKind::Text(t)) = art.iter().map(|n| &n.kind).find(|k| matches!(k, NodeKind::Text(_))) else { panic!("type: {case}") };
+            let style = &t.runs[0].style;
+            assert_eq!((style.font_family.as_str(), style.font_style.as_str()), ("Facegap Sans", "Bold"), "{case}");
+            assert_eq!(style.font_postscript.as_deref(), kept, "{case}");
+        }
+    }
+}
+
 /// A `.ai` whose type is set in an installed font of the name its PDF part gives, with characters
 /// of other widths there, opens with a note that names the font; widths rounded to whole numbers
 /// give none.
