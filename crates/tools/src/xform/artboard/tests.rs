@@ -256,6 +256,28 @@ fn moving_snaps_to_grid_and_pixels() {
     assert_eq!((v["dx"].as_f64(), v["dy"].as_f64()), (Some(10.0), Some(4.0)));
 }
 
+/// With snap targets taking priority over the grid, a drawn artboard still goes to the grid, inside
+/// an artboard (with Shift) and outside every one.
+#[test]
+fn a_drawn_artboard_goes_to_the_grid_when_snap_targets_take_priority() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    // Grid step 72 / 8 = 9. The first press is beside the rectangle's corner and its release beside
+    // artboard 1's; the second press is beside artboard 2's corner.
+    for (mods, from, to, want) in [
+        (shift, (201.0, 199.0), (499.0, 499.0), Rect::new(198.0, 198.0, 495.0, 495.0)),
+        (Mods::default(), (802.0, 202.0), (998.0, 398.0), Rect::new(801.0, 198.0, 999.0, 396.0)),
+    ] {
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from.0, from.1).with_mods(mods));
+        t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(mods));
+        let Some(Drag::Create { start, cur, .. }) = t.drag else { panic!("a new artboard is being drawn") };
+        assert_eq!(Rect::from_points(start, cur), want);
+    }
+}
+
 #[test]
 fn resizing_snaps_the_dragged_handle() {
     let d = two_boards();

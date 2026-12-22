@@ -675,6 +675,8 @@ mod tests;
 #[cfg(test)]
 mod tests_arrows;
 #[cfg(test)]
+mod tests_blend;
+#[cfg(test)]
 mod tests_fit;
 #[cfg(test)]
 mod tests_gradient;

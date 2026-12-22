@@ -1574,16 +1574,17 @@ fn rejected_pattern_style_conversions_are_reported_alongside_valid_styles() {
     let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
     assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
     assert!(result.warning.is_none());
-    // A simple pattern fill can fail before its resolver runs, in either paint order.
+    // A simple pattern fill can fail before its resolver runs, in either paint order. A pattern
+    // stroke is resolved too, so a stroke in a pattern the file doesn't define is reported.
     let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
     let unread = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n";
     for (paints, xd, accepted, warned) in [
         (pattern.to_string(), "0 1 Xd", true, false),
         (format!("{pattern}{unread}"), "1 1 Xd", false, true),
         (format!("{unread}{pattern}"), "1 1 Xd", false, true),
-        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, false),
+        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, true),
         (pattern.to_string(), "", false, true),
-        (format!("{pattern}{unread}"), "1 0 Xd", false, false),
+        (format!("{pattern}{unread}"), "1 0 Xd", false, true),
     ] {
         let simple = format!("/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 O\n{paints}{xd}\n/Paint ;\n/Def ;\n");
         let setup = format!("{DOTS}{}", styles_and_list(&[simple, fill_style("Solid", "0 g\n")], &["Simple", "Solid"]));
@@ -3655,9 +3656,58 @@ fn one_bit_images_read_each_channel() {
 }
 
 /// A gray image `w` × 1 in hex with ImageMask `mask` and `bits` bits a pixel, after the fill `fill`.
+/// An image mask ends with `F`, as Illustrator writes one it colorizes.
 fn masked_gray(fill: &str, bits: u32, mask: u32, w: u32, hex: &[u8]) -> Vec<u8> {
     let text = String::from_utf8(image("[ 1 0 0 1 0 100 ]", (w, 1), ("DeviceGray", 1, 0), hex, hex.len())).unwrap();
-    text.replacen(" 8 1 0 0 1 0 ", &format!(" {bits} 1 0 0 0 {mask} "), 1).replacen("(L) Ln\n", &format!("(L) Ln\n{fill}"), 1).into_bytes()
+    let paint = if mask == 1 { "F" } else { "N" };
+    text.replacen(" 8 1 0 0 1 0 ", &format!(" {bits} 1 0 0 0 {mask} "), 1)
+        .replacen("(L) Ln\n", &format!("(L) Ln\n{fill}"), 1)
+        .replacen("%AI5_EndRaster\r\nN\r\n", &format!("%AI5_EndRaster\r\n{paint}\r\n"), 1)
+        .into_bytes()
+}
+
+/// The color that colorizes the first image of the art.
+fn image_colorize(doc: &Document) -> Option<Paint> {
+    let a = art(doc);
+    let img = a.iter().find(|n| matches!(n.kind, NodeKind::Image(_)))?;
+    img.extras().colorize.as_deref().cloned()
+}
+
+/// An image mask that ends with `F` is colorized with the fill in effect, even when an earlier path
+/// set it: Illustrator writes a fill color only when it changes.
+#[test]
+fn an_image_mask_ending_with_f_takes_the_fill_an_earlier_path_left() {
+    let fill = "0 0 0 0 (White) 0 x\n0 0 m\n10 0 L\n10 10 L\nf\n";
+    let doc = read(&masked_gray(fill, 1, 1, 4, b"60")).unwrap().doc;
+    assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
+}
+
+/// An image mask that ends with `N` is one Illustrator didn't colorize: its pixels paint black,
+/// whatever fill an earlier path left, and it stays an image mask a fill can colorize.
+#[test]
+fn an_image_mask_ending_with_n_is_black() {
+    let fill = "0 0 0 0 (White) 0 x\n0 0 m\n10 0 L\n10 10 L\nf\n";
+    let text = String::from_utf8(masked_gray(fill, 1, 1, 4, b"60")).unwrap();
+    let text = text.replacen("%AI5_EndRaster\r\nF\r\n", "%AI5_EndRaster\r\nN\r\n", 1);
+    let r = read(text.as_bytes()).unwrap();
+    let Some(Paint::Solid { color, swatch: None, .. }) = image_colorize(&r.doc) else { panic!("{:?}", image_colorize(&r.doc)) };
+    assert_eq!(color.to_rgba8(1.0), Color::BLACK.to_rgba8(1.0));
+    let a = art(&r.doc);
+    let Some(NodeKind::Image(im)) = a.iter().map(|n| &n.kind).find(|k| matches!(k, NodeKind::Image(_))) else { panic!() };
+    assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "an image a fill color can colorize");
+    // A linked image mask too.
+    let xf = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "").replace(" 8 3 0 0 0 0 XF", " 1 1 0 0 0 1 XF");
+    let linked = |paint: &str| {
+        let r = read(stream7(&layer7("L", &format!("0 0 1 0 (Ink) 0.5 0 Xx\n{xf}{paint}\n"))).as_bytes()).unwrap();
+        image_colorize(&r.doc)
+    };
+    let colorize = linked("F");
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Ink"), "F: {colorize:?}");
+    let colorize = linked("N");
+    assert!(
+        matches!(&colorize, Some(Paint::Solid { swatch: None, color, .. }) if color.to_rgba8(1.0) == Color::BLACK.to_rgba8(1.0)),
+        "N: {colorize:?}"
+    );
 }
 
 /// ImageMask 1 on a 1-bit gray image: the image is colorized with the fill color, so its black
