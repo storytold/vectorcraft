@@ -270,16 +270,37 @@ impl Default for RenderOptions {
 
 /// The most pixels a supersampled render draws (the frame and its compositing buffers hold a few
 /// times this many bytes).
-const MAX_SUPERSAMPLED_PIXELS: u64 = 40_000_000;
+pub(crate) const MAX_SUPERSAMPLED_PIXELS: u64 = 40_000_000;
 
 /// How many times wider and taller a `w`×`h` render is drawn when supersampled: 4, or less where
 /// that would pass [`MAX_SUPERSAMPLED_PIXELS`] or the renderer's 65,535-pixel side; `None` when not
 /// even twice fits (the edges are then smoothed shape by shape).
 pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
-    (2..=4u32).rev().find(|k| {
-        let (sw, sh) = (u64::from(w) * u64::from(*k), u64::from(h) * u64::from(*k));
-        sw <= u64::from(MAX_CONTEXT_SIDE) && sh <= u64::from(MAX_CONTEXT_SIDE) && sw * sh <= MAX_SUPERSAMPLED_PIXELS
-    })
+    (2..=4u32).rev().find(|k| supersample_fits(w, h, *k))
+}
+
+/// The most times wider and taller a frame drawn by ink planes is drawn to resolve fine images
+/// ([`ink_supersample_factor`]).
+pub(crate) const MAX_INK_SUPERSAMPLE: u32 = 16;
+
+/// [`supersample_factor`] for a frame drawn by ink planes, whose finest image pixel in view is
+/// `finest` output pixels wide (`None`: no image in view). The inks of a pixel are shown on screen
+/// as one mix, so inks that share a pixel side by side come out lighter than they print (#10546):
+/// the frame is drawn large enough that each image pixel covers a pixel of it, as far as
+/// [`MAX_INK_SUPERSAMPLE`] and the same pixel budget allow (past them, as large as they allow),
+/// and never smaller than [`supersample_factor`].
+pub(crate) fn ink_supersample_factor(w: u32, h: u32, finest: Option<f64>) -> Option<u32> {
+    let base = supersample_factor(w, h)?;
+    let want = match finest {
+        Some(px) if px.is_finite() && px > 0.0 => (1.0 / px - 1e-6).ceil().clamp(f64::from(base), f64::from(MAX_INK_SUPERSAMPLE)) as u32,
+        _ => base,
+    };
+    (base..=want).rev().find(|k| supersample_fits(w, h, *k))
+}
+
+fn supersample_fits(w: u32, h: u32, k: u32) -> bool {
+    let (sw, sh) = (u64::from(w) * u64::from(k), u64::from(h) * u64::from(k));
+    sw <= u64::from(MAX_CONTEXT_SIDE) && sh <= u64::from(MAX_CONTEXT_SIDE) && sw * sh <= MAX_SUPERSAMPLED_PIXELS
 }
 
 /// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one

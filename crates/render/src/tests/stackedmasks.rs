@@ -483,3 +483,23 @@ fn opaque_tint_mips_match_a_stack_with_a_clear_member() {
         }
     });
 }
+
+/// A black and a cyan layer sharing a checkerboard of single pixels, exported shrunk from a CMYK
+/// document drawn by ink planes, come out the color the same layers export as in an RGB document
+/// (#10546): the inks that share each output pixel side by side are shown before they are averaged,
+/// not converted from their average, which comes out lighter.
+#[test]
+fn cmyk_exports_show_fine_black_and_cyan_as_an_rgb_document_does() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let rgb = stacked(64, &[(black, 0), (cyan, 1)]);
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let export = RenderOptions { background: Some([255; 4]), skip_templates: true, precise: true, supersample: true, ..Default::default() };
+    let page = Rect::new(0.0, 0.0, 16.0, 16.0);
+    for px in [0.25, 1.0] {
+        let want = mean_of(&Renderer::new().render_region_with(&rgb, page, px, &export));
+        let got = mean_of(&Renderer::new().render_region_with(&cmyk, page, px, &export));
+        assert!(close(got, want, 4.0), "{px} px/pt: CMYK {got:?}, RGB {want:?}");
+    }
+}

@@ -11,7 +11,7 @@ use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pi
 use super::node_checks::{
     depends_on_document, drawable, holds_instance, holds_plugin_effect, holds_type, owns_stroke, painted_items, place, single_plain_fill, stain_bits,
 };
-use super::options::{AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, RenderOptions, Rendered, downsample, supersample_factor};
+use super::options::{AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor};
 use super::paint::{SUBSTITUTED, blend_mode, fill_rule};
 use super::text_geom::{TextGeom, text_geom, text_geom_snapped};
 use super::threads::{default_threads, single_threaded_context};
@@ -284,7 +284,15 @@ impl Renderer {
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
-            if let Some(k) = supersample_factor(w, h) {
+            // Shown inks come from one mix per pixel: a frame drawn by ink planes is drawn fine
+            // enough to resolve its images first (#10546). Ink amounts average exactly at any size.
+            let composed = matches!(output, FrameOutput::Display | FrameOutput::Sample(_)) && Self::blends_in_cmyk(doc, opts);
+            let factor = if composed {
+                ink_supersample_factor(w, h, finest_image_pixel(doc, view, w, h, !opts.skip_templates))
+            } else {
+                supersample_factor(w, h)
+            };
+            if let Some(k) = factor {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
@@ -1107,6 +1115,57 @@ impl Renderer {
         let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background, false);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
+}
+
+/// The width, in pixels of a `w`×`h` render through `view`, of the narrowest image pixel of a
+/// visible image that reaches into it, also in the art of the symbols its instances show; `None`
+/// when none does. Template layers count only when `templates` draws them.
+fn finest_image_pixel(doc: &Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
+    /// Symbols inside symbols are followed this deep, so a symbol that shows itself ends.
+    const SYMBOL_DEPTH: u8 = 8;
+    struct Walk<'a> {
+        doc: &'a Document,
+        output: Rect,
+        templates: bool,
+        finest: Option<f64>,
+    }
+    fn visit(walk: &mut Walk<'_>, n: &Node, view: Affine, depth: u8) {
+        if !n.visible || (!walk.templates && matches!(n.kind, NodeKind::Layer { template: true, .. })) {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Image(im) => {
+                let bounds = (view * im.xf).transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
+                if rects_overlap(bounds, walk.output) {
+                    // The smaller singular value of the image's pixel-to-output map: the width of an
+                    // image pixel across its narrowest direction.
+                    let [a, b, c, d, _, _] = (view * im.xf).as_coeffs();
+                    let sum = a * a + b * b + c * c + d * d;
+                    let det = a * d - b * c;
+                    let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+                    let narrowest = det.abs() / widest;
+                    // A flat image (no area) draws no pixels and says nothing of their size.
+                    if narrowest.is_finite() && narrowest > 0.0 {
+                        walk.finest = Some(walk.finest.map_or(narrowest, |f| f.min(narrowest)));
+                    }
+                }
+            }
+            NodeKind::SymbolInstance { symbol, xf } if depth < SYMBOL_DEPTH => {
+                if let Some(def) = walk.doc.symbols.iter().find(|s| s.name == *symbol) {
+                    visit(walk, &def.art, view * *xf, depth + 1);
+                }
+            }
+            _ => {}
+        }
+        for c in n.children().into_iter().flatten() {
+            visit(walk, c, view, depth);
+        }
+    }
+    let mut walk = Walk { doc, output: Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), templates, finest: None };
+    for layer in &doc.layers {
+        visit(&mut walk, layer, view, 0);
+    }
+    walk.finest
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.
