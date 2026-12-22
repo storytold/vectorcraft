@@ -390,23 +390,30 @@ fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips
 fn an_envelope_clipping_in_a_repeat_or_blend_applies_effects_and_keeps_its_pattern_fill() {
     use vectorcraft_doc::{PatternDef, pattern::pattern_paint};
     let offset_path = || fx("path.offsetPath", json!({"offset": 10}));
-    let exported = |effects: Vec<Effect>| {
+    // `marked`: the contents are a path that Make Clipping Mask marked as a clipping path.
+    let exported = |marked: bool, effects: Vec<Effect>| {
         let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
         appearance.effects = effects;
-        repeat_and_blend(&arched_square(10, appearance)).map(|live| clips_in([&crate::expand_live_deep(None, &live)]))
+        let mut envelope = arched_square(10, appearance);
+        for shape in envelope.children_mut().unwrap() {
+            Arc::make_mut(shape).set_clipping_path(marked);
+        }
+        repeat_and_blend(&envelope).map(|live| clips_in([&crate::expand_live_deep(None, &live)]))
     };
     let region = |clip: &Node| clip_outline(clip).expect("an unpainted clipping path clips");
-    for (plain, offset) in exported(vec![]).iter().zip(&exported(vec![offset_path()])) {
-        assert!(plain.len() > 1 && plain.len() == offset.len());
-        for (plain, offset) in plain.iter().zip(offset) {
-            assert_ne!(region(offset), region(plain), "Offset Path reshapes the region");
-            // The effect on the shape the envelope has already bent.
-            let mut late = Node::clone(plain);
-            for shape in late.children_mut().unwrap() {
-                Arc::make_mut(shape).appearance.effects.push(offset_path());
+    for marked in [false, true] {
+        for (plain, offset) in exported(marked, vec![]).iter().zip(&exported(marked, vec![offset_path()])) {
+            assert!(plain.len() > 1 && plain.len() == offset.len());
+            for (plain, offset) in plain.iter().zip(offset) {
+                assert_ne!(region(offset), region(plain), "Offset Path reshapes the region, marked {marked}");
+                // The effect on the shape the envelope has already bent.
+                let mut late = Node::clone(plain);
+                for shape in late.children_mut().unwrap() {
+                    Arc::make_mut(shape).appearance.effects.push(offset_path());
+                }
+                assert_ne!(region(&late), region(plain));
+                assert_ne!(region(offset), region(&late), "Offset Path applies before the envelope bends the contents, marked {marked}");
             }
-            assert_ne!(region(&late), region(plain));
-            assert_ne!(region(offset), region(&late), "Offset Path applies before the envelope bends the contents");
         }
     }
 
