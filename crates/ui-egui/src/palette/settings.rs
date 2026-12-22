@@ -170,7 +170,7 @@ const PANELS: &[(&str, &[&str])] = &[
     ("flattenerPreview", &["Highlight", "Overprints:", "Preset:"]),
     ("navigator", &["View Artboard Contents Only"]),
     ("preflight", &["Output:", "Minimum PPI:", "Active Artboard Only"]),
-    ("separations", &["Overprint Preview (separations)", "Show Single Plates in Black"]),
+    ("separations", &["Overprint Preview (separations)", "Show Single Plates in Black", "Proof Colors", "Simulate Paper"]),
     ("threeD", &["Object type", "Roughness", "Metallic"]),
 ];
 
@@ -213,6 +213,17 @@ const SHARED: &[(&str, &[(&str, &str)])] = &[
             ("paragraph.spaceBefore", "Add space before paragraph"),
             ("paragraph.spaceAfter", "Add space after paragraph"),
             ("paragraph.hyphenate", "Hyphenate"),
+        ],
+    ),
+    (
+        "panel:transform",
+        &[
+            ("transform.referencePointName", "Reference point"),
+            ("transform.xName", "X position"),
+            ("transform.yName", "Y position"),
+            ("transform.wName", "Width"),
+            ("transform.hName", "Height"),
+            ("transform.link", "Maintain aspect ratio"),
         ],
     ),
     ("edit.findReplace", &[("find.matchCase", "Match case"), ("find.findWholeWordsOnly", "Find whole words only")]),
@@ -465,6 +476,11 @@ const DIALOGS: &[Dialog] = &[
     titled("object.envelope.makeWithWarp", "Warp Options", &["Style:", "Bend:", "Horizontal:", "Vertical:"]),
     titled("object.envelope.makeWithMesh", "Envelope Mesh", &["Rows:", "Columns:"]),
     dialog("ui.expandDialog", &["Object", "Fill", "Stroke", "Objects"]),
+    // The command scrolls the Separations Preview panel to its Color Settings section.
+    dialog(
+        "edit.colorSettings",
+        &["RGB:", "CMYK:", "Intent:", "Use Black Point Compensation", "RGB Policy:", "CMYK Policy:", "Profile Mismatches:", "Missing Profiles:"],
+    ),
     titled(
         "file.export.svg",
         "SVG Options",

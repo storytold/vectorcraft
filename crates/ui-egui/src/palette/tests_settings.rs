@@ -53,6 +53,8 @@ fn a_panel_setting_is_found_by_its_label_and_opens_its_panel() {
     assert_eq!(label(&built, id), "Tolerance, in Magic Wand");
     assert!(ranked(&built, "tolerance magic").iter().any(|found| found == id));
     assert_eq!(label(&built, "panel:stroke#Miter limit"), "Miter limit, in Stroke", "a label a shared editor draws");
+    assert_eq!(label(&built, "panel:transform#X position"), "X position, in Transform");
+    assert_eq!(label(&built, "edit.colorSettings#RGB Policy"), "RGB Policy, in Color Settings", "its command scrolls to the section");
     assert!(!crate::panel_docking::showing(&app.ui, "magicWand"));
     pick(&mut app, &built, id);
     assert!(crate::panel_docking::showing(&app.ui, "magicWand"), "{}", app.ui.status);
