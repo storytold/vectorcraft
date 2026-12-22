@@ -406,10 +406,15 @@ mod tests {
     #[test]
     fn every_read_of_a_suitcase_fork_counts_towards_the_limit() {
         let limits = RefCell::new(vec![]);
-        let read = suitcase_fonts(&[0, 1, 2], 300, || 100, |font, most| {
-            limits.borrow_mut().push(most);
-            if *font == 1 { Err(FontFileError::NotAFont) } else { Ok(vec![0; 40]) }
-        });
+        let read = suitcase_fonts(
+            &[0, 1, 2],
+            300,
+            || 100,
+            |font, most| {
+                limits.borrow_mut().push(most);
+                if *font == 1 { Err(FontFileError::NotAFont) } else { Ok(vec![0; 40]) }
+            },
+        );
         assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 300, false));
         assert_eq!(*limits.borrow(), [300, 200, 100]);
 
@@ -423,14 +428,19 @@ mod tests {
     #[test]
     fn a_suitcase_fork_that_grows_between_reads_keeps_to_the_limit() {
         let len = Cell::new(100);
-        let read = suitcase_fonts(&[0, 1], 250, || len.get(), |font, most| {
-            if *font == 0 {
-                return Ok(vec![0; 40]);
-            }
-            len.set(200);
-            assert_eq!(most, 150);
-            Err(FontFileError::TooLarge { size: most + 1, max: most })
-        });
+        let read = suitcase_fonts(
+            &[0, 1],
+            250,
+            || len.get(),
+            |font, most| {
+                if *font == 0 {
+                    return Ok(vec![0; 40]);
+                }
+                len.set(200);
+                assert_eq!(most, 150);
+                Err(FontFileError::TooLarge { size: most + 1, max: most })
+            },
+        );
         assert_eq!((read.fonts.len(), read.bytes, read.too_long), (0, 251, true));
     }
 
@@ -438,10 +448,15 @@ mod tests {
     #[test]
     fn a_suitcase_fork_that_shrinks_after_a_read_counts_at_its_earlier_length() {
         let len = Cell::new(100);
-        let read = suitcase_fonts(&[0, 1], 250, || len.get(), |_, _| {
-            len.set(50);
-            Ok(vec![0; 40])
-        });
+        let read = suitcase_fonts(
+            &[0, 1],
+            250,
+            || len.get(),
+            |_, _| {
+                len.set(50);
+                Ok(vec![0; 40])
+            },
+        );
         assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 150, false));
     }
 }
