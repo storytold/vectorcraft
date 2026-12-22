@@ -2102,12 +2102,49 @@ fn a_stroke_that_scales_leaves_the_paths_edge_on_the_art() {
         add(art);
         let s = Selection { objects: vec![square], ..Default::default() };
         let p = paint();
-        let c = ToolContext { preview_bounds: true, scale_strokes: true, snap_size_reference: marked, ..cx(&d, &s, &p) };
+        let shown = ToolContext { preview_bounds: true, scale_strokes: true, snap_size_reference: marked, ..cx(&d, &s, &p) };
         let bx = OrientedBox::aligned(Rect::new(90.0, 90.0, 210.0, 210.0));
         let a = scale_for_drag(bx.rect, handle, to, false, false);
-        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
-        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
-        assert!(off.iter().all(|d| d.abs() < 1e-6), "{handle:?}, marked {marked:?}: {got:?}, not {want:?}");
+        // The same with Snap to Grid on and the snap targets going first.
+        for grid in [false, true] {
+            let c = ToolContext { snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
+            let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{handle:?}, marked {marked:?}, grid {grid}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// With Snap to Grid on, a resize lands on a marked size in reach only when snap targets go before
+/// the grid, also with Smart Guides and Snap to Point off, and on the grid when none is in reach.
+#[test]
+fn a_marked_size_goes_before_the_grid_when_snap_targets_do() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let grid = ToolContext { snap_to_grid: true, snap_size_reference: Some([160.0, 0.0]), ..cx(&d, &s, &p) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let alone = ToolContext { smart_guides: false, snap_to_point: false, ..preferred };
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let side = |x: f64| (Handle::Right, Point::new(x, 150.0));
+    let corner = |y: f64| (Handle::BottomRight, Point::new(261.0, y));
+    for (name, c, (handle, to), want) in [
+        ("grid", &grid, side(261.0), Point::new(270.0, 200.0)),
+        ("marked", &preferred, side(261.0), Point::new(260.0, 200.0)),
+        ("marked, no targets", &alone, side(261.0), Point::new(260.0, 200.0)),
+        ("out of reach", &preferred, side(236.0), Point::new(240.0, 200.0)),
+        // The side a marked width leaves free goes to the art, or stays at the pointer.
+        ("marked and art", &preferred, corner(318.5), Point::new(260.0, 320.0)),
+        ("marked, no art", &preferred, corner(283.0), Point::new(260.0, 283.0)),
+    ] {
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        let got = PointSnap::scaling_selection(c).snap_scale(c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.x1 - want.x).abs() < 1e-6 && (got.y1 - want.y).abs() < 1e-6, "{name}: {got:?}, not {want:?}");
     }
 }
 

@@ -90,8 +90,8 @@ struct Drag {
 
 /// [`Drag::in_proportion`] of the selection, whose box is `bx`, with its `margins`.
 fn in_proportion(cx: &ToolContext, bx: &OrientedBox, margins: [bool; 2]) -> [bool; 2] {
-    // Pixels and the grid snap instead of the marked size.
-    let marked = cx.snap_size_reference.filter(|_| !cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Scaling));
+    // Pixels, and the grid unless snap targets go first, snap instead of the marked size.
+    let marked = cx.snap_size_reference.filter(|_| !cx.grid_overrides_snap_targets() && !cx.snaps_to_pixel(PixelOp::Scaling));
     let Some(marked) = marked else { return [false; 2] };
     let length = [bx.rect.width(), bx.rect.height()];
     [0, 1].map(|i| {
@@ -659,8 +659,10 @@ mod tests {
             Node::path(id, craft_geom::shapes::rectangle(r), look)
         };
         // Scale Strokes in Symbol Instances, whether a larger stroked path lies around the
-        // instance, and whether it snaps.
-        for (art_strokes, around, snaps) in [(false, false, false), (true, false, true), (false, true, true)] {
+        // instance, Snap to Grid with snap targets going first, and whether it snaps.
+        for (art_strokes, around, grid, snaps) in
+            [(false, false, false, false), (true, false, false, true), (false, true, false, true), (true, false, true, true)]
+        {
             let mut d = Document::new(1000.0, 1000.0);
             let l = d.layers[0].id;
             // A 100 pt square in the symbol, 120 pt wide with its stroke.
@@ -680,14 +682,14 @@ mod tests {
             let b = selection_box(&shown).unwrap().rect;
             assert!((b.width() - if around { 220.0 } else { 120.0 }).abs() < 1e-6, "{b:?}");
             let marked = b.width() + 40.0;
-            let c = ToolContext { snap_size_reference: Some([marked, 0.0]), ..shown };
+            let c = ToolContext { snap_size_reference: Some([marked, 0.0]), snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
             let mut t = FreeTransformTool { constrain: true, ..Default::default() };
             t.pointer(&c, &ev(PointerKind::Down, b.x1, b.center().y));
             let a = t.pointer(&c, &ev(PointerKind::Drag, b.x1 + 41.0, b.center().y));
             let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
             let width = v["matrix"][0].as_f64().unwrap() * b.width();
             let want = if snaps { marked } else { marked + 1.0 };
-            assert!((width - want).abs() < 1e-6, "art strokes scale {art_strokes}, path around {around}: {width}, not {want}");
+            assert!((width - want).abs() < 1e-6, "art strokes scale {art_strokes}, path around {around}, grid {grid}: {width}, not {want}");
         }
     }
 

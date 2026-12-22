@@ -325,8 +325,9 @@ impl PointSnap {
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
     /// Snap to Pixel on for scaling, the corner or side the handle moves lines up with whole
     /// pixels, and with Snap to Grid on it lines up with a gridline within the grid tolerance.
-    /// Grid snaps show a guide when alignment guides are on. Without pixel or grid snapping,
-    /// the handle snaps to the targets [`Self::scaling`] gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
+    /// Grid snaps show a guide when alignment guides are on. Without pixel or grid snapping, or
+    /// before the grid with Prioritize Snap Targets Over Grid on, the resize snaps to the marked
+    /// size or to the targets [`Self::scaling`] gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
     /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
     /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
     /// size, or with Scale Strokes & Effects on grow as the strokes do ([`Self::snap_edges`]).
@@ -347,8 +348,8 @@ impl PointSnap {
         } else {
             None
         };
-        if cx.snap_to_grid && !cx.grid_overrides_snap_targets() {
-            let (out, guides, hit) = self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center);
+        if cx.snap_to_grid && !pixel && !cx.grid_overrides_snap_targets() {
+            let (out, guides, hit) = self.snap_to_targets(cx, bx, handle, a, proportional, from_center);
             if hit {
                 return (out, guides);
             }
@@ -359,6 +360,21 @@ impl PointSnap {
             let mark = (!pixel && cx.alignment_guides).then(|| (cx.tol(34.0), cx.smart_guide_color));
             return Targets::grid_lines(moved, step, mark).snap_scale(bx, handle, a, proportional, from_center, tolerance);
         }
+        let (out, guides, _) = self.snap_to_targets(cx, bx, handle, a, proportional, from_center);
+        (out, guides)
+    }
+
+    /// Snap a resize to the marked size, else to the targets ([`Self::snap_edges`]), and whether
+    /// it lands on one of them.
+    fn snap_to_targets(
+        &self,
+        cx: &ToolContext,
+        bx: &OrientedBox,
+        handle: Handle,
+        a: Affine,
+        proportional: bool,
+        from_center: bool,
+    ) -> (Affine, Vec<Overlay>, bool) {
         // A drag that flips the visual box (Use Preview Bounds) scales by a matrix, which leaves
         // strokes and effects off the size.
         let [sx, _, _, sy, _, _] = a.as_coeffs();
@@ -373,10 +389,9 @@ impl PointSnap {
                 let fixed = if from_center { bx.rect.center() } else { handle.opposite().pos(bx.rect) };
                 guides.push(Overlay::Line { a: bx.to_doc() * fixed, b: at, color: cx.smart_guide_color, dashed: true });
             }
-            return (snapped, guides);
+            return (snapped, guides, true);
         }
-        let (out, guides, _) = self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center);
-        (out, guides)
+        self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center)
     }
 
     /// Snap the resize `a` of `bx`, which `hold` has scaled before it, with the edges of the
