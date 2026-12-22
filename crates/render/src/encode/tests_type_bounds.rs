@@ -143,6 +143,21 @@ fn blank_type_adds_nothing_to_the_arts_bounds() {
     assert_eq!(art_bounds(&holding(holding(d, square), blank)), alone);
 }
 
+/// The source art of a Shaper group paints nothing, so a selection's crop ends at its shown art.
+#[test]
+fn the_source_of_a_shaper_group_that_shows_type_adds_nothing() {
+    let _fonts = fonts_steady();
+    let mut d = page();
+    let source = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 395.0, 295.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let shown = type_at(&mut d, 60.0, "HOME", letters(Some(LineJoin::Miter)));
+    let mut shaper = Node::group(d.alloc_id(), vec![Arc::new(source), Arc::new(shown.clone())]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    let symbols = d.symbol_boxes();
+    let crop = with_fonts_unchanged(|| crate::export_bounds(&symbols, &shaper));
+    assert!(crop.is_some());
+    assert_eq!(crop, crate::export_bounds(&symbols, &shown));
+}
+
 /// Rasterize makes its image over the layout box, and its white background paints all of it.
 #[test]
 fn rasterized_type_keeps_the_box_of_its_image() {

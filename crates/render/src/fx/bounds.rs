@@ -1027,9 +1027,10 @@ fn measured_cull_bounds_in(
             Some(with_own_raster_reach(symbols, n, b))
         }
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            // Culling keeps the source art of a Shaper group, which paints nothing.
             let members = children
                 .iter()
-                .skip(usize::from(painted_results && n.extras().shaper.is_some()))
+                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
                 .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
