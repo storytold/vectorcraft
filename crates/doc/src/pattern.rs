@@ -1211,12 +1211,12 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                     None => (0.0, 0.0),
                 },
             },
-            // A clipping group measures as its clipping path. Hidden layer members count, since
-            // visual bounds measure them.
+            // A clipping group measures as the objects in its clipping path that clip. Hidden members
+            // of other layers count, since visual bounds measure them.
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
                 if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
             {
-                turned_grid_excess(&children[..1], placing, count)
+                turned_grid_excess(&clip_objects_of(children), placing, count)
             }
             NodeKind::Group { children, .. }
             | NodeKind::Layer { children, .. }
@@ -1238,6 +1238,12 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
         (across, down) = (across.max(x), down.max(y));
     }
     (across, down)
+}
+
+/// The objects that a clip group or clipping layer with these `children` is measured by
+/// ([`Node::clip_objects`]).
+fn clip_objects_of(children: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    children.first().into_iter().flat_map(|c| c.clip_objects()).cloned().collect()
 }
 
 /// [`turned_grid_excess`], or none when it overflows.
@@ -1317,11 +1323,11 @@ fn node_grid_reach(n: &Node, least: f64, most: f64, count: &NestedCount, memo: &
             memo.symbols.insert(symbol.clone(), Some(reach));
             reach
         }
-        // A clipping group measures as its clipping path.
+        // A clipping group measures as the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
             if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
         {
-            clamped_grid_reach(&children[..1], least, most, count, memo)
+            clamped_grid_reach(&clip_objects_of(children), least, most, count, memo)
         }
         // Hidden layer members are not measured.
         NodeKind::Layer { .. } => {
@@ -1602,7 +1608,9 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
             if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
         {
-            measured_node_bounds(children.first()?, m, count, blank_type, interrupted)
+            // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
+            let clip = children.first()?.clip_objects();
+            clip.into_iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
             .editing_children()
@@ -3600,6 +3608,56 @@ mod tests {
         let estimate = row_of(clipped, 2, true).bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
         let drawn = Rect::new(0.0, 0.0, 40.0, 20.0);
         assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(estimate), "{estimate:?}");
+    }
+
+    /// A Repeat of a clip group measures and spaces its copies by the objects in the clipping path
+    /// that clip: a symbol instance, a guide and a hidden member beside the square change nothing.
+    #[test]
+    fn a_repeat_of_a_clip_group_is_spaced_by_what_clips() {
+        let doc = Document::new(400.0, 400.0);
+        let square = sq(0.0, 0.0, 10.0);
+        let xf = Affine::translate((300.0, 0.0));
+        let instance = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf }));
+        let (mut guide, mut hidden) = (sq(300.0, 0.0, 10.0), sq(300.0, 0.0, 10.0));
+        if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut guide).kind {
+            *guide = true;
+        }
+        Arc::make_mut(&mut hidden).visible = false;
+        let clip = |mask: Node| Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), sq(0.0, 0.0, 400.0)], clip: true }));
+        let plain = RepeatSpec::grid(vec![square.clone()], 5.0, 2.0);
+        let turn = Affine::rotate(0.5);
+        let measured = |n: &Arc<Node>| measured_node_bounds(n, turn, &NestedCount::new(None), None, &Cell::new(false));
+        for other in [instance.clone(), guide, hidden] {
+            let group = Node::group(NodeId(3), vec![square.clone(), other]);
+            let nested = (*clip(group.clone())).clone();
+            for mask in [group, nested] {
+                let source = clip(mask);
+                assert_eq!(measured(&source), measured(&square), "in a turned frame");
+                let repeat = RepeatSpec::grid(vec![source], 5.0, 2.0);
+                assert_eq!(repeat.transforms(None), plain.transforms(None));
+                assert_eq!(repeat.bounds(None), Some(Rect::new(0.0, 0.0, 40.0, 34.0)));
+                let node = Node::new(NodeId(6), NodeKind::Repeat(repeat));
+                assert_eq!(node.geometric_bounds_with(&doc.symbol_boxes()), Some(Rect::new(0.0, 0.0, 40.0, 34.0)));
+            }
+        }
+        // Nothing clips, so nothing shows and the source has no box.
+        assert_eq!(measured(&clip(Node::group(NodeId(3), vec![instance]))), None);
+    }
+
+    /// A Grid hidden in the clipping path of a clip group adds no reach to the group's copies.
+    #[test]
+    fn a_hidden_grid_in_a_clipping_path_adds_no_reach() {
+        let mut row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let count = NestedCount::new(None);
+        let flipped = Placing::of(Affine::FLIP_X);
+        let reach = |n: &Arc<Node>| clamped_grid_reach(std::slice::from_ref(n), 0.0, 1.0, &count, &mut ReachMemo::default());
+        let excess = |n: &Arc<Node>| turned_grid_excess(std::slice::from_ref(n), flipped, &count);
+        assert!(excess(&row).0 > 0.0 && reach(&row) > 0.0, "the Grid shown on its own");
+        Arc::make_mut(&mut row).visible = false;
+        let mask = Arc::new(Node::group(NodeId(4), vec![sq(0.0, 0.0, 20.0), row]));
+        let clip = Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![mask, sq(0.0, 0.0, 20.0)], clip: true }));
+        assert_eq!(excess(&clip), (0.0, 0.0));
+        assert_eq!(reach(&clip), 0.0);
     }
 
     /// Checks that the bounds of `repeat` hold every copy it draws, whatever is left of the

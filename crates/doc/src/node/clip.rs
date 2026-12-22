@@ -124,6 +124,20 @@ impl Node {
         })
     }
 
+    /// The objects that a walk over art measures in place of this object when it is the clipping path
+    /// of a clip group: the members of a group or layer that supply its shapes
+    /// ([`Self::clip_shapes`]), at any depth, or this object itself. A nested clip group is given
+    /// whole, to be measured by its own clipping path. None when nothing clips: the clipped art is
+    /// then hidden. For a group that clips by its members' overlap ([`Self::clips_by_overlap`]) these
+    /// are the objects of every member, not their overlap.
+    pub fn clip_objects(self: &Arc<Self>) -> Vec<&Arc<Node>> {
+        match self.clip_sources() {
+            Some(sources) if !matches!(self.kind, NodeKind::Group { clip: true, .. }) => sources,
+            None if !self.has_clip_shapes() => vec![],
+            _ => vec![self],
+        }
+    }
+
     /// The members of this group or layer that shape the region it clips to: the visible ones after
     /// a Shaper group's source art, or a clip group's clipping path, shown or hidden. None for other
     /// objects.

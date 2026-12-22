@@ -749,6 +749,29 @@ fn area_type() -> TextObject {
     t
 }
 
+/// Text wraps around a clip group by the objects in its clipping path that clip, not by a symbol
+/// instance, a guide or a hidden member there.
+#[test]
+fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
+    use crate::{Appearance, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let shape = Arc::new(square(1, 0.0));
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 0.0)) });
+    let mut guide = square(3, 200.0);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut hidden = square(4, 200.0);
+    hidden.visible = false;
+    for other in [instance, guide, hidden] {
+        let mask = Arc::new(Node::group(NodeId(5), vec![shape.clone(), Arc::new(other)]));
+        let clip = Node::new(NodeId(6), NodeKind::Group { children: vec![mask, Arc::new(square(7, 0.0))], clip: true });
+        assert_eq!(wrap_outline(&clip).subpaths, shape.path_data().unwrap().subpaths);
+    }
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};

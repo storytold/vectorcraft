@@ -29,9 +29,9 @@ fn outline(n: &Node, out: &mut PathData) {
                 outline(c, out);
             }
         }
-        // A clip group wraps by its clipping path.
+        // A clip group wraps by the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
                 outline(c, out);
             }
         }
@@ -61,8 +61,8 @@ fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
 
 /// The outline area type wraps around for wrap object `n`, in document coordinates, as
 /// [`resolve_wrap`] makes it: a path's subpaths that are closed or have more than two anchors, those
-/// of the shown members of a group or compound path, a clip group's clipping object's, and the
-/// bounds of other art. Empty when `n` has none.
+/// of the shown members of a group or compound path, those of the objects in a clip group's clipping
+/// path that clip ([`Node::clip_objects`]), and the bounds of other art. Empty when `n` has none.
 pub fn wrap_outline(n: &Node) -> PathData {
     let mut pd = PathData::default();
     outline(n, &mut pd);
@@ -119,7 +119,12 @@ fn outline_size(n: &Node) -> (usize, usize) {
             .filter(|c| c.visible)
             .map(|c| outline_size(c))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        NodeKind::Group { children, clip: true } => children.first().map_or((0, 0), |c| outline_size(c)),
+        NodeKind::Group { children, clip: true } => children
+            .first()
+            .into_iter()
+            .flat_map(|c| c.clip_objects())
+            .map(|c| outline_size(c))
+            .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         // A rectangle of the object's bounds.
         _ => {
             if n.geometric_bounds().is_some() {
