@@ -2072,6 +2072,17 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
         let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
         assert_eq!(found(&Document::new(0.0, 0.0), &n), shear != 0.0, "a source with no width, sheared by {shear}");
     }
+    // In an envelope there too, but not when no shear can make the Repeater draw its source.
+    let mut unnamed = template.clone();
+    let NodeKind::Repeat(spec) = &mut unnamed.kind else { panic!("a Repeater") };
+    Arc::make_mut(&mut spec.source[0]).name = None;
+    for (key, art, draws) in [("repeater-template-bent", template, true), ("repeater-template-unnamed", unnamed, false)] {
+        let mut p = placed(key);
+        p.xf = Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        read(&p, envelope(art, false));
+        let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
+        assert_eq!(found(&Document::new(0.0, 0.0), &n), draws, "{key}");
+    }
 }
 
 /// A distorted Repeater counts only in art that the writer draws: not in objects at 0% opacity that

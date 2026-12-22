@@ -306,15 +306,16 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// with no width or height can get a size, and the Repeat then has something to lay out.
         fn makes_copies(self, n: &Node, doc: &Document) -> bool {
             let copies = |n: &Node| matches!(&n.kind, NodeKind::Repeat(r) if r.instances(Some(doc)) > 0);
+            let copies_placed = |[a, b, c, d]: [f64; 4]| {
+                let mut placed = n.clone();
+                placed.transform(Affine::new([a, b, c, d, 0.0, 0.0]), true);
+                copies(&placed)
+            };
             match self.scale {
                 Scale::Even => copies(n),
-                Scale::Uneven(bits) => {
-                    let [a, b, c, d] = bits.map(f64::from_bits);
-                    let mut placed = n.clone();
-                    placed.transform(Affine::new([a, b, c, d, 0.0, 0.0]), true);
-                    copies(&placed)
-                }
-                Scale::Varied => true,
+                Scale::Uneven(bits) => copies_placed(bits.map(f64::from_bits)),
+                // How it is placed is not known: a shear along both axes stands for it.
+                Scale::Varied => copies(n) || copies_placed([1.0, 0.25, 0.5, 1.0]),
             }
         }
 
