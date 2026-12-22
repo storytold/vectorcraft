@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
@@ -733,17 +734,28 @@ pub(crate) struct PlacedReads {
 pub struct PlacedSwatchLinks {
     /// What a link to each of the file's swatches becomes.
     links: BTreeMap<String, Option<String>>,
-    /// The start of the private names (`placed:<key>/swatch/`) that links to swatches only the
-    /// file defines take. Links to swatches the file does not define are dropped then.
+    /// The start of the private names (`placed:<key>/swatch/`, with a number after `swatch` when
+    /// swatches of the file or the document have such names) that links to swatches only the file
+    /// defines take. Links to swatches the file does not define are dropped then.
     private: Option<String>,
 }
 
 impl PlacedSwatchLinks {
-    /// The links of the art of `file`, placed under `key`. `agrees` tells whether the document that
-    /// shows it defines a swatch of that name the same way (`None`: it has none of that name). With
+    /// The links of the art of `file`, placed under `key` in `host`. `agrees` tells whether `host`
+    /// defines a swatch of that name the same way (`None`: it has none of that name). With
     /// `private`, swatches only the file defines take private names.
-    pub fn new(file: &Document, key: &str, private: bool, agrees: impl Fn(&Swatch) -> Option<bool>) -> Self {
-        let private = private.then(|| format!("{}swatch/", prefix(key)));
+    pub fn new(file: &Document, key: &str, host: &Document, private: bool, agrees: impl Fn(&Swatch) -> Option<bool>) -> Self {
+        let private = private.then(|| {
+            let names: BTreeSet<&str> = file.swatches_iter().map(|w| w.name.as_str()).collect();
+            let taken = |start: &str| names.range(start..).next().is_some_and(|name| name.starts_with(start)) || host.own_swatch_starts_with(start);
+            let mut start = format!("{}swatch/", prefix(key));
+            let mut number = 1usize;
+            while taken(&start) {
+                number += 1;
+                start = format!("{}swatch{number}/", prefix(key));
+            }
+            start
+        });
         let mut links = BTreeMap::new();
         for w in file.swatches_iter() {
             links.entry(w.name.clone()).or_insert_with(|| match (agrees(w), &private) {
@@ -1176,6 +1188,15 @@ impl Document {
         self.placed_reads.own_swatches = Some(Arc::new(own));
     }
 
+    /// Whether the name of a swatch of this document starts with `start`. Once
+    /// [`Self::separate_placed_swatches`] tells them apart, the swatches of mounted files do not count.
+    fn own_swatch_starts_with(&self, start: &str) -> bool {
+        match &self.placed_reads.own_swatches {
+            Some(own) => own.range::<str, _>((Bound::Included(start), Bound::Unbounded)).next().is_some_and(|(name, _)| name.starts_with(start)),
+            None => self.swatches_iter().any(|w| w.name.starts_with(start)),
+        }
+    }
+
     /// The swatches that only mounted files define, by the private names their art links to. Each
     /// keeps the name it has in its file. The document's swatch table also holds these definitions
     /// under their private names.
@@ -1238,7 +1259,7 @@ impl Document {
             };
             let links = self.placed_reads.own_swatches.as_ref().zip(read.as_ref()).map(|(own, e)| {
                 let own = own.clone();
-                PlacedSwatchLinks::new(&e.doc, &p.key, true, move |w| own.get(&w.name).map(|own| own == w))
+                PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w))
             });
             let read = match (read, &links) {
                 (Some(e), Some(links)) => Some(relinked(e, links)),
@@ -1587,6 +1608,50 @@ mod tests {
         again.drop_placed_resources();
         assert!(again.swatch(own).is_none());
         assert_eq!(again.swatch("Clash"), Some(&spot("Clash", white)));
+    }
+
+    /// A swatch of the file or of the document may already have the name a private swatch would take.
+    #[test]
+    fn private_swatch_names_are_free_in_the_file_and_the_document() {
+        use vectorcraft_color::Color;
+
+        let spot = |name: &str, color: Color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let (white, black) = (Color::WHITE, Color::BLACK);
+        for in_file in [true, false] {
+            let p = placed(&format!("taken-swatch-names-{in_file}"));
+            let taken = format!("placed:{}/swatch/Own", p.key);
+            let own = format!("placed:{}/swatch2/Own", p.key);
+            let paint = Paint::Solid { color: black, swatch: Some("Own".into()), tint: 1.0 };
+            let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let art = Node::path(NodeId(9), rect, crate::Appearance::basic(paint, Paint::None, 0.0));
+            let mut file = Document::new(40.0, 20.0);
+            file.swatches.push(spot("Own", black));
+            file.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art.clone()), dynamic: false });
+            let mut host = Document::new(200.0, 200.0);
+            let owner = if in_file { &mut file } else { &mut host };
+            owner.swatches.push(spot(&taken, white));
+
+            let frame = file.artboards[0].rect;
+            let blob = ImageBlob::new("application/json", p.key.clone().into_bytes());
+            prime(&p, blob.bytes.clone(), (file, art, frame));
+            host.images.insert(p.key.clone(), blob);
+            host.separate_placed_swatches();
+            // Mounting the file again gives the art it relinked before to the same swatch.
+            for mount in 1..=2 {
+                host.mount_placed_resources([p.clone()]);
+                let badge = host.symbols.iter().find(|s| s.name.ends_with("/Badge")).unwrap();
+                let link = badge.art.appearance.items.iter().find_map(|i| match i.paint() {
+                    Paint::Solid { swatch, .. } => swatch.as_deref(),
+                    _ => None,
+                });
+                assert_eq!(link, Some(own.as_str()), "in the file: {in_file}, mount {mount}");
+                assert_eq!(host.swatch(&own), Some(&spot(&own, black)), "in the file: {in_file}, mount {mount}");
+                assert_eq!(host.swatch(&taken), Some(&spot(&taken, white)), "in the file: {in_file}, mount {mount}");
+            }
+            host.drop_placed_resources();
+            assert!(host.swatch(&own).is_none());
+            assert_eq!(host.swatch(&taken), Some(&spot(&taken, white)), "in the file: {in_file}");
+        }
     }
 
     #[test]
