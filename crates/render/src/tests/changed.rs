@@ -1135,6 +1135,104 @@ fn drag_bounds_cover_a_hairline_in_an_inline_graphic() {
     assert!(around.above[0].x0 / px <= -1e9, "inline stroked type needs a whole frame");
 }
 
+/// An overridden instance can draw a hairline missing from its symbol, even inside another symbol.
+#[test]
+fn drag_bounds_fall_back_for_an_overridden_hairline_in_a_nested_symbol() {
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut art = rect(&mut old, Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    let stroke = art.appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::None;
+    stroke.width = 0.01;
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(art) });
+    let instance = |id, name: &str| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut changed = instance(old.alloc_id(), "Mark");
+    changed.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let mut hidden = changed.clone();
+    hidden.id = old.alloc_id();
+    hidden.visible = false;
+    let visible = rect(&mut old, Rect::new(70.0, 40.0, 90.0, 60.0), Color::BLACK);
+    let mut group = Node::group(old.alloc_id(), vec![Arc::new(visible), Arc::new(hidden)]);
+    group.opacity = 0.5;
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(changed) });
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Group".into(), art: Arc::new(group) });
+    for name in ["Nested", "Mark", "Nested", "Group"] {
+        let n = instance(old.alloc_id(), name);
+        old.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9 && around.above[2].x0 <= -1e9);
+    assert!(around.above[1].x0.abs() < 1e9, "the plain instance fits in drag layers");
+    assert!(around.above[3].x0.abs() < 1e9, "the group with a hidden instance fits in drag layers");
+}
+
+/// A bounding crop can draw a widened hairline outside the placed document's box.
+#[test]
+fn drag_bounds_fall_back_for_a_hairline_in_a_bounding_crop() {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let p = PlacedDocument {
+        link: LinkInfo::new("drag-hairline.vectorcraft"),
+        key: "drag-hairline".into(),
+        bounding: true,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: Affine::translate((40.0, 40.0)),
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"drag hairline".to_vec());
+    let mut source = Document::new(40.0, 20.0);
+    let mut art = rect(&mut source, Rect::new(0.0, 0.0, 40.0, 20.0), Color::BLACK);
+    art.appearance.stroke_mut().unwrap().width = 0.01;
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (source, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    old.images.insert(p.key.clone(), blob);
+    old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9, "the bounding crop needs a whole frame");
+}
+
+/// Drag bounds include the miter limit of a hairline in brush art.
+#[test]
+fn drag_bounds_allow_a_hairline_brush_miter_above_500() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut art = rect(&mut old, Rect::new(0.0, 0.0, 40.0, 20.0), Color::BLACK);
+    let stroke = art.appearance.stroke_mut().unwrap();
+    stroke.width = 0.01;
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 1000.0;
+    let brush = Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+    let mut brushed = rect(&mut old, Rect::new(4000.0, 4000.0, 8000.0, 5000.0), Color::BLACK);
+    brushed.appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    vectorcraft_brush::store(&mut old, &[brush]);
+    let brushed = old.insert(Some(layer), 1, brushed).unwrap();
+
+    let px = 100.0;
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let mut r = Renderer::new();
+    let around = r.drawn_around(&new, &moved, &RenderOptions::default(), px);
+    let stored = r.bounds_of(&new.symbol_boxes(), new.node_arc(brushed).unwrap()).unwrap();
+    assert!(stored.x0 - around.above[0].x0 > px / 4.0 * 500.0);
+}
+
 /// Check the last object above the moved rectangle against its rendered left edge.
 fn assert_drag_bounds_cover_leftmost_ink(old: &Document, below: NodeId, px: f64) -> f64 {
     let new = moved_by(old, &[below], (4.0, 3.0));
@@ -1230,11 +1328,15 @@ fn an_instance_over_moved_art_is_measured_again_when_its_symbol_changes() {
 /// opacity, which draws as one, are not stacked. Nor are three of which one is hidden.
 #[test]
 fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
-    let stacked = |x: [f64; 3], change: &dyn Fn(&mut [Node; 3]), group: Option<f32>| {
+    let stacked = |x: [f64; 3], change: &dyn Fn(&mut [Node; 3]), group: Option<f32>, hide_member: bool| {
         let mut d = Document::new(110.0, 80.0);
         let l = d.layers[0].id;
         let mut nodes = x.map(|x| rect(&mut d, Rect::new(x, 5.0, x + 20.0, 25.0), Color::BLACK));
         change(&mut nodes);
+        let mut opts = RenderOptions::default();
+        if hide_member {
+            opts.hidden.insert(nodes[2].id);
+        }
         let mut ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         if let Some(opacity) = group {
             let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false });
@@ -1248,7 +1350,7 @@ fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
         }
         let new = moved_by(&d, &ids, (4.0, 3.0));
         let moved = moved_rigidly(&d, &new).expect("a rigid move");
-        Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0).stacked
+        Renderer::new().drawn_around(&new, &moved, &opts, 1.0).stacked
     };
     let half = |nodes: &mut [Node; 3]| nodes.iter_mut().for_each(|n| n.opacity = 0.5);
     let faded_fill = |nodes: &mut [Node; 3]| {
@@ -1281,12 +1383,18 @@ fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
         }
     };
     let (over, apart) = ([5.0, 10.0, 15.0], [5.0, 40.0, 75.0]);
-    assert!(!stacked(over, &unpainted, None), "rows that draw nothing");
-    assert!(stacked(over, &half, None), "three at half opacity");
-    assert!(stacked(over, &faded_fill, Some(1.0)), "three in a group, one by its fill");
-    assert!(!stacked([5.0, 10.0, 75.0], &half, None), "two overlap");
-    assert!(!stacked(apart, &half, None), "apart");
-    assert!(!stacked(over, &|_| {}, None), "opaque");
-    assert!(!stacked(over, &half, Some(0.5)), "a group at half opacity draws as one");
-    assert!(!stacked(over, &one_hidden, Some(1.0)), "one is hidden");
+    assert!(!stacked(over, &unpainted, None, false), "rows that draw nothing");
+    assert!(stacked(over, &half, None, false), "three at half opacity");
+    assert!(stacked(over, &faded_fill, Some(1.0), false), "three in a group, one by its fill");
+    assert!(!stacked([5.0, 10.0, 75.0], &half, None, false), "two overlap");
+    assert!(!stacked(apart, &half, None, false), "apart");
+    assert!(!stacked(over, &|_| {}, None, false), "opaque");
+    assert!(!stacked(over, &half, Some(0.5), false), "a group at half opacity draws as one");
+    assert!(!stacked(over, &one_hidden, Some(1.0), false), "one is hidden");
+    assert!(!stacked(over, &half, Some(1.0), true), "the frame leaves one member out");
+    let one_clear = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[2].opacity = 0.0;
+    };
+    assert!(!stacked(over, &one_clear, Some(1.0), false), "one member is transparent");
 }

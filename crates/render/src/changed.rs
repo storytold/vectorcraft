@@ -282,8 +282,8 @@ impl crate::Renderer {
         let mut around = Around {
             moved: moved.ids.iter().copied().collect(),
             within: &moved.within,
-            px,
-            symbol_reach: SymbolReach::default(),
+            opts,
+            symbol_reach: SymbolReach { px, ..Default::default() },
             art: None,
             above: Vec::new(),
             translucent: Translucent::default(),
@@ -298,7 +298,7 @@ impl crate::Renderer {
     fn drawn_box(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) -> Option<Rect> {
         let b = self.bounds_of(symbols, n)?;
         let stored = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::fx::has_fx(n) && !crate::fx::has_object_fx(n);
-        let (reach, _) = widened_reach(n, stored, symbols, around.px, Affine::IDENTITY, &mut around.symbol_reach, 0);
+        let (reach, _) = widened_reach(n, stored, symbols, Affine::IDENTITY, &mut around.symbol_reach, 0);
         Some(b.inflate(reach, reach))
     }
 
@@ -307,7 +307,7 @@ impl crate::Renderer {
     /// whole, else one for each of its fills and strokes below full opacity, and those of a group's
     /// members.
     fn translucent_in(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) {
-        if !n.visible || around.translucent.stacked {
+        if n.opacity <= 0.0 || around.translucent.stacked || crate::node_checks::left_out(around.opts, symbols.document(), n) {
             return;
         }
         let paints = if n.opacity < 1.0 {
@@ -353,13 +353,14 @@ impl crate::Renderer {
     }
 }
 
-/// The largest miter limit a stroke takes: what a brush's art, which is not looked up, is held to
-/// draw with ([`widened_reach`]).
-const MOST_MITER: f64 = 500.0;
-
-/// Reach by symbol name and linear placement. A key of None covers every placement.
+/// Stroke reach at one zoom, with symbol results by name and linear placement.
+/// A key of None covers every placement.
 #[derive(Default)]
 struct SymbolReach {
+    px: f64,
+    brushes: vectorcraft_brush::BrushLookup,
+    // The lookup keeps each brush alive for this measurement.
+    by_brush: HashMap<usize, f64>,
     by_name: HashMap<String, HashMap<Option<[u64; 4]>, f64>>,
     measured: usize,
 }
@@ -370,23 +371,36 @@ const MOST_SYMBOL_REACHES: usize = 4096;
 /// A finite reach too large to draw in drag layers.
 const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
 
-/// How far widened strokes can paint past `n` at `px` points per pixel, and whether that reach
+/// Visit the root and its visible source art. A symbol draws its root even when hidden.
+fn walk_drawn_art<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    f(n);
+    let children = match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    };
+    for child in children.iter().filter(|child| child.visible) {
+        walk_drawn_art(child, f);
+    }
+}
+
+/// How far widened strokes can paint past `n` at the measured zoom, and whether that reach
 /// depends on placement. Inline graphics with placement-dependent reach give `UNMEASURED_REACH`.
-fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Affine, known: &mut SymbolReach, inline_depth: u32) -> (f64, bool) {
+fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, xf: Affine, known: &mut SymbolReach, inline_depth: u32) -> (f64, bool) {
     use crate::renderer::{crop_reach, min_display_width};
 
     let mut reach: f64 = 0.0;
+    let px = known.px;
     let mut depends_on_placement = false;
     let mut shown = Vec::new();
-    n.walk_art(&mut |m| {
-        reach = reach.max(path_reach(&m.appearance, stored, px));
+    walk_drawn_art(n, &mut |m| {
+        reach = reach.max(path_reach(&m.appearance, stored, symbols.document(), known));
         match &m.kind {
             NodeKind::Text(t) => {
                 shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), None)));
                 if m.extras().perspective.is_none()
                     && let Some(appearance) = t.type_path_appearance()
                 {
-                    reach = reach.max(path_reach(appearance, false, px));
+                    reach = reach.max(path_reach(appearance, false, symbols.document(), known));
                 }
                 let text_xf = xf * t.xf;
                 let [a, b, c, d, ..] = text_xf.as_coeffs();
@@ -399,10 +413,24 @@ fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Aff
                     reach = reach.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
                 }
             }
-            NodeKind::SymbolInstance { symbol, xf } => shown.push((symbol.as_str(), Some(*xf))),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let e = m.extras();
+                if !e.symbol_overrides.is_empty() || e.repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(m) {
+                    reach = UNMEASURED_REACH;
+                } else {
+                    shown.push((symbol.as_str(), Some(*xf)));
+                }
+            }
+            // A page crop clips to the box. A crop to the art's bounds can draw wider strokes.
+            NodeKind::PlacedDocument(p) if p.bounding && symbols.document().images.contains_key(&p.key) => {
+                reach = UNMEASURED_REACH;
+            }
             _ => {}
         }
     });
+    if reach >= UNMEASURED_REACH {
+        return (UNMEASURED_REACH, false);
+    }
     for (name, placement) in shown {
         let inline = placement.is_none();
         let by_xf = known.by_name.get(name);
@@ -427,7 +455,7 @@ fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Aff
             }
             known.measured += 1;
             let (r, depends) = symbols
-                .measure_art(name, |art| widened_reach(art, false, symbols, px, xf, known, depth))
+                .measure_art(name, |art| widened_reach(art, false, symbols, xf, known, depth))
                 .unwrap_or_else(|| (if symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
             known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { None }, r);
             (r, depends)
@@ -442,17 +470,46 @@ fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Aff
 }
 
 /// Reach of widened path strokes. Placement transforms their geometry before they are stroked.
-fn path_reach(appearance: &Appearance, stored: bool, px: f64) -> f64 {
+fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut SymbolReach) -> f64 {
     use crate::renderer::{crop_reach, min_display_width};
 
     let mut reach: f64 = 0.0;
+    let px = known.px;
     for item in &appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
         if !st.visible || st.paint.is_none() || stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
             continue;
         }
         // The least width a stroke is drawn at is half a pixel.
-        reach = reach.max(if st.brush.is_some() { px / 4.0 * MOST_MITER } else { crop_reach(st, px / 2.0, px, 0.0) });
+        let width = px / 2.0;
+        let extra = if let Some(brush) = known.brushes.stroke(doc, st) {
+            *known.by_brush.entry(Arc::as_ptr(&brush) as usize).or_insert_with(|| brush_reach(&brush, px))
+        } else {
+            crop_reach(st, width, px, 0.0)
+        };
+        reach = reach.max(extra);
+    }
+    reach
+}
+
+/// Reach of widened strokes in a brush's own paths. Other art can need a whole frame.
+fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64) -> f64 {
+    let mut reach = px / 4.0 * 500.0;
+    for art in brush.art() {
+        art.walk_art(&mut |n| {
+            if !matches!(
+                n.kind,
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Image(_)
+            ) {
+                reach = UNMEASURED_REACH;
+                return;
+            }
+            for item in &n.appearance.items {
+                if let AppearanceItem::Stroke(st) = item {
+                    reach = reach.max(crate::renderer::crop_reach(st, px / 2.0, px, 0.0));
+                }
+            }
+        });
     }
     reach
 }
@@ -942,9 +999,7 @@ fn clip_marks(e: &NodeExtras) -> (bool, bool, bool) {
 struct Around<'a> {
     moved: HashSet<NodeId>,
     within: &'a HashSet<NodeId>,
-    /// Points per device pixel of the frame measured for, and what [`widened_reach`] knows of the
-    /// symbols at it.
-    px: f64,
+    opts: &'a crate::RenderOptions,
     symbol_reach: SymbolReach,
     art: Option<Rect>,
     above: Vec<Rect>,

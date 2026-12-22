@@ -9693,6 +9693,26 @@ fn a_drag_that_comes_to_fit() {
     assert_eq!(steps, [(1, 1, 0, false), (0, 1, 0, false), (1, 1, 1, true), (0, 0, 0, true)], "measured, whole frames, layers and copied, by frame");
 }
 
+/// A drag renders new layers when it brings a cut part into view, then uses those layers again.
+#[test]
+fn a_drag_renders_new_layers_when_cut_art_comes_into_view() {
+    keeping_color_settings(|| {
+        let (_, key) = pan_doc();
+        let (doc, [red, _, _]) = drag_doc();
+        let pan = (0.5, 0.25);
+        let mut r = vectorcraft_render::Renderer::new();
+        let mut kept = None;
+        // The red rectangle starts 48 points past the left edge, beyond the 32-pixel margin.
+        render_job(&mut r, &mut kept, &pan_job(&moved_in(&doc, &[red], (-64.0, 0.0)), &key, pan));
+        for (k, x, expected) in [(1, -62.0, (1, 1, true)), (2, -24.0, (1, 1, true)), (3, -22.0, (0, 0, true))] {
+            let job = drag_job(&moved_in(&doc, &[red], (x, 0.0)), &key, key.revision + k, pan);
+            let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+            assert_eq!((whole, layers, reused), expected, "frame {k}");
+            assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+        }
+    });
+}
+
 /// A drag that pauses renders its frame whole once it is still, and keeps no copy of that frame next
 /// to the layers. The next frame of the drag draws from the layers, also over art that draws for the
 /// frame's size: an inner glow that runs past the frame's edge.
@@ -9786,8 +9806,8 @@ fn a_drag_from_under() {
 }
 
 /// A drag of three objects at half opacity over each other renders each frame whole: drawn on their
-/// own first, they would be rounded in another order. They are measured once, and once more after a
-/// zoom.
+/// own first, they would be rounded in another order. A pan keeps the measurement and a zoom
+/// measures them again.
 #[test]
 fn a_drag_of_three_translucent_objects_over_each_other_renders_each_frame_whole() {
     keeping_color_settings(a_drag_of_a_translucent_stack);
@@ -9805,9 +9825,9 @@ fn a_drag_of_a_translucent_stack() {
     let mut kept = None;
     render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
     let before = super::raster::DRAG_MEASURES.get();
-    // Two frames, one after a scroll, and two after a zoom: how often each measured the objects.
+    // The third frame pans without moving the objects.
     let mut measured = vec![];
-    for (k, pan, zoom) in [(1, 0.0, 1.0), (2, 0.0, 1.0), (3, 10.5, 1.0), (4, 10.5, 2.0), (5, 10.5, 2.0)] {
+    for (k, pan, zoom) in [(1, 0.0, 1.0), (2, 0.0, 1.0), (2, 10.5, 1.0), (3, 10.5, 1.0), (4, 10.5, 2.0), (5, 10.5, 2.0)] {
         let mut job = drag_job(&moved_in(&doc, &ids, (2.0 * k as f64, 3.0 * k as f64)), &key, key.revision + k, (pan, 0.0));
         job.key.zoom *= zoom;
         job.view *= Affine::scale(zoom);
@@ -9815,7 +9835,7 @@ fn a_drag_of_a_translucent_stack() {
         assert_eq!((whole, layers, reused), (1, 0, false), "frame {k}");
         measured.push(super::raster::DRAG_MEASURES.get() - before);
     }
-    assert_eq!(measured, [1, 1, 1, 2, 2], "measured once, and once more after the zoom");
+    assert_eq!(measured, [1, 1, 1, 1, 2, 2], "measured once, and once more after the zoom");
 }
 
 /// The layers of a drag follow the view and the document: a scroll and a zoom during the drag

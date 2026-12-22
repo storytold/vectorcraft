@@ -390,9 +390,16 @@ fn drag_frame(
         None => None,
     };
     let kept = kept.filter(|k| k.key.doc == job.key.doc)?;
-    let moved = vectorcraft_render::moved_rigidly(&kept.doc, &job.doc).filter(|m| !m.ids.is_empty())?;
-    if let Some((ids, key)) = tried.filter(|(ids, _)| *ids == moved.ids) {
+    if std::sync::Arc::ptr_eq(&kept.doc, &job.doc) {
+        *drag = tried.map(|(ids, key)| Drag::Whole(ids, key));
+        return None;
+    }
+    let moved = vectorcraft_render::moved_rigidly(&kept.doc, &job.doc)?;
+    if let Some((ids, key)) = tried.filter(|(ids, _)| moved.ids.is_empty() || *ids == moved.ids) {
         *drag = Some(Drag::Whole(ids, key));
+        return None;
+    }
+    if moved.ids.is_empty() {
         return None;
     }
     drag_layers(r, job, moved, drag)
