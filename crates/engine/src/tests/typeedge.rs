@@ -1,5 +1,5 @@
-//! #3784: exports that crop to artboards say when type runs over an artboard's edge, where the
-//! part past it isn't drawn.
+//! #3784: with File Handling › Warn When Type Runs Over an Artboard's Edge on, exports that crop
+//! to artboards say when type runs over an artboard's edge, where the part past it isn't drawn.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
@@ -8,11 +8,17 @@ use crate::*;
 
 const LONG: &str = "This line is much too long for a 300 pt wide artboard";
 
-/// A 300 × 200 pt document.
+/// A 300 × 200 pt document, with the warning turned on.
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    warn(&mut s, true);
     s
+}
+
+/// Turns File Handling › Warn When Type Runs Over an Artboard's Edge on or off.
+fn warn(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "warnTypeOverArtboardEdge", "value": on})).unwrap();
 }
 
 fn id_of(v: &Value) -> NodeId {
@@ -31,18 +37,24 @@ fn edge_warnings(s: &mut Session, format: &str, options: Value) -> Vec<String> {
         p.extend(o.clone());
     }
     let v = s.execute("document.export", &p).unwrap();
-    v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("text object") && w.contains("edge")).map(str::to_string).collect()
+    v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("text object") && w.contains("edge"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The exports that crop to the artboards, with the options that pick the first one.
-fn cropping() -> [(&'static str, Value); 10] {
+fn cropping() -> [(&'static str, Value); 9] {
     [
         ("pdf", json!({})),
         ("png", json!({})),
         ("jpg", json!({})),
         ("tiff", json!({})),
         ("emf", json!({})),
-        ("wmf", json!({})),
         ("hpgl", json!({})),
         ("svg", json!({"range": "1"})),
         ("eps", json!({"useArtboards": true, "range": "1"})),
@@ -67,9 +79,9 @@ fn type_over_the_artboard_edge_is_named_by_every_export_that_crops() {
 fn exports_that_hold_all_the_art_say_nothing() {
     let mut s = session();
     point(&mut s, 20.0, 100.0, LONG);
-    // An SVG of the whole document, an EPS of the art's bounds, a CMX page or DXF drawing (art over its edge is
-    // written whole) and a .ai file (its editing data) hold the whole line.
-    for format in ["svg", "eps", "cmx", "dxf", "ai"] {
+    // An SVG of the whole document, an EPS of the art's bounds, a WMF, CMX page or DXF drawing (art over its
+    // edge is written whole) and a .ai file (its editing data) hold the whole line.
+    for format in ["svg", "eps", "wmf", "cmx", "dxf", "ai"] {
         assert_eq!(edge_warnings(&mut s, format, json!({})), Vec::<String>::new(), "{format}");
     }
 }
@@ -158,6 +170,7 @@ fn type_flush_with_the_edges_is_inside() {
 fn type_across_two_artboards_is_named_on_both_and_once() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+    warn(&mut s, true);
     let (a, b) = {
         let d = &s.doc().unwrap().doc;
         (d.artboards[0].rect, d.artboards[1].rect)
@@ -419,5 +432,22 @@ fn type_hidden_by_a_clipping_path_with_nothing_to_clip_by_is_left_alone() {
     assert!(vectorcraft_render::effects::clip_outline(clip).is_none(), "nothing to clip by");
     for (format, options) in cropping() {
         assert_eq!(edge_warnings(&mut s, format, options.clone()), Vec::<String>::new(), "{format} {options}");
+    }
+}
+
+/// While the warning is off no type is measured against the edges: no outline is built, on or over an edge.
+#[test]
+fn no_type_is_measured_while_the_warning_is_off() {
+    use crate::cmd::fonts::EDGE_OUTLINES;
+
+    let mut s = session();
+    point(&mut s, 20.0, 100.0, LONG);
+    for on in [false, true, false] {
+        warn(&mut s, on);
+        EDGE_OUTLINES.set(0);
+        for (format, options) in cropping() {
+            assert_eq!(edge_warnings(&mut s, format, options.clone()).len(), usize::from(on), "{on}: {format} {options}");
+        }
+        assert_eq!(EDGE_OUTLINES.get() > 0, on, "type measured: {}", EDGE_OUTLINES.get());
     }
 }

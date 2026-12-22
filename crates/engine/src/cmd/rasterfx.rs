@@ -216,10 +216,13 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
     (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
 }
 
+pub use super::fonts::checking_type_edges;
+
 /// What `draw` returns when it draws `doc`'s artboard rectangle `region` as a PNG export does, with
 /// that export's notes in its order. `draw` is given `doc` with its linked images and placed
 /// documents read from their files (`place::document::full_documents`). The notes are type
-/// on `region` that doesn't fit its frame, then a stroke outline drawn with its inner lobes
+/// on `region` that doesn't fit its frame or (File Handling › Warn When Type Runs Over an
+/// Artboard's Edge, [`checking_type_edges`]) runs over its edge, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
 /// no notes.
@@ -232,7 +235,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOn
     if vectorcraft_doc::cancel::is_cancelled() {
         return (drawn, Vec::new());
     }
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
+    let mut warnings: Vec<String> = super::fonts::export_type_warnings(&full, &full.layers, Some(&[region]));
     if lobes {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }

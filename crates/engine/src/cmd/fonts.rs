@@ -553,28 +553,62 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
 /// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
-/// a template layer.
+/// a template layer. For an export that writes the art past the pages whole (WMF, PICT): nothing
+/// it draws is cut by a page's edge.
 pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Option<String> {
-    type_warnings(Printed::new(d), layers, areas).0
-}
-
-/// [`export_overflow_warning`], and the warning about type whose glyphs run over the edge of one of
-/// `areas`, each one a page or file the export crops to: the part past the edge isn't drawn
-/// (#3784). Type wholly outside every area, or cut only by its own clipping paths, is left alone.
-pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    let (overflow, edge) = type_warnings(Printed { pages: areas.unwrap_or_default(), ..Printed::new(d) }, layers, areas);
-    overflow.into_iter().chain(edge).collect()
-}
-
-/// What `walk` finds in `layers` over `areas`: the warnings about type that doesn't fit its frame
-/// and about type that runs over a page's edge.
-fn type_warnings(mut walk: Printed<'_>, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> (Option<String>, Option<String>) {
+    let mut walk = Printed::new(d);
     let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
         walk.node(l, areas.as_ref());
     }
+    let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
+    super::typecmd::export_overflow_warning(&overflow)
+}
+
+/// [`export_overflow_warning`] for an export that crops to `areas`, each one a page or file:
+/// while File Handling › Warn When Type Runs Over an Artboard's Edge is on
+/// ([`checking_type_edges`]), also the warning about the type whose glyphs run over the edge of
+/// one of them, as the part past the edge isn't drawn (#3784). Type wholly outside every area, or
+/// cut only by its own clipping paths, is left alone. While it is off, no type is measured.
+pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+    type_warnings(Printed::new(d), layers, areas)
+}
+
+/// What `walk` finds in `layers` over `areas`: the warnings about type that doesn't fit its frame,
+/// about Ruby readings left out (when `walk` checks them) and, while [`checking_type_edges`] is
+/// on, about type that runs over the edge of one of `areas`.
+fn type_warnings<'a>(mut walk: Printed<'a>, layers: &[Arc<Node>], areas: Option<&'a [Rect]>) -> Vec<String> {
+    if TYPE_EDGES.get() {
+        walk.pages = areas.unwrap_or_default();
+    }
+    let sheet = areas.map(PrintAreas::Sheet);
+    for l in layers {
+        walk.node(l, sheet.as_ref());
+    }
     let [overflow, cut] = [walk.overflow, walk.cut].map(|ids| ids.into_iter().collect::<Vec<NodeId>>());
-    (super::typecmd::export_overflow_warning(&overflow), super::typecmd::export_edge_warning(&cut))
+    let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();
+    if !walk.ruby_omitted.is_empty() {
+        warnings.push("Ruby readings were omitted to keep text layout bounded".into());
+    }
+    warnings.extend(super::typecmd::export_edge_warning(&cut));
+    warnings
+}
+
+thread_local! {
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge for the command running on this
+    /// thread ([`checking_type_edges`]). Off, as the preference is by default.
+    static TYPE_EDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the exports it makes warning about type over the edges of their pages (`on`) or
+/// not, and puts the earlier setting back. Every command runs inside it with the preference
+/// ([`crate::Prefs::warn_type_over_artboard_edge`]); a frontend that measures an export's warnings
+/// outside a command (a render for an agent) runs it there too.
+pub fn checking_type_edges<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let outer = TYPE_EDGES.replace(on);
+    let r = f();
+    TYPE_EDGES.set(outer);
+    r
 }
 
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
@@ -583,20 +617,10 @@ pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[
 }
 
 /// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
-/// meaning a selected output with no regions.
+/// meaning a selected output with no regions: [`export_type_warnings`], with the Ruby readings
+/// left out to keep the layout bounded.
 pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    let mut walk = Printed::new(d);
-    walk.check_ruby = true;
-    let areas = areas.map(PrintAreas::Sheet);
-    for layer in layers {
-        walk.node(layer, areas.as_ref());
-    }
-    let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
-    let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();
-    if !walk.ruby_omitted.is_empty() {
-        warnings.push("Ruby readings were omitted to keep text layout bounded".into());
-    }
-    warnings
+    type_warnings(Printed { check_ruby: true, ..Printed::new(d) }, layers, areas)
 }
 
 /// The objects behind production findings. Resource art points to its first visible owner on
@@ -988,7 +1012,7 @@ impl<'a> Printed<'a> {
                 if overflows && let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
                     p.overflow.insert(owner);
                 }
-                if self.own && !self.mask_only && self.runs_over_a_page(n, t) {
+                if self.own && !self.mask_only && self.runs_over_a_page(n) {
                     self.cut.insert(n.id);
                 }
                 let file = in_file_fonts(t);
@@ -1162,9 +1186,10 @@ impl<'a> Printed<'a> {
         self.pages.iter().any(|p| b.intersect(*p).area() > 0.0 && !p.inflate(SLACK, SLACK).contains_rect(b))
     }
 
-    /// Whether the glyphs of type `n` (`t`) that show inside the clipping paths around it run over
-    /// the edge of one of the pages.
-    fn runs_over_a_page(&self, n: &Node, t: &TextObject) -> bool {
+    /// Whether the glyphs of type `n` that show inside the clipping paths around it run over the
+    /// edge of one of the pages: its outlines with its own geometry effects applied, as the
+    /// renderer draws them, each run's path with the strokes of that run.
+    fn runs_over_a_page(&self, n: &Node) -> bool {
         // What type paints holds its glyphs: no outlines are built for type that paints wholly
         // inside or outside each page.
         if self.pages.is_empty()
@@ -1174,22 +1199,10 @@ impl<'a> Printed<'a> {
         }
         #[cfg(test)]
         EDGE_OUTLINES.with(|count| count.set(count.get() + 1));
-        let outline = super::pathops::text_outline(t);
-        let Some(glyphs) = outline.bounds() else { return false };
-        // What the characters' strokes paint round the glyphs, their miter spikes included, at the
-        // weight the type's transform scales them to.
-        let k = vectorcraft_doc::Scaling::factor(t.xf).unwrap_or(1.0);
-        let mut strokes: Vec<vectorcraft_doc::StrokeLayer> = vec![];
-        for r in t.runs.iter().filter(|r| r.style.has_stroke()) {
-            let mut st = r.style.stroke_layer();
-            st.width *= k;
-            if !strokes.contains(&st) {
-                strokes.push(st);
-            }
-        }
-        let bp = (!strokes.is_empty()).then(|| outline.to_bezpath());
-        let ink = bp.map_or(glyphs, |bp| strokes.iter().fold(glyphs, |b, st| b.union(st.bounds_on(&bp, glyphs))));
-        let ink = ink + self.shift + print_move(n).unwrap_or(Vec2::ZERO);
+        let fx = vectorcraft_render::effects::reshape(Some(self.d), n, None);
+        let Some(art) = fx.or_else(|| vectorcraft_render::effects::outline_text(n)) else { return false };
+        let Some(ink) = ink_bounds(&art) else { return false };
+        let ink = ink + self.shift;
         self.crosses_a_page(ink) && self.clips.iter().try_fold(ink, |b, c| c.shown(b)).is_some_and(|b| self.crosses_a_page(b))
     }
 
@@ -1230,6 +1243,23 @@ impl Clip {
             Err(_) => Some(b),
         }
     }
+}
+
+/// The box that the paths in `art` (type's outlines, [`vectorcraft_render::effects::outline_text`])
+/// paint: each path with what its own strokes paint round it, their miter spikes included. Other
+/// art (a colour glyph's image) by its bounds.
+fn ink_bounds(art: &Node) -> Option<Rect> {
+    if let Some(children) = art.children().filter(|_| !matches!(art.kind, NodeKind::Compound { .. })) {
+        return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, ink_bounds(c)));
+    }
+    let Some((path, _)) = super::pathops::node_path(art) else { return art.geometric_bounds() };
+    let glyphs = path.bounds()?;
+    let mut strokes = art.appearance.painted_strokes().peekable();
+    if strokes.peek().is_none() {
+        return Some(glyphs);
+    }
+    let bp = path.to_bezpath();
+    Some(strokes.fold(glyphs, |b, st| b.union(st.bounds_on(&bp, glyphs))))
 }
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and

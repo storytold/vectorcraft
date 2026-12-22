@@ -1363,8 +1363,8 @@ more than one pixel is an error that names both sizes. The render and the image 
 total `total`. `diffPath` writes a PNG of each pixel's absolute R, G and B differences (black where the two
 match) and adds `diffPath` to the reply. As in a PNG export, linked images and placed documents are drawn
 from their files rather than from the previews saved for them. The reply's `warnings` are a PNG export's, in
-the same order: type on the artboard that doesn't fit its frame, type that runs over the artboard's edge, an
-embedded image that couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked file that can't be read
+the same order: type on the artboard that doesn't fit its frame, type that runs over the artboard's edge (with the
+`warnTypeOverArtboardEdge` preference on), an embedded image that couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked file that can't be read
 (its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
 write root. The command does not change the document, and it is not available in the web app.
 
@@ -19161,9 +19161,13 @@ fit. The export draws the objects on the pages or artboards it writes; an EPS of
 chosen artboards draw all of them. A PDF leaves out the layers that don't print unless `includeNonPrinting` or
 `createLayers` is set. A `.ai` file keeps the whole text in its editing data and gives no such warning.
 
-The exports that crop to pages or artboards (PDF, HP-GL, EMF, WMF, the raster formats, and EPS and SVG of chosen
-artboards) also give the ids of the type whose glyphs run over the edge of an artboard they are drawn on, where the part
-past the edge isn't drawn. Type wholly off every artboard, or cut only by its own clipping path, is left out of it.
+With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
+pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
+the type whose glyphs run over the edge of an artboard they are drawn on, where the part past the edge isn't drawn. The
+type is measured as drawn: its own effects applied, each run with its own stroke. A PDF with printer's marks measures
+against the bleed box, where it clips the art. WMF and CMX write the art past the edge too and give no such warning. Type
+wholly off every artboard, or cut only by its own clipping path, is left out of it. With the preference off, no type is
+measured.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"fit":"shrinkText","fitMinPercent":60}}}

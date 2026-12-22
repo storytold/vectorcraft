@@ -502,6 +502,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
     ),
     (
+        "warnTypeOverArtboardEdge",
+        "An export that crops to its artboards or pages warns about type whose letters run over an edge, naming the objects, as the part past the edge isn't drawn; off, type isn't checked against the edges.",
+    ),
+    (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
     ),

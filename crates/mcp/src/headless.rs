@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
@@ -399,7 +399,9 @@ impl Headless {
         opts.trace_views = trace_views;
         // Linked images and placed documents are drawn from their files, as a PNG export draws them.
         let renderer = &mut self.renderer;
-        let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
+        let edges = self.session.prefs.warn_type_over_artboard_edge;
+        let (img, warnings) =
+            checking_type_edges(edges, || with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts)));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
