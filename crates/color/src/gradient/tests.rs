@@ -619,6 +619,11 @@ fn expanded_stops_stay_in_order_for_a_midpoint_out_of_range() {
 fn ink_curves_stay_in_order_for_a_midpoint_out_of_range() {
     let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
     for midpoint in FAR_MIDPOINTS {
+        let mut classic = two_stops(ink, ink.tinted(0.0), GradientMethod::Classic);
+        classic.stops[0].midpoint = midpoint;
+        let tints = classic.ink_tints(&ink, &[]).expect("tints of the ink");
+        assert_eq!(tints.iter().map(|t| t.0).collect::<Vec<_>>(), [0.0, midpoint.clamp(0.01, 0.99), 1.0], "Classic, midpoint {midpoint}");
+
         let mut g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
         g.stops[0].midpoint = midpoint;
         let tints = g.ink_tints(&ink, &[]).expect("tints of the ink");
