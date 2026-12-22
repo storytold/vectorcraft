@@ -308,6 +308,7 @@ mod slot_tests {
                     _ => None,
                 })
                 .expect("the button shows a picture");
+            assert!(!mesh.vertices.is_empty(), "the picture has corners");
             assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE), "the mark is tinted");
             let place = mesh.calc_bounds();
             assert!((place.width() - place.height()).abs() < 0.01, "the mark is stretched: {place:?}");
