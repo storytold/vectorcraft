@@ -195,6 +195,9 @@ enum Colorant {
     Unknown,
 }
 
+/// The tints of a Separation or DeviceN color, one per colorant ([`Colors::ink_tints`]).
+pub(crate) type Tints = SmallVec<[f32; 4]>;
+
 /// A Separation or DeviceN colour space of the file.
 struct InkSpace {
     /// `Debug` text of its tint transform: how a colour's space is matched to it.
@@ -255,6 +258,10 @@ pub(crate) struct Colors<'p> {
     rgb: usize,
     /// A DeviceN colour mixed several inks (imported as RGB).
     pub mixed: bool,
+    /// The ink tints of a gradient change between its stops in a way no stop there holds, though
+    /// its color doesn't show it, or the tints of a function-based shading change across the
+    /// gradient's geometry.
+    pub lost_tints: bool,
     /// RGB colours in an `ICCBased` space keep their numbers instead of going through the profile:
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
@@ -303,6 +310,7 @@ impl<'p> Colors<'p> {
             cmyk: 0,
             rgb: 0,
             mixed: false,
+            lost_tints: false,
             uncalibrated_rgb: false,
         }
     }
@@ -333,13 +341,18 @@ impl<'p> Colors<'p> {
     /// The space shading colors are in, for [`Colors::native`]; `n`: its component count. `inks`
     /// as for [`Colors::solid`].
     pub fn shading_space(&mut self, cs: &ColorSpace, n: usize, inks: Option<&[String]>) -> Space {
-        let space = debug_text(cs).map_or(Space::Other, |t| self.space_of(&t, n, inks));
+        let space = self.find_space(cs, n, inks);
         self.count(space);
         space
     }
 
+    /// [`Colors::shading_space`], without noting a color painted in it ([`Colors::count`]).
+    pub fn find_space(&mut self, cs: &ColorSpace, n: usize, inks: Option<&[String]>) -> Space {
+        debug_text(cs).map_or(Space::Other, |t| self.space_of(&t, n, inks))
+    }
+
     /// Note a colour painted in `space` (the document's colour mode follows the majority).
-    fn count(&mut self, space: Space) {
+    pub fn count(&mut self, space: Space) {
         match space {
             Space::Cmyk => self.cmyk += 1,
             Space::Rgb | Space::IccRgb | Space::Other => self.rgb += 1,
@@ -683,6 +696,34 @@ impl<'p> Colors<'p> {
         let ink = self.inks.get_mut(k)?;
         ink.used = true;
         Some((ink.name.clone(), t, cmyk))
+    }
+
+    /// The tint (0..1) of each colorant of `space` in components `comps`, 0 for a colorant that
+    /// paints nothing (`None`); empty for a space that is not one of inks, or that has a colorant
+    /// that can't be read.
+    pub fn ink_tints(&self, space: Space, comps: &[f32]) -> Tints {
+        let Space::Inks(i) = space else { return Tints::new() };
+        let Some(s) = self.spaces.get(i).filter(|s| !s.colorants.iter().any(|c| matches!(c, Colorant::Unknown))) else { return Tints::new() };
+        s.colorants.iter().zip(comps).map(|(c, t)| if matches!(c, Colorant::None) { 0.0 } else { t.clamp(0.0, 1.0) }).collect()
+    }
+
+    /// Whether one gradient stop holds `tints` of `space` ([`Colors::ink_tints`]): at most one
+    /// spot ink paints, alone or with process plates, or every plate (Registration) alone.
+    pub fn fits_one_stop(&self, space: Space, tints: &[f32]) -> bool {
+        let Space::Inks(i) = space else { return true };
+        let Some(s) = self.spaces.get(i) else { return true };
+        let (mut inks, mut all, mut process) = (0, false, false);
+        for (c, t) in s.colorants.iter().zip(tints) {
+            if round3(*t) > 0.0 {
+                match c {
+                    Colorant::Ink(_) => inks += 1,
+                    Colorant::All => all = true,
+                    Colorant::Process(_) => process = true,
+                    Colorant::None | Colorant::Unknown => {}
+                }
+            }
+        }
+        if all { inks == 0 && !process } else { inks <= 1 }
     }
 
     /// Mark each ink that components `comps` of `space` paint with (a tint above 0) as used, so it

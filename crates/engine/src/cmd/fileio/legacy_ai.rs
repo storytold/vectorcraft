@@ -163,6 +163,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         if raster.patterns_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
         }
+        if raster.effects_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
+        }
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }

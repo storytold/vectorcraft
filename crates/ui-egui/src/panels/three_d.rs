@@ -448,7 +448,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let (params, fields) = rows(app, &t);
-    let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
+    let rows = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone()));
+    let out = crate::panels::color::printed_rows(rows, crate::panels::color::cmyk_document(app)).show(ui);
     apply(app, &params, &fields, &out.events);
     let mut edit_bevels = false;
     let mut action = None;

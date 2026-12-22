@@ -7,6 +7,8 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod turned;
+
 fn id_of(made: &serde_json::Value) -> NodeId {
     NodeId(made["id"].as_u64().unwrap())
 }
@@ -57,6 +59,26 @@ fn shown_paths(anchors: &Anchors) -> Vec<&EditPath> {
 
 fn all_selected(selection: &PathSelection) -> usize {
     selection.anchors.len() + selection.others.iter().map(|(_, knots)| knots.len()).sum::<usize>()
+}
+
+/// A selected top object envelope shows the anchors of its outline, and none while its contents are edited.
+#[test]
+fn a_top_object_envelope_shows_its_outlines_anchors() {
+    let mut app = blank();
+    let art = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap());
+    let top = id_of(&app.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&app.run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    app.select_tool("directSelection");
+    let shown = |app: &VectorcraftApp| -> Vec<Point> {
+        let marks = marks(app);
+        let paths = shown_paths(&marks);
+        paths.iter().flat_map(|p| p.subpaths.iter().flat_map(|sp| sp.knots.iter().map(|k| k.anchor))).collect()
+    };
+    assert_eq!(shown(&app), [(100.0, 100.0), (150.0, 80.0), (200.0, 100.0), (200.0, 150.0), (100.0, 150.0)].map(Point::from));
+    app.run("object.envelope.editContents", json!({"editing": true})).unwrap();
+    app.run("select.set", json!({"ids": [e.0]})).unwrap();
+    assert_eq!(shown(&app), vec![]);
 }
 
 /// Every change of the document, the selection, the tool or the preferences gives the outlines and anchors of the

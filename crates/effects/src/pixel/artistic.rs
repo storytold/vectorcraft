@@ -217,8 +217,15 @@ fn soften(planes: &mut [Vec<f32>], alpha: &[f32], w: usize, h: usize, sigma: f64
 
 /// The pixels' straight colour channels and their coverage (0..1), as planes.
 fn planes(px: &[[u8; 4]]) -> ([Vec<f32>; 3], Vec<f32>) {
-    let colours = px.iter().map(|p| straight(*p)).collect::<Vec<_>>();
-    (std::array::from_fn(|k| colours.iter().map(|c| c[k]).collect()), px.iter().map(|p| f32::from(p[3]) / 255.0).collect())
+    let mut colours = std::array::from_fn(|_| Vec::with_capacity(px.len()));
+    let mut alpha = Vec::with_capacity(px.len());
+    for &p in px {
+        for (plane, channel) in colours.iter_mut().zip(straight(p)) {
+            plane.push(channel);
+        }
+        alpha.push(f32::from(p[3]) / 255.0);
+    }
+    (colours, alpha)
 }
 
 /// How far (document units) Colored Pencil reaches at pencil width `width`: soften at
