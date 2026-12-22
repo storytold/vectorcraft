@@ -22615,7 +22615,7 @@ default), the steps between two closed paths or compound paths, neither of them 
 key's only drawn fill or stroke is a fill and the other key's only drawn one is a stroke, whichever key is in front.
 Both paints are solid colors or gradients other than contour gradients, the stroke has no brush, dashes or width
 profile and its gradient is placed like a fill's rather than along or across the path, and neither key has effects on
-the object, its fill or its stroke. Each step draws the stroke key's stroke aligned inside. Its weight goes from
+the object or on its drawn fill or stroke. Each step draws the stroke key's stroke aligned inside. Its weight goes from
 filling the step to the part of the stroke key's stroke inside its path (half its weight for a centered stroke, all
 of it for an inside one, none for an outside one). The weight that fills a step is half its smallest width (the least
 distance between two parallel lines that hold its anchors and handles), scaled by the keys' fill ratios interpolated
@@ -22625,8 +22625,15 @@ pair's keys' ratios use the narrower side of the step's bounding box as its widt
 of the largest circle inside its filled area divided by half the width of its outline as the steps divide it to match
 the other key. Each blend measures its keys within a fixed amount of work, shared equally between its pairs of keys
 that make steps. A key with more anchors takes more of that work, and a key whose circle is not measured within its
-share has a ratio of 1. The ring's color and opacity go from the fill's to the stroke's, and a gradient follows the
-gradient rules below, including the pairs of gradient kinds that switch halfway. Smooth Color compares the fill's
+share has a ratio of 1. A step has the fill rule of the nearer key, the front one from halfway on. Under the nonzero
+rule, the contours that key has run in its own directions, so its holes stay open and its solid areas stay filled. A
+contour that only the other key has keeps the direction it has there relative to one contour that both keys have: the
+smallest one around it, else the largest one inside it, else the largest one. Sizes are those of the contours'
+bounding boxes in the key that has the extra contour. When both keys' shared contours run the same way as each other,
+or all run opposite ways, every choice gives the same result; otherwise a pair compares the contours within a fixed
+amount of work, and the extra contours left after that follow the largest shared one. The ring's color and opacity
+go from the fill's to the stroke's, and a gradient follows the gradient rules below, including the pairs of gradient
+kinds that switch halfway. Smooth Color compares the fill's
 color and opacity with the stroke's when counting ring steps. This rule is VectorCraft's own; other pairs of keys, and members of
 groups that do not meet it, keep the rules above. When the keys' fills and strokes do not line up row by row, only
 each key's top fill and top stroke follow

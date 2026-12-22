@@ -1254,6 +1254,10 @@ fn ring_width(path: &PathData, hull: bool) -> f64 {
 /// members a group pair matches, and between the two keys of each pair.
 const RING_WORK: usize = 1 << 23;
 
+/// The part of a pair's share of [`RING_WORK`], one in this many, that it may take on top of the
+/// share to compare contours only one key has with the matched ones ([`PathPair::turn_extras`]).
+const RING_TURN_SHARE: usize = 32;
+
 /// Work charged for each anchor of a ring key before its search, on top of the square of its
 /// anchor count.
 const RING_ANCHOR_WORK: usize = 64;
@@ -2891,6 +2895,9 @@ pub struct PathPair {
     /// Where each prepared contour starts in each key as drawn. `None` where the key has no such
     /// contour, or a single point.
     own_starts: Vec<[Option<OwnStart>; 2]>,
+    /// Which prepared contours that only one key has run the other way in the ring steps nearer
+    /// the other key ([`Self::turn_extras`]). Empty for a pair that does not step as rings.
+    extras_turned: Vec<bool>,
     /// Where each prepared contour turns back at the ends of an open key's line ([`out_and_back`]).
     folds: Vec<Option<FoldEnds>>,
     /// Whether a key's stroke stays as drawn on contours that turned ([`Self::keep_dashes`]).
@@ -2988,6 +2995,39 @@ struct OwnStart {
     anchor: usize,
     /// Whether the prepared contour runs the other way.
     reversed: bool,
+}
+
+/// One contour of a key, for finding which contours of the key lie inside which.
+struct KeyOutline {
+    path: BezPath,
+    bounds: Rect,
+    /// The middles of up to eight of its segments, spread evenly over them.
+    samples: Vec<Point>,
+}
+
+impl KeyOutline {
+    fn of(sp: &SubPath) -> Self {
+        let data = PathData::new(vec![sp.clone()]);
+        let path = data.to_bezpath();
+        let step = path.segments().count().div_ceil(8).max(1);
+        let samples = path.segments().step_by(step).map(|segment| segment.eval(0.5)).collect();
+        Self { bounds: data.bounds().unwrap_or_default(), path, samples }
+    }
+
+    /// Whether this contour's box contains `other`'s, up to rounding, and at least half of
+    /// `other`'s samples are inside this contour (a sample on a shared edge can fall on either
+    /// side), or none when `work` does not cover the comparison.
+    fn holds(&self, other: &Self, work: &mut usize) -> Option<bool> {
+        use craft_geom::kurbo::Shape as _;
+        *work = work.checked_sub(1)?;
+        let rounding = (self.bounds.width() + self.bounds.height()) * 1e-6;
+        if !self.bounds.inflate(rounding, rounding).contains_rect(other.bounds) {
+            return Some(false);
+        }
+        *work = work.checked_sub(self.path.elements().len().saturating_mul(other.samples.len()))?;
+        let inside = other.samples.iter().filter(|p| self.path.winding(**p) != 0).count();
+        Some(!other.samples.is_empty() && inside * 2 >= other.samples.len())
+    }
 }
 
 impl OwnStart {
@@ -3279,6 +3319,7 @@ impl PathPair {
             lines: (lines(a), lines(b)),
             split_endpoints,
             own_starts,
+            extras_turned: Vec::new(),
             folds,
             dashes_kept: false,
             fold_fractions: None,
@@ -3429,12 +3470,72 @@ impl PathPair {
         }
     }
 
+    /// Choose which contours that only one key has run the other way in the ring steps nearer the
+    /// other key, so that each keeps its direction relative to one contour both keys have. Such a
+    /// contour turns when matching turned that reference contour in one key only, because those
+    /// steps run the reference as the other key does. Matching does not turn a contour that has no
+    /// counterpart.
+    ///
+    /// The reference is picked from the shape of the key that has the extra contour: the matched
+    /// contour with the smallest box that holds it ([`KeyOutline::holds`]), else the one with the
+    /// largest box that it holds, else the one with the largest box in that key. The last one is
+    /// also the reference once `work` runs out. No shapes are compared when matching turned all or
+    /// none of the matched contours.
+    fn turn_extras(&mut self, mut work: usize) {
+        let mut extras_turned = vec![false; self.own_starts.len()];
+        let matched: Vec<(usize, bool)> = self
+            .own_starts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, own)| match own {
+                [Some(a), Some(b)] => Some((i, a.reversed != b.reversed)),
+                _ => None,
+            })
+            .collect();
+        let turned = matched.iter().filter(|m| m.1).count();
+        for (side, contours) in [&self.a, &self.b].into_iter().enumerate() {
+            let extras: Vec<usize> =
+                self.own_starts.iter().enumerate().filter(|(_, own)| own[side].is_some() && own[1 - side].is_none()).map(|(i, _)| i).collect();
+            if turned == 0 || extras.is_empty() {
+                continue;
+            }
+            if turned == matched.len() {
+                for i in extras {
+                    extras_turned[i] = true;
+                }
+                continue;
+            }
+            let mut outlines: Vec<(KeyOutline, bool)> = matched.iter().map(|&(i, turned)| (KeyOutline::of(&contours[i]), turned)).collect();
+            outlines.sort_by(|(x, _), (y, _)| x.bounds.area().total_cmp(&y.bounds.area()));
+            let largest = outlines.last().is_some_and(|o| o.1);
+            for i in extras {
+                let extra = KeyOutline::of(&contours[i]);
+                let mut reference = || {
+                    for (outline, turned) in &outlines {
+                        if outline.holds(&extra, &mut work)? {
+                            return Some(*turned);
+                        }
+                    }
+                    for (outline, turned) in outlines.iter().rev() {
+                        if extra.holds(outline, &mut work)? {
+                            return Some(*turned);
+                        }
+                    }
+                    None
+                };
+                extras_turned[i] = reference().unwrap_or(largest);
+            }
+        }
+        self.extras_turned = extras_turned;
+    }
+
     /// Start and run the contours of the step at `t` as in the `source` key of its strokes
     /// ([`Self::start_as_drawn`]), and at an exact key with no other key's stroke, give contours
     /// that gained splits their original anchors. `base` is the nearer key, which supplies the
     /// fill `rule`. Under the nonzero rule, a fill covers what the contours' directions say, so
     /// with the other key's stroke a filled step runs them as `base` does. So does every step of a
-    /// pair that steps as rings (`ringed`), whose inside stroke is clipped to that area.
+    /// pair that steps as rings (`ringed`), whose inside stroke is clipped to that area. There, a
+    /// contour `base` does not have runs as [`Self::turn_extras`] chose.
     #[allow(clippy::too_many_arguments)]
     fn place_contours(
         &self,
@@ -3461,8 +3562,12 @@ impl PathPair {
             // Turn back the contours that matching turned: the net area of a step's contour can
             // change sign without its direction changing.
             let key = usize::from(near == Side::B);
-            for (sp, own) in path.subpaths.iter_mut().zip(&self.own_starts) {
-                if sp.closed && own[key].is_some_and(|own| own.reversed) {
+            for (i, (sp, own)) in path.subpaths.iter_mut().zip(&self.own_starts).enumerate() {
+                let turned = match own[key] {
+                    Some(own) => own.reversed,
+                    None => self.extras_turned.get(i).copied().unwrap_or(false),
+                };
+                if sp.closed && turned {
                     reverse_closed(sp);
                 }
             }
@@ -4988,6 +5093,12 @@ impl Lerp {
         } else {
             None
         };
+        if self.rings.is_some()
+            && let Shape::Path { pair, rules, .. } = &mut self.shape
+            && (rules.0 == FillRule::NonZero || rules.1 == FillRule::NonZero)
+        {
+            pair.turn_extras(work / RING_TURN_SHARE);
+        }
     }
 
     /// The width of the step's contours at `t` before placement, using the pair's measure
@@ -8564,6 +8675,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A nonzero path of the given boxes, each run the other way where its flag is set.
+    fn boxes_key(boxes: &[(Rect, bool)], appearance: Appearance) -> Node {
+        let subpaths = boxes.iter().map(|&(rect, reversed)| {
+            let mut sp = shapes::rectangle(rect).subpaths.remove(0);
+            if reversed {
+                reverse_closed(&mut sp);
+            }
+            sp
+        });
+        let mut n = Node::path(NodeId(1), PathData::new(subpaths.collect()), appearance);
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = FillRule::NonZero;
+        }
+        n
+    }
+
+    /// An inner contour only one key has stays solid, or stays a hole, in the steps next to both
+    /// keys when the other key's outer contour runs the other way.
+    #[test]
+    fn ring_steps_keep_the_winding_of_a_contour_only_one_key_has() {
+        let fill = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let stroke = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        for hole in [false, true] {
+            let two = [(Rect::new(0.0, 0.0, 100.0, 100.0), false), (Rect::new(30.0, 30.0, 70.0, 70.0), hole)];
+            let one = [(Rect::new(300.0, 0.0, 400.0, 100.0), true)];
+            for (extra, other) in [(boxes_key(&two, fill()), boxes_key(&one, stroke())), (boxes_key(&two, stroke()), boxes_key(&one, fill()))] {
+                for (a, b, extra_in) in [(&extra, &other, "back"), (&other, &extra, "front")] {
+                    let pair = Lerp::new(a, b, (None, None)).with_rings(true);
+                    for t in [0.25, 0.75] {
+                        let step = pair.at(t);
+                        assert_eq!(step.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside), "the step at {t} is a ring");
+                        let (path, ..) = node_path(&step).expect("the step is a path");
+                        let areas: Vec<f64> = path.subpaths.iter().map(SubPath::area).collect();
+                        assert_eq!(areas.len(), 2);
+                        assert_eq!(areas[0] * areas[1] < 0.0, hole, "hole at {t}, extra contour in the {extra_in} key: {areas:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// When matching turned only some contours, a contour only one key has turns with the matched
+    /// contour that holds it, else with one it holds, else with the largest one, which also decides
+    /// when no work is left to compare the shapes.
+    #[test]
+    fn a_contour_only_one_key_has_turns_with_the_matched_contour_around_it() {
+        let large = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let small = Rect::new(200.0, 0.0, 240.0, 40.0);
+        let extras = [
+            ("inside the small one", Rect::new(210.0, 10.0, 230.0, 30.0), true),
+            ("around the small one", Rect::new(190.0, -10.0, 250.0, 50.0), true),
+            ("inside the large one", Rect::new(20.0, 20.0, 60.0, 60.0), false),
+            ("apart from both", Rect::new(400.0, 0.0, 430.0, 30.0), false),
+        ];
+        let mut boxes = vec![(large, false), (small, false)];
+        boxes.extend(extras.iter().map(|&(_, rect, _)| (rect, false)));
+        let filled = boxes_key(&boxes, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let stroked = boxes_key(&[(large, false), (small, true)], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        let drawn = PathData::new(vec![shapes::rectangle(large).subpaths.remove(0)]).subpaths[0].area();
+        for (a, b, t) in [(&filled, &stroked, 0.75), (&stroked, &filled, 0.25)] {
+            let turned = |work: usize| -> Vec<bool> {
+                let step = Lerp::new(a, b, (None, None)).with_rings_sharing(true, work, RING_HULL_WORK).at(t);
+                let (path, ..) = node_path(&step).expect("the step is a path");
+                path.subpaths.iter().map(|sp| sp.area() * drawn < 0.0).collect()
+            };
+            let compared = turned(RING_WORK);
+            assert_eq!(compared[..2], [false, true], "the matched contours at {t} run as in the nearer key");
+            for ((name, _, want), got) in extras.iter().zip(&compared[2..]) {
+                assert_eq!(got, want, "the contour {name} at {t}");
+            }
+            assert_eq!(turned(0), [false, true, false, false, false, false], "all follow the largest contour at {t} with no work");
+        }
+    }
+
+    /// A contour only one key has does not turn with a small matched contour that it only overlaps
+    /// when a larger one holds it.
+    #[test]
+    fn a_contour_only_one_key_has_ignores_a_matched_contour_it_overlaps() {
+        let (large, small) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(60.0, 60.0, 90.0, 90.0));
+        // Three of the four side middles are inside the small contour.
+        let extra = Rect::new(50.0, 65.0, 80.0, 85.0);
+        let filled = boxes_key(&[(large, false), (small, false), (extra, false)], Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let stroked = boxes_key(&[(large, false), (small, true)], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        let step = Lerp::new(&filled, &stroked, (None, None)).with_rings(true).at(0.75);
+        let (path, ..) = node_path(&step).expect("the step is a path");
+        let areas: Vec<f64> = path.subpaths.iter().map(SubPath::area).collect();
+        assert!(areas[0] * areas[1] < 0.0, "the small contour turns: {areas:?}");
+        assert!(areas[0] * areas[2] > 0.0, "the extra contour follows the large one: {areas:?}");
     }
 
     #[test]
