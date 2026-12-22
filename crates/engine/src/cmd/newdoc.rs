@@ -1012,7 +1012,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     // The profile's links keep their relative paths, which name places from the profile's file, as
     // a new document from a history state keeps its source's.
     s.doc_mut()?.links_from = links_from;
-    super::newart::initialize_for_new_document(s);
+    super::newart::reset(s);
     // Overprint Preview is the engine's (the UI turns Pixel Preview on from `previewMode`). Both
     // are views of the whole app, so Default leaves them as they are. A script's run turns it on
     // when the run ends, and not at all when the run fails.
@@ -1367,7 +1367,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|f| super::compositefonts::with_font(&fonts_before, f))
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
-        super::compositefonts::check_set(after, C)?;
+        super::compositefonts::check_set(after, &fonts_before, C)?;
     }
     let fonts_changed = match &fonts {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
