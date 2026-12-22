@@ -1,4 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::work::RasterCharge;
 use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Renderer, Vec2, effects, peniko};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,7 +149,7 @@ pub(super) enum BitmapPasses {
 }
 
 /// The charge of one shared draw.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SharedCharge {
     pixels: u64,
     /// The kinds of [`BitmapPasses`] that charged this draw together with the other pass's own
@@ -218,6 +219,13 @@ impl BandPixels {
         add_shared(&mut self.shared, &charge.shared);
     }
 
+    /// Move the charge of shared draw `from` to number `to`.
+    pub(super) fn renumber(&mut self, from: u64, to: u64) {
+        if let Some(charge) = self.shared.remove(&from) {
+            self.shared.entry(to).or_insert(charge);
+        }
+    }
+
     /// The charges each of a transparent Bitmap's `passes` starts with: the same pixels are left, and
     /// the only shared draws free to reuse are those an earlier Bitmap charged in both its passes.
     fn bitmap_start(&self, passes: BitmapPasses) -> Self {
@@ -227,16 +235,39 @@ impl BandPixels {
     }
 }
 
+/// The number for a new shared draw.
+fn next_draw() -> u64 {
+    static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
+    NEXT_DRAW.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The start of a record of band pixels ([`Renderer::start_band_record`]).
+pub(super) struct BandRecord {
+    own: u64,
+    /// The shared draws in the record around this one.
+    outer: SharedCharges,
+}
+
 impl Renderer {
+    /// Start recording the band pixels that are charged.
+    pub(super) fn start_band_record(&mut self) -> BandRecord {
+        BandRecord { own: self.band_pixels.own, outer: std::mem::take(&mut self.band_shared) }
+    }
+
+    /// The band pixels charged since `record` started, including shared draws already charged to
+    /// this pass.
+    pub(super) fn end_band_record(&mut self, record: BandRecord) -> BandPixels {
+        let shared = std::mem::replace(&mut self.band_shared, record.outer);
+        add_shared(&mut self.band_shared, &shared);
+        BandPixels { own: self.band_pixels.own.saturating_sub(record.own), shared, ..Default::default() }
+    }
+
     /// Run `draw` and return the band pixels it charges, including shared draws already charged
     /// to this pass.
     pub(crate) fn record_band_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
-        let before = self.band_pixels.own;
-        let outer = std::mem::take(&mut self.band_shared);
+        let record = self.start_band_record();
         let out = draw(self);
-        let shared = std::mem::replace(&mut self.band_shared, outer);
-        add_shared(&mut self.band_shared, &shared);
-        (out, BandPixels { own: self.band_pixels.own.saturating_sub(before), shared, ..Default::default() })
+        (out, self.end_band_record(record))
     }
 
     /// Run one of a transparent Bitmap's `passes`, starting from the charges in `start`, and return
@@ -269,17 +300,35 @@ impl Renderer {
     pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels, depends_on_left: bool) -> BandPixels {
         let mut charge = BandPixels { own: 0, ..drawn };
         if drawn.own > 0 || depends_on_left {
-            static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
-            charge.shared.insert(NEXT_DRAW.fetch_add(1, Ordering::Relaxed), SharedCharge { pixels: drawn.own, paired: 0 });
+            charge.shared.insert(next_draw(), SharedCharge { pixels: drawn.own, paired: 0 });
         }
         self.replay_band_pixels(&charge);
         charge
     }
 
-    /// Convert a recorded draw's own pixels into a shared charge without charging them twice.
-    pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels) -> BandPixels {
+    /// Convert a recorded draw's own pixels into a shared charge without charging them twice, and
+    /// return the charge with the number of the draw: `freed`'s when it was charged before.
+    pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels, freed: Option<(u64, SharedCharge)>) -> (BandPixels, Option<u64>) {
         self.band_pixels.own = self.band_pixels.own.saturating_sub(drawn.own);
-        self.charge_shared_draw(drawn, false)
+        let numbered = freed.or_else(|| (drawn.own > 0).then(|| (next_draw(), SharedCharge::default())));
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if let Some((draw, held)) = numbered {
+            charge.shared.insert(draw, SharedCharge { pixels: held.pixels.max(drawn.own), ..held });
+        }
+        self.replay_band_pixels(&charge);
+        (charge, numbered.map(|(draw, _)| draw))
+    }
+
+    /// Free the pixels that this pass charged for shared draw `draw`, to draw it again.
+    pub(super) fn take_shared_draw(&mut self, draw: u64) -> (u64, SharedCharge) {
+        (draw, self.band_pixels.shared.remove(&draw).unwrap_or_default())
+    }
+
+    /// Charge the pixels again that [`Self::take_shared_draw`] freed.
+    pub(super) fn restore_shared_draw(&mut self, (draw, charge): (u64, SharedCharge)) {
+        if charge.pixels > 0 {
+            self.band_pixels.shared.insert(draw, charge);
+        }
     }
 }
 
@@ -509,8 +558,9 @@ pub(crate) struct PixelEntry {
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
-    /// Source pixels the request plans for Rasterize bands.
-    pub(super) band_pixels: BandPixels,
+    /// What drawing the content charged the frame's allowances: each frame that reuses the raster
+    /// charges it again.
+    pub(super) charge: RasterCharge,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,

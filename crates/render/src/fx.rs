@@ -69,6 +69,7 @@ mod placement;
 mod predicates;
 mod raster;
 mod renderer;
+mod work;
 
 pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
@@ -97,6 +98,7 @@ pub use raster::{draws_transparent_bitmap, rasterize_band_fallbacks, without_ras
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;
+pub(crate) use work::WorkAsked;
 
 #[cfg(test)]
 mod tests;
