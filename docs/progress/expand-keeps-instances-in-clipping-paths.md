@@ -1,0 +1,1 @@
+Object › Expand leaves a symbol instance that is a clipping path, or in one, an instance. Such an instance adds nothing to the region, and its art would, so the region stays the same (VectorCraft's own rule). The instances among the clipped art still become their art, and `object.expand.info` does not count the instances that stay.

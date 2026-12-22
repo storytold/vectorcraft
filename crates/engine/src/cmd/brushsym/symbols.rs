@@ -692,12 +692,17 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Resu
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those
 /// without effects (Expand Appearance bakes the others), with no effects on their fills and
 /// strokes, not in perspective, and whose symbol `d` holds. The instances in blends, repeats and
-/// Intertwine groups are left to Expand, which turns those into plain groups.
+/// Intertwine groups are left to Expand, which turns those into plain groups. An instance that is a
+/// clipping path or in one is left out: it adds nothing to the region ([`Node::clip_shapes`]), and
+/// its art would. Those in an envelope under `roots` are not: Expand makes the envelope the
+/// distorted art of its instances, and the Fill and Stroke options reach that art.
 pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, out: &mut Vec<NodeId>) {
+    /// `clips`: whether `n` is a clipping path or in one, `None` in an envelope.
+    fn collect(d: &Document, n: &Node, clips: Option<bool>, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                if n.appearance.effects.is_empty()
+                if clips != Some(true)
+                    && n.appearance.effects.is_empty()
                     && n.appearance.items.iter().all(|i| i.effects().is_empty())
                     && n.projection().is_none()
                     && d.symbols.iter().any(|s| &s.name == symbol)
@@ -707,15 +712,17 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
             }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {}
             _ => {
-                for c in n.children().into_iter().flatten() {
-                    collect(d, c, out);
+                let clips = clips.filter(|_| !matches!(n.kind, NodeKind::Envelope { .. }));
+                for (i, c) in n.children().into_iter().flatten().enumerate() {
+                    // The art that a clip group in a clipping path clips is not in the clipping path.
+                    collect(d, c, clips.map(|clips| if n.clips() { i == 0 } else { clips }), out);
                 }
             }
         }
     }
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, &mut out);
+        collect(d, n, Some(crate::cmd::flatten::in_clipping_path(d, n.id)), &mut out);
     }
     out
 }
