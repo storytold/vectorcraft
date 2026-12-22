@@ -272,7 +272,7 @@ fn jpeg_size_grows_with_quality() {
     // `image` crate misreads some optimised Huffman tables).
     let st = cmd::webexport::WebSettings { format: cmd::webexport::WebFormat::Jpg, quality: 90, matte: "#ffff00".into(), ..Default::default() };
     let doc = &t.doc().unwrap().doc;
-    let r = cmd::webexport::render(doc, &st).unwrap();
+    let r = cmd::webexport::render(doc, &st, false).unwrap();
     let o = cmd::webexport::preview_image(doc, &r.rgba, r.width, r.height, &st).unwrap();
     assert_eq!(o.bytes, cmd::webexport::optimize(doc, &r.rgba, r.width, r.height, &st).unwrap().bytes, "the file is the one Save writes");
     let (px, w, h) = cmd::webexport::decode(&o).unwrap();
@@ -513,6 +513,73 @@ fn an_artboard_is_drawn_with_its_background_color() {
     assert_eq!(art.get_pixel(20, 15)[3], 0);
     assert!(s.execute("document.exportForWeb", &json!({"includeArtboardFill": "no"})).is_err());
     assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "the document gains no layer");
+}
+
+/// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black draws the pure CMYK
+/// black of the art and of the artboard's background color as RGB black in the files, the preview
+/// and the color table file. `richBlack` overrides the preference for one call.
+#[test]
+fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 40, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+    // The art's color and the background's, which are the same black.
+    let black = |s: &mut Session, p: Value| {
+        let img = pixels(&one(s, p));
+        assert_eq!(img.get_pixel(10, 10), img.get_pixel(30, 10));
+        img.get_pixel(10, 10).0
+    };
+    let rgb_black = [0, 0, 0, 255];
+    let accurate = black(&mut s, json!({"format": "png24"}));
+    assert!(accurate[0] > 10, "a dark gray, not RGB black: {accurate:?}");
+    run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": "rich"}));
+    assert_eq!(black(&mut s, json!({"format": "png24"})), accurate, "blackOnScreen does not change the files");
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": true})), rgb_black, "asked for in the call");
+    let gray = cmd::webexport::hex([accurate[0], accurate[1], accurate[2]]);
+    for (value, shown, other) in [("accurate", gray.as_str(), "#000000"), ("rich", "#000000", gray.as_str())] {
+        run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": value}));
+        let v = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+        let listed: Vec<&str> = v["colors"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
+        assert!(listed.contains(&shown) && !listed.contains(&other), "{value}: {listed:?}");
+        let (_, table) = color_table_file(&mut s, json!({"format": "gif", "transparency": false}));
+        assert_eq!(cmd::webexport::hex([table[0], table[1], table[2]]), shown, "{value}: the color table file");
+    }
+    for format in ["gif", "png8", "png24"] {
+        assert_eq!(black(&mut s, json!({"format": format})), rgb_black, "{format}");
+    }
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": false})), accurate, "turned off in the call");
+    for id in ["document.exportForWeb", "document.exportForWeb.preview", "document.exportForWeb.saveColorTable", "webExport.optimizeToFileSize"] {
+        let e = s.execute(id, &json!({"richBlack": "yes", "desiredK": 100})).unwrap_err().to_string();
+        assert!(e.contains("`richBlack` must be true or false"), "{id}: {e}");
+    }
+}
+
+/// `document.exportForWeb` and `document.exportForWeb.saveColorTable` record the `richBlack` they
+/// used, so a replay writes the same file after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_keeps_the_black_output_the_export_used() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, json!({"format": "gif"}));
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, json!({"format": "gif"})), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            // A value the call gives is recorded as given.
+            run(&mut s, id, json!({"format": "gif", "richBlack": rich}));
+            assert_eq!(s.journal.last().unwrap().1["richBlack"], rich, "{id}");
+        }
+    }
 }
 
 #[test]

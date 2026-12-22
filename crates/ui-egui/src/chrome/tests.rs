@@ -2620,6 +2620,54 @@ fn the_zoom_hint_follows_animated_zoom() {
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
 }
 
+/// The Selection tool's hint names the Shift drag of the spacing handle while a selected Repeater shows its handles,
+/// and only then.
+#[test]
+fn the_selection_hint_names_the_spacing_handle_while_a_repeater_shows_it() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.select_tool("selection");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let gesture = format!("{} the spacing handle to change ", crate::keymap::chord_text("Shift+Drag"));
+    let named = |bar: &mut Shown| {
+        let hint = bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+        hint.contains(&gesture)
+    };
+    assert!(!named(&mut bar), "two paths");
+    bar.app().run("object.repeater.make", json!({})).unwrap();
+    assert!(named(&mut bar), "a selected Repeater");
+    bar.app().ui.view.bounding_box = false;
+    assert!(!named(&mut bar), "the bounding box hidden");
+    bar.app().ui.view.bounding_box = true;
+    bar.app().ui.view.edges = false;
+    assert!(!named(&mut bar), "the edges hidden");
+    bar.app().ui.view.edges = true;
+    let home = crate::menus::home_key(&bar.app());
+    bar.app().ui.home = Some(home);
+    assert!(!named(&mut bar), "the Home screen");
+    bar.app().ui.home = None;
+    assert!(named(&mut bar), "back at the drawing");
+    bar.app().select_tool("directSelection");
+    assert!(!named(&mut bar), "a tool that does not show the handles");
+    bar.fixture.hold(egui::Modifiers::COMMAND);
+    bar.settle();
+    let held = crate::canvas::held_mods(bar.fixture.ctx());
+    assert_eq!(bar.app().session.shown_tool_id(&held), "selection", "Cmd lends the Selection tool");
+    assert!(!named(&mut bar), "the handles take no press with Cmd held");
+    bar.fixture.hold(egui::Modifiers::NONE);
+    bar.app().select_tool("selection");
+    bar.fixture.hold(egui::Modifiers::ALT);
+    assert!(!named(&mut bar), "the handles take no press with Alt held");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    assert!(named(&mut bar), "Shift is the gesture's own key");
+    bar.fixture.hold(egui::Modifiers::NONE);
+    bar.app().run("object.repeater.options", json!({"fixedTileCount": true})).unwrap();
+    assert!(!named(&mut bar), "Fixed Tile Count on");
+}
+
 /// With no document the window's title names the app.
 #[test]
 fn window_title_with_no_document_is_the_app_name() {

@@ -154,6 +154,12 @@ impl Val {
         self.list().iter().take(max).map(Val::num).collect()
     }
 
+    /// The first `N` items of [`Val::list`], each a finite number: `None` when it has fewer. Later
+    /// items are ignored.
+    fn leading_nums<const N: usize>(&self) -> Option<[f64; N]> {
+        self.first_nums(N)?.try_into().ok()
+    }
+
     /// The `name` entry of a dictionary that is a typed node (`/99 /name`).
     fn is_node(&self, name: &str) -> bool {
         matches!(self.get("99"), Some(Val::Name(n)) if n == name)
@@ -1157,12 +1163,12 @@ impl Texts {
             let mut found = vec![];
             find_nodes(f, "L", &mut found);
             for l in found {
-                let off = l.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(2)).unwrap_or_else(|| vec![0.0, 0.0]);
+                // [`Story::line_starts`] pairs these with the text's lines by index, so a line with a
+                // segment still counts when an offset of either can't be read: that offset is zero.
+                let [ox, oy] = l.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<2>).unwrap_or_default();
                 let Some(seg) = l.get("6").map(Val::list).and_then(|c| c.iter().find(|c| c.is_node("S"))) else { continue };
-                let so = seg.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(1)).unwrap_or_else(|| vec![0.0]);
-                if let (Some(ox), Some(oy), Some(sx)) = (off.first(), off.get(1), so.first()) {
-                    lines.push((ox + sx, *oy));
-                }
+                let [sx] = seg.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<1>).unwrap_or_default();
+                lines.push((ox + sx, oy));
             }
         }
         let mut paras = vec![];
@@ -4562,6 +4568,38 @@ mod tests {
         assert_eq!(from_long, aligned);
         assert!(read_long <= read_right, "a glyph run's distance: {read_long} numbers read, {read_right} with a point");
         assert_eq!(spacing("/0 << /0 [ 3 20 /nil ] >>").0, aligned);
+    }
+
+    /// A line with a segment whose offset, or whose segment's offset, can't be read still takes its
+    /// place among the lines, so the next line's characters stay where the file has them.
+    #[test]
+    fn a_line_without_a_readable_offset_keeps_its_place() {
+        // Three lines, the middle one with the offsets `line` and `segment`: each line's text and
+        // where it starts in the layout.
+        let starts = |line: &str, segment: &str| {
+            let node = |line: &str, segment: &str| format!("<< /99 /L /0 << /0 {line} >> /6 [ << /99 /S /0 << /0 {segment} >> >> ] >>");
+            let layout = format!(
+                "<< /99 /F /0 << /0 [ 0 0 ] >> /6 [ {} {} {} ] >>",
+                node("[ 1 10 ]", "[ 0 ]"),
+                node(line, segment),
+                node("[ 3 30 ]", "[ 0 ]")
+            );
+            let texts = Texts {
+                stories: vec![read(format!("/0 << /0 (a\rb\rc\r) >> /1 << /0 [ << /0 0 >> ] /2 {layout} >>").as_bytes()).unwrap()],
+                frames: vec![read(b"/0 << /2 << /0 0 >> >>").unwrap()],
+                ..patterned_texts()
+            };
+            let lines = texts.story(0).unwrap().line_starts((CANVAS_CENTRE, -CANVAS_CENTRE));
+            lines.into_iter().map(|(text, (x, y))| (text, x, -y)).collect::<Vec<_>>()
+        };
+        let expected = |x: f64, y: f64| vec![("a".to_string(), 1.0, 10.0), ("b".to_string(), x, y), ("c".to_string(), 3.0, 30.0)];
+        assert_eq!(starts("[ 2 20 ]", "[ 5 ]"), expected(7.0, 20.0));
+        for unread in ["[ ]", "[ 2 ]", "[ 2 /nil ]", "[ /nil 20 ]", "2"] {
+            assert_eq!(starts(unread, "[ 5 ]"), expected(5.0, 0.0), "the line's offset is {unread}");
+        }
+        for unread in ["[ ]", "[ /nil ]", "5"] {
+            assert_eq!(starts("[ 2 20 ]", unread), expected(2.0, 20.0), "its segment's offset is {unread}");
+        }
     }
 
     /// Skew's feet stay upright, so on a straight path at 30 degrees they are not square to it. The
