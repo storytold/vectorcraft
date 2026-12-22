@@ -88,6 +88,10 @@ pub(crate) struct ArtBox {
     /// Whether the art holds an instance of a symbol with 9-slice guides, or of a symbol whose art
     /// holds one at any depth.
     pub(crate) sliced: bool,
+    /// Whether the measuring work ran out for groups that overrides show, of the instance the box is
+    /// measured for or of one in the art, so that the box holds them without measuring them
+    /// ([`SymbolBoxes::shown_art`]).
+    estimated: bool,
     /// The box of the regions that the live geometry effects of the clipping paths in the art give
     /// them ([`crate::hit::set_clip_region`]), and of the instances in the art whose art has such
     /// regions, each measured by [`Node::reach_bounds_with`]. `None` when nothing in the art has
@@ -110,6 +114,20 @@ impl ArtBox {
         self.has_transformed_placements
             || linear != IDENTITY_LINEAR && self.rebuilds_when_scaled && positive_uniform_scale(linear).is_none_or(|k| k < self.minimum_uniform_scale)
     }
+}
+
+/// How far paint reaches in all of a symbol's art, the objects the art does not draw included
+/// ([`SymbolBoxes::whole_art_reach`]).
+#[derive(Clone, Copy, Debug)]
+struct WholeReach {
+    /// How far strokes and fills reach.
+    reach: f64,
+    /// How far character paint reaches ([`ArtBox::char_reach`]).
+    char_reach: f64,
+    /// The widest brushed stroke ([`ArtBox::brush`]).
+    brush: Option<f64>,
+    /// How far the characters reach once an override strokes them.
+    typed: crate::symbol_overrides::TypeReach,
 }
 
 /// The art boxes of a document's symbols, which [`Node::geometric_bounds_with`],
@@ -153,6 +171,8 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::shown_art`] has measured, by symbol name and what the paint overrides of the
     /// instances change.
     shown_groups: RefCell<HashMap<(String, crate::symbol_overrides::PaintKey), Option<ArtBox>>>,
+    /// The paint reaches [`Self::whole_art_reach`] has measured, by symbol name.
+    whole_reaches: RefCell<HashMap<String, WholeReach>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -304,7 +324,7 @@ impl Drop for KeptBoxes<'_> {
     /// Keeps the measurements, adding them to those kept for the same symbols by other boxes alive
     /// at the same time. Art boxes of symbols whose art holds instances of symbols with 9-slice
     /// guides are left out: measuring them places art within a budget the boxes share
-    /// ([`SymbolBoxes::sliced_visual`]).
+    /// ([`SymbolBoxes::sliced_visual`]). So are art boxes estimated after the measuring work ran out.
     fn drop(&mut self) {
         let Some(key) = self.key.take() else { return };
         let b = &self.boxes;
@@ -322,7 +342,7 @@ impl Drop for KeptBoxes<'_> {
                 outlined_layers.entry(name.clone()).or_insert(*o);
             }
         }
-        measured.retain(|_, a| a.is_none_or(|a| !a.sliced));
+        measured.retain(|_, a| a.is_none_or(|a| !a.sliced && !a.estimated));
         let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
@@ -363,6 +383,7 @@ impl Document {
             frames: Cell::new(false),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
+            whole_reaches: RefCell::default(),
             shown_placements: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
@@ -587,7 +608,7 @@ impl<'a> SymbolBoxes<'a> {
             b
         });
         // Art that shows symbols with 9-slice guides is measured by `sliced_visual`.
-        self.note(if b.is_some_and(|b| b.sliced) { Reads::SharedWork } else { Reads::Symbols });
+        self.note(if b.is_some_and(|b| b.sliced || b.estimated) { Reads::SharedWork } else { Reads::Symbols });
         if b.is_some()
             && let Some(seen) = self.consulted.borrow_mut().as_mut()
             && !seen.contains(name)
@@ -792,10 +813,9 @@ impl<'a> SymbolBoxes<'a> {
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let axes = Affine::new([p, q, r, s, 0.0, 0.0]);
         let map = self.slice_map(name, linear);
-        let groups = crate::symbol_overrides::groups_shown_by_paint(self.symbol_art(name)?, inst);
+        let groups = crate::symbol_overrides::groups_shown_by_paint(self.symbol_art(name)?, inst, |n| self.charge_group(n))?;
         let mut placed = None;
         for n in &groups {
-            self.charge_geometric_work(placement_work(n, self.measures_exact_geometry(), true, self.exact_geometry))?;
             placed = craft_geom::union_opt(placed, self.measure_rebuilt(n, map, linear, axes, strokes));
             self.geometric_work.get()?;
         }
@@ -815,40 +835,87 @@ impl<'a> SymbolBoxes<'a> {
         if strokes == Some(1.0) && [a, b, c, d] == IDENTITY_LINEAR && self.slice_map(name, xf).is_none() {
             return to_frame.transform_rect_bbox(shown.visual);
         }
-        self.quickly(|| self.placement_bounds_estimate(name, shown, xf, frame, strokes))
+        let bounds = self.quickly(|| self.placement_bounds_estimate(name, shown, xf, frame, strokes));
+        // Groups that were not measured can hold objects the guides place in one piece.
+        match shown.estimated.then(|| self.slice_map(name, xf)).flatten() {
+            Some(map) => {
+                let reach = strokes.map_or(0.0, |k| shown.placed_reach(self.placed_stretch(name, xf) * max_stretch(frame), k));
+                bounds.union(frame.transform_rect_bbox(map.placement_bounds(shown.frame)).inflate(reach, reach))
+            }
+            None => bounds,
+        }
     }
 
     /// The art box of the groups in the art of the symbol named `name` that draw only with the paint
     /// overrides of instance `inst` ([`crate::symbol_overrides::groups_shown_by_paint`]), with the
     /// frame of the whole art. The instances in them are measured by their own art boxes, and the
     /// strokes at their weights in the art. Measured once for each symbol and
-    /// [`crate::symbol_overrides::PaintKey`]. `None` when there are no such groups and when
+    /// [`crate::symbol_overrides::PaintKey`], and charged to the measuring work
+    /// ([`MAX_SYMBOL_NODES`]) before the groups are copied. Once that is spent, an estimate that holds
+    /// them stands in ([`Self::shown_art_estimate`]). `None` when there are no such groups and when
     /// [`Self::art`] is `None`.
     pub(crate) fn shown_art(&self, inst: &Node, name: &str) -> Option<ArtBox> {
         let overrides = &inst.extras().symbol_overrides;
         if overrides.is_empty() {
             return None;
         }
-        let frame = self.art(name)?.frame;
+        let whole = self.art(name)?;
         let key = (name.to_string(), crate::symbol_overrides::paint_key(overrides));
         let cached = self.shown_groups.borrow().get(&key).copied();
         let shown = match cached {
             Some(shown) => shown,
             None => {
-                #[cfg(test)]
-                SHOWN_ART_MEASURED.with(|c| c.set(c.get() + 1));
-                let groups = crate::symbol_overrides::groups_shown_by_paint(self.symbol_art(name)?, inst);
+                let art = self.symbol_art(name)?;
                 let measure = |groups: Vec<Node>| {
+                    #[cfg(test)]
+                    SHOWN_ART_MEASURED.with(|c| c.set(c.get() + 1));
                     let art = Arc::new(Node::group(crate::NodeId(0), groups.into_iter().map(Arc::new).collect()));
                     self.in_art(|| self.with_frames(false, || art_box(&art, &art, self)))
                 };
-                let shown = if groups.is_empty() { None } else { measure(groups).map(|b| ArtBox { frame, ..b }) };
+                let shown = match crate::symbol_overrides::groups_shown_by_paint(art, inst, |n| self.charge_group(n)) {
+                    Some(groups) if groups.is_empty() => None,
+                    Some(groups) => measure(groups).map(|b| ArtBox { frame: whole.frame, ..b }),
+                    None => Some(self.shown_art_estimate(inst, name, art, whole)),
+                };
                 self.shown_groups.borrow_mut().insert(key, shown);
                 shown
             }
         };
-        self.note(if shown.is_some_and(|b| b.sliced) { Reads::SharedWork } else { Reads::Symbols });
+        self.note(if shown.is_some_and(|b| b.sliced || b.estimated) { Reads::SharedWork } else { Reads::Symbols });
         shown
+    }
+
+    /// A box that holds the groups [`Self::shown_art`] measures without looking for them: the frame
+    /// of the art `art` of the symbol named `name`, whose art box is `whole`, grown by the farthest
+    /// that paint in the art and in the overrides of instance `inst` can reach.
+    fn shown_art_estimate(&self, inst: &Node, name: &str, art: &Arc<Node>, whole: ArtBox) -> ArtBox {
+        let all = self.whole_art_reach(name, art, whole.frame);
+        let (painted, characters) = crate::symbol_overrides::overridden_reach(art, inst, all.typed);
+        // A group an override paints goes round the paint its members already have.
+        let (reach, char_reach) = (all.reach + painted, all.char_reach.max(characters));
+        let room = reach.max(char_reach);
+        ArtBox { geometric: whole.frame, visual: whole.frame.inflate(room, room), reach, char_reach, brush: all.brush, estimated: true, ..whole }
+    }
+
+    /// How far paint reaches in all of the art `art` of the symbol named `name`, whose frame is
+    /// `frame`, the objects the art does not draw included. Measured once for each symbol.
+    fn whole_art_reach(&self, name: &str, art: &Arc<Node>, frame: Rect) -> WholeReach {
+        if let Some(known) = self.whole_reaches.borrow().get(name) {
+            return *known;
+        }
+        let measured = self.in_art(|| {
+            let outset = crate::live::max_outset(std::slice::from_ref(art), Some(self));
+            // The paint of nested groups adds up in the visual box.
+            let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
+            WholeReach {
+                reach: outset.max(past),
+                char_reach: crate::live::max_char_reach(art, self),
+                brush: widest_brush(art, self),
+                typed: crate::symbol_overrides::TypeReach::of(art),
+            }
+        });
+        self.whole_reaches.borrow_mut().insert(name.to_string(), measured);
+        measured
     }
 
     /// The box of the art of instance `inst` of the symbol named `name` in symbol space: the
@@ -934,6 +1001,12 @@ impl<'a> SymbolBoxes<'a> {
         let remaining = self.geometric_work.get()?.checked_sub(work);
         self.geometric_work.set(remaining);
         remaining.map(|_| ())
+    }
+
+    /// Reserve the work of copying and measuring a group of symbol art that an override shows.
+    fn charge_group(&self, group: &Node) -> Option<()> {
+        self.geometric_work.get()?;
+        self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {
@@ -1754,6 +1827,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let brush = widest_brush(shown, symbols);
     let mut effects = false;
     let mut sliced = false;
+    let mut estimated = false;
     let mut has_transformed_placements = false;
     let mut rebuilds_when_scaled = false;
     let mut uniform_minimum: f64 = 0.0;
@@ -1791,6 +1865,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
                 sliced |= nested.sliced;
+                estimated |= nested.estimated || symbols.shown_art(n, symbol).is_some_and(|shown| shown.estimated);
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
                 has_transformed_placements |= !keeps_axes(linear) || nested.needs_transformed_geometry(linear);
@@ -1825,6 +1900,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         effects,
         brush,
         sliced,
+        estimated,
         reshaped,
         unclipped: unclipped_reach(art, symbols).and_then(|(b, r)| Some((b.filter(finite)?, r))),
     })
@@ -3426,6 +3502,142 @@ mod tests {
         let b = n.geometric_bounds_with(&boxes).unwrap();
         assert!(boxes.geometric_work_limit_hit(), "the estimate is reported");
         assert!(b.x0 <= expected.x0 && b.x1 >= expected.x1 && b.y0 <= expected.y0 && b.y1 >= expected.y1, "{b:?} holds {expected:?}");
+    }
+
+    /// Whether `outer` holds `inner`.
+    fn holds(outer: Rect, inner: Rect) -> bool {
+        near(outer.union(inner), outer)
+    }
+
+    /// An outward contour gradient that grows `distance` points past an edge.
+    fn contour(distance: f64) -> Paint {
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        Paint::Gradient(Box::new(GradientPaint {
+            contour: Some(ContourGradient { distance, direction: ContourDirection::Outward }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        }))
+    }
+
+    #[test]
+    fn overrides_with_a_pattern_and_a_solid_paint_are_placed_apart() {
+        let mut d = Document::new(400.0, 200.0);
+        let dot = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Dot", vec![dot]);
+        let stamp = instance(&mut d, "Dot", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Stamp", vec![Arc::new(stamp)]));
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let across = shapes::rectangle(Rect::new(50.0, 0.0, 110.0, 10.0));
+        let mask = Node::path(d.alloc_id(), across, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        symbol(&mut d, "Crossing", vec![shown, clip]);
+        d.set_symbol_nine_slice("Crossing", Some(crate::SymbolNineSlice::default()));
+        let mut painted = |fill| {
+            let mut n = instance(&mut d, "Crossing", Affine::scale_non_uniform(2.0, 1.0));
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(fill), ..Default::default() }];
+            n
+        };
+        // The guides at 27.5 and 82.5 cut the solid path, whose right end keeps its size. A path whose
+        // pattern draws a symbol is placed whole by the middle cell, which stretches it 3 times.
+        let solid = painted(Paint::solid(Color::BLACK));
+        let pattern = painted(Paint::Pattern { pattern: "Stamp".into(), xf: Default::default() });
+        let (cut, whole) = (Rect::new(0.0, 0.0, 220.0, 10.0), Rect::new(0.0, 0.0, 275.0, 10.0));
+        let boxes = d.symbol_boxes();
+        for (n, expected) in [(&solid, cut), (&pattern, whole), (&solid, cut)] {
+            let b = n.geometric_bounds_with(&boxes).unwrap();
+            assert!(near(b, expected), "{b:?}, expected {expected:?}");
+        }
+        // Without work left, the box holds the path wherever the guides place it.
+        let spent = d.symbol_boxes();
+        spent.geometric_work.set(None);
+        let b = pattern.geometric_bounds_with(&spent).unwrap();
+        assert!(holds(b, whole), "{b:?} holds {whole:?}");
+    }
+
+    #[test]
+    fn groups_that_overrides_show_are_not_measured_past_the_shared_work() {
+        let mut d = Document::new(400.0, 200.0);
+        masked_symbol(&mut d);
+        let mut painted = |distance| {
+            let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![1, 0], stroke: Some(contour(distance)), ..Default::default() }];
+            n
+        };
+        let (first, second) = (painted(5.0), painted(20.0));
+        let drawn = |n: &Node| n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let measured = || SHOWN_ART_MEASURED.with(Cell::get);
+        let boxes = d.symbol_boxes().quick();
+        first.visual_bounds_with(&boxes);
+        let cost = MAX_SYMBOL_NODES - boxes.geometric_work.get().unwrap();
+        assert!(cost > 0, "measuring the group takes work");
+        // Work for one group: the second is estimated, and the boxes say so.
+        let boxes = d.symbol_boxes().quick();
+        boxes.geometric_work.set(Some(cost));
+        let (expected_first, expected_second) = (drawn(&first), drawn(&second));
+        let before = measured();
+        let b = first.visual_bounds_with(&boxes).unwrap();
+        assert!(holds(b, expected_first) && !boxes.bounds_work_limit_hit(), "{b:?} holds {expected_first:?}");
+        let b = second.visual_bounds_with(&boxes).unwrap();
+        assert!(boxes.bounds_work_limit_hit(), "the estimate is reported");
+        assert!(holds(b, expected_second), "{b:?} holds {expected_second:?}");
+        assert_eq!(measured() - before, 1);
+        // An override that only takes paint away shows no group, so there is nothing to estimate.
+        let mut unpainted = first.clone();
+        unpainted.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::None), ..Default::default() }];
+        let b = unpainted.visual_bounds_with(&boxes).unwrap();
+        assert!(near(b, Rect::new(0.0, 0.0, 10.0, 10.0)), "{b:?}");
+    }
+
+    #[test]
+    fn estimates_without_work_left_hold_nested_paint_and_type() {
+        let mut d = Document::new(400.0, 200.0);
+        // A clip group whose clipping path has a contour fill, in a group the override paints.
+        let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(contour(5.0), Paint::None, 0.0));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        symbol(&mut d, "Contour", vec![clip]);
+        // Unpainted type, stretched 3 times, as a clipping path.
+        let style = crate::text::CharStyle { fill: Paint::None, stroke: Paint::None, stroke_width: 4.0, ..Default::default() };
+        let mut text = crate::TextObject::point(Point::new(0.0, 0.0), "Ab", style);
+        text.xf = Affine::scale(3.0) * text.xf;
+        let mask = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        symbol(&mut d, "Type", vec![clip]);
+        let fill = |path| crate::SymbolOverride { path, fill: Some(contour(20.0)), ..Default::default() };
+        let stroke = |path| crate::SymbolOverride { path, stroke: Some(contour(20.0)), ..Default::default() };
+        for (name, change) in [("Contour", fill(vec![])), ("Type", fill(vec![0, 0])), ("Type", stroke(vec![0, 0]))] {
+            for xf in [Affine::IDENTITY, Affine::rotate(0.5), Affine::scale(2.0)] {
+                let mut n = instance(&mut d, name, xf);
+                n.extras_mut().symbol_overrides = vec![change.clone()];
+                let drawn = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+                let spent = d.symbol_boxes();
+                spent.geometric_work.set(None);
+                let b = n.visual_bounds_with(&spent).unwrap();
+                assert!(holds(b, drawn), "{name}, {xf:?}: {b:?} holds {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn art_boxes_estimated_without_work_left_are_not_kept() {
+        let mut d = Document::new(400.0, 200.0);
+        masked_symbol(&mut d);
+        let beyond = hidden(rect(&mut d, Rect::new(300.0, 0.0, 310.0, 10.0), 0.0));
+        let art = d.symbols[0].art.children().unwrap().iter().cloned().chain([Arc::new(beyond)]).collect();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(0), art));
+        let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
+        n.extras_mut().symbol_overrides =
+            vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        symbol(&mut d, "Holder", vec![n]);
+        let holder = instance(&mut d, "Holder", Affine::IDENTITY);
+        KEPT.with_borrow_mut(Vec::clear);
+        {
+            let kept = d.kept_symbol_boxes();
+            kept.geometric_work.set(None);
+            let b = holder.geometric_bounds_with(&kept).unwrap();
+            assert!(near(b, Rect::new(0.0, 0.0, 310.0, 10.0)), "the estimate takes in the whole art: {b:?}");
+        }
+        let b = holder.geometric_bounds_with(&d.kept_symbol_boxes()).unwrap();
+        assert!(near(b, Rect::new(0.0, 0.0, 110.0, 10.0)), "{b:?}");
     }
 
     #[test]
