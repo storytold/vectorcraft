@@ -10340,9 +10340,14 @@ fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
     assert!(noted, "{notes:?}");
     // One copy that is the whole look, alone or in a group of its own within it: noted too.
     for look in [format!("u\n{}U\n", copy(1)), format!("u\nu\n{}U\nU\n", copy(1))] {
-        let (_, _, noted, notes) = read("Made Up Effect", &look);
+        let (found, _, noted, notes) = read("Made Up Effect", &look);
+        assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang"), "{look} {found:?}");
         assert!(noted, "{look} {notes:?}");
     }
+    // The same nested copy beside the style's drawing is the characters: not noted.
+    let beside = format!("u\nu\n{}U\n0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", copy(1));
+    let (_, paths, noted, notes) = read("Made Up Effect", &beside);
+    assert!(paths > 0 && !noted, "{paths} {notes:?}");
     // The style unread, its drawing beside the characters' copy: the drawing stays, nothing to note.
     let (kept, paths, noted, notes) = read("Made Up Effect", &drawn);
     assert!(matches!(kept.as_slice(), [(t, _)] if t == "Bang") && paths > 0, "{kept:?} {paths}");
