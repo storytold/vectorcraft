@@ -166,12 +166,6 @@ struct OutlineRegistration {
     template: bool,
 }
 
-/// Registration on the canvas follows the instance's projection as well as its flat transform.
-fn drawn_registration_point(doc: &Document, node: &vectorcraft_doc::Node, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Point> {
-    let flat = doc.instance_registration_point(node, symbols)?;
-    Some(node.projection().and_then(|projection| projection.apply(flat)).unwrap_or(flat))
-}
-
 /// Collect registration points from ordinary layer and group contents, respecting each layer's Preview option.
 fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistration> {
     fn walk(
@@ -200,7 +194,7 @@ fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistrati
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } if outline && symbols.symbol(symbol).is_some() => {
-                if let Some(at) = drawn_registration_point(doc, node, symbols) {
+                if let Some(at) = doc.instance_registration_point(node, symbols) {
                     out.push(OutlineRegistration { at, template });
                 }
             }
@@ -743,7 +737,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
             && symbols.symbol(symbol).is_some()
-            && let Some(at) = drawn_registration_point(&st.doc, &node, &symbols)
+            && let Some(at) = st.doc.instance_registration_point(&node, &symbols)
         {
             out.registrations.push((at, Color32::BLACK));
         }

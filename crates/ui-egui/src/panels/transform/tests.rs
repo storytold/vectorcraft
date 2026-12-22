@@ -1454,6 +1454,49 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
     }
 }
 
+/// Projected symbol registration is the displayed and edited page point, including while sizing
+/// and turning the instance. The existing flat box measurements still decide the W/H values.
+#[test]
+fn a_projected_symbol_uses_its_drawn_registration_point_for_transforms() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(vectorcraft_doc::NodeId(id)).unwrap();
+    let h = craft_geom::Homography::from_array([1.0, 0.0, 44.0, 0.0, 1.0, 22.0, 0.002, 0.0, 1.0]).unwrap();
+    node.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+        projection: Some(h.to_array()),
+        ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)
+    }));
+    app.run("prefs.set", json!({"key": "useRegistrationPointForSymbol", "value": true})).unwrap();
+    let registration = |app: &VectorcraftApp| {
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        let NodeKind::SymbolInstance { xf, .. } = &node.kind else { panic!("symbol instance") };
+        let flat = *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF);
+        node.projection().unwrap().apply(flat).unwrap()
+    };
+    let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-6;
+    let q = registration(&app);
+    assert!(near(q, craft_geom::Point::new(120.0, 60.0)), "the projection moves the original registration point");
+    let mut p = panel(app);
+    assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(q.x)), Some(pt(q.y))));
+    p.type_into("X position", "180");
+    assert!(near(registration(&p.app()), craft_geom::Point::new(180.0, q.y)), "X moves the projected point");
+    p.type_into("Y position", "90");
+    let q = craft_geom::Point::new(180.0, 90.0);
+    assert!(near(registration(&p.app()), q), "Y moves the projected point");
+    let before = p.app().session.active().unwrap().revision;
+    let angle = p.app().selection_box().unwrap().angle;
+    p.type_into("Rotate", &format!("{}", angle + 30.0));
+    assert_ne!(p.app().session.active().unwrap().revision, before);
+    assert!(near(registration(&p.app()), q), "rotation keeps the projected registration point");
+    let before = p.app().session.active().unwrap().revision;
+    let width = p.app().selection_page_box().unwrap().rect.width();
+    p.type_into("Width", &format!("{}", width + 30.0));
+    assert_ne!(p.app().session.active().unwrap().revision, before);
+    assert!(near(registration(&p.app()), q), "sizing keeps the projected registration point");
+}
 /// Use Registration Point for Symbol: a W typed for an instance, square to the page or turned by 30°, keeps its
 /// registration point in place and gives the width on the page, also with Use Preview Bounds measuring a stroke that
 /// does not scale.
