@@ -10479,6 +10479,21 @@ fn a_styled_object_inside_a_drawn_look_survives_it() {
     assert_eq!((shadow.id.as_str(), shadow.params["x"].as_f64(), shadow.params["y"].as_f64()), ("stylize.dropShadow", Some(3.0), Some(4.0)));
 }
 
+#[test]
+fn a_styled_compound_path_inside_a_drawn_look_keeps_its_subpaths() {
+    // GUARDS: the compound path survived the enclosing look's strip, but its subpaths, also read on
+    // `%_` lines, were removed.
+    let ring = format!("*u\n{}f\n{}f\n*U\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(3.0, 3.0, 7.0, 7.0));
+    let hidden_ring = ring.trim_end().replace('\n', "\n%_");
+    let art_ = format!("0 Ae\nu\n0 Ae\nu\n{RED}{ring}U\n%_{hidden_ring}\n1 (Blue) XW\nU\n%_0 Ae\n%_u\n%_{hidden_ring}\n%_U\n1 (Outer) XW\n");
+    let r = read_ok(&format!("{ART_STYLES}{}", layer(&art_)));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("one drawn look: {a:#?}") };
+    let [object] = look.children().unwrap().as_slice() else { panic!("the styled object alone: {look:#?}") };
+    assert!(matches!(&object.kind, NodeKind::Compound { children, .. } if children.len() == 2), "{object:#?}");
+    assert_eq!(fill(object).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+}
+
 /// An object whose style's Drop Shadow has Darkness (`csrc` 1, `dark` 50) comes in as itself with
 /// that shadow, not as its drawn look.
 #[test]
