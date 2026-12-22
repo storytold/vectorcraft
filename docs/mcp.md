@@ -81,6 +81,11 @@ Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (fo
 
 A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` (see [From a checkout](#from-a-checkout)) and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
+## Add fonts in the browser
+
+In the web app, `type.addSessionFonts` with `{}` opens **Type > Add Font Files**.
+Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser session.
+
 ## Create a font from artboards
 
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
@@ -10792,6 +10797,13 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
+Object › Repeat › Nest Repeat › Radial, Grid or Mirror wraps the selected live repeat in another live repeat,
+without an intermediate group. It selects the outer repeat, while the inner repeat and its source remain editable.
+The corresponding commands take `nest: true` to make a new outer repeat instead of switching the selected repeat's
+kind. With `nest` omitted or false, the command switches the selected repeat only when `ids` is omitted. Passing
+explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
+Open Repeat Options After Making a Repeat just like the ordinary menu actions.
+
 `object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
 `boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
 outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
@@ -12993,8 +13005,8 @@ the colour bars are process, spot and black-tint patches. Layers whose Print opt
 {printable: false}`) are left out unless `includeNonPrinting` (or `createLayers`) is on.
 
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
-objects that reach the trim edge (within 0.5 pt) on a side whose bleed is more than 0.5 pt but end before the bleed
-edge, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
+objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
+is more than 0.5 pt, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
 visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
 layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
 itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
@@ -13006,6 +13018,10 @@ without Include Bleed. With Include Bleed the page's trim is the artboard and th
 warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
 Document Setup raises the bleed on a side, the status bar counts the objects that stop short of the new bleed on the
 sides OK raised, on every artboard.
+
+When `document.exportPdf` exports an artboard with a positive bleed, the same check also warns if
+the measured bounds of artwork centered on another artboard reach that bleed without crossing
+the trim. Artwork on a page excluded from the export can trigger the warning.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportPdf","params":{"path":"/tmp/press.pdf","preset":"Press Quality","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}}}
@@ -14439,14 +14455,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
-  Repeat › Radial, Grid and Mirror, chosen in the app without params, make the repeat and then open Repeat Options on
+  Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
   inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
   is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
   after a standalone make (another edit or an Undo), an undo group or interaction is in progress, or
   Stop Playing/Recording has put the make in an Action, Cancel leaves the document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
   is still computing (a Shape Builder merge) is applied first and counts as a later edit. A make inside an open undo group joins the group's step and stays
-  on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
+  on Cancel. A dialog opened in place of this one keeps the make. Other calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
   journal, and so out of an Action being recorded, and removes the make from the redo stack. A selection change or
@@ -14760,6 +14776,10 @@ The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_ge
 default view) and to the mouse; they change what the tools show and how far a target pulls, and only Construction
 Guides change where a snapped point lands:
 
+- `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
+  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
+  pointer after changing this setting during a drag to update the preview before releasing. If snapping
+  does not resume, start a new drag.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.

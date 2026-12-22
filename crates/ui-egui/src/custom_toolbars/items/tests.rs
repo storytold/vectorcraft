@@ -512,6 +512,23 @@ fn the_icons_are_the_apps() {
     }
 }
 
+/// Every number of a numbered command shows its family's icon and counts as a button that registers
+/// the command icon set ([`super::super::icons::register_for`] asks `uses_command_icon`); the id
+/// without a number, a number past the last command, a leading zero, other characters after the
+/// number and params do not.
+#[test]
+fn numbered_commands_share_their_familys_icon() {
+    use super::super::icons::uses_command_icon;
+    for id in ["view.goto1", "view.goto12", "view.goto25"] {
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-go-to-saved-view"), "{id}");
+        assert!(uses_command_icon(id), "{id} counts toward registering the command icon set");
+    }
+    for id in ["view.goto", "view.goto26", "view.goto0", "view.goto07", "view.goto3x", r#"view.goto3 {"n":3}"#, "view.gotoNext"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!uses_command_icon(id), "{id}");
+    }
+}
+
 #[test]
 fn recent_file_slots_show_their_numbers_in_one_column() {
     let panel = shown(&["file.openRecent1", "file.openRecent30"], |app, ui| {

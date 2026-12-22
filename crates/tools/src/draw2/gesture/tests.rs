@@ -3741,6 +3741,37 @@ fn the_eraser_tip_follows_the_stylus_wheel() {
 /// The Eraser's tip outline follows a pen turned in place, which adds no stroke point, and the
 /// release erases with that reading; and its size passes 1296 pt as `path.eraseRegion` sweeps it.
 #[test]
+fn standing_the_pen_upright_restores_the_carried_bearing_of_previous_samples() {
+    for id in ["eraser", "blobBrush"] {
+        let mut tool = GestureTool::new(id);
+        if id == "eraser" {
+            tool.set_option("angleMode", &json!("bearing"));
+            tool.set_option("angleVariation", &json!(90.0));
+        } else {
+            tool.set_option("sizeMode", &json!("stylusWheel"));
+            tool.set_option("sizeVariation", &json!(10.0));
+        }
+        let event = |x, tilt| PointerEvent {
+            pen: Some(PenPose { tilt: Some(tilt), rotation: None, wheel: None }),
+            ..PointerEvent::new(PointerKind::Drag, x, 50.0)
+        };
+        tool.push(Point::new(0.0, 50.0), &event(0.0, [45.0, 0.0]));
+        let first = tool.bearing;
+        assert!(first.is_some());
+        for i in 1..256 {
+            let x = f64::from(i);
+            tool.push(Point::new(x, 50.0), &event(x, [0.0, 0.0]));
+        }
+        tool.push(Point::new(256.0, 50.0), &event(256.0, [0.0, 45.0]));
+        assert_ne!(tool.bearing, first);
+        tool.refresh_last_pose(&event(256.0, [0.0, 0.0]));
+        assert_eq!(tool.bearing, first);
+        assert_eq!(tool.bearings.last().copied(), Some(first));
+        assert_eq!(tool.first_bearing, first);
+    }
+}
+
+#[test]
 fn the_eraser_tip_turns_in_place_and_passes_a_nib_size() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();

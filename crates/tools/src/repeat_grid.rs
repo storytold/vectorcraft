@@ -131,15 +131,33 @@ impl GridHandles {
             h_slider: (cols > 1).then(|| Point::new(source.x0 + (source.width() + step.x) / 2.0, source.center().y)),
             v_slider: (rows > 1).then(|| Point::new(source.center().x, source.y0 + (source.height() + step.y) / 2.0)),
         };
-        g.parts().iter().all(|(_, p)| finite(*p)).then_some(g)
+        g.parts_iter().all(|(_, p)| finite(p)).then_some(g)
     }
 
     /// Every control with where it is: the round handles, then the sliders there are.
     pub fn parts(&self) -> Vec<(GridPart, Point)> {
-        let mut v = vec![(GridPart::Rows, self.rows_at), (GridPart::Cols, self.cols_at), (GridPart::Corner, self.corner_at)];
-        v.extend(self.h_slider.map(|p| (GridPart::HSpacing, p)));
-        v.extend(self.v_slider.map(|p| (GridPart::VSpacing, p)));
-        v
+        self.parts_iter().collect()
+    }
+
+    /// All shown parts in their hit-testing order, without a temporary list.
+    pub fn parts_iter(&self) -> impl Iterator<Item = (GridPart, Point)> {
+        [(GridPart::Rows, self.rows_at), (GridPart::Cols, self.cols_at), (GridPart::Corner, self.corner_at)]
+            .into_iter()
+            .chain(self.h_slider.map(|p| (GridPart::HSpacing, p)))
+            .chain(self.v_slider.map(|p| (GridPart::VSpacing, p)))
+    }
+
+    fn part_at(&self, cx: &ToolContext, p: Point, reach: f64) -> Option<GridPart> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        let (part, _) = self.parts_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!crate::select::bbox_handle_at(cx, p)).then_some(part)
+    }
+
+    /// The cursor at `p` for these already measured controls, as the Selection tool would show it.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        self.part_at(cx, p, cx.tol(REACH)).map(|part| part_cursor(cx, part))
     }
 
     /// The control under `p` (the nearest within reach) and the grid's controls, unless a
@@ -150,9 +168,8 @@ impl GridHandles {
         }
         let g = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?;
         let reach = cx.tol(REACH);
-        let (part, _) =
-            g.parts().into_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!crate::select::bbox_handle_at(cx, p)).then_some((g, part))
+        let part = g.part_at(cx, p, reach)?;
+        Some((g, part))
     }
 
     /// The Repeat Options that dragging `part` by `d` (document points) from the press gives.
@@ -342,6 +359,9 @@ mod tests {
         let paint = paint();
         let c = cx(&doc, &selection, &paint);
         let g = GridHandles::of(&doc, &selection, crate::select::selection_box(&c), 1.0).unwrap();
+        for (_, p) in g.parts_iter() {
+            assert_eq!(g.cursor_at(&c, p), cursor(&c, p));
+        }
         // Two tile heights down: five rows, one undo step.
         let mut d = GridDrag::hit(&c, g.rows_at, Mods::default()).unwrap();
         assert!(d.drag(g.rows_at + Vec2::new(0.0, 30.0)).is_empty(), "less than half a tile changes nothing");

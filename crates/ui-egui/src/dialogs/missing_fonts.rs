@@ -353,7 +353,7 @@ pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
 
 /// The Missing Fonts dialog of the open document `uid`, when fonts it uses aren't available.
 fn dialog_for(app: &mut VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> {
-    let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?;
+    let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?.to_vec();
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     let next = vectorcraft_engine::cmd::fontfiles::fonts_next_to_document(st, app.session.search_rules.as_ref()).unwrap_or_default();
     // A PDF read from its PDF content with its text as type can open with its text as outlines.
@@ -372,21 +372,21 @@ thread_local! {
 /// The `text.missingFonts` rows of the open document `uid` (`None` when it is closed), kept in
 /// [`crate::CanvasCache::missing_fonts`] and worked out again only for another version of its
 /// content or another font generation.
-fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<Vec<Value>> {
+fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     // The generation is read first: fonts loaded while the rows are worked out leave the entry
     // under the older generation, so the next look works them out again.
     let key = FontsKey { uid, doc: std::sync::Arc::downgrade(&st.doc), generation: vectorcraft_text::FontDb::global().generation() };
-    if let Some(c) = app.canvas.missing_fonts.iter().find(|c| c.key == key) {
-        return Some(c.fonts.clone());
+    let cache = &mut app.canvas.missing_fonts;
+    if let Some(i) = cache.iter().position(|c| c.key == key) {
+        return Some(&cache[i].fonts);
     }
     #[cfg(test)]
     ROW_SCANS.set(ROW_SCANS.get() + 1);
     let fonts = vectorcraft_engine::cmd::fontfiles::missing_font_rows(&st.doc);
-    let cache = &mut app.canvas.missing_fonts;
     cache.retain(|c| c.key.uid != uid);
-    cache.push(MissingFontsCache { key, fonts: fonts.clone() });
-    Some(fonts)
+    cache.push(MissingFontsCache { key, fonts });
+    cache.last().map(|c| c.fonts.as_slice())
 }
 
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search

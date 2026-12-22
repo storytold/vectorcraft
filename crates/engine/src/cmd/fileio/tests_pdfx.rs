@@ -235,6 +235,12 @@ fn artwork_from_a_neighbouring_artboard_in_the_bleed_warns() {
     s.execute("object.hide", &json!({"ids": [intrusion]})).unwrap();
     let (_, warnings) = pdf(&mut s, json!({"bleed":{"useDocument":true}}));
     assert!(!warn(&warnings), "{warnings:?}");
+
+    plain_rect(&mut s, [20.0, 100.125, 90.0, 155.0]);
+    plain_rect(&mut s, [110.0, 80.0, 170.0, 99.625]);
+    let (_, warnings) = pdf(&mut s, json!({"artboard": 0, "bleed": {"bottom": 0.25}}));
+    assert!(warn(&warnings), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
 }
 
 /// A bleed raised from 2 mm to 5 mm leaves a background that filled the old bleed, and a band
