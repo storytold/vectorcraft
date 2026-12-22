@@ -1351,10 +1351,13 @@ fn the_status_bar_info_field_shows_the_chosen_readout() {
     use std::sync::Arc;
     let dates = DateFormat::new(&Region::from_tag("de-DE"));
     let english_dates = DateFormat::new(&Region::from_tag("en-US"));
-    let (i18n, problems) = I18n::from_owned([("de".into(), String::new(), "@id\ttest.label\tTest\n".into())], &["de"]);
+    // English is a built-in source language, so this host needs no external language catalogs.
+    let (i18n, problems) = I18n::from_owned([], &[]);
     assert!(problems.is_empty(), "{problems:?}");
     i18n.set_dates(dates.clone());
-    bar.app().host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).build());
+    bar.app().host =
+        Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
+    assert_eq!(bar.app().host.language_code(), "en");
     bar.app().run("view.statusBarShow", json!({"show": "dateTime"})).unwrap();
     let now = || DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
     let before = dates.format(now(), DateStyle::DATE_TIME);
