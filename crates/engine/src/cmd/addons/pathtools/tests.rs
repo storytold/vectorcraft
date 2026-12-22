@@ -937,6 +937,33 @@ fn crossings_add_anchors_on_each_subpath_of_a_compound_path() {
 
 // ---------- Parametric Shape Tool ----------
 
+#[test]
+fn basic_shape_restores_defaults_and_keeps_placement_in_one_undo_step() {
+    let mut s = session();
+    let custom = id_of(&s.execute(
+        "addon.pathtools.shape.create",
+        &json!({"kind":"star","center":[200,150],"width":120,"height":80,"rotation":30,"count":7,"a":0.3,"radius":2,"sliceStart":30,"sliceEnd":90}),
+    ).unwrap());
+    let before = shape_of(&s, custom).unwrap();
+    let already_basic = star(&mut s);
+    select(&mut s, &[custom, already_basic]);
+    let undo = steps(&s);
+    let result = s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap();
+    assert_eq!(result["ids"], json!([custom.0]));
+    let after = shape_of(&s, custom).unwrap();
+    let expected = craft_pathops::addons::pathtools::shapes::ParametricShape {
+        rotation: before.rotation,
+        ..craft_pathops::addons::pathtools::shapes::ParametricShape::new(before.kind, before.center, before.width, before.height)
+    };
+    assert_eq!(after, expected);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![custom, already_basic]);
+    assert_eq!(steps(&s), undo + 1);
+    assert_eq!(s.execute("addon.pathtools.shape.basicShape", &json!({})).unwrap()["ids"], json!([]));
+    assert_eq!(steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shape_of(&s, custom), Some(before));
+}
+
 /// The parametric shape object `id` is now, as the tool reads it.
 fn shape_of(s: &Session, id: NodeId) -> Option<craft_pathops::addons::pathtools::shapes::ParametricShape> {
     vectorcraft_tools::addons::parametric_shape::read(s.doc().unwrap().doc.node(id).unwrap())

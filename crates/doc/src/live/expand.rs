@@ -63,6 +63,8 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// A placed document's art evaluated in its file's coordinates, then placed.
+    pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -710,7 +712,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             art
         }
-        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
+        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
         }
