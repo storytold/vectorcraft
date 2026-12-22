@@ -347,6 +347,16 @@ pub fn form_content_of(bytes: &[u8]) -> usize {
     WORK.lock().ok().and_then(|w| w.get(&(bytes.as_ptr() as usize)).map(|w| w.1)).unwrap_or(0)
 }
 
+/// The notes on colors that mix several inks, in solid paint or at or between gradient stops.
+fn warn_mixed_inks(b: &mut Builder) {
+    if b.colors.mixed {
+        b.warn("colours mixing several inks (DeviceN) were imported as RGB");
+    }
+    if b.colors.lost_tints {
+        b.warn("gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only");
+    }
+}
+
 /// The notes on the fonts the file draws with that aren't available: type in a font the file
 /// carries keeps its look until it is edited; the rest shows in the fallback font, or in the closest
 /// style of its family when only the style isn't available.
@@ -635,9 +645,7 @@ fn read_opened(
         });
         doc.patterns.push(p);
     }
-    if b.colors.mixed {
-        b.warn("colours mixing several inks (DeviceN) were imported as RGB");
-    }
+    warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
     let mut depth_notes = vec![];

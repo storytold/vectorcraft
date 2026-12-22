@@ -4020,6 +4020,38 @@ fn image_retained_ink_preserves_display_rgb_in_working_space() {
 }
 
 #[test]
+fn fitted_image_ink_averages_converted_source_pixels() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_doc::source_icc::{SampleProfile, Scratch};
+    use vectorcraft_trace::Raster;
+
+    let cms = std::sync::Arc::new(cms::Cms::default());
+    cms::with_active(cms, || {
+        let source = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+        let profile = SampleProfile::resolve(Some(&source), true);
+        assert!(profile.needs_conversion());
+        let raw = Raster::from_fn(5, 3, |x, y| {
+            if x == 1 && y == 0 {
+                [255, 255, 255, 0]
+            } else if x.is_multiple_of(2) {
+                [100, 0, 10, 255]
+            } else {
+                [0, 70, 40, 255]
+            }
+        });
+        let fitted = Raster::fitted(&raw, 4);
+        let mut converted = raw;
+        profile.convert_rgba(converted.rgba.as_chunks_mut::<4>().0, &mut Scratch::default());
+        let expected = Raster::fitted(&converted, 4);
+        let [r, g, b, _] = expected.pixel(0, 0);
+        let path = Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1);
+        let ink = super::image::profiled_ink_color(&fitted, 128, &[path], &profile, Some(&converted)).unwrap();
+        assert_eq!(ink, Color::rgb8(r, g, b), "conversion precedes the alpha-weighted source average");
+    });
+}
+
+#[test]
 fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
     use kurbo::{Rect, Shape};
     let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);

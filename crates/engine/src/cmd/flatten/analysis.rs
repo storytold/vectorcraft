@@ -637,13 +637,9 @@ pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn F
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
     let clips = clips_by(d, id);
     if let Clips::Holder(holder) = clips
-        && effects::clip_region_path(&text).is_some()
-        && let Some(mut separated) = d.node(holder).and_then(effects::separate_type_clip)
+        && let Some(out) =
+            separate_in_place(d, holder, &text, &|d, n| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n) } else { None }, finish)
     {
-        keep_sublayers(&mut separated);
-        let mut out = OutlinedInPlace { id, painted: vec![], moved: None };
-        outline_parts(d, &mut separated, &text, finish, &mut out);
-        *d.node_mut(holder)? = separated;
         return Some(out);
     }
     let live = if let Clips::Part { live: Some(live) } = clips { d.node(live).and_then(|n| Some((live_clip_region(n)?, n.clone()))) } else { None };
@@ -659,6 +655,116 @@ pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn F
     let out = OutlinedInPlace { id: outlines.id, painted, moved: None };
     *d.node_mut(from.id)? = outlines;
     Some(out)
+}
+
+/// Put type `id` of `d`, when it is the clipping path of a group or layer that is in no other
+/// clipping path and it paints, in pieces ([`effects::separate_type_clip`]): a path of the region it
+/// clips to, and its frame and its fills and strokes as art of that group or layer. Hidden type is
+/// put in pieces by its stored paint, the pieces staying hidden. Art with a random Transform effect
+/// is baked here while it still has the source id that seeds the effect, except characters of type
+/// on a plane (`on_plane`), which the caller outlines through the checked path with that seed. The
+/// other characters of that art stay type for the caller to outline. Returns `None` for other type
+/// and an error if a piece's geometry cannot be baked in full.
+pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Result<Option<OutlinedInPlace>, effects::IncompleteEffect> {
+    let Clips::Holder(holder) = clips_by(d, id) else { return Ok(None) };
+    let Some(text) = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_))).cloned() else { return Ok(None) };
+    let paint = Node { visible: true, ..text.clone() }.clip_paint();
+    if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+        return Ok(None);
+    }
+    let failed = std::cell::Cell::new(None);
+    let seeded = |d: &mut Document, n: &Node| {
+        if (on_plane && matches!(n.kind, NodeKind::Text(_))) || !crate::cmd::expand::has_seeded(n) {
+            return None;
+        }
+        let mut painted = n.clone();
+        clear_nonpainting_row_effects(&mut painted);
+        if !crate::cmd::expand::has_seeded(&painted) {
+            return None;
+        }
+        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &painted))) {
+            Ok(Ok(baked)) => baked,
+            _ => {
+                failed.set(Some(effects::IncompleteEffect));
+                None
+            }
+        }
+    };
+    let outlines = separate_in_place(d, holder, &text, &seeded, &|_| {});
+    if let Some(out) = &outlines
+        && let Some((wrapper, clip)) = out.moved
+        && let Some(node) = d.node_mut(wrapper)
+    {
+        let paint =
+            out.painted.iter().filter(|part| node.children().into_iter().flatten().any(|child| child.id == part.id)).map(|part| part.id).collect();
+        node.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint }));
+    }
+    failed.into_inner().map_or(Ok(outlines), Err)
+}
+
+/// Clear effects on rows that cannot draw while preserving appearance order and row identities.
+fn clear_nonpainting_row_effects(n: &mut Node) {
+    let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    for row in n.appearance.items.iter_mut().filter(|row| !row.visible() || (!symbol && row.paint().is_none())) {
+        row.effects_mut().clear();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        clear_nonpainting_row_effects(Arc::make_mut(child));
+    }
+    if n.extras().mask.is_some()
+        && let Some(mask) = n.extras_mut().mask.as_mut()
+    {
+        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
+    }
+}
+
+/// Put `text`, the clipping path of group or layer `holder`, in pieces
+/// ([`effects::separate_type_clip`]), each that paints replaced by what `outline` makes of it.
+fn separate_in_place(
+    d: &mut Document,
+    holder: NodeId,
+    text: &Node,
+    outline: &dyn Fn(&mut Document, &Node) -> Option<Node>,
+    finish: &dyn Fn(&mut Node),
+) -> Option<OutlinedInPlace> {
+    let mut shown = d.node(holder)?.clone();
+    let first = Arc::make_mut(shown.children_mut()?.first_mut()?);
+    // Hidden type gives its frame only while it is shown: the pieces are hidden again below.
+    first.visible = true;
+    // Retrying without effects always gives a glyph region, empty when there are no letters.
+    let region = effects::clip_region_path(text).is_some();
+    let frame = first.clip_paint().background;
+    if !region {
+        first.appearance.effects.clear();
+    }
+    let mut separated = effects::separate_type_clip(&shown)?;
+    if !region {
+        clip_all_away(&mut separated, text, frame.as_ref());
+    }
+    keep_sublayers(&mut separated);
+    let mut out = OutlinedInPlace { id: text.id, painted: vec![], moved: None };
+    outline_parts(d, &mut separated, text, outline, finish, &mut out);
+    *d.node_mut(holder)? = separated;
+    Some(out)
+}
+
+/// Empty the region in `n`, the group or layer that `text` clipped, put in pieces without its
+/// effects, and give the pieces that paint those effects: `frame` is the type's frame with them.
+fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>) {
+    let (holder, clips) = (n.id, n.clips());
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        if c.id == holder {
+            clip_all_away(Arc::make_mut(c), text, frame);
+        } else if c.id == text.id {
+            let c = Arc::make_mut(c);
+            match (&mut c.kind, frame) {
+                (NodeKind::Path { path, .. }, _) if clips && i == 0 => *path = Default::default(),
+                (NodeKind::Text(_), _) => c.appearance.effects = text.appearance.effects.clone(),
+                (_, Some(frame)) => *c = frame.clone(),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Make the clip group in `n` ([`effects::separate_type_clip`]) a sublayer like `n` when it holds
@@ -677,20 +783,32 @@ fn keep_sublayers(n: &mut Node) {
 }
 
 /// Give the pieces of type `text` in `n`, the group or layer it clipped
-/// ([`effects::separate_type_clip`]), ids of their own, its type outlined, each locked as the type
-/// is. The other art keeps its ids.
-fn outline_parts(d: &mut Document, n: &mut Node, text: &Node, finish: &dyn Fn(&mut Node), out: &mut OutlinedInPlace) {
+/// ([`effects::separate_type_clip`]), ids of their own, those that paint replaced by what `outline`
+/// makes of them, each shown and locked as the type is. The other art keeps its ids.
+fn outline_parts(
+    d: &mut Document,
+    n: &mut Node,
+    text: &Node,
+    outline: &dyn Fn(&mut Document, &Node) -> Option<Node>,
+    finish: &dyn Fn(&mut Node),
+    out: &mut OutlinedInPlace,
+) {
     let (holder, clips) = (n.id, n.clips());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
             let inner = Arc::make_mut(c);
-            outline_parts(d, inner, text, finish, out);
+            outline_parts(d, inner, text, outline, finish, out);
             inner.id = d.alloc_id();
             out.moved = Some((holder, inner.id));
         } else if c.id == text.id {
-            let outlines = if matches!(c.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, c) } else { None };
-            let mut piece = Node { visible: c.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
-            if clips && i == 0 {
+            let region = clips && i == 0;
+            let outlines = if region { None } else { outline(d, c) };
+            let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
+            // Lay out the text piece as part of the original paragraph.
+            if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
+                t.first_para_continues = source.first_para_continues;
+            }
+            if region {
                 out.id = piece.id;
             } else {
                 piece.set_clipping_path(false);
@@ -703,7 +821,7 @@ fn outline_parts(d: &mut Document, n: &mut Node, text: &Node, finish: &dyn Fn(&m
 }
 
 /// What an object clips ([`clips_by`]).
-enum Clips {
+pub(crate) enum Clips {
     Nothing,
     /// It is the clipping path of this group or layer, which is in no other clipping path.
     Holder(NodeId),
@@ -714,7 +832,7 @@ enum Clips {
 }
 
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
-fn clips_by(d: &Document, id: NodeId) -> Clips {
+pub(crate) fn clips_by(d: &Document, id: NodeId) -> Clips {
     let mut nodes = &d.layers;
     let (mut holder, mut part, mut live) = (None, false, None);
     for i in d.index_path(id).unwrap_or_default() {

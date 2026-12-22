@@ -383,6 +383,11 @@ own.
   to both can receive both events. Manual events receive the current input as usual. Automatic answers with
   commands are refused before their state or commands are applied. No additional document input is granted.
   Older hosts refuse installation of a manifest naming an unknown event, including this new name.
+- **Theme.** A panel with `"panelEvents": ["theme"]` receives `{"type": "theme", "dark": true}`
+  (or `false` for a light theme) when the effective interface theme changes while the panel is visible.
+  Theme events share the automatic refresh interval and wait for interactions or typing to end.
+  A theme event grants no additional permissions, and its answer may update the panel but may not run commands.
+  Headless callers can exercise the same contract explicitly with `plugin.panelEvent`.
 
 The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
 the panel, with the app's own controls:
@@ -1127,7 +1132,7 @@ or the document's contents.
   `"document.saved"`, `"layer.changed"`, `"document.changed"`, `"document.activated"` and `"document.closed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
   and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts that lack `document.changed`, `document.activated` or `document.closed` refuse those names as unknown; the API level is unchanged.
-- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document", "theme"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
@@ -1416,6 +1421,8 @@ can tell that a call changed the document. Only the sections the manifest lists 
   `"cmyk"`; `units` are the ruler units as `document.setup` names them; `width` and `height` are the active artboard's
   size in points (`null` without artboards); `bleed` is `[top, bottom, left, right]` in points; `rasterEffectsPpi` is
   the Document Raster Effects Settings resolution; `activeArtboard` is the active artboard's id.
+  When the document has an assigned color profile name, `colorProfiles` gives its `rgb` and `cmyk` names.
+  An unassigned or unavailable name is `null`. Check for the optional object before reading it.
 - `artboards`: every artboard in the Artboards panel's order, with its `id`, which stays the same when artboards are
   reordered, its `index` (its place now), `name`, `rect` (`[x0, y0, x1, y1]` in the document points `bounds` uses) and
   `active`.
@@ -1664,11 +1671,19 @@ error names the kind. An importer that lists no kinds is read as before, and the
 }
 ```
 
-- `"type": "type"` (kind `type`) is point type in the document's Normal Character Style with the face, size and fill
+- `"type": "type"` (kind `type`) uses the document's Normal Character Style with the face, size and fill
   it gives: `text` (at most 1,048,576 bytes of UTF-8, a `\n` between paragraphs, no control characters other than
   line breaks and tabs), `fontFamily`, `fontStyle` (left out: the family's regular style), `fontSize` (0.1–1296 pt),
   `fill` (a color or a gradient, in the filters' paint form; left out: black), `transform` and `name`. The first
-  baseline starts at the origin of the type's own space. A font that isn't installed keeps its name, and the open
+  baseline starts at the origin of the type's own space for point type. Supply `frame: [x, y, width, height]`
+  to create rectangular area type in that same local space. The frame must have positive dimensions and bounded
+  endpoints. The existing transform maps the frame into the document. Older hosts refuse the unknown `frame` field.
+  To create type on a path, supply `onPath: {path, start?, end?}`. The baseline uses the native path form with one
+  continuous subpath of positive length, in the type's local space. Brackets are fractions of its length. Start
+  defaults to 0, and an omitted end uses the open path's end or one turn around a closed path. On an open path the
+  start may be negative, with leading glyphs before the start of the baseline hidden. A closed path can wrap when
+  its end fraction is less than its start. Use either `frame` or `onPath` for a text object. Older hosts refuse `onPath`.
+  A font that isn't installed keeps its name, and the open
   reports it as missing. All the type of one output holds at most 16,777,216 bytes of text.
 - `"type": "image"` (kind `image`) is an image embedded in the document, stored as a PNG of its pixels: `pixelSize`
   (width and height, 1–16,384 each), `pixelsBase64` (straight RGBA, 8 bits a channel, rows from the top, exactly 4 ×
@@ -1764,6 +1779,24 @@ crates/plugins/example/build.sh      # cargo build --release --target wasm32-unk
 ```
 
 The script also refreshes `crates/plugins/tests/fixtures/desaturate.wasm`, the test fixture built from that source.
+
+### Check a filter in a disposable profile
+
+From the checkout root, run the bundled Desaturate fixture with a built or downloaded CLI:
+
+```sh
+python3 examples/plugin-fixture/check.py /path/to/vectorcraft-cli
+```
+
+The example runs two independent headless sessions in temporary profiles. The first
+inspects and installs the bundled filter, draws a synthetic document, and checks that
+the fill becomes gray, the geometry stays the same, and one Undo restores the object.
+The second checks that an explicit permission grant is refused by default.
+
+Use the same pattern for your filter's fixtures. Give each case fresh synthetic input,
+inspect the module with `plugin.inspect`, and use `document.node` before and after
+the run to assert the properties your filter promises. Keep refusal checks in a fresh
+session. Run examples only with modules you intend to execute.
 The crate is not a workspace member. It puts its manifest in the [manifest section](#manifest-section) with a byte
 array static marked `#[unsafe(link_section = "vc_manifest")]` (the Rust Reference's
 [`link_section`](https://doc.rust-lang.org/reference/abi.html#the-link_section-attribute)), and keeps the
@@ -1857,7 +1890,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make area type, type on a path or linked images (an importer at `api` 4 makes point type,
+  that make linked images (an importer at `api` 4 makes point type, rectangular area type, type on a path,
   embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at

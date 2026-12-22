@@ -1239,6 +1239,13 @@ mod tests {
         app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
         super::super::open_tool_dialog(&mut app, "ellipse", json!({"x": 10.0, "y": 150.0}));
         assert_eq!(open_fields(&app, "ellipse").number("anchors"), Some(6.0));
+
+        // With Keep Ellipses with Other Anchor Counts Live on, OK draws a live ellipse of the 6.
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        press_ok(&mut app, &mut fx, "ellipse");
+        let n = last(&app);
+        assert!(matches!(n.live_shape(), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", n.live_shape());
+        assert_eq!(n.path_data().unwrap().anchor_count(), 6);
     }
 
     /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the
