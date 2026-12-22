@@ -1082,19 +1082,21 @@ const PATTERN_LEVELS: u32 = 3;
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub(crate) fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
-    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize))
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, false))
 }
 
 /// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
 /// envelopes, repeats and Intertwine groups) with a pattern fill that
-/// [`transparent_pattern_fill`] counts. Guides, clipping paths and template layers don't count.
+/// [`transparent_pattern_fill`] counts. With `painted_clips`, include patterns painted by clipping
+/// paths when checking entire groups for flattening. Guides and template layers do not count.
 pub(crate) fn holds_transparent_image_patterns(
     d: &Document,
     n: &Node,
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
+    painted_clips: bool,
 ) -> bool {
-    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS)
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS, painted_clips)
 }
 
 /// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
@@ -1104,16 +1106,20 @@ fn holds_transparent_image_patterns_within(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     levels: u32,
+    painted_clips: bool,
 ) -> bool {
     if !drawn(n) {
         return false;
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             n.appearance.items.iter().any(|i| transparent_pattern_fill(d, n, i, see_through, colorize, levels))
         }
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels))),
+        _ => n
+            .children()
+            .is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels, painted_clips))),
     }
 }
 
@@ -1161,7 +1167,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels) {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false) {
                     out.push(n.id);
                 }
             }

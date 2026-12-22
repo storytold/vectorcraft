@@ -3310,12 +3310,26 @@ mod tests {
         // The smaller clipped object leaves part of the clipping path's own pattern fill exposed.
         let opaque = Node::path(
             d.alloc_id(),
-            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 25.0)),
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         );
         let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(opaque)], clip: true });
         *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
         assert!(symbol_art_shows_transparency(&d, &options), "a clipping path's exposed pattern fill paints the translucent symbol");
+        let options = FlattenOptions { preserve_alpha: true, ..options };
+        let flat = flatten_document(&d, &options).unwrap().expect("the painted clipping path needs flattening");
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let output = Rect::new(0.0, 0.0, 20.0, 25.0);
+        let before = renderer.render_region(&d, output, 1.0, false);
+        let after = renderer.render_region(&flat, output, 1.0, false);
+        let (x, y) = (10..20)
+            .flat_map(|x| (0..20).map(move |y| (x, y)))
+            .find(|&(x, y)| (1..255).contains(&before.pixel(x, y)[3]))
+            .expect("the exposed clipping fill paints a translucent pixel");
+        assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent fill survives flattening");
+        assert_eq!(before.pixel(3, 10)[3], 255, "the child paints inside the clip");
+        assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "the visible child paint survives flattening");
+        assert_eq!(after.pixel(3, 22)[3], 0, "the clip still hides paint outside its outline");
         let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
