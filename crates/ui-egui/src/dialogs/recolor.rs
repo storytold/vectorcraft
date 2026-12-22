@@ -5145,8 +5145,9 @@ mod tests {
         let shows = |rc: &Recolor, want: [u8; 3], how: &str| {
             let to = to_color(&rc.rows()[0]).expect("a new color");
             assert!(matches!(to, Color::Cmyk { .. }), "{how}: {to:?}");
-            let got = to.to_rgba8(1.0);
-            assert!(want.iter().zip(got).all(|(want, got)| want.abs_diff(got) <= 3), "{how}: {to:?} shows {got:?}, not {want:?}");
+            let [r, g, b, _] = to.to_rgba8(1.0);
+            let off = [r.abs_diff(want[0]), g.abs_diff(want[1]), b.abs_diff(want[2])];
+            assert!(off.iter().max() <= Some(&3), "{how}: {to:?} shows {:?}, not {want:?}", [r, g, b]);
         };
         rc.type_into("Color 1", "8a9a78").settled();
         shows(&rc, [0x8a, 0x9a, 0x78], "typed");
