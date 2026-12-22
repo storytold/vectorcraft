@@ -1,6 +1,7 @@
 //! What the page's transparency group is written for: transparency and blending of the layers and
 //! of the symbol art they draw.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ impl Written<'_> {
             layer.visible = true;
             layer.shows_own_transparency()
         };
-        own || drawn_children(n).iter().any(|c| self.shows_transparency(c))
+        own || drawn_children(n).as_ref().iter().any(|c| self.shows_transparency(c))
     }
 
     /// Whether the written art blends with what is below it.
@@ -50,17 +51,18 @@ impl Written<'_> {
             && (n.blend != BlendMode::Normal
                 || (!isolates(n)
                     && if n.is_container() && !matches!(n.kind, NodeKind::Compound { .. }) {
-                        drawn_children(n).iter().any(|c| self.blends_out(c))
+                        drawn_children(n).as_ref().iter().any(|c| self.blends_out(c))
                     } else {
                         n.blends_through()
                     }))
     }
 }
 
-/// The objects in `n` whose paint is drawn: all but a Repeater's boundary and a clipping path
-/// that paints nothing ([`Node::clip_paint`]). A Repeater's source is as it is before the Repeater
-/// colors its copies.
-fn drawn_children(n: &Node) -> &[Arc<Node>] {
+/// The children of `n` whose paint is drawn. For a clip group or clipping layer, returns the
+/// clipping path's painted parts ([`Node::clip_paint`]) followed by the other children, preserving
+/// their addresses. For a Repeater, returns its source before it colors its copies, without the
+/// boundary.
+fn drawn_children(n: &Node) -> Cow<'_, [Arc<Node>]> {
     let children = match &n.kind {
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
@@ -68,9 +70,9 @@ fn drawn_children(n: &Node) -> &[Arc<Node>] {
     match children.split_first() {
         Some((clip, rest)) if n.clips() => {
             let paint = clip.clip_paint();
-            if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() { rest } else { children }
+            Cow::Owned([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new).chain(rest.iter().cloned()).collect())
         }
-        _ => children,
+        _ => Cow::Borrowed(children),
     }
 }
 
@@ -147,7 +149,7 @@ impl<'s, 'a> SymbolSearch<'s, 'a> {
             NodeKind::Text(t) if inline_depth < super::MAX_INLINE_DEPTH => {
                 t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol(&g.symbol, None, 0, inline_depth + 1))
             }
-            _ => drawn_children(n).iter().any(|c| self.node(c, depth + 1, inline_depth)),
+            _ => drawn_children(n).as_ref().iter().any(|c| self.node(c, depth + 1, inline_depth)),
         }
     }
 

@@ -415,19 +415,25 @@ fn a_repeater_boundary_does_not_count_for_the_cmyk_page_group() {
 
 #[test]
 fn inline_graphics_of_an_unpainted_clipping_path_do_not_count_for_the_cmyk_page_group() {
-    for painted in [false, true] {
+    use vectorcraft_doc::TextKind;
+
+    for (painted, painted_frame) in [(false, false), (true, false), (false, true)] {
         let mut d = magenta(ColorMode::Cmyk);
         symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
         let fill = if painted { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)) } else { Paint::None };
         let style = CharStyle { size: 40.0, fill, ..Default::default() };
         let mut t = TextObject::point(Point::new(20.0, 80.0), "A", style.clone());
+        if painted_frame {
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0)));
+        }
         t.runs.push(TextRun::inline(InlineArt::new("Art"), style));
         let mut clip = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
         clip.id = d.alloc_id();
         let mut art = square(|_| ());
         art.id = d.alloc_id();
         add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
-        assert_eq!(text(&d).contains("/CS/DeviceCMYK"), painted, "painted {painted}");
+        assert_eq!(text(&d).contains("/CS/DeviceCMYK"), painted, "painted {painted}, painted frame {painted_frame}");
     }
 }
 
