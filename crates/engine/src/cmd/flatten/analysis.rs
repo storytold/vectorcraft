@@ -520,12 +520,15 @@ impl Scratch {
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
-                    let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                        // The clipping path stays intact, and what it paints shows through its mask.
-                        let paint = (!clipping && self.mask_bake_failed(c)).then(|| c.clip_paint());
-                        if paint.is_some_and(|p| p.fill.is_some() || p.stroke.is_some()) {
+                    if clips && i == 0 && !clipping && self.mask_bake_failed(c) {
+                        // What the clipping path paints, as a path or in pieces, shows through its mask.
+                        let paint = c.clip_paint();
+                        if paint.fill.is_some() || paint.stroke.is_some() {
                             self.report(c, output_here, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
                         }
+                    }
+                    let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                        // The clipping path stays intact.
                         (**c).clone()
                     } else {
                         self.plain_in(c, output_here)
@@ -2505,15 +2508,21 @@ mod tests {
         let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(unused)], clip: true });
         let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
         let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+        let bent = arched(&mut d, vec![group.clone()], Default::default());
         let mut sc = Scratch::new(d, Default::default());
         sc.symbol_nodes_left = 100;
 
         let plain = sc.plain(&group);
 
         assert_eq!(sc.symbol_nodes_left, 100, "the envelope inside the clipping path is not expanded");
-        assert!(sc.outline_error.is_none() && !sc.live_refused);
         let clip = &plain.children().unwrap()[0];
         assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }));
+
+        let plain = sc.plain(&bent);
+
+        let clip = &plain.children().unwrap()[1].children().unwrap()[0];
+        assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends the clip group");
+        assert!(sc.outline_error.is_none() && !sc.live_refused);
     }
 
     #[test]
@@ -2659,8 +2668,16 @@ mod tests {
             let mask = vectorcraft_doc::OpacityMask::new((*sc.doc.symbols[0].art).clone(), true);
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
             let shown = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
-            let clip = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(masked.clone()), Arc::new(shown)], clip: true });
-            for (what, art) in [("a path", masked), ("a clipping path", clip)] {
+            let clip = |d: &mut Document, path: &Node| {
+                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(path.clone()), Arc::new(shown.clone())], clip: true })
+            };
+            let clipping = clip(&mut sc.doc, &masked);
+            // An effect on its fill turns the clipping path into a group of pieces.
+            let mut offset = masked.clone();
+            let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1.0}), visible: true };
+            offset.appearance.items[0].effects_mut().push(effect);
+            let pieces = clip(&mut sc.doc, &offset);
+            for (what, art) in [("a path", masked), ("a clipping path", clipping), ("a clipping path in pieces", pieces)] {
                 let over_mask = arched(&mut sc.doc, vec![art], options);
                 sc.plain(&over_mask);
                 let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);

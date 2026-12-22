@@ -340,8 +340,11 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
+            // In a clipping path, a clip group gives only its first member's region.
+            let region_only = w.hooks.visible_appearance_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
-                let hidden = w.hidden || (index >= geometry_children && (w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
+                let hidden =
+                    w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.member(index == 0 && clips);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
