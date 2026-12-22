@@ -2682,7 +2682,13 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    out
+    // Followed again in the written art: the SVG leaves out a definition that only left out objects
+    // use.
+    let mut src = d.clone();
+    src.symbols = out.symbols;
+    src.graph_designs = out.graph_designs;
+    src.patterns = out.patterns;
+    super::clipboard::Clipboard::gather(&src, out.nodes)
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
