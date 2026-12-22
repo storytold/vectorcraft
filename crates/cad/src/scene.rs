@@ -884,7 +884,7 @@ impl<'a> Scene<'a> {
             }
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
-                let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
+                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
                 Some(first.map_or([128; 3], |c| rgb(&c)))
             }
         }
@@ -1580,18 +1580,6 @@ impl<'a> Scene<'a> {
         .map_err(|e| format!("an image could not be written: {e}"))?;
         Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
     }
-}
-
-/// The first visible solid fill colour in `n` (pattern art), template layers left out.
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    if n.is_template() {
-        return None;
-    }
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
 #[cfg(test)]

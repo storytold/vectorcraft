@@ -17808,8 +17808,8 @@ colors past those draw with the pen of the nearest color. The files of one expor
 the same pen in each file. `pens: ["#000000", "#ff0000"]` gives the pen table instead (pen 1 first): each path draws
 with the pen of the nearest color, the lower pen when two are as near. A path's color is its topmost visible stroke's,
 else its topmost visible fill's, where a fill or stroke at 0% opacity does not count. A gradient's color is the average
-of its stops, a gradient mesh's the average of its points' colors (points at 0% opacity left out), and a pattern's its first visible solid fill (gray
-when it has none). The pens draw in turn, each pen's paths in paint order, or with `sortPaths: true` each next path
+of its stops, a gradient mesh's the average of its points' colors (points at 0% opacity left out), and a pattern's its first visible solid fill
+outside template layers and guides (gray when it has none). The pens draw in turn, each pen's paths in paint order, or with `sortPaths: true` each next path
 the one that starts nearest where the pen stopped (an open path may be drawn from its other end, and a closed one
 starts at its point nearest the pen). With `insideFirst: true`, a path is drawn only after every path of the same
 pen that lies inside it, for example a letter's counter before the letter and a part's holes before the part. A

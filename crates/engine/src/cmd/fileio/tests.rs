@@ -834,9 +834,11 @@ const LOOKS: [&str; 2] = ["fill", "distort.transform"];
 const DRAWN_FORMATS: [&str; 12] = ["png", "jpg", "tiff", "psd", "svg", "eps", "emf", "wmf", "pict", "dxf", "hpgl", "cmx"];
 
 /// The bytes of `doc` as a `format` file that draw the page. In an EPS those are the preview and the
-/// PostScript without its comments, which hold the dates and the document.
+/// PostScript without its comments, which hold the dates and the document. A plot is HP-GL/2, which
+/// holds the pens' colors; HP-GL holds only their numbers.
 fn drawn_file(doc: &vectorcraft_doc::Document, format: &str) -> Vec<u8> {
-    let bytes = super::encode::encode(doc, format, &json!({})).unwrap_or_else(|e| panic!("{format}: {e}"));
+    let params = if format == "hpgl" { json!({"hpglVersion": "hpgl2"}) } else { json!({}) };
+    let bytes = super::encode::encode(doc, format, &params).unwrap_or_else(|e| panic!("{format}: {e}"));
     if format != "eps" {
         return bytes;
     }
@@ -913,6 +915,42 @@ fn pattern_tiles_leave_out_their_template_layers() {
         }
         if drawn_file(&art, format) == without {
             wrong.push((format, "leaves out an ordinary sublayer"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The one color that stands for a pattern in a format without tiles is one its art paints: a fill
+/// that is hidden or at 0% opacity, or that a guide holds, is passed over.
+#[test]
+fn the_one_color_of_a_pattern_is_a_fill_its_art_paints() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    /// Changes the tile's blue square so that it paints nothing.
+    type Unpaint = fn(&mut Node);
+    let unpainted: [(&str, Unpaint); 5] = [
+        ("a hidden object", |n| n.visible = false),
+        ("an object at 0% opacity", |n| n.opacity = 0.0),
+        ("a hidden fill", |n| n.appearance.fill_mut().unwrap().visible = false),
+        ("a fill at 0% opacity", |n| n.appearance.fill_mut().unwrap().opacity = 0.0),
+        ("a guide", |n| {
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+        }),
+    ];
+    let green = patterned_doc(Sublayer::EmptyTemplate);
+    let mut wrong = vec![];
+    for (what, change) in unpainted {
+        let mut doc = patterned_doc(Sublayer::Art);
+        let art = Arc::make_mut(&mut doc.patterns[0].art[0]);
+        let notes = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        change(Arc::make_mut(&mut notes.children_mut().unwrap()[0]));
+        for format in ["wmf", "pict", "dxf", "hpgl", "cmx"] {
+            if drawn_file(&doc, format) != drawn_file(&green, format) {
+                wrong.push((format, what));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
