@@ -18,7 +18,7 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
 pub use renderer::RegionSample;
@@ -51,7 +51,7 @@ use ink::Ink;
 use lru::FrameCache;
 
 pub use brush_fx::instance_art;
-pub use changed::{Changed, changed, placed_area, view_pixels};
+pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
@@ -340,8 +340,12 @@ pub struct Renderer {
     /// Copy of the backdrop of the non-isolated group being drawn offscreen, in its context's
     /// pixels: the elements of a non-isolated knockout group composite against it.
     backdrop: Option<Arc<Pixmap>>,
-    /// [`Node::blends_through`] per container, keyed like `geom`.
+    /// [`Node::blends_through`] per container, keyed by its address, with the stamp of the frame
+    /// that last asked ([`Self::sweep_blends`]).
     blends: PtrMap<usize, (Arc<Node>, bool, u64)>,
+    /// How many entries of `blends` its sweeps have looked at.
+    #[cfg(test)]
+    blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
     /// again from a picture of it pushes them again (see [`Self::group`]).
     clip_paths: Vec<(BezPath, FillRule, Affine)>,
