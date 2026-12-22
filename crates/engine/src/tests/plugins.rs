@@ -2622,6 +2622,35 @@ fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
         assert_eq!(failed["error"], "a retry's read check refused the file it opened", "{list}");
     }
 
+    // A load that fails after the check refused its file, here by a panic, keeps the refusal: the
+    // reply and the store don't give the failure of the load instead.
+    std::fs::remove_file(&stored).unwrap();
+    write(&stored, &module);
+    let (target, to) = (stored.clone(), elsewhere.clone());
+    *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            std::fs::remove_file(p).unwrap();
+            std::os::unix::fs::symlink(&to, p).unwrap();
+        }
+    }));
+    let panicked = std::sync::Arc::new(AtomicBool::new(false));
+    let (target, done) = (stored.clone(), panicked.clone());
+    *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            done.store(true, Ordering::SeqCst);
+            panic!("a load that panics once its file was refused");
+        }
+    }));
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(panicked.load(Ordering::SeqCst), "the load did not panic");
+    let why = r["retried"][0]["error"].as_str().unwrap_or_default();
+    assert!(why.starts_with("automation path rejected") && why.ends_with(": elsewhere.wasm"), "{r}");
+    let list = s.execute("plugin.list", &json!({})).unwrap();
+    let failed = list["failed"].as_array().unwrap().iter().find(|row| row["file"] == file && row["from"] == "store").unwrap();
+    assert_eq!(failed["error"], "a retry's read check refused the file it opened", "{list}");
+
     std::fs::remove_file(&stored).unwrap();
     write(&stored, &module);
     let removed = std::sync::Arc::new(AtomicBool::new(false));
@@ -2643,6 +2672,83 @@ fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
     let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
     assert_eq!(r["retried"], json!([{"file": file, "loaded": true, "id": id}]), "{r}");
     assert!(vectorcraft_plugins::registry::remove(id), "the stored file itself installs");
+}
+
+/// A retry reads no byte of a stored file that its check refuses, neither before nor after the
+/// check, at either open. The check keeps a copy of each file handle it is given; a copy shares the
+/// read position of the handle the load reads, so a position of 0 shows that nothing was read.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_retry_reads_nothing_of_a_stored_file_its_check_refuses() {
+    use std::io::Seek;
+    use std::sync::{Arc, Mutex};
+    let id = "test.engine.retryunread";
+    let (folder, stored) = store_with("plugin-store-retry-unread", id);
+    let module = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    std::fs::write(&stored, &module).unwrap();
+    for refused_open in [1, 2] {
+        // Each open's position at the check, and a copy of its handle.
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opens);
+        let check = Arc::new(move |f: &std::fs::File, _: &std::path::Path| {
+            let mut copy = f.try_clone().unwrap();
+            let at = copy.stream_position().unwrap();
+            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.push((at, copy));
+            if seen.len() == refused_open { Err(("listed by the store".to_string(), "returned by the retry".to_string())) } else { Ok(()) }
+        });
+        assert_eq!(s.retry_stored_plugin(&stored, check), Err("returned by the retry".to_string()));
+        assert_eq!(crate::store::stored_failure(&stored).as_deref(), Some("listed by the store"));
+        let mut opens = opens.lock().unwrap_or_else(|e| e.into_inner());
+        let read: Vec<(u64, u64)> = opens.iter_mut().map(|(at, copy)| (*at, copy.stream_position().unwrap())).collect();
+        // Only the file accepted at the first open is read, to its end.
+        let expected = if refused_open == 1 { vec![(0, 0)] } else { vec![(0, module.len() as u64), (0, 0)] };
+        assert_eq!(read, expected, "the positions at the check and after the load, refused at open {refused_open}");
+    }
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing refused installs");
+}
+
+/// A retry doesn't wait for a writer when a named pipe takes a stored file's place while it loads,
+/// before the first open or before the file is opened again to compare: the check is given the open
+/// pipe, and the file is listed as changed.
+#[cfg(unix)]
+#[test]
+fn a_retry_opens_a_named_pipe_put_in_a_stored_files_place_without_waiting() {
+    use std::sync::{Arc, Mutex};
+    let id = "test.engine.retrypiped";
+    let (folder, stored) = store_with("plugin-store-retry-piped", id);
+    let module = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    let _lock = STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    // Each open given to the check, as whether it is a plain file.
+    for (hook, expected) in [(&crate::store::BEFORE_STORED_LOAD, vec![false]), (&crate::store::AFTER_STORED_LOAD, vec![true, false])] {
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&stored, &module).unwrap();
+        let target = stored.clone();
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |p: &std::path::Path| {
+            if p == target {
+                std::fs::remove_file(p).unwrap();
+                assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+            }
+        }));
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opens);
+        let check = Arc::new(move |f: &std::fs::File, _: &std::path::Path| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(f.metadata().unwrap().is_file());
+            Ok(())
+        });
+        let installed = s.retry_stored_plugin(&stored, check);
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(installed, Ok(None));
+        assert_eq!(*opens.lock().unwrap_or_else(|e| e.into_inner()), expected, "the files opened, as whether each is plain");
+        assert_eq!(crate::store::stored_failure(&stored).as_deref(), Some("it changed or went away while it loaded"));
+    }
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installs through a pipe");
 }
 
 /// A folder file that didn't load stays listed as failed until a retry loads it, which also moves

@@ -2358,11 +2358,7 @@ fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, Stri
     crate::file_access::check_read(file)?;
     // The reply gives the check's refusal of the open file as the check gave it; the store keeps
     // [`RETRY_READ_REFUSED`].
-    let refusal = Arc::new(Mutex::new(None));
-    let installed = s.retry_stored_plugin(path, stored_file_check(Arc::clone(&refusal)));
-    if let Some(why) = refusal.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        return Err(why);
-    }
+    let installed = s.retry_stored_plugin(path, stored_file_check())?;
     if let Some(why) = crate::store::stored_failure(path) {
         return Err(why);
     }
@@ -2384,23 +2380,20 @@ const RETRY_READ_REFUSED: &str = "a retry's read check refused the file it opene
 
 /// [`opened_check`] in the scope in force now, as the check of a stored plug-in file that
 /// `plugin.retry` loads on a worker thread ([`crate::store::StoredFileCheck`]), given the open file
-/// and the path it was opened by ([`registry::check_opened`]). A refusal is put in `refusal` for the
-/// reply, and the store is given [`RETRY_READ_REFUSED`] instead.
+/// and the path it was opened by ([`registry::check_opened`]). The store lists a refused file with
+/// [`RETRY_READ_REFUSED`], and the reply gives the check's own reason.
 #[cfg(not(target_arch = "wasm32"))]
-fn stored_file_check(refusal: Arc<Mutex<Option<String>>>) -> crate::store::StoredFileCheck {
+fn stored_file_check() -> crate::store::StoredFileCheck {
     let opened = opened_check(crate::file_access::ScopeHandle::capture_now());
     Arc::new(move |f: &std::fs::File, path: &std::path::Path| {
-        registry::check_opened(&opened, f, path).map_err(|why| {
-            *refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-            RETRY_READ_REFUSED.to_string()
-        })
+        registry::check_opened(&opened, f, path).map_err(|why| (RETRY_READ_REFUSED.to_string(), why))
     })
 }
 
 /// The web build opens no stored plug-in files.
 #[cfg(target_arch = "wasm32")]
-fn stored_file_check(_: Arc<Mutex<Option<String>>>) -> crate::store::StoredFileCheck {
-    Arc::new(|_: &std::fs::File, _: &std::path::Path| Ok::<(), String>(()))
+fn stored_file_check() -> crate::store::StoredFileCheck {
+    Arc::new(|_: &std::fs::File, _: &std::path::Path| Ok::<(), crate::store::StoredRefusal>(()))
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in
@@ -2718,7 +2711,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retry Plug-in",
             [],
             None,
-            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them is not read and reports why; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
+            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
             always,
             retry
         ),

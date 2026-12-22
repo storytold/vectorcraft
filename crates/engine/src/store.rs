@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -285,6 +285,16 @@ pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
+/// `path` opened for reading, following a link there. On Unix the open doesn't wait for a writer when
+/// a named pipe is there, and doesn't make a terminal device the controlling terminal.
+fn open_unwaited(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY).bits() as i32);
+    open.open(path)
+}
+
 /// Plug-ins loading on worker threads, which [`Session::poll_plugin_loads`] and
 /// [`Session::finish_plugin_loads`] install.
 pub(crate) enum PluginLoad {
@@ -372,19 +382,35 @@ impl PluginLoad {
 /// read).
 type StoredFile = (PathBuf, Option<FileStamp>);
 
+/// A stored plug-in file whose load was listed ([`list_stored_plugins`]).
+struct LoadingFile {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    /// Why the load's check of the opened file ([`StoredFileCheck`]) refused it, at either open. It is
+    /// set as the check refuses, so it is known also when the load then panics or passes its deadline.
+    refused: Arc<OnceLock<StoredRefusal>>,
+}
+
+/// Why a [`StoredFileCheck`] refused a file: the reason the store lists the file as failed with
+/// ([`failed_stored_plugins`]), then the one [`Session::retry_stored_plugin`] returns.
+pub(crate) type StoredRefusal = (String, String);
+
 /// A check of a stored plug-in file a load has opened, given the open file and the path it was
 /// opened by: the load reads the file only when it passes, each time it opens it
 /// ([`list_stored_plugins`]). `Err` says why the file is refused.
-pub(crate) type StoredFileCheck = Arc<dyn Fn(&std::fs::File, &Path) -> Result<(), String> + Send + Sync>;
+pub(crate) type StoredFileCheck = Arc<dyn Fn(&std::fs::File, &Path) -> Result<(), StoredRefusal> + Send + Sync>;
 
 /// The stored plug-ins loading from the plug-in store `dir`.
 pub(crate) struct StoredLoad {
     dir: PathBuf,
     /// The files listed, in file-name order.
-    files: Vec<StoredFile>,
+    files: Vec<LoadingFile>,
     /// The check of each file opened, for a retry ([`Session::retry_stored_plugin`]); `None` for a
     /// load of the store.
     opened: Option<StoredFileCheck>,
+    /// The reason a retry returns when `opened` refused its file. It is set as the file is listed as
+    /// failed, so the retry and the store give the same outcome.
+    refusal: Arc<OnceLock<String>>,
     loads: Loads<StoredRead>,
     /// Outcomes taken from `loads` and not installed yet, in order.
     loaded: VecDeque<vectorcraft_plugins::Result<StoredRead>>,
@@ -413,8 +439,6 @@ pub(crate) struct StoredLoad {
 pub(crate) struct StoredRead {
     read: u64,
     plugin: vectorcraft_plugins::Result<vectorcraft_plugins::Plugin>,
-    /// Whether the load's check of an opened file ([`StoredFileCheck`]) refused it, at either open.
-    refused: bool,
 }
 
 /// Tests: what runs before a stored module is read, given its path.
@@ -517,8 +541,13 @@ fn too_large(max: u64) -> String {
 /// `left` wouldn't cover even then is skipped with a log record, and once nothing can be given back
 /// to a used-up `left` the rest are, as when the files were read one after the other. When `opened`
 /// is given, each job reads its file, and reads it again to compare, only if `opened` accepts the
-/// open file; a refusal is the load's error.
-fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64, opened: Option<&StoredFileCheck>) -> (Vec<StoredFile>, Vec<Job<StoredRead>>) {
+/// open file; a refusal is the load's error, and is kept in [`LoadingFile::refused`]. What was opened
+/// is read only when it is a plain file.
+fn list_stored_plugins(
+    rest: &mut VecDeque<StoredFile>,
+    left: &mut u64,
+    opened: Option<&StoredFileCheck>,
+) -> (Vec<LoadingFile>, Vec<Job<StoredRead>>) {
     let limits = vectorcraft_plugins::Limits::default();
     let mut files = Vec::new();
     let mut jobs = Vec::new();
@@ -548,14 +577,19 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64, opened: 
         *left -= len;
         taken += len;
         let item = safe_mode::Item::file(path.display().to_string());
-        let (read, limits, opened) = (path.clone(), limits.clone(), opened.cloned());
+        let refused = Arc::new(OnceLock::new());
+        let (read, limits, opened, refusal) = (path.clone(), limits.clone(), opened.cloned(), Arc::clone(&refused));
         jobs.push(Job::new(Some(item), move || {
             #[cfg(test)]
             before_stored_load(&read);
-            let refused = std::cell::Cell::new(false);
-            let check = |f: &std::fs::File| opened.as_ref().map_or(Ok(()), |opened| opened(f, &read).inspect_err(|_| refused.set(true)));
+            let check = |f: &std::fs::File| {
+                if let Some(opened) = &opened {
+                    opened(f, &read).map_err(|why| refusal.get_or_init(|| why).0.clone())?;
+                }
+                if f.metadata().map_err(|e| e.to_string())?.is_file() { Ok(()) } else { Err(NOT_PLAIN.to_string()) }
+            };
             let mut bytes = vec![];
-            let got = std::fs::File::open(&read).map_err(|e| e.to_string()).and_then(|f| {
+            let got = open_unwaited(&read).map_err(|e| e.to_string()).and_then(|f| {
                 check(&f)?;
                 f.take(len + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())
             });
@@ -571,7 +605,7 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64, opened: 
             // install then skips a file whose stamp changed since. The file opened again is checked
             // as the first one was, so a link put in its place is not read either.
             let plugin = plugin.and_then(|p| {
-                let again = std::fs::File::open(&read).map_err(|_| CHANGED_WHILE_LOADING.to_string());
+                let again = open_unwaited(&read).map_err(|_| CHANGED_WHILE_LOADING.to_string());
                 match again.and_then(|f| check(&f).map(|()| holds(f, &bytes))) {
                     Ok(true) => Ok(p),
                     Ok(false) => Err(vectorcraft_plugins::Error::Io(CHANGED_WHILE_LOADING.into())),
@@ -579,9 +613,9 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64, opened: 
                 }
             });
             // A read that failed part way read what `bytes` holds.
-            Ok(StoredRead { read: (bytes.len() as u64).min(len), plugin, refused: refused.get() })
+            Ok(StoredRead { read: (bytes.len() as u64).min(len), plugin })
         }));
-        files.push((path, stamp));
+        files.push(LoadingFile { path, stamp, refused });
     }
     (files, jobs)
 }
@@ -910,7 +944,7 @@ impl Session {
     pub fn attach_plugin_store(&mut self, dir: PathBuf) {
         self.finish_plugin_loads();
         self.plugin_dir = Some(dir);
-        self.start_stored_plugins(true, None);
+        self.start_stored_plugins(true, None, Arc::default());
     }
 
     /// Install the plug-ins kept in the plug-in folder: none in Safe Mode, and none the user
@@ -927,23 +961,27 @@ impl Session {
     /// ([`Session::plugin_store_turn_for_load`]); the modules load between them. With
     /// [`Session::load_plugins_in_background`] on, this returns while the modules load.
     pub fn load_stored_plugins(&mut self) {
-        self.start_stored_plugins(false, None);
+        self.start_stored_plugins(false, None, Arc::default());
     }
 
     /// Loads the stored plug-in `path` again, as [`Session::load_stored_plugins`] loads each file,
     /// and waits until it is installed or skipped (`plugin.retry`) → the id it installed, if any.
-    /// The file is read only when `opened` accepts it once open, both times the load opens it.
-    pub(crate) fn retry_stored_plugin(&mut self, path: &Path, opened: StoredFileCheck) -> Option<String> {
+    /// The file is read only when `opened` accepts it once open, both times the load opens it; `Err`
+    /// is why `opened` refused it.
+    pub(crate) fn retry_stored_plugin(&mut self, path: &Path, opened: StoredFileCheck) -> Result<Option<String>, String> {
         self.finish_plugin_loads();
-        self.start_stored_plugins(false, Some((path, opened)))
+        let refusal = Arc::new(OnceLock::new());
+        let installed = self.start_stored_plugins(false, Some((path, opened)), Arc::clone(&refusal));
+        refusal.get().map_or(Ok(installed), |why| Err(why.clone()))
     }
 
     /// [`Session::load_stored_plugins`]; `disabled`: first take the disabled plug-ins saved in the
     /// folder ([`DISABLED_FILE`]); `only`: load that one file of the folder, if it is there, reading
     /// it only when the check given with it accepts the open file. The files it loads stop being
     /// listed as failed ([`failed_stored_plugins`]) until they fail again. With `only`, waits for
-    /// the load → the id it installed, if any.
-    fn start_stored_plugins(&mut self, disabled: bool, only: Option<(&Path, StoredFileCheck)>) -> Option<String> {
+    /// the load → the id it installed, if any; `refusal` is set when the check refused the file
+    /// ([`StoredLoad::refusal`]).
+    fn start_stored_plugins(&mut self, disabled: bool, only: Option<(&Path, StoredFileCheck)>, refusal: Arc<OnceLock<String>>) -> Option<String> {
         let (only, opened) = only.unzip();
         let dir = self.plugin_dir.clone()?;
         // A `plugin.install` in another session or process writes the store before this lists it.
@@ -997,6 +1035,7 @@ impl Session {
             dir,
             files,
             opened,
+            refusal,
             loads: Loads::deferred(jobs),
             loaded: VecDeque::new(),
             installed: Vec::new(),
@@ -1044,25 +1083,22 @@ impl Session {
                 Err(e) => e.unread,
             })
         };
-        while let (Some(loaded), Some((path, stamp))) = (load.loaded.pop_front(), load.files.get(load.next)) {
+        while let (Some(loaded), Some(LoadingFile { path, stamp, refused })) = (load.loaded.pop_front(), load.files.get(load.next)) {
             load.next += 1;
             load.loads.release(1);
             // What a read that failed didn't read takes nothing from the total. A load that panicked
             // or passed its deadline gives nothing back.
-            let loaded = match loaded {
-                Ok(r) => {
-                    load.left += stamp.flatten().map_or(0, |(len, _)| len).saturating_sub(r.read);
-                    // A file the check refused keeps that reason, also when its stamp changed.
-                    if r.refused
-                        && let Err(e) = &r.plugin
-                    {
-                        skip_stored(path, e);
-                        continue;
-                    }
-                    r.plugin
-                }
-                Err(e) => Err(e),
-            };
+            let loaded = loaded.and_then(|r| {
+                load.left += stamp.flatten().map_or(0, |(len, _)| len).saturating_sub(r.read);
+                r.plugin
+            });
+            // A file the check refused keeps that reason, also when its stamp changed or when its load
+            // then panicked or passed its deadline.
+            if let Some((listed, returned)) = refused.get() {
+                skip_stored(path, listed);
+                load.refusal.get_or_init(|| returned.clone());
+                continue;
+            }
             // The worker read the file again once its module loaded ([`list_stored_plugins`]); one
             // whose stamp changed since then is skipped too.
             if file_stamp(path).ok() != *stamp {
