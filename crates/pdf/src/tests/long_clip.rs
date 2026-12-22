@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, OpacityMask};
 
 use crate::*;
 
@@ -162,9 +162,11 @@ fn an_inner_clip_group_that_paints_or_shows_through_keeps_the_long_clipping_path
     let filled: Change = |clip, _| clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let stroked: Change = |clip, _| clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1).into();
     let mask: Change = |_, group| group.extras_mut().mask = Some(Box::new(OpacityMask::new(shade(), true)));
-    let cases: [(&str, Change); 5] = [
+    let cases: [(&str, Change); 7] = [
         ("a filled clipping path", filled),
         ("a stroked clipping path", stroked),
+        ("an isolated group", |_, group| group.isolate = true),
+        ("a knockout group", |_, group| group.knockout = Knockout::On),
         ("an opacity mask", mask),
         ("opacity", |_, group| group.opacity = 0.5),
         ("a blend mode", |_, group| group.blend = BlendMode::Multiply),

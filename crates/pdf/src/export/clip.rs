@@ -89,7 +89,7 @@ impl Exporter<'_> {
     /// clipping paths, so the gaps the inner one leaves stay open.
     pub(super) fn clipped_in_parts(&mut self, s: &mut Surface, clip: &(BezPath, FillRule), rest: &[Arc<Node>], page: Rect) -> bool {
         let Some(limits) = Limits::on_page(Affine::scale(self.page_unit) * ctm(s)) else { return false };
-        let inner = inner_clip(rest);
+        let inner = inner_clip(rest, self.knockout);
         if inner.is_none() && !limits.may_be_passed_by(&clip.0) {
             return false;
         }
@@ -181,14 +181,15 @@ fn drawn_as_is(n: &Node) -> bool {
 
 /// The clipping object and the art of `art` when it is one clip group that only clips. The image that
 /// Flatten Transparency makes of art with gaps in it is in such a group, around the pixels the art
-/// paints, inside the clipping path of its regions.
-fn inner_clip(art: &[Arc<Node>]) -> Option<(&Node, &[Arc<Node>])> {
+/// paints, inside the clipping path of its regions. A group that is written as a transparency group,
+/// isolated or knocking out what it holds (as `knockout` says for the group around it), does more.
+fn inner_clip(art: &[Arc<Node>], knockout: bool) -> Option<(&Node, &[Arc<Node>])> {
     let [n] = art else { return None };
     let NodeKind::Group { children, clip: true } = &n.kind else { return None };
     let (clip, art) = children.split_first()?;
     let paint = clip.clip_paint();
     let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
-    (drawn_as_is(n) && !paints).then_some((&**clip, art))
+    (drawn_as_is(n) && !n.isolate && !n.knocks_out(knockout) && !paints).then_some((&**clip, art))
 }
 
 /// How far `seg` goes across and down, along its control points: at least as far as the curve does.
