@@ -190,14 +190,7 @@ impl<'a> Reader<'a> {
             Kind::Compound => {
                 // A symbol keeps the slots of a look's type that ungrouping would remove. Slots in
                 // dropped opacity masks leave the symbol incomplete immediately.
-                let mut slots = vec![];
-                if self.symbol.is_some() {
-                    for k in &kids {
-                        if dropped_look_slots(k, &mut slots) {
-                            self.left_out_of_symbol();
-                        }
-                    }
-                }
+                let mut slots = self.symbol_look_slots(&kids);
                 // A group in a compound path (`*u u … U *U`) only holds its paths.
                 let mut kids = ungrouped(kids);
                 // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
@@ -269,6 +262,21 @@ impl<'a> Reader<'a> {
             }
         }
         false
+    }
+
+    /// The slots of a look's type that [`ungrouped`] drops from `kids`, a compound path's, in a
+    /// symbol's definition (none elsewhere). A dropped opacity mask with such a slot leaves the
+    /// symbol out.
+    fn symbol_look_slots(&mut self, kids: &[Node]) -> Vec<Arc<Node>> {
+        let mut slots = vec![];
+        if self.symbol.is_some() {
+            for k in kids {
+                if dropped_look_slots(k, &mut slots) {
+                    self.left_out_of_symbol();
+                }
+            }
+        }
+        slots
     }
 
     /// The compound path of `kids`, painted and made transparent as its subpaths say.
