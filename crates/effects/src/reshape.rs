@@ -2245,9 +2245,9 @@ pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 /// ([`INLINES_DROPPED`]).
 fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let outer = INLINES_DROPPED.replace(false);
-    let art = build();
+    let art = crate::try_whole_effects(build);
     let dropped = INLINES_DROPPED.replace(outer);
-    art.filter(|_| !dropped)
+    art.ok()?.filter(|_| !dropped)
 }
 
 /// [`expand_outlined`] whatever happened to the inline graphics.
