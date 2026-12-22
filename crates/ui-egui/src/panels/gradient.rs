@@ -1105,14 +1105,14 @@ fn save_to_swatches(app: &mut VectorcraftApp, g: &GradientPaint) -> Result<(), S
 }
 
 /// The document's gradient swatches (groups included): name and gradient.
-fn gradient_swatches(app: &VectorcraftApp) -> Vec<(String, GradientPaint)> {
+fn gradient_swatches(app: &VectorcraftApp) -> Vec<(&str, &GradientPaint)> {
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     d.swatches
         .iter()
         .chain(d.swatch_groups.iter().flat_map(|g| g.swatches.iter()))
         .filter_map(|s| match &s.paint {
-            Paint::Gradient(g) => Some((s.name.clone(), (**g).clone())),
+            Paint::Gradient(g) => Some((s.name.as_str(), g.as_ref())),
             _ => None,
         })
         .collect()
@@ -1647,12 +1647,12 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
         if swatches.is_empty() {
             MenuItem::new(tl!("No gradient swatches")).enabled(false).show(ui);
         }
-        for (name, grad) in &swatches {
+        for (name, grad) in swatches {
             // The gradient swatch the gradient was applied from is checked.
             let face = paint_face(&indicator_gradient(app, grad));
-            let row = MenuItem::new(name.clone()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_ref() == Some(name));
+            let row = MenuItem::new(name.to_owned()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_deref() == Some(name));
             if row.show(ui).ran {
-                chosen = Some(name.clone());
+                chosen = Some(name.to_owned());
             }
         }
         Divider::horizontal().show(ui);

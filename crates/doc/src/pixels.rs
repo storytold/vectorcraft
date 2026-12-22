@@ -109,6 +109,12 @@ impl ImageBlob {
         Self::new("image/png", png)
     }
 
+    /// Whether the header gives a decoded size past [`MAX_RASTER_ALLOC`], without reading the pixels.
+    pub fn exceeds_decode_limit(&self) -> bool {
+        craft_image_codecs::detect(&self.bytes)
+            .is_some_and(|format| crate::decode::exceeds_decode_limit(&self.bytes, format, MAX_RASTER_ALLOC).is_ok_and(|over| over))
+    }
+
     /// A key derived from the bytes (FNV-1a), the same for identical images.
     pub fn content_key(&self) -> String {
         crate::links::hash_bytes(&self.bytes)
