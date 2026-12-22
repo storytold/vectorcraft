@@ -2851,3 +2851,177 @@ fn the_reference_point_lands_on_the_corners_and_side_middles_of_an_image() {
         }
     }
 }
+
+/// Snap Only to the Active Artboard leaves out the midpoints, and the corners and side midpoints of
+/// turned objects, on another artboard, for a drawn point, the end of a measurement, a dragged
+/// direction handle and a clicked reference point. A symbol instance is on the artboards its art
+/// touches.
+#[test]
+fn midpoints_and_turned_corners_keep_to_the_active_artboard() {
+    let (objects, [_, b, c, _]) = turned_objects();
+    let (line_from, line_to) = (Point::new(100.0, 400.0), Point::new(200.0, 340.0));
+    let at = |p: Point| p + Vec2::new(1.0, 1.0);
+    for (name, d) in objects {
+        let (mut d, _) = with_path(d, bent_line(line_from, line_to));
+        let object = d.layers[0].children().unwrap()[0].id;
+        let mut second = d.artboards[0].clone();
+        second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+        d.artboards.push(second);
+        let moving = d.alloc_id();
+        let handle = Node::path(moving, craft_geom::shapes::line(Point::new(1100.0, 100.0), Point::new(1200.0, 150.0)), Default::default());
+        d.insert(Some(d.layers[0].id), 0, handle).unwrap();
+        for (artboard, lands) in [(None, true), (Some(0), true), (Some(1), false)] {
+            let scope = SnapScope { artboard, isolated: None };
+            let art = SnapArt { doc: &d, scope };
+            let targets = [
+                ("drawing", Targets::for_drawing(art, &[], None, None)),
+                ("measurement", Targets::for_measure(art, None, None)),
+                ("handle", Targets::for_handle(art, moving)),
+            ];
+            for want in [c, b.midpoint(c), line_from.midpoint(line_to)] {
+                for (what, t) in &targets {
+                    let q = t.snap_point(at(want), 4.0).0;
+                    assert_eq!(q.distance(want) < 1e-9, lands, "{name}, {what}, {artboard:?}: {q:?} vs {want:?}");
+                }
+            }
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(object);
+            for want in [c, b.midpoint(c)] {
+                let q = snap_reference_point(&ToolContext { snap_scope: scope, ..cx(&d, &s, &p) }, at(want)).0;
+                assert_eq!(q.distance(want) < 1e-9, lands, "{name}, reference point, {artboard:?}: {q:?} vs {want:?}");
+            }
+        }
+    }
+    // The instance's origin is off the second artboard, by more than the 20 pt square, and its art
+    // reaches onto that artboard.
+    let (_, mut d) = boxed_objects(Affine::translate((300.0, 300.0))).into_iter().find(|(name, _)| *name == "symbol").unwrap();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(390.0, 0.0, 800.0, 500.0);
+    d.artboards.push(second);
+    let art = SnapArt { doc: &d, scope: SnapScope { artboard: Some(1), isolated: None } };
+    assert_eq!(object_boxes(art, &[], false), [Rect::new(300.0, 300.0, 400.0, 360.0)]);
+    assert_eq!(Targets::for_drawing(art, &[], None, None).snap_point(Point::new(351.0, 331.0), 4.0).0, Point::new(350.0, 330.0));
+}
+
+/// Snap Only to the Active Artboard leaves out the parallel edge guide of a slanted edge on
+/// another artboard, for a drawn line and a rotation alike, and keeps it once that artboard is
+/// the active one.
+#[test]
+fn parallel_edge_guides_keep_to_the_active_artboard() {
+    let (mut doc, _) = doc_with_rect();
+    let mut second = doc.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    doc.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1180.0, 140.0));
+    angle_guide_path(&mut doc, &edge, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(300.0, 300.0), Point::new(380.0, 340.0));
+    let scoped = |artboard: Option<usize>| ToolContext { snap_scope: SnapScope { artboard, isolated: None }, ..cx(&doc, &selection, &paint) };
+    let shown = |context: &ToolContext| {
+        let mut snap = DrawSnap::default();
+        snap.hover(context, a, &[], None);
+        (Targets::for_angle_guides(context, &[]).parallel_edge(context, a, b).is_some(), snap.parallel_edge(context, a, b).is_some())
+    };
+    assert_eq!(shown(&scoped(None)), (true, true), "off: the other artboard's edge gives the guide");
+    assert_eq!(shown(&scoped(Some(0))), (false, false), "on: it doesn't");
+    assert_eq!(shown(&scoped(Some(1))), (true, true), "on, with that artboard active");
+}
+
+/// A reference point set by a click snaps to a corner on another artboard only while Snap Only to
+/// the Active Artboard is off, and to a corner outside the isolated group only while Snap Only
+/// Inside the Isolated Group is off.
+#[test]
+fn a_clicked_reference_point_keeps_to_the_snapping_scope() {
+    let (mut doc, rect) = doc_with_rect();
+    let mut second = doc.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    doc.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    let other = angle_guide_path(&mut doc, &edge, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let pick = |scope: SnapScope, p: Point| snap_pick(&ToolContext { snap_scope: scope, ..cx(&doc, &selection, &paint) }, p).0;
+    let near_other = Point::new(1102.0, 102.0);
+    assert_eq!(pick(SnapScope::default(), near_other), Point::new(1100.0, 100.0), "off: onto the other artboard's corner");
+    assert_eq!(pick(SnapScope { artboard: Some(0), isolated: None }, near_other), near_other, "on: left where clicked");
+    assert_eq!(pick(SnapScope { artboard: Some(1), isolated: None }, near_other), Point::new(1100.0, 100.0), "on, with that artboard active");
+    let near_rect = Point::new(102.0, 102.0);
+    assert_eq!(
+        pick(SnapScope { artboard: None, isolated: Some(other) }, near_rect),
+        near_rect,
+        "isolated elsewhere: the rectangle's corner is left out"
+    );
+    assert_eq!(pick(SnapScope { artboard: None, isolated: Some(rect) }, near_rect), Point::new(100.0, 100.0), "isolated in it: kept");
+}
+
+/// With Smart Guides off, View → Snap to Point keeps to the active artboard too: a dragged or
+/// drawn point near an anchor on another artboard snaps to it only while Snap Only to the Active
+/// Artboard is off.
+#[test]
+fn snap_to_point_keeps_to_the_active_artboard() {
+    let (mut d, _) = doc_with_rect();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    d.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    angle_guide_path(&mut d, &edge, false);
+    let (s, p) = (Selection::default(), paint());
+    // Within Snap to Point's 2 px of the anchor at (1200, 200).
+    let at = Point::new(1201.0, 199.0);
+    let snapped = |artboard: Option<usize>| {
+        let off = ToolContext { smart_guides: false, snap_to_point: true, snap_scope: SnapScope { artboard, isolated: None }, ..cx(&d, &s, &p) };
+        let dragged = Targets::snap_to_point(&off, &[]).unwrap().snap_point(at, 4.0).0;
+        let drawn = DrawSnap::default().hover(&off, at, &[], None);
+        (dragged, drawn)
+    };
+    let anchor = Point::new(1200.0, 200.0);
+    assert_eq!(snapped(None), (anchor, anchor), "off: onto the other artboard's anchor");
+    assert_eq!(snapped(Some(0)), (at, at), "on: left where it is");
+    assert_eq!(snapped(Some(1)), (anchor, anchor), "on, with that artboard active");
+}
+
+/// With Snap Only Inside the Isolated Group on, a selection holding the isolated node moves it
+/// along, so the node gives that move no targets and no spacing box; a selection beside it still
+/// snaps to it.
+#[test]
+fn an_isolated_node_inside_the_moved_selection_gives_it_no_targets() {
+    use std::sync::Arc;
+    let mut doc = Document::new(500.0, 500.0);
+    let (rect, group) = (doc.alloc_id(), doc.alloc_id());
+    let r = Node::path(rect, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), vectorcraft_doc::Appearance::default_art());
+    let g = Node::new(group, NodeKind::Group { children: vec![Arc::new(r)], clip: false });
+    doc.insert(Some(doc.layers[0].id), 0, g).unwrap();
+    let art = SnapArt { doc: &doc, scope: SnapScope { artboard: None, isolated: Some(rect) } };
+    let near = Point::new(101.0, 101.0);
+    let corner = Point::new(100.0, 100.0);
+    assert_eq!(Targets::collect(art, &[group], None).snap_point(near, 4.0).0, near, "the moved group carries the isolated rectangle");
+    assert!(object_boxes(art, &[group], false).is_empty());
+    assert_eq!(Targets::collect(art, &[], None).snap_point(near, 4.0).0, corner, "moved beside it, its corner is a target");
+    assert!(!object_boxes(art, &[], false).is_empty());
+}
+
+/// With Snap Only Inside the Isolated Group on, an isolated blend key gives targets where the blend
+/// draws it, and the blend that holds it gives none.
+#[test]
+fn an_isolated_blend_key_gives_targets_where_it_is_drawn() {
+    let (mut d, _) = doc_with_rect();
+    let key = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 90.0, 140.0, 110.0)), Default::default());
+    let id = key.id;
+    let m = add_turned_blend_key(&mut d, key);
+    let drawn = m.transform_rect_bbox(Rect::new(60.0, 90.0, 140.0, 110.0));
+    let art = SnapArt { doc: &d, scope: SnapScope { artboard: None, isolated: Some(id) } };
+    let same = |b: &Rect| (b.origin() - drawn.origin()).hypot() < 1e-6 && (b.size() - drawn.size()).to_vec2().hypot() < 1e-6;
+    let boxes = object_boxes(art, &[], false);
+    assert!(matches!(&boxes[..], [b] if same(b)), "{boxes:?}");
+    let t = Targets::collect(art, &[], None);
+    let inside = drawn.inflate(1e-6, 1e-6);
+    assert!(!t.points.is_empty() && t.points.iter().all(|(p, _)| inside.contains(*p)), "only the key's own points, as drawn");
+}
