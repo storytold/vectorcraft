@@ -474,11 +474,11 @@ fn a_masked_opaque_element_keeps_the_art_below_along_its_edge() {
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
 /// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
 /// in opacity-mask art or of a fill without a paint, or overprinting inside an element below full
-/// opacity, which is written as an isolated group.
+/// opacity, which is written as an isolated group, or of a white under Discard White Overprint.
 #[test]
 fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
     let hidden = ["blend", "member", "fill", "overprint", "brushed mask"];
-    let shown = ["plain", "isolated", "mask art", "translucent overprint", "fill without a paint"];
+    let shown = ["plain", "isolated", "mask art", "translucent overprint", "fill without a paint", "discarded white overprint"];
     for (case, dodges) in hidden.map(|c| (c, false)).into_iter().chain(shown.map(|c| (c, true))) {
         let mut d = Document::new(20.0, 20.0);
         let mut over = half_opaque_group(&mut d, [0, 0, 200], 0.5);
@@ -506,6 +506,12 @@ fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
                 fill(&mut over, &|f| (f.overprint, f.opacity) = (true, 0.5));
             }
             "translucent overprint" => fill(&mut over, &|f| f.overprint = true),
+            "discarded white overprint" => {
+                assert!(d.setup.discard_white_overprint);
+                (over.opacity, std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]).opacity) = (1.0, 1.0);
+                fill(&mut over, &|f| (f.overprint, f.opacity, f.paint) = (true, 0.5, Paint::solid(Color::WHITE)));
+                over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(bytes_square(&mut d, [255; 3]), true)));
+            }
             "mask art" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(multiply, true))),
             "brushed mask" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(brushed_square(), true))),
             _ => {}

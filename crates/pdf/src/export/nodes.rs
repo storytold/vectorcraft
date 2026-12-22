@@ -324,7 +324,11 @@ impl Exporter<'_> {
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
     #[inline(never)]
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<Vec<Option<krilla::mask::Mask>>> {
-        let search = || BrushSearch { overprints: self.overprint || self.darken_overprints, ..BrushSearch::new(&self.symbols, &self.brushes) };
+        let search = || BrushSearch {
+            overprints: self.overprint || self.darken_overprints,
+            plate: self.brush_plate.is_some(),
+            ..BrushSearch::new(&self.symbols, &self.brushes)
+        };
         let (above, mixes) = match knockout_masks(search(), elements) {
             Ok(found) => found,
             Err(warning) => {
@@ -1637,6 +1641,10 @@ struct BrushSearch<'a, 'd> {
     mixes: bool,
     /// Whether overprinting fills, strokes and characters mix with what is below them in the file.
     overprints: bool,
+    /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
+    plate: bool,
+    /// Discard White Overprint as the document sets it, once a white is found overprinting.
+    discard_white: Option<vectorcraft_doc::overprint::DiscardWhite>,
     /// The objects the search may still visit or copy: [`MAX_KNOCKOUT_MASK_OBJECTS`] at the start.
     left: usize,
     /// Whether the search stopped because [`Self::left`] ran out; it then answers true.
@@ -1653,9 +1661,28 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             seen: HashMap::new(),
             mixes: false,
             overprints: false,
+            plate: false,
+            discard_white: None,
             left: MAX_KNOCKOUT_MASK_OBJECTS,
             exhausted: false,
         }
+    }
+
+    /// Whether paint `p`, set to overprint, does so in the file (as [`Exporter::overprinting`]).
+    fn overprinted(&mut self, p: &Paint) -> bool {
+        if !self.overprints || p.is_none() {
+            return false;
+        }
+        if !vectorcraft_doc::overprint::is_white(p) {
+            return true;
+        }
+        let doc = self.doc;
+        !self.discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc)).discards(p)
+    }
+
+    /// [`Self::overprinted`] for a character's fill or stroke ([`Exporter::char_overprinting`]).
+    fn overprinted_character(&mut self, p: &Paint) -> bool {
+        (self.plate && self.overprints && !p.is_none()) || self.overprinted(p)
     }
 
     /// Takes `n` objects from [`Self::left`]; false, and the search exhausted, when fewer are left.
@@ -1694,10 +1721,15 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         let depth = depth + 1;
         self.mixes |= n.blend != BlendMode::Normal;
         let mixes = self.mixes;
-        let characters = |r: &vectorcraft_doc::TextRun| {
-            (r.style.overprint_fill && !r.style.fill.is_none()) || (r.style.overprint_stroke && r.style.has_stroke())
-        };
-        self.mixes |= self.overprints && (n.colorize_overprints() || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(characters)));
+        self.mixes |= n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
+        if self.overprints
+            && let NodeKind::Text(t) = &n.kind
+        {
+            self.mixes |= t.runs.iter().map(|r| &r.style).any(|c| {
+                (c.overprint_fill && self.overprinted_character(&c.fill))
+                    || (c.overprint_stroke && c.has_stroke() && self.overprinted_character(&c.stroke))
+            });
+        }
         // A fill is drawn when it is visible and paints, and a stroke when it also has a width (as
         // `Exporter::shape` draws them).
         let frame = n.type_path_shape();
@@ -1713,7 +1745,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                     &st.paint
                 }
             };
-            self.mixes |= item.blend() != BlendMode::Normal || (self.overprints && item.overprint());
+            self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
             if self.paint(paint, depth) {
                 return true;
             }
