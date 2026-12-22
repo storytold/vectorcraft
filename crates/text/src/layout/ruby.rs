@@ -146,6 +146,7 @@ fn char_style_heap_bytes(style: &vectorcraft_doc::text::CharStyle) -> usize {
     style.font_family.len()
         + style.font_style.len()
         + style.font_version.as_deref().map_or(0, str::len)
+        + style.font_postscript.as_deref().map_or(0, str::len)
         + style.font_axes.keys().map(|key| size_of::<(String, f64)>() + key.len()).sum::<usize>()
         + style.features.len() * size_of::<String>()
         + style.features.iter().map(String::len).sum::<usize>()
