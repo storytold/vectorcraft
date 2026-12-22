@@ -4,7 +4,9 @@
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value};
+use std::sync::{Arc, RwLock};
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::Cms;
 
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
 use crate::VectorcraftApp;
@@ -24,8 +26,9 @@ pub(crate) struct EffectCx {
     pub editing: bool,
     /// The width over the height of the selection (Free Distort's box).
     pub aspect: f64,
-    /// The global and spot swatches a Duotone tone can be: (name, colour).
-    pub swatches: Vec<(String, Color)>,
+    /// The global swatches a Duotone tone can be: (name, color, whether it is a spot ink).
+    pub swatches: Vec<(String, Color, bool)>,
+    profiles: Arc<RwLock<Option<Arc<Cms>>>>,
 }
 
 impl EffectCx {
@@ -34,7 +37,7 @@ impl EffectCx {
         let swatches = app
             .session
             .active()
-            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?))).collect())
+            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?, w.spot))).collect())
             .unwrap_or_default();
         EffectCx {
             id: id.to_string(),
@@ -43,6 +46,17 @@ impl EffectCx {
             editing,
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
+            profiles: Arc::new(RwLock::new(app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc)))),
+        }
+    }
+
+    pub(super) fn profiles(&self) -> Option<Arc<Cms>> {
+        self.profiles.read().ok()?.clone()
+    }
+
+    pub(super) fn refresh_profiles(&self, doc: &vectorcraft_doc::Document) {
+        if let Ok(mut profiles) = self.profiles.write() {
+            *profiles = Some(vectorcraft_engine::cmd::colormgmt::doc_cms(doc));
         }
     }
 }

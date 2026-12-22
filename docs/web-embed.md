@@ -18,7 +18,8 @@ supported. Font collections need only one download even when several faces are l
 The fonts load in the background after the app starts and become available in its
 document font menus and existing text as they arrive. The optional manifest is limited
 to 256 KiB and 256 distinct files, with a 64 MiB per-file limit and a 256 MiB total
-download budget per app session. A failed file is skipped.
+download budget per app session. A failed file is skipped. Automatic web fonts and manifest fonts
+have their own loading path, separate from the session upload budget for the file picker and page API.
 
 A page can run VectorCraft's web build and act as its file system: it opens files in the app, and
 it stores what the app saves and exports, which would otherwise be browser downloads. The
@@ -97,6 +98,10 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   even if the host later fails to store it. With `?host=parent` the bytes come as a transferred
   `ArrayBuffer`. A page script that turns on `window.vectorcraft.captureDownloads(true)` takes
   the files first; those aren't posted.
+
+  Pending as of 2026-12-22 UTC, PR #12630 proposes distinguishing a primary document's accepted Save As
+  or first adopted filename from ordinary saves, copies, exports and companion files. Hosts should
+  continue to use the current `saveAs: false` contract until that change lands.
 - **Unsaved changes.** `dirty` is sent when it changes (the first frame sends `false`, and in page
   mode the first frame after a graphics restart sends it again), also while the tab is hidden.
 - **Once.** `ready` is sent once: if the app loses its graphics and starts again, its documents

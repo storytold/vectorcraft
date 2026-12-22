@@ -136,7 +136,7 @@ impl StackDialog for FindLinksDialog {
         let state = text(&self.fields, "state").to_string();
         let searching = state == "searching";
         let (missing, found) = (rows(&self.fields, "missing"), rows(&self.fields, "found"));
-        let progress = super::missing_fonts::progress(&Value::Object(self.fields.clone()));
+        let progress = super::missing_fonts::progress(&self.fields);
         let mut edit = Edit { picks: rows(&self.fields, "picks"), touched: rows(&self.fields, "touched"), copy: flag(&self.fields, "copy") };
         edit.picks.resize(missing.len(), Value::Null);
         let (can_pick, copy_folder) = (self.can_pick, self.copy_folder.clone());
