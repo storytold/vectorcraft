@@ -357,6 +357,9 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the draws of the raster being made asked of the symbol and band allowances
+    /// ([`fx::WorkAsked`]).
+    work_asked: fx::WorkAsked,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
     /// The current band draws into a nested Rasterize image on its fixed grid.

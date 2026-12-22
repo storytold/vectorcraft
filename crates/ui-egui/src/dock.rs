@@ -329,6 +329,8 @@ struct BodyInputs {
     selection: Option<u64>,
     /// Inputs sampled at the panel's turn, independently of the document revision.
     panel: u64,
+    #[memo_props(hash = "the saved tool icon family used in Properties")]
+    properties_icons: Option<crate::icons::ToolIcons>,
     editing: Option<u64>,
     cms: u64,
     /// The active tool.
@@ -393,6 +395,7 @@ impl BodyInputs {
             document,
             selection: inputs::selection(app, ctx),
             panel: inputs::panel(app, ctx, id),
+            properties_icons: (id == "properties").then(|| crate::icons::ToolIcons::of(&app.session.prefs)),
             editing: (STYLE_PANELS.contains(&id) || DRAG_MEMOIZED.contains(&id) || matches!(id, "colorThemes" | "glyphs"))
                 .then(|| inputs::generation(ctx, "dock-editing", inputs::editing(app, ctx))),
             cms: panels::color_key(),

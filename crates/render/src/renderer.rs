@@ -168,6 +168,7 @@ impl Renderer {
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
+            work_asked: Default::default(),
             rasterize_band: None,
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
@@ -571,6 +572,7 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        self.work_asked = Default::default();
         self.rasterize_band = None;
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;

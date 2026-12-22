@@ -100,10 +100,13 @@ fn current_category(app: &VectorcraftApp, cats: &[(String, String)]) -> String {
 /// character is set in the font.
 fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>) {
     let db = FontDb::global();
-    let current = super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style));
     // The panel browses the current text's font unless another font was picked here.
-    let (family, style) =
-        app.ui.glyphs_font.clone().or(current).unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
+    let (family, style) = app
+        .ui
+        .glyphs_font
+        .clone()
+        .or_else(|| super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style)))
+        .unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
     let face = selected_target(app)
         .filter(|t| t.style.font_family.eq_ignore_ascii_case(&family) && t.style.font_style.eq_ignore_ascii_case(&style))
         .and_then(|t| db.style_face(t.style))
@@ -499,7 +502,8 @@ fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) 
     if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
         return Cow::Borrowed(menu);
     }
-    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+    let composite_names: HashSet<&str> = composites.iter().map(String::as_str).collect();
+    let mut families: Vec<String> = menu.iter().filter(|f| !composite_names.contains(f.as_str())).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }
@@ -1534,9 +1538,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
         "ui.glyphs.useTextFont" => app.ui.glyphs_font = None,
         "ui.glyphs.show" => {
             let category = params.get("category").and_then(Value::as_str).ok_or("ui.glyphs.show needs a category")?;
-            let (_, _, face) = browsed_face(app);
             // A category the browsed font lacks is Entire Font.
-            let known = CATEGORIES.contains(&category) || categories(face.as_deref()).iter().any(|c| c.0 == category);
+            let known = CATEGORIES.contains(&category)
+                || browsed_face(app).2.is_some_and(|face| face.glyph_categories().iter().any(|c| c.kind.id() == category));
             app.ui.glyphs_panel.category = if known { category } else { ENTIRE_FONT }.to_string();
         }
         "ui.glyphs.glyphForm" => {

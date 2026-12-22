@@ -26,6 +26,14 @@ overlap by less than that are built as drawn. All three effects share pathops'
 [limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
+## Current implementation and remaining work (2026-12-21)
+
+The modern Extrude & Bevel, Revolve, Inflate and Rotate effects, the three Classic effects and the 3D and Materials panel are present on the main branch. Relevant additions include the Materials tab entry in the Effect menu (#11647), RGB, grayscale and bitmap render color settings (#11022), Low-quality drawing during a panel-control drag (#10971), and rendered solid colors that respect opacity and blending (#11017). Rotation angles retain thousandths of a degree and use geometric isometric preset angles (#12291). Revolve supports groups and separate fills and strokes (#10926). In Classic effects, Cap retains its Solid or Hollow setting between pages (#11710) and Escape restores a Map Art drag (#12360).
+
+The editable document material library and local User Library support open-format PBR texture exchange (#12918). Asset Export avoids repeated scans for the default 3D format and collects 3D asset IDs when the format changes (#13266, #13465). These are implementation changes. No new performance measurements or depth estimates are available.
+
+Open PR #13072 adds optional AmbientCG CC0 catalogue browsing and material downloads. Open PR #11910 exposes the panel's named rotation presets through CLI and MCP. The existing panel presets and material library remain available independently. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
+
 ## 3D and Materials panel
 
 **Window › 3D and Materials** opens a panel that edits the 3D effect of the selection without a dialog, as the
@@ -878,8 +886,7 @@ and [Create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effe
 pages, and the archived Extrude & Bevel option list (depth 0–2,000, cap on/off, bevel height, bevel extent in or
 out, perspective). No Adobe software, assets, presets or bevel shapes were used.
 
-- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first in the shaded
-  faces, and **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or
+- **Adobe Substance materials** and **ray-traced rendering** are not built. Document and local material libraries support adding and deleting open-format materials ([Material library](#material-library)). Shading uses directional lights, in the paint of the fill or
   stroke the solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and
   Metallic ([Material properties](#material-properties)), and in the shaded faces only the first light casts a
   shadow ([Shadows](#shadows)); Render Settings › Rendered takes the shadows of every light with an Intensity
