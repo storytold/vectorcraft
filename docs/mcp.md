@@ -14077,6 +14077,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
   inside the area elsewhere hits nothing.
+- `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
+  default): when on, a selection tool click hits a blend or an envelope only where its art paints, so a click in a gap
+  reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in the spaces
+  between them. When off, a click anywhere in the bounds of a blend or an envelope hits it, except with
+  `objectSelectionByPathOnly` on and in Outline view.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. On, with `objectSelectionByPathOnly` off, a selection tool click

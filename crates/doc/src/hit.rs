@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
-use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
+use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
@@ -153,13 +153,16 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
-/// Converts text into its painted glyph paths for hits beyond its geometric box.
+/// Places the art of an inline graphic's symbol by a transform. `None` leaves the graphic out.
+pub type PlaceInline<'a> = &'a dyn Fn(&Node, Affine) -> Option<Arc<Node>>;
+
+/// Converts text into its painted glyph paths, with the inline graphics that [`PlaceInline`] places.
 /// Text shaping and outlining are supplied by the effects crate.
-pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool) -> Option<Node>;
+pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool, PlaceInline<'_>) -> Option<Node>;
 
 static TEXT_OUTLINE: OnceLock<TextOutline> = OnceLock::new();
 
-/// Register the text outliner used to test character strokes outside a symbol's box.
+/// Register the text outliner used to test type where it paints.
 pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
@@ -3229,41 +3232,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             }
             hit_painted(n, p, opt, symbols)
         }
-        NodeKind::Text(_) | NodeKind::PlacedDocument(_) => {
-            if !opt.outline
-                && let Some(shape) = n.type_path_shape()
-                && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
-            {
-                // The type path uses the same effect-aware tests as other painted paths.
-                if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
-                    return Some(hit);
-                }
-            }
-            if ArtOnly::on() && opt.painted_live_art_only && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
-                let art = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))?;
-                return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
-            }
-            if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
-                // In a symbol's art, the character strokes can paint beyond the text's box.
-                // Test the painted glyph paths there rather than accepting the whole reach box.
-                if ArtOnly::on()
-                    && !opt.outline
-                    && !opt.fill_only
-                    && n.projection().is_none()
-                    && let NodeKind::Text(t) = &n.kind
-                    && t.char_stroke_reach() > 0.0
-                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))
-                {
-                    return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
-                }
-                return None;
-            }
-            match &n.kind {
-                NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
-                NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
-                _ => Some(HitKind::Bounds),
-            }
-        }
+        NodeKind::Text(_) | NodeKind::PlacedDocument(_) => hit_type_or_placed_document(n, p, opt, symbols),
         // A symbol instance is hit within its bounds, and outside them where its art paints
         // ([`instance_art_hit`]) or where the geometry effects of its active fill or stroke reshape
         // the art it draws ([`image_paint`]) except in outline mode. In the art of another instance
@@ -3306,6 +3275,104 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             (!opt.path_only && fill_contains(&bp, craft_geom::FillRule::NonZero, p)).then_some(HitKind::Fill)
         }
         _ => None,
+    }
+}
+
+/// What a click at `p` hits of `n`, type or a placed document: the painted path of area type or type
+/// on a path, then its bounds. Type is hit only where its characters and inline graphics paint while
+/// [`ArtOnly`] is on with [`HitOptions::painted_live_art_only`].
+fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    if !opt.outline
+        && let Some(shape) = n.type_path_shape()
+        && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
+    {
+        // The type path uses the same effect-aware tests as other painted paths.
+        if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
+            return Some(hit);
+        }
+    }
+    if ArtOnly::on() && opt.painted_live_art_only && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
+        return hit_outlined_type(n, p, opt, symbols, true);
+    }
+    if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+        // In a symbol's art, the character strokes can paint beyond the text's box.
+        // Test the painted glyph paths there rather than accepting the whole reach box.
+        if ArtOnly::on()
+            && !opt.outline
+            && !opt.fill_only
+            && n.projection().is_none()
+            && let NodeKind::Text(t) = &n.kind
+            && t.char_stroke_reach() > 0.0
+        {
+            return hit_outlined_type(n, p, opt, symbols, false);
+        }
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
+        NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
+        _ => Some(HitKind::Bounds),
+    }
+}
+
+/// What a click at `p` hits of type `n` outlined ([`set_text_outline`]), with `inlines` also of the
+/// art of its inline graphics, nested as deep as the canvas draws them
+/// ([`crate::MAX_INLINE_DEPTH`]). The outlines and the copies of that art take their objects from
+/// the [`ArtWalk`] limit; a graphic that cannot reach `p` is not copied and takes none.
+fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, inlines: bool) -> Option<HitKind> {
+    let outline = TEXT_OUTLINE.get()?;
+    let depth = InlineDepth::enter();
+    let inlines = inlines && depth.around < crate::MAX_INLINE_DEPTH;
+    let place = |art: &Node, xf| {
+        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, xf, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
+            return None;
+        }
+        let mut placed = art.clone();
+        placed.visible = true;
+        placed.transform(xf, true);
+        Some(Arc::new(placed))
+    };
+    let art = outline(symbols, n, &|count| ArtWalk::take(count as u64), &place)?;
+    hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols)
+}
+
+/// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
+/// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
+/// transform that stretches one axis more than the other scales strokes by neither axis alone, and
+/// one that shrinks the art keeps the distances of its effects.
+fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let Some(reach) = click_reach(art, symbols, opt) else { return true };
+    let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
+        [b.x0 - reach.x0, b.y0 - reach.y0, reach.x1 - b.x1, reach.y1 - b.y1].into_iter().fold(0.0, f64::max)
+    });
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
+    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
+}
+
+thread_local! {
+    /// How many outlined type objects are being tested, one inside another ([`InlineDepth`]).
+    static INLINE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While a guard lives, the outlines of a type object are tested ([`hit_outlined_type`]): type met
+/// then is in the art of its inline graphics.
+struct InlineDepth {
+    /// How many type objects were being tested around this one.
+    around: u32,
+}
+
+impl InlineDepth {
+    fn enter() -> Self {
+        let around = INLINE_DEPTH.get();
+        INLINE_DEPTH.set(around + 1);
+        Self { around }
+    }
+}
+
+impl Drop for InlineDepth {
+    fn drop(&mut self) {
+        INLINE_DEPTH.set(self.around);
     }
 }
 
