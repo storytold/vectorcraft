@@ -3163,10 +3163,9 @@ fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_a
 }
 
 /// Expanding and embedding the 100×50 document at `src`, placed at 160%, keep the picture, which
-/// shows red at the left and white at the right. Returns the picture.
-fn editable_copies_look_as_placed(src: &str) -> Vec<u8> {
-    let mut out = vec![];
-    for command in ["object.expand", "links.embed"] {
+/// shows red at the left and white at the right. Returns the picture as placed, expanded and embedded.
+fn editable_copies_look_as_placed(src: &str) -> [Vec<u8>; 3] {
+    let [(linked, expanded), (_, embedded)] = ["object.expand", "links.embed"].map(|command| {
         let mut s = session();
         let id = place(&mut s, src);
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -3176,11 +3175,12 @@ fn editable_copies_look_as_placed(src: &str) -> Vec<u8> {
         assert!(near(shown, RED) && near(masked, [255; 3]), "{src}, {command}: {shown:?}, {masked:?}");
         s.execute(command, &json!({"ids": [id.0]})).unwrap();
         assert!(!s.doc().unwrap().doc.has_placed());
-        let share = changed(&before, &picture(&s));
+        let after = picture(&s);
+        let share = changed(&before, &after);
         assert!(share < 0.005, "{src}, {command}: {share} of the picture changed");
-        out = before;
-    }
-    out
+        (before, after)
+    });
+    [linked, expanded, embedded]
 }
 
 /// Expand, Embed and placing without Link draw the strokes, pattern tiles and effects in the art of
@@ -3212,16 +3212,24 @@ fn editable_copies_of_a_placed_document_place_the_art_of_its_symbols() {
     }
     d.insert(Some(d.layers[0].id), 0, shown).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
-    let linked = editable_copies_look_as_placed(&src);
+    let [linked, expanded, embedded] = editable_copies_look_as_placed(&src);
     // The same placement as 160% around (200, 150), and a second one that shares its symbols.
     let mut s = session();
     let p = json!({"path": src, "link": false, "rect": [120, 110, 160, 80]});
     s.execute("file.place", &p).unwrap();
-    let share = changed(&linked, &picture(&s));
+    let unlinked = picture(&s);
+    let share = changed(&linked, &unlinked);
     assert!(share < 0.005, "placing without Link: {share} of the picture changed");
+    // The stroke's left side covers x 131.2 to 140.8, and 133 to 139 at 6 pt. The moved rectangle
+    // covers x 152 to 184, and 146 to 178 when it moves 10 pt. The stripes between them are not red.
+    for (what, picture) in [("linked", &linked), ("expanded", &expanded), ("embedded", &embedded), ("without Link", &unlinked)] {
+        let colors = [132, 139, 148, 181].map(|x| picture_at(picture, x, 150));
+        assert_eq!(colors.map(|c| near(c, RED)), [true, true, false, true], "{what}: {colors:?}");
+    }
     s.execute("file.place", &p).unwrap();
-    let doc = &s.doc().unwrap().doc;
-    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<std::collections::BTreeSet<_>>(), ["Inner", "Outer"].into());
+    let mut names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Inner", "Outer"]);
 }
 
 /// The images, paths and placed documents of `doc`.

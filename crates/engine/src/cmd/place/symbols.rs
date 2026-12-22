@@ -212,15 +212,16 @@ struct Copy {
     shows: Vec<Option<usize>>,
 }
 
-/// The four linear coefficients of a transform, rounded.
-type Linear = [i64; 4];
+/// The four linear coefficients of a transform, [`rounded`].
+type Linear = [u64; 4];
 
-/// A [`Copy`] with its size rounded, to compare copies.
-type Look = (usize, [i64; 2], Vec<Option<usize>>);
+/// A [`Copy`] with its size [`rounded`], to compare copies.
+type Look = (usize, [u64; 2], Vec<Option<usize>>);
 
-/// `v` to 10 decimals: finer than the difference in scale at which 9-slice guides start to apply.
-fn rounded(v: f64) -> i64 {
-    (v * 1e10).round() as i64
+/// The bits of `v` in units of 1e-10, rounded to a whole number: finer than the difference in scale
+/// at which 9-slice guides start to apply. Large values stay apart, and -0 gives the bits of 0.
+fn rounded(v: f64) -> u64 {
+    ((v * 1e10).round() + 0.0).to_bits()
 }
 
 /// Finds the copies of symbols that placed art shows.
@@ -1019,6 +1020,36 @@ mod tests {
         assert_eq!(shows(art(&d, "Outer")), "Panel 2");
         assert!(d.symbol_slice_map("Panel", m).is_none() && d.symbol_slice_map("Panel 2", m).is_some());
         assert!(d.symbol_slice_map("Panel 2", m * turn).is_none() && d.symbol_slice_map("Panel", m * turn).is_some());
+    }
+
+    /// Placements and instances that scale by 1e9 and more keep a copy for each turn.
+    #[test]
+    fn large_sizes_keep_a_copy_for_each_turn() {
+        let mut d = Document::new(100.0, 100.0);
+        let plain = square(&mut d, Paint::solid(Color::BLACK));
+        symbol(&mut d, "Panel", plain);
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let shown = instance(&mut d, "Panel");
+        symbol(&mut d, "Outer", shown);
+        // The copies of `Outer` for turned instances, each showing the panel fitted to its turn.
+        {
+            let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+            let mut fitter = Fitter::new(&d, &placement);
+            for angle in [0.5, 1.0] {
+                let outer = fitter.resolve(1, Affine::rotate(angle) * Affine::scale(1e10), 0).unwrap();
+                let panel = fitter.copies[outer].shows[0].unwrap();
+                let (got, want) = (fitter.copies[panel].size, placement.resize(Affine::rotate(angle)));
+                assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{angle}: {got:?}, expected {want:?}");
+            }
+        }
+        let turn = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        let turned = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: turn });
+        let mut nodes = vec![instance(&mut d, "Panel"), turned];
+        let m = Affine::scale_non_uniform(1e9, 2e9);
+        fit(&mut d, &mut nodes, m);
+        assert_eq!((shows(&nodes[0]), shows(&nodes[1])), ("Panel", "Panel 2"));
+        // Both turns draw the whole panel at the size of the placement, without its guides.
+        assert!(d.symbol_slice_map("Panel", m).is_none() && d.symbol_slice_map("Panel 2", m * turn).is_none());
     }
 
     /// Nested guides use the transform of the outer cell that draws the inner instance.
