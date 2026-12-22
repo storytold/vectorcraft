@@ -30,20 +30,33 @@ pub(super) const KIND: &str = "exportAs";
 pub(crate) struct LastExport {
     pub(crate) format: String,
     pub(crate) use_artboards: bool,
+    #[serde(skip)]
+    pub(crate) written: u64,
 }
 
 /// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
 pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
     let previous = std::mem::replace(&mut app.export_as_scope, scope);
-    let result = run(app);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(app)));
     app.export_as_scope = previous;
-    result
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error))
 }
 
-pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str) {
-    if let Some(use_artboards) = scope {
-        app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards });
+/// Assign a sequence when a successful write finishes, including on the background writer.
+pub(crate) fn write_sequence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) -> bool {
+    if let Some(use_artboards) = scope
+        && app.ui.export_as_last.as_ref().is_none_or(|last| last.written < written)
+    {
+        app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards, written });
+        return true;
     }
+    false
 }
 
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).

@@ -228,6 +228,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         None
     };
     let sidecars = encoded.as_ref().is_some_and(|enc| enc.files.len() > 1 || !enc.linked.is_empty() || !enc.maps.is_empty());
+    let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
@@ -244,13 +245,14 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 return Ok(json!({ "replaces": replaced }));
             }
             let files = write_encoded(write, &doc, &path, &enc)?;
+            let written = export_as_scope.map(|_| crate::dialogs::export_as::write_sequence());
             let mut warnings = enc.notes();
             for note in crop_lobe_fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(noted) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }
             }
-            let mut out = json!({ "path": files.first().unwrap_or(&path), "warnings": warnings });
+            let mut out = json!({ "path": files.first().unwrap_or(&path), "warnings": warnings, "exportAsWrite": written });
             if files.len() > 1 {
                 out["files"] = json!(files);
             }
@@ -281,14 +283,13 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             }
         }
     };
-    let export_as_scope = app.export_as_scope;
     let mut r = background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         // A file written before the Cancel arrived is reported as written.
         if r.is_err() && asked.cancelled() {
             app.status(EXPORT_CANCELLED);
             return Ok(json!({ "cancelled": true }));
         }
-        let r = r.inspect_err(|e| report_write_error(app, true, &failed, e))?;
+        let mut r = r.inspect_err(|e| report_write_error(app, true, &failed, e))?;
         // Nothing written: asked first.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
@@ -304,8 +305,11 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             });
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
         }
-        crate::dialogs::export_as::remember(app, export_as_scope, f.id);
-        if let Some(options) = svg_defaults {
+        let written = r.as_object_mut().and_then(|out| out.remove("exportAsWrite")).and_then(|value| value.as_u64());
+        if let Some(written) = written
+            && crate::dialogs::export_as::remember(app, export_as_scope, f.id, written)
+            && let Some(options) = svg_defaults
+        {
             app.ui.svg_options = options;
         }
         let what = match r["files"].as_array() {
@@ -603,7 +607,9 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let finish = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
         write_reporting(app, &path, &bytes)?;
-        crate::dialogs::export_as::remember(app, export_as_scope, "pdf");
+        if export_as_scope.is_some() {
+            crate::dialogs::export_as::remember(app, export_as_scope, "pdf", crate::dialogs::export_as::write_sequence());
+        }
         if view {
             view_file(app, &path);
         }

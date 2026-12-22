@@ -82,7 +82,9 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, source: Option<&Sel
     };
     let scope = app.export_as_scope;
     io::save_command_output(app, id, "txt", params, move |app, _| {
-        super::export_as::remember(app, scope, "txt");
+        if scope.is_some() {
+            super::export_as::remember(app, scope, "txt", super::export_as::write_sequence());
+        }
         Ok(Value::Null)
     })?;
     Ok(None)
