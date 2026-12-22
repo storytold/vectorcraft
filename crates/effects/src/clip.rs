@@ -262,10 +262,11 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
-    // effect makes of its members are not intersected with each other.
+    // effect makes of its members are not intersected with each other. The evaluation gives a
+    // placed document as its art, so those among the members are given as their frames first.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
         && !cur.clips_by_overlap()
-        && let Some(e) = crate::group::evaluate_container(None, cur)
+        && let Some(e) = crate::group::evaluate_container(None, cur.with_placed_frames(Some(&outline_text)).as_ref().unwrap_or(cur))
     {
         return Some(e);
     }

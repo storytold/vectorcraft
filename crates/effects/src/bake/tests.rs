@@ -1722,6 +1722,97 @@ fn an_instance_in_a_clipping_path_adds_nothing_to_the_exported_region() {
     }
 }
 
+/// A placed document whose read file is a 40 by 20 pt artboard showing only a 10 by 5 pt box, with
+/// its frame's top left corner at (`x`, 0).
+fn placed_with_small_art(id: u64, x: f64) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
+        key: "clip-frame-small-art".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: craft_geom::Affine::translate((x, 0.0)),
+        placement: Default::default(),
+    };
+    let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0)), Appearance::default_art());
+    let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The region a clip group clips to is the same in an export as on the canvas when its clipping path
+/// is a group of a square and a placed document: the placed document's frame counts, not its
+/// smaller art. So it is with a Transform effect of the placed document's own, with one of the
+/// group, which also holds a blend of placed documents, with a live Pathfinder, with none of these,
+/// and with a Transform effect of the clip group.
+#[test]
+fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    let transform = || fx("distort.transform", json!({"moveH": 100.0}));
+    for (case, want) in [
+        ("plain", Rect::new(0.0, 0.0, 90.0, 20.0)),
+        ("own effect", Rect::new(0.0, 0.0, 190.0, 20.0)),
+        ("group effect", Rect::new(100.0, 0.0, 190.0, 20.0)),
+        ("blend in a group with an effect", Rect::new(100.0, 0.0, 290.0, 20.0)),
+        ("Pathfinder", Rect::new(0.0, 0.0, 90.0, 20.0)),
+    ] {
+        let mut member = placed_with_small_art(701, 50.0);
+        if case == "own effect" {
+            member.appearance.effects.push(transform());
+        } else if case.starts_with("blend") {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(member), Arc::new(square)]);
+        if case.contains("group") {
+            region.appearance.effects.push(transform());
+        } else if case == "Pathfinder" {
+            region.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        assert!(near_rect(region_box(&region), want), "{case}, canvas: {:?}", region_box(&region));
+        for moved in [false, true] {
+            let mut group = clipping_to(region.clone());
+            let mut want = want;
+            if moved {
+                group.appearance.effects.push(transform());
+                want = want + Vec2::new(100.0, 0.0);
+            }
+            let mut d = doc_with(group);
+            add_symbol(&mut d, "Drawn", moved_square(800));
+            let out = bake_document(&d).unwrap_or(d);
+            let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+            let clip = &art.children().unwrap()[0];
+            assert!(near_rect(region_box(clip), want), "{case}, moved {moved}: {:?}", region_box(clip));
+        }
+    }
+}
+
+/// A Transform effect on a placed document in a repeat moves its frame in the exported region, as it
+/// moves a path of that shape, also when the repeat has a Transform effect of its own.
+#[test]
+fn the_effects_of_a_placed_document_in_a_clipping_repeat_reach_its_frame() {
+    let transform = |x: f64| fx("distort.transform", json!({"moveH": x}));
+    let region = |mut source: Node, own: bool| {
+        source.appearance.effects.push(transform(100.0));
+        let mut repeat = grid(source);
+        if own {
+            repeat.appearance.effects.push(transform(30.0));
+        }
+        let mut d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeat)])));
+        add_symbol(&mut d, "Drawn", moved_square(810));
+        let out = bake_document(&d).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        crate::clip_outline(&art.children().unwrap()[0]).unwrap().0.bounding_box()
+    };
+    for own in [false, true] {
+        let frame = Node::path(NodeId(701), shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 20.0)), Appearance::default());
+        let (got, want) = (region(placed_with_small_art(701, 50.0), own), region(frame, own));
+        assert!(near_rect(got, want), "own effect {own}: {got:?}, a path of the frame gives {want:?}");
+    }
+}
+
 /// An instance in the opacity mask of an object in a clipping path becomes the art it draws, as an
 /// instance in any other mask does.
 #[test]

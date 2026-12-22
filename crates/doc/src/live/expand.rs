@@ -39,7 +39,8 @@ pub struct Hooks<'a> {
     pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
-    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
+    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
+    /// a placed document gives its frame instead of its art.
     pub clipping: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
@@ -785,6 +786,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             art
         }
+        // A clipping path clips by the frame, whether or not the file can be read. The frame has
+        // the object's effects, as a path in the same place has its own.
+        NodeKind::PlacedDocument(p) if hooks.clipping => {
+            if !reserve(1) {
+                return vec![];
+            }
+            vec![Node::path(n.id, p.frame(), Appearance { effects: n.appearance.effects.clone(), ..Default::default() })]
+        }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
@@ -985,6 +994,25 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         }
     }
     out
+}
+
+/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects, and
+/// the placed documents among its art as their frames ([`Node::with_placed_frames`]). Live art
+/// without placed documents stays live. Past [`MAX_GENERATED`] it is empty, as in
+/// [`expand_deep_hooks`].
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
+    let _generating = Generating::enter();
+    let mut art = expanded_group_hooks(n, Hooks { outline: text, clipping: true, ..Default::default() });
+    if !Generating::charge(art.count()) {
+        return Node::group(n.id, vec![]);
+    }
+    if let Some(framed) = art.with_placed_frames(text) {
+        art = framed;
+    }
+    // The effects of a distorted Repeater's boundary run before its own.
+    art.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    art.set_clipping_path(n.is_clipping_path());
+    art
 }
 
 /// Hidden contours and clipping paths still supply geometry to their containers.

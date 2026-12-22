@@ -103,6 +103,11 @@ impl PlacedDocument {
         Rect::new(0.0, 0.0, self.width, self.height)
     }
 
+    /// The outline of the box in the document, which a clipping path clips by.
+    pub fn frame(&self) -> PathData {
+        craft_geom::shapes::rectangle(self.natural()).transformed(self.xf)
+    }
+
     /// The four corners of the box in the document.
     pub fn corners(&self) -> [craft_geom::Point; 4] {
         let r = self.natural();
@@ -395,19 +400,22 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. Only the
-    /// subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. One in a
+    /// clipping path, which clips by its frame, is replaced by that frame
+    /// ([`Node::placed_frame`]). Only the subtrees holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document) {
+        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool) {
             if !holds(n) {
                 return;
             }
-            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            if clipping && let Some(frame) = n.placed_frame() {
+                *n = Arc::new(frame);
+            } else if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
                 *n = Arc::new(g);
@@ -415,16 +423,17 @@ impl Document {
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc);
+                update(&mut m.art, doc, false);
             }
-            for c in n.children_mut().into_iter().flatten() {
-                update(c, doc);
+            let clips = n.clips();
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                update(c, doc, clipping || (clips && i == 0));
             }
         }
         if self.has_placed() {
             let doc = self.clone();
             for root in roots_mut(self) {
-                update(root, &doc);
+                update(root, &doc, false);
             }
         }
     }
@@ -1738,6 +1747,120 @@ mod tests {
         let mut empty = 0;
         d.visit_placed(|n, p| empty += usize::from(p.art(n).is_empty()));
         assert_eq!(empty, 0, "every file of the document is kept read");
+    }
+
+    /// Placed document `id`, `right` pt to the right of [`placed`]'s box (10, 10)–(90, 50), whose
+    /// file has been read: its 40×20 artboard shows only a 5 pt square, 10 pt wide as placed.
+    fn small_art(id: u64, right: f64) -> Node {
+        let mut p = placed("clip-frame-small-art");
+        p.xf = Affine::translate((right, 0.0)) * p.xf;
+        let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0)), Appearance::default_art());
+        let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(square)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        prime(&p, Arc::default(), read);
+        Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+    }
+
+    /// Clip group 900 of a square, clipped by `clip`.
+    fn clipped_by(clip: Node) -> Node {
+        let square = Node::path(NodeId(901), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+        let mut group = Node::group(NodeId(900), vec![Arc::new(clip), Arc::new(square)]);
+        group.set_clips(true);
+        group
+    }
+
+    /// Asserts that `got` is `want` within 1e-6.
+    fn assert_near(got: Option<Rect>, want: Rect, what: &str) {
+        let near = |r: Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(got.is_some_and(near), "{what}: got {got:?}, want {want:?}");
+    }
+
+    /// The box around the shapes `n` clips to.
+    fn region_box(n: &Node) -> Option<Rect> {
+        n.clip_shapes(None).iter().map(|(path, _)| craft_geom::Shape::bounding_box(path)).reduce(|a, b| a.union(b))
+    }
+
+    /// A placed document in a clipping path clips by its frame, not by its smaller art: directly,
+    /// in a group and as a key of a blend, on the canvas ([`Node::clip_shapes`]), once live art is
+    /// evaluated for an export, and once placed documents become groups for older apps.
+    #[test]
+    fn a_placed_document_in_a_clipping_path_clips_by_its_frame() {
+        let blend = NodeKind::Blend { children: vec![Arc::new(small_art(2, 0.0)), Arc::new(small_art(3, 100.0))], spec: Default::default() };
+        for (what, clip, right) in [
+            ("alone", small_art(2, 0.0), 90.0),
+            ("in a group", Node::group(NodeId(4), vec![Arc::new(small_art(2, 0.0))]), 90.0),
+            ("in a blend", Node::new(NodeId(5), blend), 190.0),
+        ] {
+            let group = clipped_by(clip);
+            let want = Rect::new(10.0, 10.0, right, 50.0);
+            assert_near(region_box(&group), want, &format!("{what}, on the canvas"));
+            let expanded = crate::live::expand_deep(&group, None);
+            expanded.walk(&mut |n| assert!(!crate::live::is_live(n), "{what}: live art is evaluated"));
+            assert_near(region_box(&expanded), want, &format!("{what}, evaluated"));
+
+            let mut d = Document::new(200.0, 200.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.placed_as_groups();
+            assert!(!d.has_placed(), "{what}");
+            assert_near(region_box(d.node(NodeId(900)).unwrap()), want, &format!("{what}, for older apps"));
+        }
+    }
+
+    /// An envelope bends the frame of a placed document in a clipping path as it bends a path of
+    /// that shape.
+    #[test]
+    fn an_envelope_bends_the_frame_of_a_clipping_placed_document() {
+        let region = |clip: Node| {
+            let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(clipped_by(Node::group(NodeId(4), vec![Arc::new(clip)])))],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            region_box(&crate::live::expand_deep(&Node::new(NodeId(5), envelope), None))
+        };
+        let frame = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
+        let want = region(Node::path(NodeId(2), frame, Appearance::default())).unwrap();
+        assert!(want.width() > 60.0, "the bent frame is wider than the art: {want:?}");
+        assert_near(region(small_art(2, 0.0)), want, "the placed document's region, against a path of its frame");
+    }
+
+    /// The frame that stands for a placed document in a clipping path keeps the object's id,
+    /// effects and clipping mark, and has none of its fills and strokes, which do not paint there.
+    #[test]
+    fn a_placed_frame_keeps_the_object_and_drops_its_paint() {
+        let mut n = small_art(2, 0.0);
+        n.appearance.set_fill(Paint::solid(Color::BLACK));
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+        n.set_clipping_path(true);
+        let frame = n.placed_frame().unwrap();
+        assert_eq!((frame.id, frame.is_clipping_path()), (n.id, true));
+        assert!(frame.appearance.items.is_empty());
+        assert_eq!(frame.appearance.effects, n.appearance.effects);
+        assert_eq!(region_box(&frame), region_box(&n));
+        // Art evaluated around it keeps the effects at every level.
+        let effects = |n: &Node| {
+            let mut count = 0;
+            n.walk(&mut |n| count += n.appearance.effects.len());
+            count
+        };
+        let mut blend =
+            Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(small_art(3, 100.0))], spec: Default::default() });
+        blend.appearance.effects.push(frame.appearance.effects[0].clone());
+        let grid = NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0));
+        let repeat = Node::new(NodeId(6), grid);
+        let one = effects(&blend.with_placed_frames(None).unwrap());
+        assert!(one >= 2, "the effects of the blend and of its first key");
+        let copies = crate::live::expand_live(&repeat).len();
+        let framed = repeat.with_placed_frames(None).unwrap();
+        assert!(copies > 0 && effects(&framed) >= copies * one, "{copies} copies");
+        framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_))));
+
+        let group = Node::group(NodeId(4), vec![Arc::new(frame)]);
+        assert!(group.placed_frame().is_none() && group.with_placed_frames(None).is_none(), "nothing to replace");
     }
 
     #[test]

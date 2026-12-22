@@ -429,6 +429,7 @@ impl Scratch {
                 }
                 made
             }
+            NodeKind::PlacedDocument(_) if self.clipping => n.placed_frame(),
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
                 let Some((expanded, failures)) = self.live_art(n) else {

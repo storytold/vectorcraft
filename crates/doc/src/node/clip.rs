@@ -1,5 +1,6 @@
 use super::kind::NodeKind;
-use super::{BezPath, FillRule, Node, Outliner, Rect, shapes};
+use super::{Appearance, Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
+use crate::live::{Hooks, expand_deep_hooks, expanded_with_placed_frames, is_live};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -11,12 +12,13 @@ pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
 impl Node {
     /// The filled regions this object clips to as the clipping path of a clip group, in document
-    /// space, each with its fill rule: a path, a compound path (with its holes), an image's frame,
-    /// text outlined by `text` (glyph outlines need the font engine, above this crate), the visible
-    /// members of a group (their union) and the clipping path of a nested clip group. Live objects
-    /// are evaluated first. Guides and symbol instances add nothing. A group that clips by its
-    /// members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
-    /// [`Self::clip_parts`], not by these shapes alone.
+    /// space, each with its fill rule: a path, a compound path (with its holes), the frame of an
+    /// image or a placed document (also in a live object), text outlined by `text` (glyph outlines
+    /// need the font engine, above this crate), the visible members of a group (their union) and
+    /// the clipping path of a nested clip group. Live objects are evaluated first. Guides and
+    /// symbol instances add nothing. A group that clips by its members' overlap
+    /// ([`crate::NodeExtras::clip_intersect`]) is clipped to by [`Self::clip_parts`], not by these
+    /// shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
         let mut out = vec![];
         self.push_clip_shapes(text, &mut out);
@@ -83,14 +85,50 @@ impl Node {
                 };
                 out.push((frame, FillRule::NonZero));
             }
-            NodeKind::PlacedDocument(p) => {
-                let frame = shapes::rectangle(p.natural()).transformed(p.xf);
-                out.push((frame.to_bezpath(), FillRule::NonZero));
-            }
+            NodeKind::PlacedDocument(p) => out.push((p.frame().to_bezpath(), FillRule::NonZero)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                crate::live::expand_deep(self, text).push_clip_shapes(text, out);
+                expand_deep_hooks(self, Hooks { outline: text, clipping: true, ..Default::default() }).push_clip_shapes(text, out);
             }
         }
+    }
+
+    /// A placed document as the path of its frame, which it clips by in a clipping path
+    /// ([`Self::clip_shapes`]): with its id, name, transparency and object effects, and without
+    /// fills and strokes, which a placed document does not paint there. `None` for other objects.
+    pub fn placed_frame(&self) -> Option<Node> {
+        let NodeKind::PlacedDocument(p) = &self.kind else { return None };
+        let mut frame = self.clone();
+        frame.kind = Node::path(self.id, p.frame(), Appearance::default()).kind;
+        frame.appearance.items.clear();
+        frame.appearance.contents_index = None;
+        frame.set_clipping_path(self.is_clipping_path());
+        Some(frame)
+    }
+
+    /// This object, a clipping path or art in one, with each placed document that adds to its
+    /// region ([`Self::clip_shapes`]) as the path of its frame ([`Self::placed_frame`]), for code
+    /// that evaluates the object without knowing that it clips. A live object that holds a placed
+    /// document becomes the group of the art it clips by, with its effects; an envelope's type is
+    /// outlined by `text`. `None` when no placed document adds to the region.
+    pub fn with_placed_frames(&self, text: Outliner) -> Option<Node> {
+        if let Some(frame) = self.placed_frame() {
+            return Some(frame);
+        }
+        if is_live(self) {
+            let mut placed = false;
+            self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+            return placed.then(|| expanded_with_placed_frames(self, text));
+        }
+        let members = if self.clips() { 1 } else { usize::MAX };
+        let mut out: Option<Node> = None;
+        for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
+            if let Some(framed) = c.with_placed_frames(text)
+                && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+            {
+                *slot = Arc::new(framed);
+            }
+        }
+        out
     }
 
     /// The region this object clips to as one path and fill rule ([`Self::clip_shapes`]), shared

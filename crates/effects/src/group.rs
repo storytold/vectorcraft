@@ -149,8 +149,9 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// the art it draws, and type and symbol instances as their art through `hook`. A symbol instance
 /// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
 /// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
-/// art. The swatches and patterns that live-effect plug-ins painting their pieces name are looked
-/// up in `doc` ([`shape_art`]).
+/// art. A placed document takes part as its art, and in a clipping path as its frame. The swatches
+/// and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
+/// ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -186,7 +187,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 let region = |m: &Node| if matches!(m.kind, NodeKind::SymbolInstance { .. }) { None } else { hook?(m) };
                 let clipping_path = usize::from(n.clips());
                 for c in children.iter().take(clipping_path) {
-                    leaves(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, out);
+                    let framed = c.with_placed_frames(Some(&crate::outline_text));
+                    leaves(doc, framed.as_ref().unwrap_or(c), hook.is_some().then_some(&region as OutlineHook), nodes, out);
                 }
                 for c in children.iter().skip(clipping_path) {
                     leaves(doc, c, hook, nodes, out);

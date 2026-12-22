@@ -37,7 +37,7 @@ use crate::reshape::{
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
     GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
+    has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, outline_text, reshape,
 };
 
 pub(crate) fn item_effects(item: &AppearanceItem) -> &[vectorcraft_doc::Effect] {
@@ -56,6 +56,11 @@ pub(crate) fn clear_item_effects(item: &mut AppearanceItem) {
 
 /// Does anything in `n`'s subtree need baking?
 pub fn needs_bake(n: &Node) -> bool {
+    needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
+}
+
+/// Does `n` itself need baking, whatever its members need?
+fn needs_own_bake(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
         || has_adjustment(n)
@@ -69,7 +74,6 @@ pub fn needs_bake(n: &Node) -> bool {
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
         || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
 fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
@@ -775,6 +779,16 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // An object whose own mask's art alone holds placed instances stays as it is here.
     if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
+    }
+    // A clipping path clips by the frames of its placed documents, not by their art. An object that
+    // only holds members to bake stays as it is, so that a live object is evaluated after them. A
+    // blend is evaluated first, since its steps lie between placed documents, not between a baked
+    // frame and a placed document.
+    if baking_clipping_path()
+        && (needs_own_bake(n) || matches!(n.kind, NodeKind::Blend { .. }))
+        && let Some(framed) = n.with_placed_frames(Some(&outline_text))
+    {
+        return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
     if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
