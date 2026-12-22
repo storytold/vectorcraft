@@ -105,8 +105,9 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             Navigation::of(app),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
-            // bar. The interface language they named stays in.
+            // bar. Language and number format changes can resize their reserved rooms.
             lang,
+            readout_format(app).generation(),
             super::control_bar::SnapChecks::of(app),
             app.ui.status_bar_show,
             info_text(app, &held).0,
@@ -141,7 +142,7 @@ fn pointer_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     // With no hover point the axes stay empty and keep their width.
     let (pointer, suffix) = pointer_readout(app, format);
     Row::new().gap(Gap::Item).show(ui, |ui, _| {
-        let pointer = PointerReadout { texts: &pointer, suffix };
+        let pointer = PointerReadout { texts: &pointer, suffix, format_version: format.generation(), format };
         let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
     });
 }
@@ -153,7 +154,7 @@ fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let times = timing_readout(app, format, render, ui_name);
     Row::new().gap(Gap::Item).show(ui, |ui, _| {
-        let timings = Timings { times: &times, render_name: render, ui_name };
+        let timings = Timings { times: &times, render_name: render, ui_name, format_version: format.generation(), format };
         let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
     });
 }
@@ -486,6 +487,9 @@ struct PointerReadout<'a> {
     texts: &'a [String; 2],
     /// The General unit's suffix, which sizes each readout's room.
     suffix: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
 }
 
 /// The formatted numeric sample that reserves space for each pointer coordinate.
@@ -497,7 +501,7 @@ pub(super) fn pointer_sample(format: &craft::i18n::Format) -> String {
 fn show_pointer(p: &mut PointerReadout<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::POINTER_RUNS.with(|n| n.set(n.get() + 1));
-    let sample = pointer_sample(Env::of(ui).format());
+    let sample = pointer_sample(p.format);
     for (axis, text) in ["X", "Y"].into_iter().zip(p.texts) {
         Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: {sample} {}", p.suffix)).show(ui);
     }
@@ -513,6 +517,9 @@ struct Timings<'a> {
     render_name: &'a str,
     /// The name the UI readout starts with, which sizes its room.
     ui_name: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
 }
 
 /// The timings of the status bar, from [`Timings`].
@@ -521,8 +528,7 @@ fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
     tests::TIMING_RUNS.with(|n| n.set(n.get() + 1));
     let [render, frame, fps] = p.times;
     let readout = |text: &str, sample: String| Text::new(text.to_owned()).shade(Shade::Faint).sample(sample);
-    let env = Env::of(ui);
-    let format = env.format();
+    let format = p.format;
     let sample = format.number_ungrouped(8888.8, 1);
     readout(render, format!("{} {sample} ms", p.render_name)).show(ui);
     readout(frame, format!("{} {sample} ms", p.ui_name)).show(ui);

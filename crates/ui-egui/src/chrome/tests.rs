@@ -857,6 +857,7 @@ fn status_readouts_use_regional_numbers_without_changing_document_values() {
     assert!(arabic.iter().any(|t| t.text == "٦٠ fps"));
     assert_eq!(bar.app().hover_doc, pointer);
     assert_eq!(bar.app().session.general_unit(), unit);
+    let reserved_x = bar.find(&status_text(&arabic, "X:").text).expect("X readout exposes its reserved room").rect.width();
     bar.app().run("view.statusBarShow", json!({"show": "undos"})).unwrap();
     let format = craft::i18n::Format::from_tag("ar-EG");
     assert_eq!(bar.app().host.language_code(), "en");
@@ -870,6 +871,22 @@ fn status_readouts_use_regional_numbers_without_changing_document_values() {
         format!("Undos: {}  Redos: {}", format.integer(history.undo.len() as u64), format.integer(history.redo.len() as u64))
     };
     assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == expected));
+
+    // Measure the localized sample as a real Text in the same fixture and type role.
+    let reference = format!("X: {sample} {}", unit.suffix());
+    let shown = reference.clone();
+    bar.draw(move |_, ui| {
+        use craft::ui::contract::{Show as _, ShowContainer as _};
+        use craft::ui::display::{Shade, Text};
+        use craft::ui::layout_components::Row;
+        use craft::ui::style::TypeRole;
+        Row::new().show(ui, |ui, _| {
+            Text::new(shown.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(shown.clone()).show(ui);
+        });
+    });
+    bar.settle();
+    let reference_width = bar.find(&reference).expect("localized sample is visible").rect.width();
+    assert!((reserved_x - reference_width).abs() <= 1.0, "Arabic X reserves {reserved_x} pt, its localized sample measures {reference_width} pt");
 }
 
 /// The status message stays where it is as the pointer enters the canvas and leaves it, and the coordinates show only
