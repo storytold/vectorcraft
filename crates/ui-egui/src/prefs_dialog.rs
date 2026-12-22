@@ -436,7 +436,7 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
 }
 
 /// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
-/// key or a value of the wrong kind.
+/// key, a value of the wrong kind, or a request to enable inverted text selection in an unsupported window.
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
     let category = (key == "__category").then(|| value.as_str().map(|name| (name, categories(app).find(|c| c.eq_ignore_ascii_case(name)))));
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
@@ -450,6 +450,13 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
         "__search" => {
             w.state.search = value.as_str().ok_or("`__search` takes text")?.to_string();
             Ok(())
+        }
+        "invertTextSelection" => {
+            let value = vectorcraft_engine::cmd::prefscmds::validate(key, &value)?;
+            if value == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                return Err(tl!("This window cannot invert the colors under selected text.").to_string());
+            }
+            w.put(key, &value)
         }
         _ => w.put(key, &value),
     }

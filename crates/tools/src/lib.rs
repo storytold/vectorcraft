@@ -132,8 +132,10 @@ pub enum Overlay {
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
-    /// Translucent filled quad (text selection highlight), RGBA.
+    /// Translucent filled quad, RGBA.
     Highlight { quad: [Point; 4], color: [u8; 4] },
+    /// A quad over selected text, highlighted as the preferences ask: tinted, or with the colors under it inverted.
+    TextSelection { quad: [Point; 4] },
     /// A colour chip of fixed screen size (a gradient stop), RGBA; ringed when selected.
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.

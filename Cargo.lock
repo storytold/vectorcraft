@@ -8734,6 +8734,7 @@ dependencies = [
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-overlay-gpu",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9127,6 +9128,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-overlay-gpu"
+version = "0.25.3"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "wgpu",
+]
+
+[[package]]
 name = "vectorcraft-pdf"
 version = "0.25.3"
 dependencies = [
@@ -9462,6 +9473,7 @@ dependencies = [
  "serde_json",
  "vectorcraft-engine",
  "vectorcraft-format",
+ "vectorcraft-overlay-gpu",
  "vectorcraft-text",
  "vectorcraft-ui-egui",
  "wasm-bindgen",

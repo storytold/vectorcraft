@@ -11,7 +11,7 @@ use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
 use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce};
-use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
+use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, PaintSlot, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft_geom::BezPath;
@@ -19,6 +19,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
 
 use super::artboards::names_an_artboard;
+use super::text_highlight::SelectedText;
 use super::{VectorcraftApp, tool_adapter};
 
 /// The part key of a hover tip's disc.
@@ -33,7 +34,7 @@ pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
-pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
+pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay], text_inversion: PaintSlot) {
     let rect = space.view.rect;
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let in_gesture = tool_adapter::in_gesture(app, ui.ctx());
@@ -43,6 +44,15 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
+    let invert = app.services.invert_triangles.as_ref().filter(|_| app.session.prefs.invert_text_selection);
+    let selected_text = |ui: &mut egui::Ui| {
+        if overlays.iter().any(|o| matches!(o, Overlay::TextSelection { .. })) {
+            ui.push_id("selected-text", |ui| SelectedText::new(overlays, invert).show_at(ui, rect));
+        }
+    };
+    if invert.is_some() {
+        super::paint_into(ui, text_inversion, selected_text);
+    }
     ui.push_id("tool-lines", |ui| {
         KeptLines { common: Common::new(), lists }.show_at(ui, rect);
     });
@@ -51,6 +61,10 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
     for (i, list) in lists.into_iter().enumerate() {
+        // The tint lies over the extras and under the tool's own marks.
+        if i == 1 && invert.is_none() {
+            selected_text(ui);
+        }
         ui.push_id(("tool-marks", i), |ui| {
             ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
         });
@@ -101,8 +115,8 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
     }
 }
 
-/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`] or
-/// [`KeptLines`].
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`],
+/// [`KeptLines`] or [`SelectedText`].
 fn is_control(o: &Overlay) -> bool {
     match o {
         Overlay::Marquee(_)
@@ -122,6 +136,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::Measure { .. }
         | Overlay::ValueBox { .. }
         | Overlay::Highlight { .. }
+        | Overlay::TextSelection { .. }
         | Overlay::Swatch { .. }
         | Overlay::GridLine { .. }
         | Overlay::GridSnapGuide { .. }
@@ -351,8 +366,9 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                     draw.stroke(&PaintShape::Circle(c, CHIP_RING), StrokeWidth::Medium, style.accent);
                 }
             }
-            // Controls of their own, a kept line, or a tip: nothing to paint here.
+            // Controls of their own, a kept line, selected text, or a tip: nothing to paint here.
             Overlay::Marquee(_)
+            | Overlay::TextSelection { .. }
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
             | Overlay::Band { .. }

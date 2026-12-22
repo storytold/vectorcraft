@@ -15059,6 +15059,16 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   highlight. `document.setup` ignores this key and adds a `warnings` entry that names `prefs.set` to its reply. A file
   saved with the key in its Document Setup still opens and keeps the value it was saved with, and the preference
   decides whether that file shows the highlight.
+- `invertTextSelection` (off by default, VectorCraft's own): Preferences › Type › Invert Colors Under Selected Text. On,
+  text selected with a Type tool is highlighted by inverting the colors under it, with a light line and dark halo in
+  the theme's overlay colors around it. Off, a blue tint marks the selection. The desktop app inverts in windows
+  drawn with wgpu, and the browser app on WebGPU and WebGL2. A window with an sRGB surface or drawn with the OpenGL
+  renderer keeps the tint. A selection also keeps the tint if it is too complex to cut into parts that do not overlap
+  within the frame's work limit, such as several hundred parts that all overlap each other. In a window that cannot invert colors,
+  the Preferences row stays enabled while the setting is on so you can turn it off. The row dims when the setting is off.
+  Where no window can invert colors, `prefs.set`, `prefs.list` and `prefs.import` store the value and add a
+  `warnings` entry while it is on.
+  In Preferences, `ui.dialog.set` refuses `true` and `"true"` for this field when the window cannot invert colors and still accepts `false` and `"false"`.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"values":{"typeSizeIncrement":4,"trackingIncrement":50}}}}
@@ -15348,7 +15358,8 @@ holds every preference `prefs.list` lists and the `eyedropper`, `perspectiveWidg
 `recoveryFolder`, `templatesFolder`) and saved presets. An export over 1 MB, the most `prefs.import` reads, is an error and writes nothing.
 `prefs.import {path | data}` applies such a file and replies `{imported}`, the number of preferences it
 set. The reply also has `warnings?: [string]` when the file sets `regularWidthTabTitles` to true on a build without
-the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
+the condensed tab-title face, or `invertTextSelection` to true without a window that can invert the colors under
+selected text. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
 value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
