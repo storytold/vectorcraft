@@ -90,6 +90,27 @@ fn two_circles_get_four_tangents_at_the_exact_points_as_one_undo_step() {
     assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()), "one undo step removes them all");
 }
 
+/// A live ellipse of 3 or 5 anchors is measured as drawn, like the plain path with the same outline:
+/// its curves are fitted to the bounds and stray from the exact ellipse, so lines to that would miss
+/// them.
+#[test]
+fn a_live_ellipse_of_another_anchor_count_than_four_is_measured_as_drawn() {
+    for anchors in [3, 5] {
+        let found = [true, false].map(|live| {
+            let mut s = session();
+            let a = circle(&mut s, 100.0, 200.0, 20.0);
+            let p = json!({"x": 260, "y": 120, "width": 200, "height": 160, "anchors": anchors, "live": live});
+            let b = id_of(&s.execute("shape.ellipse", &p).unwrap());
+            assert_eq!(s.doc().unwrap().doc.node(b).unwrap().live_shape().is_some(), live);
+            select(&mut s, &[a, b]);
+            let r = s.execute(C, &json!({})).unwrap();
+            lines(&s, &r)
+        });
+        assert_eq!(found[0].len(), 4, "{anchors} anchors: {found:?}");
+        assert!(found[0].iter().all(|(p, q)| has_line(&found[1], *p, *q)), "{anchors} anchors: {found:?}");
+    }
+}
+
 #[test]
 fn turned_ellipses_are_measured_exactly() {
     let mut s = session();

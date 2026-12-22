@@ -308,6 +308,33 @@ fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
     found
 }
 
+#[test]
+fn document_setup_scrolls_to_the_last_general_option_above_its_footer() {
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 220.0));
+    let mut h = window_in(screen.size());
+    h.state_mut().run("file.documentSetup", json!({})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let top = seen(&h, screen);
+    assert!(top.iter().any(|(text, _)| text == "OK"), "the footer is initially in reach");
+    let at = top.iter().find(|(text, _)| text.trim_end_matches(':') == "Units").expect("the General tab's first row").1.center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for _ in 0..30 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::default(),
+            source: egui::MouseWheelSource::Unknown,
+        });
+        step(&mut h);
+    }
+    let end = seen(&h, screen);
+    assert!(end.iter().any(|(text, _)| text == "Highlight Substituted Glyphs"), "the last option scrolls into view");
+    assert!(end.iter().any(|(text, _)| text == "OK"), "the footer stays in reach");
+}
+
 /// Dialogs whose lists or rows fit themselves to the screen stay on a short screen with every
 /// button and their lists in reach, by scrolling when their lists or rows are at their smallest.
 #[test]

@@ -71,8 +71,8 @@ pub(crate) struct BrushCache {
     /// The names and art of the document's patterns and symbols ([`definitions`]) when the library
     /// was last validated, the art held weakly as the pattern tiles hold theirs.
     definitions: Vec<(String, Weak<Node>)>,
-    /// Brush art per (node id, stroke item index, [`path_key`] of the stroked path).
-    pub(crate) entries: FrameCache<(u64, usize, u64), Entry>,
+    /// Brush art per (node id, stroke item index, [`path_key`] of the stroked path, coverage mode).
+    pub(crate) entries: FrameCache<(u64, usize, u64, bool), Entry>,
     /// How many times [`Renderer::draw_brush`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
@@ -251,14 +251,24 @@ fn path_key(bp: &BezPath) -> u64 {
 impl Renderer {
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
     /// unknown (the caller then draws a plain stroke).
-    pub(crate) fn draw_brush(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, st: &StrokeLayer) -> bool {
+    pub(crate) fn draw_brush(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        bp: &BezPath,
+        st: &StrokeLayer,
+        source: &AppearanceItem,
+    ) -> bool {
         if st.brush.is_none() {
             return false;
         }
         self.brushes.library(f.doc, self.stamp);
         let Some(brush) = self.brushes.stroke(st) else { return false };
-        let idx = n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(s) if std::ptr::eq(s, st))).unwrap_or(usize::MAX);
-        let key = (n.id.0, idx, path_key(bp));
+        // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
+        // so two brushed rows of the same node still have independent cached pieces.
+        let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
+        let key = (n.id.0, idx, path_key(bp), f.opts.coverage_opacity);
         let stamp = self.stamp;
         let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
             let (pieces, blend) = vectorcraft_brush::drawing_pieces(f.doc, &brush, bp, st, Some(plate));
@@ -339,6 +349,29 @@ mod tests {
 
     fn dark(p: [u8; 4]) -> bool {
         (p[0] as u32 + p[1] as u32 + p[2] as u32) < 200
+    }
+
+    #[test]
+    fn coverage_reuses_multiple_brush_rows_independently_of_the_regular_render() {
+        let mut d = doc_with_line(Some("3 pt. Round"), 4.0);
+        let layer = d.layers[0].id;
+        let node = std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+        let first = node.appearance.stroke_mut().unwrap();
+        first.opacity = 0.5;
+        let mut second = first.clone();
+        second.width = 12.0;
+        second.opacity = 0.7;
+        node.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+
+        let opts = RenderOptions { background: Some([255; 4]), coverage_opacity: true, ..Default::default() };
+        let mut renderer = Renderer::new();
+        let coverage = renderer.render(&d, 200, 100, Affine::IDENTITY, &opts);
+        let first_count = renderer.brushes.made;
+        assert!(first_count >= 2);
+        render(&mut renderer, &d);
+        let count = renderer.brushes.made;
+        assert_eq!(renderer.render(&d, 200, 100, Affine::IDENTITY, &opts).pixels, coverage.pixels);
+        assert_eq!(renderer.brushes.made, count, "both coverage rows remain cached after regular drawing");
     }
 
     #[test]

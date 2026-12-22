@@ -693,6 +693,33 @@ fn a_selected_guide_uses_the_final_angle_in_one_frame() {
     assert_eq!(undo_depth(&app), depth + 1, "one undo step for both increments");
 }
 
+#[test]
+fn a_selected_guide_shows_and_sets_its_absolute_angle() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        assert_eq!(degrees(&p, "Angle"), Some(90.0), "{name}: an upright guide is at 90° from horizontal");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: Rotate remains a relative increment");
+        let depth = undo_depth(&p.app());
+        p.type_into("Angle", "30");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(30.0), "{name}: the field reads the new orientation");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: setting an orientation is one undo step");
+        p.type_into("Angle", "210");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: the same undirected line needs no edit");
+        p.type_into("Angle", "-15");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(-15.0), "{name}: the new value is absolute, not incremental");
+        p.app().run("guide.add", json!({"pos": 200, "vertical": false})).unwrap();
+        p.app().run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        p.frame();
+        assert!(!p.enabled("Angle"), "{name}: multiple guides have no single angle property");
+        assert!(p.enabled("Rotate"), "{name}: relative rotation of several guides is still available");
+    }
+}
+
 /// Escape in a guide Rotate field drops its typed angle and leaves another interaction's preview running.
 #[test]
 fn canceling_a_guide_rotate_edit_keeps_another_preview_running() {

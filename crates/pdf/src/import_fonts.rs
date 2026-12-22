@@ -8,13 +8,15 @@
 //! font program: Type 1, CFF or TrueType, simple or CID-keyed) with the width the file gives it, for
 //! the character the file says it shows (its `ToUnicode` map, or what the import reads from the
 //! font program). The first glyph of each character is kept; a line using a different glyph for
-//! that character is imported as outlines instead.
+//! that character is imported as outlines, as is a line whose ActualText names characters that
+//! its glyphs do not draw. The retained font can draw a glyph such as `fi` when the PDF maps it
+//! to several characters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kurbo::BezPath;
 use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
-use vectorcraft_text::{FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_merged_file_font};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_merged_file_font};
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes;
 /// a CJK document uses a few thousand characters).
@@ -39,7 +41,7 @@ pub(crate) struct FileFontGlyphs {
     fonts: Vec<Gathered>,
     /// Each font (family and style) by its index in `fonts`.
     index: HashMap<(String, String), usize>,
-    /// Glyphs gathered, in all.
+    /// Glyphs gathered or reserved, in all.
     count: usize,
 }
 
@@ -54,9 +56,32 @@ struct Gathered {
     glyphs: Vec<FileGlyph>,
     /// Each character's glyph, by its index in `glyphs`.
     chars: HashMap<char, usize>,
+    /// Characters drawn only in ligatures, each with room reserved for an empty glyph.
+    reserved: HashSet<char>,
+    /// The glyphs drawn for several characters (ligatures), the first of each text.
+    ligatures: Vec<FileLigature>,
+    /// Each ligature's text, by its index in `ligatures`.
+    texts: HashMap<String, usize>,
 }
 
 impl FileFontGlyphs {
+    /// Store the glyph or check that the kept font already holds the same glyph for `text`.
+    pub fn gather_or_match(&mut self, font: usize, text: &str, outline: &BezPath, advance: f64) -> bool {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if self.wants(font, ch) && vectorcraft_text::can_write_file_glyph(outline) {
+                self.add(font, FileGlyph { ch, outline: outline.clone(), advance });
+                return true;
+            }
+            return !self.conflicts(font, ch, outline, advance);
+        }
+        if self.wants_ligature(font, text) && vectorcraft_text::can_write_file_glyph(outline) {
+            self.add_ligature(font, FileLigature { text: text.to_owned(), outline: outline.clone(), advance });
+            return true;
+        }
+        self.has_ligature(font, text) && !self.ligature_conflicts(font, text, outline, advance)
+    }
+
     /// The font of `family` and `style` (made with `info` the first time): its index.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
@@ -80,6 +105,9 @@ impl FileFontGlyphs {
             others: vec![],
             glyphs: vec![],
             chars: HashMap::new(),
+            reserved: HashSet::new(),
+            ligatures: vec![],
+            texts: HashMap::new(),
         });
         self.index.insert((family.to_string(), style.to_string()), i);
         i
@@ -87,17 +115,69 @@ impl FileFontGlyphs {
 
     /// Does font `font` still want a glyph for `ch` (none gathered yet, and room for it)?
     pub fn wants(&self, font: usize, ch: char) -> bool {
-        self.count < MAX_GLYPHS && self.fonts.get(font).is_some_and(|f| f.glyphs.len() < MAX_FILE_GLYPHS && !f.chars.contains_key(&ch))
+        self.fonts.get(font).is_some_and(|f| {
+            let needed = usize::from(!f.reserved.contains(&ch));
+            !f.chars.contains_key(&ch) && self.count + needed <= MAX_GLYPHS && f.room(needed)
+        })
     }
 
-    /// Does font `font` hold a glyph for `ch` that differs from `outline` or `advance`? A font keeps
-    /// one glyph per character, so a file's other glyph for it (a stylistic alternate that maps to
-    /// the same character) can't go into it: the line it is on is kept as outlines instead.
+    /// Does font `font` still want a ligature for `text` (several characters, at most
+    /// [`MAX_LIGATURE_CHARS`]; none gathered for it yet, and room for it and its missing glyphs)?
+    pub fn wants_ligature(&self, font: usize, text: &str) -> bool {
+        let n = text.chars().count();
+        (2..=MAX_LIGATURE_CHARS).contains(&n)
+            && !text.chars().any(char::is_control)
+            && vectorcraft_text::has_single_ligature_segment(text)
+            && self.count < MAX_GLYPHS
+            && self.fonts.get(font).is_some_and(|f| {
+                if f.texts.contains_key(text) || !f.room(1) {
+                    return false;
+                }
+                let missing: HashSet<_> = text.chars().filter(|ch| !f.chars.contains_key(ch) && !f.reserved.contains(ch)).collect();
+                let needed = 1 + missing.len();
+                self.count + needed <= MAX_GLYPHS && f.room(needed)
+            })
+    }
+
+    /// Does font `font` hold a ligature for `text`? A glyph for several characters it doesn't hold
+    /// (no room, or too many characters) keeps its line as outlines.
+    pub fn has_ligature(&self, font: usize, text: &str) -> bool {
+        self.fonts.get(font).is_some_and(|f| f.texts.contains_key(text))
+    }
+
+    /// Does font `font` hold a ligature for `text` that differs from `outline` or `advance`? As
+    /// with [`Self::conflicts`], the line with the other glyph is kept as outlines.
+    pub fn ligature_conflicts(&self, font: usize, text: &str, outline: &BezPath, advance: f64) -> bool {
+        self.fonts
+            .get(font)
+            .and_then(|f| f.texts.get(text).and_then(|&i| f.ligatures.get(i)))
+            .is_some_and(|l| l.outline != *outline || l.advance != advance)
+    }
+
+    /// Gather `ligature` for font `font`.
+    pub fn add_ligature(&mut self, font: usize, ligature: FileLigature) {
+        if !self.wants_ligature(font, &ligature.text) {
+            return;
+        }
+        if let Some(f) = self.fonts.get_mut(font) {
+            for ch in ligature.text.chars() {
+                if !f.chars.contains_key(&ch) && f.reserved.insert(ch) {
+                    self.count += 1;
+                }
+            }
+            f.texts.insert(ligature.text.clone(), f.ligatures.len());
+            f.ligatures.push(ligature);
+            self.count += 1;
+        }
+    }
+
+    /// Does font `font` lack the standalone glyph for `ch`, or hold a different outline or advance?
+    /// A line with a glyph the kept font cannot draw stays as outlines.
     pub fn conflicts(&self, font: usize, ch: char, outline: &BezPath, advance: f64) -> bool {
         self.fonts
             .get(font)
             .and_then(|f| f.chars.get(&ch).and_then(|&i| f.glyphs.get(i)))
-            .is_some_and(|g| g.outline != *outline || g.advance != advance)
+            .is_none_or(|g| g.outline != *outline || g.advance != advance)
     }
 
     /// Gather `glyph` for font `font`.
@@ -106,9 +186,11 @@ impl FileFontGlyphs {
             return;
         }
         if let Some(f) = self.fonts.get_mut(font) {
+            if !f.reserved.remove(&glyph.ch) {
+                self.count += 1;
+            }
             f.chars.insert(glyph.ch, f.glyphs.len());
             f.glyphs.push(glyph);
-            self.count += 1;
         }
     }
 
@@ -117,7 +199,7 @@ impl FileFontGlyphs {
     pub fn keep(self, images: &mut HashMap<String, ImageBlob>) -> HashMap<(String, String), String> {
         let mut kept = HashMap::new();
         for f in self.fonts {
-            let Some(bytes) = build_merged_file_font(&f.info, &f.others, &f.glyphs) else { continue };
+            let Some(bytes) = build_merged_file_font(&f.info, &f.others, &f.glyphs, &f.ligatures) else { continue };
             let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
             let base = blob.content_key();
             let mut key = base.clone();
@@ -130,6 +212,13 @@ impl FileFontGlyphs {
             kept.insert((f.family, f.style), key);
         }
         kept
+    }
+}
+
+impl Gathered {
+    /// Does the font have room for `needed` more glyphs, counting those already reserved?
+    fn room(&self, needed: usize) -> bool {
+        self.glyphs.len() + self.ligatures.len() + self.reserved.len() + needed <= MAX_FILE_GLYPHS
     }
 }
 
@@ -199,5 +288,66 @@ mod tests {
             assert_eq!(face.merged_postscript_names(), want);
             assert_eq!("abc".chars().filter(|c| face.covers(*c)).collect::<String>(), "abc");
         }
+    }
+
+    /// A glyph for several characters is gathered once per text, a second glyph for the same text
+    /// conflicts as one for a character does, and the font kept draws the first.
+    #[test]
+    fn a_ligature_is_gathered_once_and_another_glyph_for_it_conflicts() {
+        use kurbo::Shape;
+        let shape = |w: f64| kurbo::Rect::new(0.0, 0.0, w, 700.0).to_path(0.1);
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", || FileFontInfo { family: "F".into(), style: "Regular".into(), ..Default::default() });
+        g.add(font, FileGlyph { ch: 'i', outline: shape(200.0), advance: 250.0 });
+        assert!(!g.wants_ligature(font, "f"), "one character is a glyph, not a ligature");
+        let too_long: String = std::iter::repeat_n('f', MAX_LIGATURE_CHARS + 1).collect();
+        assert!(!g.wants_ligature(font, &too_long));
+        assert!(g.wants_ligature(font, "fi"));
+        g.add_ligature(font, FileLigature { text: "fi".into(), outline: shape(500.0), advance: 550.0 });
+        assert!(!g.wants_ligature(font, "fi"), "gathered once");
+        assert!(g.has_ligature(font, "fi"));
+        assert!(!g.has_ligature(font, "fl"));
+        assert!(!g.has_ligature(font, &too_long));
+        assert!(!g.ligature_conflicts(font, "fi", &shape(500.0), 550.0), "the same glyph again");
+        assert!(g.ligature_conflicts(font, "fi", &shape(400.0), 550.0), "another outline");
+        assert!(g.ligature_conflicts(font, "fi", &shape(500.0), 600.0), "another width");
+        assert!(!g.ligature_conflicts(font, "fl", &shape(400.0), 550.0), "nothing gathered for fl");
+        // A second glyph for the text is not gathered over the first.
+        g.add_ligature(font, FileLigature { text: "fi".into(), outline: shape(300.0), advance: 900.0 });
+        assert_eq!(g.count, 3);
+        let mut images = HashMap::new();
+        let kept = g.keep(&mut images);
+        let face = vectorcraft_text::FontDb::global().keep_file_font(&images[&kept[&("F".to_string(), "Regular".to_string())]]).unwrap();
+        assert!(face.covers('f'), "f is mapped for the ligature");
+        assert!(face.covers('i'));
+    }
+
+    #[test]
+    fn a_ligature_needs_room_for_its_missing_glyphs() {
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", FileFontInfo::default);
+        g.fonts[font].glyphs.resize_with(MAX_FILE_GLYPHS - 1, || FileGlyph { ch: 'i', outline: BezPath::new(), advance: 0.0 });
+        assert!(!g.wants_ligature(font, "ff"));
+        g.fonts[font].glyphs.truncate(MAX_FILE_GLYPHS - 2);
+        assert!(g.wants_ligature(font, "ff"));
+        g.add_ligature(font, FileLigature { text: "ff".into(), outline: BezPath::new(), advance: 0.0 });
+        assert!(!g.wants(font, 'l'));
+        assert!(g.conflicts(font, 'l', &BezPath::new(), 0.0), "a glyph that cannot be kept leaves its line as outlines");
+        g.add(font, FileGlyph { ch: 'f', outline: BezPath::new(), advance: 0.0 });
+        assert!(g.fonts[font].chars.contains_key(&'f'));
+        assert_eq!(g.count, 2);
+    }
+
+    #[test]
+    fn a_glyph_the_font_cannot_write_is_not_gathered() {
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", FileFontInfo::default);
+        let mut invalid = BezPath::new();
+        invalid.move_to((0.0, 0.0));
+        invalid.line_to((f64::NAN, 10.0));
+        assert!(!g.gather_or_match(font, "fi", &invalid, 600.0));
+        assert!(!g.has_ligature(font, "fi"));
+        assert!(g.gather_or_match(font, "a", &BezPath::new(), 500.0));
+        assert_eq!(g.count, 1);
     }
 }

@@ -622,15 +622,36 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
 
 /// The weight field in a row labelled `label` with the side label `side`: the field response and the output of
 /// the number field when the row's body ran.
-fn weight_row(
-    app: &VectorcraftApp,
-    ui: &mut Ui,
-    label: &'static str,
-    side: SideLabel,
-    weight: Option<f64>,
-    target: &EditTarget,
-) -> Inner<Response, NumberOutput> {
-    Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, target).show(ui))
+fn weight_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Inner<Response, NumberOutput> {
+    let key = ui.scope_id().with(("stroke-weight-target", label));
+    let mut gesture = ui.data(|data| data.get_temp::<FieldGesture>(key)).unwrap_or_default();
+    let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()));
+    let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, &target).show(ui));
+    if let Some(out) = &field.inner
+        && !out.edit.events.is_empty()
+    {
+        apply_weight(app, out, WeightTarget::Shown);
+        remember_weight_target(&mut gesture, &target, &out.edit.events, edit_target(app, ui.ctx()));
+    }
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        ui.data_mut(|data| data.insert_temp(key, gesture));
+    }
+    field
+}
+
+/// The field's own committed revision still belongs to the same edit destination. Retain its
+/// key until outside artwork or selection changes; otherwise a finished wheel run appears to the
+/// shared input as a changed target and its following wheel turns are blocked.
+fn remember_weight_target<T>(gesture: &mut FieldGesture, target: &EditTarget, events: &craft::behavior::EditEvents<T>, produced: EditTarget) {
+    for event in events.iter() {
+        match event {
+            EditEvent::Begin { .. } | EditEvent::Update { .. } | EditEvent::Commit { .. } | EditEvent::Set { .. } => {
+                gesture.held = Some((target.clone(), produced.clone()));
+            }
+            EditEvent::Cancel { .. } => gesture.held = None,
+            _ => {}
+        }
+    }
 }
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
@@ -639,19 +660,27 @@ fn weight_row(
 /// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320). Returns whether
 /// the popover is open after this pass.
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
+    link_field_for(app, ui, label, weight, false)
+}
+
+pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
+    link_field_for(app, ui, label, weight, true)
+}
+
+fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let target = edit_target(app, ui.ctx());
-    let field = weight_row(app, ui, label, side, weight, &target);
+    let field = weight_row(app, ui, label, side, weight);
     let open_id = field.output.id.with("stroke_popover_open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) };
     if let Some(out) = field.inner {
-        apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
     Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
         Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
-    ui.data_mut(|d| d.insert_temp(open_id, open));
+    if !properties {
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+    }
     open
 }
 
@@ -716,12 +745,8 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
+    dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight));
     let mut target = edit_target(app, ui.ctx());
-    let weight_out = dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner);
-    if let Some(out) = weight_out {
-        apply_weight(app, &out, WeightTarget::Shown);
-        target = edit_target(app, ui.ctx());
-    }
     if app.ui.stroke_panel.hide_options {
         app.ui.stroke_panel.editor_gesture.held = None;
         app.ui.stroke_panel.scale_gesture.held = None;
@@ -758,11 +783,13 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
     let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
     let mut updated = false;
-    let custom: Vec<Arrowhead> = app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).collect();
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
-        .chain(custom.into_iter().map(Some))
-        .map(|a| Entry::new(a.clone(), arrow_name(a.as_ref())))
+        .chain(app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).map(Some))
+        .map(|a| {
+            let name = arrow_name(a.as_ref());
+            Entry::new(a, name)
+        })
         .collect();
     let heads = [
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
@@ -1360,6 +1387,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weight_target_retains_committed_own_edit_and_resets_on_an_external_edit() {
+        let (mut app, _) = profiled_line(None);
+        let ctx = egui::Context::default();
+        let mut gesture = FieldGesture::default();
+        let start = gesture_target(&mut gesture, edit_target(&app, &ctx));
+        app.run("stroke.set", json!({"weight": 7.0})).unwrap();
+        let produced = edit_target(&app, &ctx);
+        let events = craft::behavior::EditEvents::from(EditEvent::commit(GestureId::new(1), Mixed::Same(6.0), 7.0));
+        remember_weight_target(&mut gesture, &start, &events, produced.clone());
+        assert_eq!(gesture_target(&mut gesture, produced), start);
+        app.run("stroke.set", json!({"weight": 8.0})).unwrap();
+        assert_ne!(gesture_target(&mut gesture, edit_target(&app, &ctx)), start);
+        assert!(gesture.held.is_none());
+    }
+
+    #[test]
+    fn consecutive_weight_wheel_runs_do_not_retarget_the_field() {
+        let (mut app, _) = profiled_line(None);
+        app.run("stroke.set", json!({"weight": 1.0})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.wheel_field("Weight", 1);
+        panel.end_wheel();
+        let first = current_stroke(&panel.app()).unwrap().width;
+        assert!(first > 1.0, "the first wheel run changed the stroke");
+        panel.wheel_on("Weight", 1);
+        panel.end_wheel();
+        assert!(current_stroke(&panel.app()).unwrap().width > first, "the next wheel run still changes the stroke");
     }
 
     #[test]

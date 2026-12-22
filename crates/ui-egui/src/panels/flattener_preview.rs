@@ -416,10 +416,11 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     [REFRESH, SHOW_OPTIONS, FIT_IN_WINDOW, SAVE_PRESET].into_iter().map(|id| PanelRow::Command(CommandRef::new(id))).collect()
 }
 
-/// The states of the menu's rows: Refresh needs a document, Show Options is checked while the options show.
+/// The states of the menu's rows: Refresh needs a document, and the options row names the action it will take.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()).title(tl!("Refresh")));
-    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options).title(tl!("Show Options")));
+    let options = if app.ui.flattener_preview.show_options { tl!("Hide Options") } else { tl!("Show Options") };
+    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().title(options));
     states.set(CommandRef::new(FIT_IN_WINDOW), CommandState::new().title(tl!("Fit in Window")));
     states.set(CommandRef::new(SAVE_PRESET), CommandState::new().title(tl!("Save Transparency Flattener Preset…")));
 }
@@ -477,6 +478,23 @@ mod tests {
             out.textures_delta.clear();
         }
         ctx
+    }
+
+    #[test]
+    fn the_options_menu_names_the_next_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let state = |app: &VectorcraftApp| {
+            let mut states = CommandStates::new();
+            menu_states(app, &mut states);
+            states.get(&CommandRef::new(SHOW_OPTIONS)).cloned()
+        };
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
+        app.run(SHOW_OPTIONS, json!({})).unwrap();
+        assert!(app.ui.flattener_preview.show_options);
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Hide Options"))));
+        app.run(SHOW_OPTIONS, json!({})).unwrap();
+        assert!(!app.ui.flattener_preview.show_options);
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
     }
 
     #[test]

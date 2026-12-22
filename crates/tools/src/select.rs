@@ -406,8 +406,11 @@ impl MoveSnap {
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -497,8 +500,11 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
