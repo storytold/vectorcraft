@@ -185,11 +185,10 @@ pub(crate) fn compose(
     start_credit: &dyn Fn(usize) -> f64,
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
-    custom: &[CustomSpacing],
+    (flex, custom): (&[Flex], &[CustomSpacing]),
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
-    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, flex, custom, p)
+    compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, (flex, custom), p)
 }
 
 /// [`compose`] with each line's width from `measure`, which follows where the lines above it went.
@@ -199,8 +198,7 @@ pub(crate) fn compose_with<M: Measure>(
     start_credit: &dyn Fn(usize) -> f64,
     end_credit: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
-    custom: &[CustomSpacing],
+    (flex, custom): (&[Flex], &[CustomSpacing]),
     p: &Params,
 ) -> Option<Vec<(usize, bool)>> {
     let n = g.len();

@@ -174,10 +174,10 @@ fn compose_para(
         // Both passes share the placements tried and one search budget.
         let mirror = mirrors_indents(para, rtl, cx.vertical);
         let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
-        let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, custom, p);
+        let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, (flex, custom), p);
         return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
-    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, custom, &params(tolerance)))
+    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, (flex, custom), &params(tolerance)))
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
@@ -528,6 +528,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
         };
         let hyphenate = (para.hyphenate && (*hyphen_limit == 0 || *hyphen_run < *hyphen_limit)).then_some((&para.hyphenation, *zone));
         let glyphs: &[SGlyph] = sg;
+        let custom_pairs = *custom_pairs;
         // The line broken in room `width` wide: its end, whether it ends with a hyphen, and whether
         // it pushed characters in.
         let break_in = |width: f64| match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
