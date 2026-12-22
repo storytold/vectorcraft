@@ -574,8 +574,9 @@ fn apply_transform_moving_guides(
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
-        if sc.repeater_extent || p.get("repeaterExtent").is_some() {
-            options["repeaterExtent"] = json!(sc.repeater_extent);
+        // Transform Again reads a missing repeaterExtent as false.
+        if sc.repeater_extent {
+            options["repeaterExtent"] = json!(true);
         }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
