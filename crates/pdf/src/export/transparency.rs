@@ -256,6 +256,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return self.reaches(n, page)
                 && match (&n.kind, page) {
                     (NodeKind::Text(t), Some(page)) => self.text_reaches(n, t, page),
+                    (NodeKind::SymbolInstance { symbol, xf }, _) => self.instance_fits(n, symbol, *xf, page.is_some()),
                     _ => true,
                 };
         }
@@ -406,13 +407,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return match &n.kind {
                 NodeKind::SymbolInstance { symbol, xf } => {
                     let Some(sym) = self.ex.symbols.symbol(symbol) else { return false };
-                    let changed;
-                    let art = if Self::changes_symbol(n) {
-                        changed = instance_art(&sym.art, n);
-                        &changed
-                    } else {
-                        sym.art.as_ref()
-                    };
+                    let art = &*Self::shown_art(&sym.art, n);
                     let source = vectorcraft_doc::placed_document::mounted_source_xf(n, *xf, self.mounted_origin);
                     let xf = source.unwrap_or(*xf);
                     let map = doc.symbol_slice_map(symbol, xf);
@@ -513,6 +508,24 @@ impl<'s, 'a> Search<'s, 'a> {
         let Some(sym) = self.ex.symbols.symbol(name) else { return false };
         let count = *self.symbol_counts.entry(std::ptr::from_ref(sym).addr()).or_insert_with(|| sym.art.count() as u64);
         count <= self.room
+    }
+
+    /// Whether the instance `n` of the symbol `name` fits in the page's symbol objects. Only an
+    /// instance on the page (`placed`) has the transform `xf` it is drawn with, which decides how
+    /// many objects 9-slice guides cut its art into.
+    fn instance_fits(&mut self, n: &Node, name: &str, xf: Affine, placed: bool) -> bool {
+        if !self.has_room(name) {
+            return false;
+        }
+        let ex = self.ex;
+        let (true, Some(sym)) = (placed, ex.symbols.symbol(name)) else { return true };
+        let xf = vectorcraft_doc::placed_document::mounted_source_xf(n, xf, self.mounted_origin).unwrap_or(xf);
+        ex.doc.symbol_slice_map(name, xf).is_none_or(|map| map.most_placed(&Self::shown_art(&sym.art, n), ex.doc) <= self.room)
+    }
+
+    /// The art of a symbol as the instance `n` shows it.
+    fn shown_art<'n>(art: &'n Node, n: &Node) -> Cow<'n, Node> {
+        if Self::changes_symbol(n) { Cow::Owned(instance_art(art, n)) } else { Cow::Borrowed(art) }
     }
 
     /// Whether the exporter uses modified symbol art for this instance.
@@ -917,6 +930,26 @@ mod tests {
             // The file is off a page that shows other art.
             let other = Rect::new(100.0, 100.0, 200.0, 200.0);
             assert!(!ex.shows_transparency(other, room) && !ex.blends_with_paper(other, room), "{blend:?} at {opacity}: another page");
+        }
+    }
+
+    /// An instance's own opacity and blend mode count only when its art, here 2 objects, has room.
+    #[test]
+    fn an_instance_without_room_does_not_count_its_own_opacity_or_blend_mode() {
+        let page = Rect::new(0.0, 0.0, 40.0, 20.0);
+        for (opacity, blend, blends) in [(0.5, BlendMode::Normal, false), (1.0, BlendMode::Multiply, true)] {
+            let square = Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut d = Document::new(200.0, 200.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])) });
+            let id = d.alloc_id();
+            let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            (n.opacity, n.blend) = (opacity, blend);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let set = crate::PdfSettings::default();
+            let mut ex = Exporter::new(&d, &set);
+            for (room, expected) in [(1, (false, false)), (2, (true, blends))] {
+                assert_eq!((ex.shows_transparency(page, room), ex.blends_with_paper(page, room)), expected, "{blend:?} at {opacity}, room {room}");
+            }
         }
     }
 
