@@ -108,6 +108,10 @@ fn refresh(app: &mut VectorcraftApp) {
                     .map(|c| c.to_string())
                     .unwrap_or_default();
             }
+            "tutorial" => {
+                hit.label = crate::i18n::tr(lang, &hit.english_label).into();
+                hit.path = hit.english_path.iter().map(|title| crate::i18n::tr(lang, title).into()).collect();
+            }
             _ => {}
         }
         if selected == Some(index) {
@@ -175,17 +179,21 @@ fn command_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
 
 /// The tutorials, each with the entry the search ranks it by.
 fn tutorial_hits() -> Vec<(HelpEntry, Hit)> {
+    let lang = crate::i18n::current();
     let mut hits = Vec::new();
     for skill in super::learn::catalog::SKILLS {
+        let path: String = crate::i18n::tr(lang, skill.title).into();
         for tutorial in skill.tutorials {
-            let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), tutorial.title)
-                .with_path([skill.title])
-                .with_words(tutorial.id);
+            let label: String = crate::i18n::tr(lang, tutorial.title).into();
+            let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), label.clone())
+                .with_english(tutorial.title)
+                .with_path([path.clone()])
+                .with_words(format!("{} {}", skill.title, tutorial.id));
             let hit = Hit {
                 kind: "tutorial",
                 id: tutorial.id.into(),
-                label: tutorial.title.into(),
-                path: vec![skill.title.into()],
+                label,
+                path: vec![path.clone()],
                 shortcut: String::new(),
                 english_label: tutorial.title.into(),
                 english_path: vec![skill.title.into()],
