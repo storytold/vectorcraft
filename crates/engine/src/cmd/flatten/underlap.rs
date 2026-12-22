@@ -48,22 +48,22 @@ impl RegionFill {
 /// Stops where it is when the operation is cancelled.
 pub(super) fn underlap(regions: &mut Regions) {
     regions.sort_by_key(|(path, fill)| (fill.covers(), Reverse(path.anchor_count())));
-    let covers: Vec<bool> = regions.iter().map(|(_, fill)| fill.covers()).collect();
+    let first_opaque = regions.partition_point(|(_, fill)| !fill.covers());
     let bounds: Vec<Option<Rect>> = regions.iter().map(|(path, _)| path.bounds()).collect();
     let mut work = MAX_WORK;
     for k in 0..regions.len() {
-        work = work.saturating_sub(regions.len() - k);
+        // The opaque regions after this one, which still have their own outlines.
+        let start = first_opaque.max(k + 1);
+        if start >= regions.len() {
+            return;
+        }
+        work = work.saturating_sub(regions.len() - start);
         if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
             return;
         }
-        // The regions after this one still have their own outlines.
-        let (done, rest) = regions.split_at_mut(k + 1);
-        let Some((path, fill)) = done.last_mut() else { return };
-        let over = rest
-            .iter()
-            .zip(covers.iter().zip(&bounds).skip(k + 1))
-            .filter(|((_, f), (covers, _))| **covers && f.line == fill.line)
-            .filter_map(|((p, _), (_, b))| b.map(|b| (p, b)));
+        let (done, rest) = regions.split_at_mut(start);
+        let Some((path, fill)) = done.get_mut(k) else { return };
+        let over = rest.iter().zip(&bounds[start..]).filter(|((_, f), _)| f.line == fill.line).filter_map(|((p, _), b)| b.map(|b| (p, b)));
         let Some(wide) = extended(path, over, INSIDE, &mut work) else { continue };
         // A spread gradient can need more runs over the larger area than a file holds.
         if let Paint::Gradient(g) = &fill.paint
