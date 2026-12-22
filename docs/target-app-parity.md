@@ -341,14 +341,14 @@ These inventories measure availability. The following representative workflows
 record behavior observed in the candidate, independently of newer changes on main
 and pending pull requests.
 
-Twenty-one of the 23 feature-area rows below have at least one observed
-command or output result. Two rows have no runtime sample. The coverage is
+Twenty of the 23 feature-area rows below have at least one observed
+command or output result. Three rows have no runtime sample. The coverage is
 uneven across areas and does not establish a comparative depth score.
 
 | Feature area | Observed behavior in RC20 | Coverage still required |
 |---|---|---|
 | Selection, transform and align | Moving a rectangle 40 pt right and 10 pt up preserves its 100 × 60 pt size and places it at (50, 10). | Selection hits, modifiers, align and distribute interactions. |
-| Drawing tools | Polygon and Star accept edge lengths of 30 and 24 pt respectively, with the expected six and ten edges. A cubic path translates with all points preserved. | Pen handle gestures, freehand drawing, Shaper and tool modifiers. |
+| Drawing tools | Polygon and Star accept edge lengths of 30 and 24 pt respectively, with the expected six and ten edges. A cubic path translates with all points preserved. Draw Behind places a new ellipse behind existing artwork, and Draw Normal places the next rectangle on top. SVG paint order matches this order. | Pen handle gestures, freehand drawing, Shaper and tool modifiers. |
 | Path operations | Unite combines overlapping rectangles into one 120 × 60 pt outline. Joining open paths retains the first path and its paint. | Shape Builder, Live Paint, complex Pathfinder inputs and native gestures. |
 | Color, swatches, gradients, patterns and mesh | A linear fill retains three gradient stops and the specified gradient vector. | Color management, patterns, mesh and Recolor Artwork. |
 | Strokes, brushes and width profiles | Variable width retains the requested asymmetric factors on a 4 pt stroke and its closed-path start. Outline export succeeds. | Brush behavior, stroke caps and joins, Width tool gestures and complex paths. |
@@ -361,7 +361,7 @@ uneven across areas and does not establish a comparative depth score.
 | 3D and Materials | Extrude & Bevel can be added as a visible live effect. | Render geometry, materials, lighting, ray tracing and Turntable. |
 | Raster effects | Gaussian Blur can be applied and removed from a rectangle. Its effect entry exists until removal. | Pixel output, parameter ranges, resolution-dependent behavior and the Effect Gallery. |
 | Layers, artboards and document setup | A nested layer retains its ellipse and the default layer retains its rectangle. Two different-size artboards retain their names and positions. | Layer selection, isolation, artboard interactions and document setup combinations. |
-| View and navigation | Draw Behind places the new ellipse behind the existing rectangle; Draw Normal places the next rectangle on top. SVG paint order matches this order. | Native zoom, pan, fit, display modes, and navigation interaction fidelity. |
+| View and navigation | No navigation workflow measured in this candidate pass. | Native zoom, pan, fit, display modes and navigation interaction fidelity. |
 | File formats | A simple SVG rectangle retains its coordinates and size through import and re-export. Native reopen preserves the sample's object order; PDF and PNG export succeed. | Real-file corpus, editable PDF and AI fidelity, color and round-trip appearance. |
 | Guides, grids, smart guides, snapping and rulers | A vertical guide created at 72 pt is listed at 72 pt. | Interactive rulers, guide edits, snapping thresholds and grid display. |
 | Export for Screens, Asset Export, slices and Save for Web | A 120 × 80 pt sample exports to native, SVG, PDF and PNG. The PNG is 120 × 80 pixels. | Multiple assets, preset and scale combinations, slices and Save for Web interactions. |
