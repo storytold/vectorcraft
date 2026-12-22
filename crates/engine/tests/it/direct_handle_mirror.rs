@@ -930,8 +930,7 @@ fn a_handle_of_a_closed_replacement_spines_first_point_shapes_both_segments() {
         run(&mut s, "object.blend.spine.moveAnchor", json!({"id": id.0, "anchor": 0, "handle": side, "x": x, "y": 100, mode: true}));
         let after = spine_outlines(&s, id).0;
         assert!(!after.closed);
-        let [first, .., last] = after.anchors.as_slice() else { panic!("a spine of several points") };
-        (first.h_out.x, last.h_in.x)
+        (after.anchors.first().unwrap().h_out.x, after.anchors.last().unwrap().h_in.x)
     };
     let near = |(out, incoming): (f64, f64), want: (f64, f64)| {
         assert!((out - want.0).abs() < 1e-6 && (incoming - want.1).abs() < 1e-6, "{out} {incoming}, expected {want:?}");
@@ -939,6 +938,7 @@ fn a_handle_of_a_closed_replacement_spines_first_point_shapes_both_segments() {
     near(ends(220.0, "out", "proportional"), (220.0, 170.0));
     near(ends(170.0, "in", "independent"), (240.0, 170.0));
     near(ends(230.0, "out", "symmetric"), (230.0, 170.0));
+    near(ends(170.0, "in", "link"), (240.0, 170.0));
 }
 
 /// The three commands that place a handle: `proportional` records no undo step when both handles
@@ -990,6 +990,8 @@ fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
     refused(&mut s, "object.blend.spine.moveAnchor", point, "`proportional` places a handle");
     let nowhere = json!({"id": path.0, "anchor": 9, "which": "out", "x": 180, "y": 100, "proportional": true});
     refused(&mut s, "path.setHandle", nowhere, "no such anchor");
+    let nowhere = json!({"id": spine.0, "anchor": 9, "handle": "out", "x": 180, "y": 100, "proportional": true});
+    refused(&mut s, "object.blend.spine.moveAnchor", nowhere, "no such spine point");
 }
 
 /// The other handle can go much farther than the point given: one that would take a path or a

@@ -218,8 +218,9 @@ fn pinned_segment(mut seg: usize, mut t: f64, splits: &[(usize, f64, bool)]) -> 
 }
 
 /// The blend `id` (default: the first selected), its spine pinned to its keys (see
-/// [`live::pin_spine`]) and given to `f` with the key anchors, the keys, the splits that pinned it
-/// and the outline displayed before them; the result is stored as the blend's spine, one undo step.
+/// [`vectorcraft_doc::blend::pin_spine_for_edit`]) and given to `f` with the key anchors, the keys,
+/// the splits that pinned it and the outline displayed before them; the result is stored as the
+/// blend's spine, one undo step.
 fn edit_spine<T>(
     s: &mut Session,
     p: &Value,
