@@ -4,10 +4,9 @@
 
 - **Typesetting:** use an available font to create editable text, then adjust its size, style and spacing.
 - **Custom lettering:** convert text to vector outlines and reshape the letters for a title or logo.
-- **Reusable font files:** VectorCraft does not currently create or export installable TTF or OTF fonts.
+- **Reusable font files:** Create Font turns character artboards into TTF, OTF and other font formats.
 
-This guide covers the first two workflows. The steps apply to the v0.13.1 release; the desktop app
-can use installed system fonts, while the web app uses the fonts supplied by its deployment.
+The lettering steps apply to editable type and outlined artwork. Current VectorCraft also supports the Create Font workflow below. Desktop builds use installed system fonts and bundled fonts. For your own font files, use the `Fonts` folder inside the VectorCraft settings folder (for example, `~/.config/vectorcraft/Fonts` on Linux). In portable mode this is `VectorCraftData/Fonts` beside the application when there is no non-empty `VECTORCRAFT_CONFIG_DIR` override and `VECTORCRAFT_NO_PREFS` is unset. A non-empty configuration-directory override uses its `Fonts` subfolder. With `VECTORCRAFT_NO_PREFS` set and no override, the platform settings folder’s `Fonts` subfolder is used. The web app uses deployment fonts and supports adding font files until the page reloads. Add them again after a reload to keep text using those fonts.
 
 ## Getting started with the Type Tool
 
@@ -32,8 +31,7 @@ can use installed system fonts, while the web app uses the fonts supplied by its
    `lettering-editable.vectorcraft`.
 
 The desktop app scans system fonts and loads faces as needed. If you install a font while it is
-open, use **Refresh Font List** in the Character panel's menu. On the web, installing a font on your
-computer does not add it to VectorCraft's font menu; the available fonts depend on the hosted build.
+open, use **Refresh Font List** in the Character panel's menu if needed. On the web, choose **Type → Add Font Files…** to add TTF, OTF, TTC or OTC files for the current browser session.
 
 ## Turning text into editable outlines
 
@@ -87,14 +85,16 @@ a ligature, which becomes a single glyph outline.
 
 ## Can VectorCraft create a font file?
 
-No. VectorCraft does not currently provide a complete font-authoring workflow or TTF/OTF export.
-It does not turn your letter paths into a reusable font with character encoding, glyph metrics and
-font-wide kerning definitions. Character panel spacing changes format the text in your drawing;
-they do not edit a font's kerning tables.
+Yes. Choose **Type → Create Font…** to author and export a font from character artboards, or to import existing TTF, OTF, WOFF or WOFF2 outlines into an editable drawing.
 
-To make an installable typeface, use a dedicated font editor to assign glyphs to characters, set
-metrics and spacing, and generate the font file. VectorCraft's outline tools are useful for custom
-lettering artwork, but exporting that artwork is only one part of making a font.
+1. Prepare an artboard for each glyph. Use closed, filled vector paths for the letter outlines. Expand live effects and flatten masks before exporting, and keep your original artwork in a separate drawing.
+2. In Create Font, assign the artboards to characters using their names or a character sequence in artboard order. Set the font family, style, baseline, advances and side bearings. Use the spacing and kerning controls to define spacing in the font itself.
+3. Preview sample text. Check the glyph outlines and coverage for the character sets you want to support.
+4. Export the font as TTF, OTF, WOFF or WOFF2. The dialog also supports SVG fonts, UFOZ archives, family collections, web font packages and printable PDF specimens. For TTC and OTC family collections, keep the two to four drawings you intend to include open and click **Save Settings** in each. Each needs a distinct family style. The editor includes all open drawings with the active drawing’s saved family name. Close unwanted drawings of that family before exporting. An unsaved family-name change can leave a drawing out.
+
+Click **Save Settings**, then save the VectorCraft document to keep the font family, metrics and other choices. Exporting uses the current settings without saving them in the document. Create Font also supports color glyph layers and palettes, variable axes, OpenType features and metadata. Variable OpenType output with CFF2 outlines remains pending in open pull request #13020. See [Type parity](type-parity.md) for the current feature scope.
+
+Character panel spacing formats the selected text in your drawing. Set font-wide glyph metrics and kerning in Create Font.
 
 ## Troubleshooting
 
@@ -102,13 +102,10 @@ lettering artwork, but exporting that artwork is only one part of making a font.
   and filters, then choose **Refresh Font List** from the Character panel menu. **Type → Find Font…**
   lists fonts used by the document and marks missing ones; it can replace them with available fonts.
   A missing family, style or character may use a fallback, so check the result before outlining.
-  On the web, the site must supply the font; system-font scanning and the desktop refresh option
-  are unavailable there.
+  On the web, use **Type → Add Font Files…** to choose font files for this browser session.
 - **I cannot change the words after Create Outlines.** The result is paths, not text. Use
   **Edit → Undo** if the conversion is still in the undo history, or reopen your editable original.
-- **I cannot install my modified letters as a font.** They are drawing objects. SVG/PDF export
-  does not add the structure required by an installable font; see [Can VectorCraft create a font
-  file?](#can-vectorcraft-create-a-font-file).
+- **I cannot install my modified letters as a font.** Assign the vector outlines to glyph artboards and export a font using [Create Font](#can-vectorcraft-create-a-font-file). An SVG or PDF artwork export is still a drawing.
 - **How do I keep text editable?** Save the text in a native `.vectorcraft` file before outlining,
   then use a different file name for the outlined version. Saving paths in the native format does
   not turn them back into text.

@@ -154,6 +154,30 @@ one agent, estimated unless marked; calibration in
 [target-app-parity.md](target-app-parity.md#calibration). **Beta** marks the gaps that must close before the beta
 stage ([ROADMAP.md](../ROADMAP.md)).
 
+## Current gap triage (2026-12-22)
+
+The [requested feature cohort](target-app-parity.md#requested-feature-cohort)
+has seven closed reports and two partial implementations. The entries below
+record remaining user-visible work and its existing issue or PR. The ranked
+table and estimates retain their earlier scoring basis.
+
+| Area | Current gap | Existing work |
+|---|---|---|
+| G1, G9 | Confirm the reported layer structure mismatch in real Illustrator import. The normal import of the reported artwork kept 14 top-level layers in the latest recorded retest; the reported 109-layer result was not reproduced. | [#951](https://github.com/storytold/vectorcraft/issues/951) remains open. |
+| G12 | Global transparency grid appearance exists. Its default visibility is separate from its appearance. | [#11977](https://github.com/storytold/vectorcraft/pull/11977) merged; [#10358](https://github.com/storytold/vectorcraft/pull/10358) open. |
+| G6, G12 | The SVG Source panel accepts selected attributes and ordinary path geometry. Full XML document editing remains open. | [#6410](https://github.com/storytold/vectorcraft/issues/6410), with merged partial features [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940). |
+| G12 | Confirm remaining Paragraph panel docking and shortcut symptoms on the reporter's configuration. Empty numeric dropdowns were corrected in shared controls. | [#13406](https://github.com/storytold/vectorcraft/issues/13406); shared [#10346](https://github.com/storytold/craft-libs/pull/10346) and [#10357](https://github.com/storytold/craft-libs/pull/10357) merged and pinned. |
+| G1, G12 | Locate Object needs confirmation on the reporter's offscreen selection and panel layout. | [#13273](https://github.com/storytold/vectorcraft/issues/13273); merged interaction regression [#13466](https://github.com/storytold/vectorcraft/pull/13466) with fixture correction [#13492](https://github.com/storytold/vectorcraft/pull/13492). |
+| G6 | Direct spreadsheet workbook input and dedicated print-merge layout remain. CSV/TSV data sets and Actions Batch data set sources already support bulk personalization. | [#6029](https://github.com/storytold/vectorcraft/issues/6029); existing shared workbook integration is queued. |
+| G3 | The Materials menu opens its panel, with base material controls. An expanded material catalog remains in review. | [#13072](https://github.com/storytold/vectorcraft/pull/13072) open. |
+| G4 | Variable-font CFF2 export and additional font picker and Retype panel work are in review. | [#13020](https://github.com/storytold/vectorcraft/pull/13020), [#13443](https://github.com/storytold/vectorcraft/pull/13443), [#13449](https://github.com/storytold/vectorcraft/pull/13449), [#13462](https://github.com/storytold/vectorcraft/pull/13462) open. |
+| G12 | The profile default Fill and Stroke glyph remains in review. | [#13389](https://github.com/storytold/vectorcraft/issues/13389), [#13498](https://github.com/storytold/vectorcraft/pull/13498) open. |
+
+Individual follow-up work is tracked in the issue queue. The
+[open PR snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc) separates
+implementation in review from features already on main. A fix merged to main
+may still require current-build or platform validation.
+
 ## Ranked
 
 | Rank | Gap | Hours | Beta | Doc |
@@ -838,7 +862,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   ray-traced rendering, exact visibility for intersecting and concave surfaces, Turntable, and in
   3D export the graphics on Revolve's side, materials and shading (graphics on planes and Extrude & Bevel's caps
   are exported as textures).
-- **Impact:** specialist; Materials is the one menu stub left.
+- **Impact:** specialist. Materials opens the panel; the expanded material catalog remains in review ([#13072](https://github.com/storytold/vectorcraft/pull/13072)).
 - **Estimate:** 25–45 h; plan in `plan/` before coding.
 
 ## G7 Views and windows
