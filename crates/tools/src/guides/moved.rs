@@ -18,7 +18,8 @@ const WORK: usize = 200_000;
 /// What measuring from a point to a segment costs of [`WORK`].
 const MEASURE: usize = 100;
 
-/// Two distances that differ by less than this (document units) are as near.
+/// How much nearer (document units) than lining up the art must be to land: closer than that, they are
+/// as near.
 const TIE: f64 = 1e-6;
 
 /// The anchors and path segments of the art a move carries, where they stood when it began,
@@ -196,11 +197,15 @@ fn between_points(
 /// A point near a segment.
 #[derive(Clone, Copy)]
 struct Contact {
+    /// How far the point is from where it meets the segment.
     distance: f64,
+    /// The point, where it was gathered.
     point: Point,
+    /// Whether the point is an anchor or a corner.
     kind: Kind,
-    /// Where the point meets the segment.
+    /// Where the point meets the segment, on the segment where it was gathered.
     on: Point,
+    /// The segment, where it was gathered.
     segment: PathSeg,
 }
 

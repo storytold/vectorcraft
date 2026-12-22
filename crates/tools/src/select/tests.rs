@@ -1144,6 +1144,7 @@ fn a_move_from_inside_lines_up_or_lands_whichever_is_nearer() {
     let cases = [
         (vec![slope, upright(441.0), level(328.5)], (241.0, 128.5), None, "in line on both axes 1.1 pt away"),
         (vec![slope, upright(441.0)], (241.0, 129.5), Some("path"), "in line 1 pt away, then down onto the slope"),
+        (vec![slope, level(329.0)], (242.0, 129.0), Some("path"), "in line 1 pt away, then right onto the slope"),
         (vec![slope, upright(443.0)], (243.0, 128.5), Some("path"), "on the slope, then along it into line"),
         (vec![two_away, upright(442.0), level(328.0)], (242.0, 128.0), None, "in line 2 pt away, as near as the slope"),
         (vec![two_away, upright(442.5), level(328.0)], (242.5, 128.625), Some("path"), "in line 2.5 pt away: the slope is nearer"),
@@ -1154,6 +1155,10 @@ fn a_move_from_inside_lines_up_or_lands_whichever_is_nearer() {
         assert!(moved_by(m, want), "{m:?}: {what}");
         assert_eq!(label.as_deref(), text, "{what}");
     }
+    let mut d = with_lines(square, &[slope]);
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 441.0));
+    let (m, _) = moved_from_inside(&d, id, press, by, Mods::default(), true);
+    assert!(moved_by(m, (241.0, 129.5)), "{m:?}: on a ruler guide 1 pt away, then down onto the slope");
 }
 
 /// Snap Moved Objects by Nearest Point leaves lining up by the center alone, and the guide that shows
@@ -1217,6 +1222,15 @@ fn a_shift_move_from_inside_lines_up_or_lands_whichever_is_nearer() {
         assert!(moved_by(m, (want, 0.0)), "{m:?} with a path at {x}");
         assert_eq!(label.as_deref(), text, "with a path at {x}");
     }
+    // In line where it is, it stays there, also while the guides that show it are off.
+    let d = with_lines(triangle, &[((190.0, 100.0), (290.0, 300.0)), ((298.0, 700.0), (298.0, 750.0))]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    for alignment_guides in [true, false] {
+        let c = ToolContext { alignment_guides, ..cx(&d, &s, &p) };
+        let (m, _) = moved_with(&c, &c, (140.0, 140.0), (98.0, 0.0), shift);
+        assert!(moved_by(m, (98.0, 0.0)), "{m:?}, alignment guides {alignment_guides}");
+    }
 }
 
 /// Snap Moved Objects by Nearest Point: a level Shift move slides on until an anchor of the art meets
@@ -1226,10 +1240,13 @@ fn a_shift_move_from_inside_slides_until_the_art_meets_other_art() {
     let shift = Mods { shift: true, ..Mods::default() };
     let (triangle, id) = doc_with_tilted_triangle();
     // The lowest anchor (140, 200) meets the first path at (240, 200); the edge from (200, 130) to
-    // (140, 200) meets the end of the second at (300, 165).
-    for (line, by, want, text) in
-        [(((190.0, 100.0), (290.0, 300.0)), 98.0, 100.0, "path"), (((300.0, 165.0), (400.0, 165.0)), 128.0, 130.0, "anchor")]
-    {
+    // (140, 200) meets the end of the second at (300, 165). The lowest anchor meets the end of the
+    // third at (240, 200).
+    for (line, by, want, text) in [
+        (((190.0, 100.0), (290.0, 300.0)), 98.0, 100.0, "path"),
+        (((300.0, 165.0), (400.0, 165.0)), 128.0, 130.0, "anchor"),
+        (((240.0, 200.0), (240.0, 400.0)), 98.5, 100.0, "anchor"),
+    ] {
         let d = with_lines(triangle.clone(), &[line]);
         let (m, label) = moved_from_inside(&d, id, (140.0, 140.0), (by, 0.0), shift, true);
         assert!(moved_by(m, (want, 0.0)), "{m:?} on {text}");

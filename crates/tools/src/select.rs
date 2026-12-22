@@ -514,7 +514,7 @@ impl MoveSnap {
         };
         let (way, label) = t.snap_moved_art_along(art, to, free, cx.snap_tol(), &mut search)?;
         let landed = to + way;
-        // The guides reach to where the selection ends up.
+        // The guides reach to where the selection ends up, unless it would line up elsewhere from there.
         let (again, ov, _) = self.line_up(cx, targets, rulers, start, landed);
         let mut ov = if (again - landed).hypot() <= 1e-9 { ov } else { guides.to_vec() };
         ov.retain(|o| !matches!(o, Overlay::Label { .. }));
@@ -607,6 +607,8 @@ impl MoveSnap {
         }
         let mut guides = vec![];
         let mut held_target = false;
+        // Whether the bounds are in line, also when their guides do not show.
+        let mut lined_up = false;
         let unsnapped = d;
         if let Some(t) = points {
             let from = start + d;
@@ -628,13 +630,14 @@ impl MoveSnap {
                 guides = ov;
             } else {
                 let (adj, ov, hit) = t.slide_rects_along(&[b + d], u, cx.snap_tol(), (f64::NEG_INFINITY, f64::INFINITY));
-                held_target = hit;
+                (held_target, lined_up) = (hit, hit);
                 d += adj;
                 guides = ov;
             }
         }
         if let Some(t) = rulers {
             let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
+            lined_up |= hit;
             if hit {
                 // A ruler guide the point is already on keeps the guides that lined the bounds up.
                 if q != start + d || guides.is_empty() {
@@ -651,11 +654,13 @@ impl MoveSnap {
                 d += adj;
                 guides = ov;
                 held_target |= hit;
+                lined_up |= hit;
             }
         }
         if let (Some(t), Some(art)) = (targets, self.landing_art(cx)) {
-            // An anchor near the grabbed point that the line passes by leaves the move where it was.
-            let snapped = held_target && (d != unsnapped || !guides.is_empty());
+            // An anchor beside the grabbed point that the line only passes by, and that leaves the
+            // move where it was, holds nothing.
+            let snapped = lined_up || d != unsnapped || t.has_point_near(start + d, 1e-6);
             let mut search = Search::new(cx.snap_tol());
             let reach = search.reach(snapped.then(|| (d - unsnapped).hypot()));
             if let Some((way, label)) = t.snap_moved_art_along(art, unsnapped, u, reach, &mut search) {

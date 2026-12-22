@@ -15306,9 +15306,9 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. Set it to `false` to line up only. A selection
-  grabbed by an anchor or by its edge lands that point, with this on or off. The contents of an envelope do not count as anchors or edges of the
-  selection, and with View › Snap to Grid (unless Prioritize Snap Targets Over Grid is on) or Snap to Pixel on, the
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up
+  as described and its art does not land. A selection grabbed by an anchor or by its edge lands that point, with this on
+  or off. The contents of an envelope do not count as anchors or edges of the selection, and with View › Snap to Grid (unless Prioritize Snap Targets Over Grid is on) or Snap to Pixel on, the
   move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
