@@ -893,6 +893,52 @@ impl Cms {
         matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity())
     }
 
+    /// Convert tagged device values to the destination RGB space with its conversion options.
+    pub fn tagged_to_rgb(&self, source: &IccProfile, values: &[f32]) -> Option<[f32; 3]> {
+        let destination = match &self.rgb {
+            RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
+            RgbSpace::Icc(profile) => Arc::clone(profile),
+        };
+        source.to_rgb_of(&destination, values, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Convert inks from a carried CMYK profile into this context's CMYK space with its conversion
+    /// options. Inks already in that space stay as they are. `None` when the profile has no
+    /// transform for the rendering intent.
+    pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
+        let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
+        let matches_destination = match &self.cmyk {
+            CmykSpace::Icc(_) => source.same_source_profile(self, ProfileKind::Cmyk),
+            CmykSpace::Device | CmykSpace::Generic(_) => {
+                builtin_icc_bytes(&self.settings.cmyk).is_ok_and(|destination| profile.matches_source_bytes(&destination))
+            }
+        };
+        if matches_destination {
+            let [c, m, y, k] = values;
+            return Some(Color::cmyk(c, m, y, k));
+        }
+        let (intent, bpc) = (self.settings.intent, self.settings.bpc);
+        let inks = values.map(|v| v.clamp(0.0, 1.0));
+        // A built-in press separates the profile's own Lab, so inks outside sRGB keep their color.
+        let [c, m, y, k] = match &self.cmyk {
+            CmykSpace::Generic(press) => {
+                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, bpc_skipped)| press.from_lab(lab, intent, bpc && !bpc_skipped))
+            }
+            // A profile without an inverse has no measurable black: it converts uncompensated.
+            CmykSpace::Device => builtin_rgb_cache(SRGB)
+                .and_then(|srgb| profile.to_rgb_of(&srgb, &inks, intent, bpc).or_else(|| profile.to_rgb_of(&srgb, &inks, intent, false)))
+                .map(naive_rgb_to_cmyk),
+            CmykSpace::Icc(dest) => profile.to_cmyk_of(dest, &inks, intent, bpc),
+        }?;
+        Some(Color::cmyk(c, m, y, k))
+    }
+
+    /// Convert untagged sRGB values to the destination RGB space as the same values tagged sRGB
+    /// convert ([`Self::tagged_to_rgb`]).
+    pub fn assumed_srgb_to_rgb(&self, srgb: [f32; 3]) -> Option<[f32; 3]> {
+        self.tagged_to_rgb(builtin_rgb_cache(SRGB)?.as_ref(), &srgb)
+    }
+
     /// Pin a named proof device once for a table or render operation, including a failed
     /// resolution. Source and working spaces keep this context's snapshot semantics.
     pub fn resolved_proof(&self, proof: &ProofSetup) -> Self {

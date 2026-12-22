@@ -11,8 +11,8 @@ other compiles still run in parallel up to Cargo's job count. Invocations withou
 
 Peak memory of one rustc, measured on Linux at -j 4 with the CI profile (opt-level 1, no debug info):
 vectorcraft-engine's unit tests 13.8 GB, vectorcraft-ui-egui's unit tests 11.4 GB, the libraries
-5.4 GB (ui-egui) and 4.1 GB (engine), and no other compile more than 3.5 GB. The FreeBSD VM has
-20 GB.
+5.4 GB (ui-egui) and 4.1 GB (engine), and no other compile more than 3.5 GB. The Linux runner that
+builds for FreeBSD has 16 GB.
 
 When CARGO_BUILD_JOBS is set, a large compile also gets its own jobserver with that many tokens, so
 its codegen units build on every job slot. Through Cargo's jobserver it would get one token: the

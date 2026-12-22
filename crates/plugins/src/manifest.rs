@@ -6,7 +6,9 @@ use serde_json::{Map, Value, json};
 
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
-use crate::permissions::{self, API_LEVEL, APPEARANCE_API, CONTEXT_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, WRITES_API};
+use crate::permissions::{
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, WRITES_API,
+};
 use crate::translations::Translations;
 use crate::{Error, Result};
 
@@ -258,6 +260,8 @@ pub enum PanelEvent {
     Selection,
     /// The active document or its persistent content changed.
     Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
@@ -303,6 +307,53 @@ impl InputKind {
     /// The kind named `name`.
     pub fn parse(name: &str) -> Option<InputKind> {
         InputKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// Where a filter run takes its objects from. A manifest or command's `inputScope` can read
+/// beyond the selection only at [`SCOPE_API`] with an explicit `doc.read` permission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputScope {
+    /// The selected objects, including eligible objects inside selected groups and layers.
+    #[default]
+    Selection,
+    /// The active layer's eligible objects, including its groups and sublayers.
+    ActiveLayer,
+    /// Every layer's eligible objects, within the current isolation when one is active.
+    Document,
+}
+
+impl InputScope {
+    /// Every scope in documentation order.
+    pub const ALL: [InputScope; 3] = [InputScope::Selection, InputScope::ActiveLayer, InputScope::Document];
+
+    /// Its manifest name.
+    pub fn name(self) -> &'static str {
+        match self {
+            InputScope::Selection => "selection",
+            InputScope::ActiveLayer => "activeLayer",
+            InputScope::Document => "document",
+        }
+    }
+
+    /// The scope named `name`.
+    pub fn parse(name: &str) -> Option<InputScope> {
+        Self::ALL.into_iter().find(|scope| scope.name() == name)
+    }
+
+    /// Whether it is the default selection scope.
+    pub fn is_selection(&self) -> bool {
+        *self == InputScope::Selection
+    }
+
+    /// The error when this source exceeds the input's share of the memory budget.
+    pub fn too_large(self) -> &'static str {
+        match self {
+            InputScope::Selection => crate::runtime::SELECTION_TOO_LARGE,
+            InputScope::ActiveLayer => "memory budget (the layer is too large to hand over)",
+            InputScope::Document => "memory budget (the document is too large to hand over)",
+        }
     }
 }
 
@@ -546,6 +597,10 @@ pub struct Command {
     /// Parameters in declaration (dialog) order, declared as the manifest's own are.
     #[serde(default, deserialize_with = "ordered_params", serialize_with = "params_as_object")]
     pub params: Vec<(String, Param)>,
+    /// Overrides the filter's input scope. An omitted value inherits the manifest's scope;
+    /// an explicit `selection` restricts even a manifest that declares a broader scope.
+    #[serde(default, rename = "inputScope")]
+    pub input_scope: Option<InputScope>,
     /// The menu it is listed in instead of the plug-in's submenu (`menu`, read at
     /// [`crate::permissions::MENU_API`] and later).
     #[serde(skip)]
@@ -579,11 +634,13 @@ impl Serialize for Command {
             label: &'a str,
             #[serde(serialize_with = "params")]
             params: &'a [(String, Param)],
+            #[serde(rename = "inputScope", skip_serializing_if = "Option::is_none")]
+            input_scope: Option<InputScope>,
             #[serde(skip_serializing_if = "Option::is_none")]
             menu: Option<Menu<'a>>,
         }
         let menu = (self.place.is_some() || !self.context.is_empty()).then_some(Menu { place: self.place.as_ref(), context: &self.context });
-        Shown { id: &self.id, label: &self.label, params: &self.params, menu }.serialize(s)
+        Shown { id: &self.id, label: &self.label, params: &self.params, input_scope: self.input_scope, menu }.serialize(s)
     }
 }
 
@@ -691,6 +748,10 @@ pub struct Manifest {
     /// lists them. Left out or empty, it is given paths and compound paths alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "input_names")]
     pub inputs: Vec<String>,
+    /// The objects a filter reads without explicit `ids`. A non-selection scope needs
+    /// [`SCOPE_API`] and a permissions list containing `doc.read`.
+    #[serde(default, skip_serializing_if = "InputScope::is_selection", deserialize_with = "scope_name")]
+    pub input_scope: InputScope,
     /// The kinds of content an importer returns besides paths and compound paths, by
     /// [`OutputKind::name`]: only an importer at `api` 4 or later lists them. Left out or empty, it
     /// returns paths and compound paths alone.
@@ -797,6 +858,7 @@ impl Manifest {
             api: 1,
             permissions: None,
             inputs: Vec::new(),
+            input_scope: InputScope::Selection,
             output_kinds: Vec::new(),
             writes: Vec::new(),
             context: Vec::new(),
@@ -819,7 +881,14 @@ impl Manifest {
     /// parameters as its own, so dialogs show them and [`Manifest::resolve_params`] checks them,
     /// and with `c`'s text in each language as its translations.
     pub fn for_command(&self, c: &Command) -> Manifest {
-        Manifest { name: c.label.clone(), params: c.params.clone(), commands: Vec::new(), translations: self.command_translations(c), ..self.clone() }
+        Manifest {
+            name: c.label.clone(),
+            params: c.params.clone(),
+            commands: Vec::new(),
+            input_scope: c.input_scope.unwrap_or(self.input_scope),
+            translations: self.command_translations(c),
+            ..self.clone()
+        }
     }
 
     /// The command with id `id`.
@@ -893,6 +962,7 @@ impl Manifest {
             return Err(Error::Manifest(format!("permission `{permission}` needs plug-in API level {PROGRESS_API}: give `api` {PROGRESS_API}")));
         }
         self.validate_inputs()?;
+        self.validate_scope(self.input_scope, false)?;
         self.validate_output_kinds()?;
         self.validate_writes()?;
         self.validate_context()?;
@@ -1034,7 +1104,12 @@ impl Manifest {
             p.spec.validate(k)?;
             p.ui.validate(self, i, k)?;
         }
-        if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
+        let mut ungrouped = std::collections::HashMap::new();
+        for (_, p) in self.params.iter().filter(|(_, p)| p.ui.group.is_none()) {
+            *ungrouped.entry(p.ui.tab.as_deref()).or_insert(0usize) += 1;
+        }
+        let shared = ungrouped.remove(&None).unwrap_or_default();
+        if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
         }
         Ok(())
@@ -1080,6 +1155,22 @@ impl Manifest {
         }
         if !self.permissions.as_ref().is_some_and(|p| p.iter().any(|n| n == Permission::DocRead.name())) {
             return Err(Error::Manifest("`inputs` needs the permission `doc.read`".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_scope(&self, scope: InputScope, command: bool) -> Result<()> {
+        if scope.is_selection() {
+            return Ok(());
+        }
+        if !command && self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter or a command declares `inputScope`".into()));
+        }
+        if self.api < SCOPE_API {
+            return Err(Error::Manifest(format!("`inputScope` needs plug-in API level {SCOPE_API}: give `api` {SCOPE_API}")));
+        }
+        if !self.permissions.as_ref().is_some_and(|names| names.iter().any(|name| name == Permission::DocRead.name())) {
+            return Err(Error::Manifest("`inputScope` needs the permission `doc.read`".into()));
         }
         Ok(())
     }
@@ -1201,7 +1292,8 @@ impl Manifest {
             if self.commands.get(..i).is_some_and(|before| before.iter().any(|b| b.id == c.id)) {
                 return Err(Error::Manifest(format!("command {name} is declared twice")));
             }
-            self.for_command(c).validate_params().map_err(|e| {
+            let run = self.for_command(c);
+            c.input_scope.map_or(Ok(()), |scope| run.validate_scope(scope, true)).and_then(|()| run.validate_params()).map_err(|e| {
                 let e = match e {
                     Error::Manifest(why) => why,
                     other => other.to_string(),
@@ -1391,6 +1483,20 @@ fn input_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Ve
     }
 }
 
+const SCOPE_NAMES: &str = "`inputScope` must be selection, activeLayer or document";
+
+fn scope_value(value: Value) -> std::result::Result<InputScope, &'static str> {
+    match value {
+        Value::String(name) => InputScope::parse(&name).ok_or(SCOPE_NAMES),
+        _ => Err(SCOPE_NAMES),
+    }
+}
+
+/// A manifest scope must name a supported scope. [`ordered_commands`] handles command inheritance.
+fn scope_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<InputScope, D::Error> {
+    scope_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
 /// Reads `outputKinds`: a list of names (`null`: none). Anything else is an error that names the
 /// key, as [`Manifest::validate_output_kinds`] names a wrong entry.
 fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
@@ -1508,6 +1614,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Command, A::Error> {
             let (mut id, mut label, mut params, mut menu) = (None::<String>, None::<String>, None::<Params>, Vec::<Value>::new());
+            let mut scope = None::<InputScope>;
             let named = |id: &Option<String>, e: &dyn std::fmt::Display| {
                 A::Error::custom(format!("command {}: {e}", command_name(self.0, id.as_deref().unwrap_or_default())))
             };
@@ -1526,12 +1633,17 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
                         params = Some(map.next_value().map_err(|e| named(&id, &e))?);
                         false
                     }
+                    "inputScope" if scope.is_none() => {
+                        let value = map.next_value::<Value>()?;
+                        scope = Some(scope_value(value).map_err(|error| named(&id, &error))?);
+                        false
+                    }
                     // A repeated `menu` is refused only where the key is read ([`Manifest::parse`]).
                     "menu" => {
                         menu.push(map.next_value().map_err(|e| named(&id, &e))?);
                         false
                     }
-                    "id" | "label" | "params" => true,
+                    "id" | "label" | "params" | "inputScope" => true,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                         false
@@ -1547,7 +1659,15 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
             let Some(label) = label else {
                 return Err(named(&Some(id), &"missing field `label`"));
             };
-            Ok(Command { id, label, params: params.map(|p| p.0).unwrap_or_default(), place: None, context: Vec::new(), declared_menu: menu })
+            Ok(Command {
+                id,
+                label,
+                params: params.map(|p| p.0).unwrap_or_default(),
+                input_scope: scope,
+                place: None,
+                context: Vec::new(),
+                declared_menu: menu,
+            })
         }
     }
 
@@ -1931,13 +2051,40 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":7}"#, "`api` is 7; this host implements plug-in API levels 1 to 6"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":8}"#, "`api` is 8; this host implements plug-in API levels 1 to 7"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn scoped_input_requires_permission_and_preserves_command_overrides() {
+        let mut manifest = serde_json::json!({
+            "id": "scope", "name": "Scope", "kind": "filter", "api": SCOPE_API,
+            "permissions": ["doc.read"], "inputScope": "activeLayer",
+            "commands": [
+                {"id": "inherit", "label": "Inherit"},
+                {"id": "selected", "label": "Selected", "inputScope": "selection"},
+                {"id": "all", "label": "All", "inputScope": "document"}
+            ]
+        });
+        let installed = Manifest::parse(manifest.to_string().as_bytes()).unwrap();
+        let scopes = installed.commands.iter().map(|c| installed.for_command(c).input_scope).collect::<Vec<_>>();
+        assert_eq!(scopes, [InputScope::ActiveLayer, InputScope::Selection, InputScope::Document]);
+        manifest["api"] = serde_json::json!(SCOPE_API - 1);
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs plug-in API level"));
+        manifest["api"] = serde_json::json!(SCOPE_API);
+        manifest["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["inputScope"] = serde_json::json!("activeLayer");
+        manifest["commands"][0]["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["commands"][0].as_object_mut().unwrap().remove("inputScope");
+        manifest["permissions"] = serde_json::json!([]);
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs the permission"));
     }
 
     /// An importer at `api` 4 lists the kinds it returns besides paths (`outputKinds`), each once;
@@ -2223,7 +2370,16 @@ mod tests {
         let effect = Manifest::parse(br#"{"id":"a","name":"x","kind":"effect","commands":[{"id":"c","label":"C"}]}"#).unwrap();
         assert_eq!(effect.commands.len(), 1);
         let label = |l: &str| {
-            Command { id: "c".into(), label: l.into(), params: Vec::new(), place: None, context: Vec::new(), declared_menu: Vec::new() }.shown_label()
+            Command {
+                id: "c".into(),
+                label: l.into(),
+                params: Vec::new(),
+                input_scope: None,
+                place: None,
+                context: Vec::new(),
+                declared_menu: Vec::new(),
+            }
+            .shown_label()
         };
         assert_eq!(label("Flip\u{202E}txt.exe"), "Flip\\u{202E}txt.exe");
 

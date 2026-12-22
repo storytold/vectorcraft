@@ -679,6 +679,9 @@ fn an_async_cmyk_psd_with_alpha_retries_if_the_profile_changed() {
 
 #[test]
 fn an_async_rgb_psd_without_spots_places_after_a_cmyk_profile_change() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::an_async_rgb_psd_without_spots_places_after_a_cmyk_profile_change") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
     let f = psd(1, 3, (1, 1), 8, 3, &[], &[], &[], &raw(&[&[128], &[64], &[32]]));

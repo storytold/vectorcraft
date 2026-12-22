@@ -120,8 +120,8 @@ struct Drag {
 #[derive(Default)]
 struct GuideSnap {
     /// With Smart Guides the art's and the artboards' edges, centres and anchors, else with Snap
-    /// to Point the anchors, and how near (in screen pixels) they pull; none with pixels or the
-    /// grid snapping instead, or nothing on.
+    /// to Point the anchors, and how near (in screen pixels) they pull; none while pixels or the
+    /// grid snap instead, or nothing is on, until that changes during the drag.
     targets: Option<(ShownTargets, f64)>,
     /// The target the guide snapped to.
     snapped: Vec<Overlay>,
@@ -129,8 +129,13 @@ struct GuideSnap {
 
 impl GuideSnap {
     fn new(cx: &ToolContext) -> Self {
+        Self { targets: Self::gather(cx), snapped: vec![] }
+    }
+
+    /// The targets a guide goes to as `cx` snaps, if it goes to any.
+    fn gather(cx: &ToolContext) -> Option<(ShownTargets, f64)> {
         let targets = || Targets::collect(cx.doc, &[], None);
-        let targets = if cx.snaps_to_pixel(PixelOp::Moving) || cx.snap_to_grid {
+        if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
             Some((ShownTargets::new(targets().styled(cx)), cx.snapping_tolerance))
@@ -138,8 +143,7 @@ impl GuideSnap {
             Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
         } else {
             None
-        };
-        Self { targets, snapped: vec![] }
+        }
     }
 
     /// Where a guide dragged to `v` (the x of a vertical one, the y of a horizontal one) goes:
@@ -155,13 +159,19 @@ impl GuideSnap {
         if cx.snaps_to_pixel(PixelOp::Moving) {
             return v.round();
         }
-        if cx.snap_to_grid {
-            return cx.snap_grid_axis(v);
+        // None were gathered while the grid or pixels went before them.
+        if self.targets.is_none() {
+            self.targets = Self::gather(cx);
         }
-        let Some((t, tol)) = &self.targets else { return v };
-        let (at, snapped) = t.of(cx).snap_guide(vertical, v, cx.tol(*tol));
-        self.snapped = snapped;
-        at
+        // Since they were gathered the grid may have been turned on, or Smart Guides and Snap to
+        // Point off.
+        let snaps = (cx.smart_guides || cx.snap_to_point) && !cx.grid_overrides_snap_targets();
+        let targets = self.targets.as_ref().filter(|_| snaps);
+        if let Some((at, snapped)) = targets.and_then(|(targets, tol)| targets.of(cx).snap_guide_hit(vertical, v, cx.tol(*tol))) {
+            self.snapped = snapped;
+            return at;
+        }
+        if cx.snap_to_grid { cx.snap_grid_axis(v) } else { v }
     }
 
     /// The target the guide at `at` snapped to, and its position by the `pointer`.

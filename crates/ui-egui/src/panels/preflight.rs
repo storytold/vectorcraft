@@ -40,17 +40,18 @@ pub(crate) struct PreflightPanel {
 pub(crate) struct Options {
     output: usize,
     active_only: bool,
+    saved_print_scope: bool,
     min_ppi: f64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { output: 0, active_only: false, min_ppi: 300.0 }
+        Self { output: 0, active_only: false, saved_print_scope: false, min_ppi: 300.0 }
     }
 }
 
 /// Document identity, revision, output, artboard scope, resolution threshold, and stroke trimming for output warnings.
-type ReportKey = (u64, u64, usize, Option<usize>, u64, Option<u64>);
+type ReportKey = (u64, u64, usize, Option<usize>, bool, u64, Option<u64>);
 
 /// The last report and what it was made for.
 #[derive(Clone, Debug, Default)]
@@ -59,6 +60,8 @@ pub(crate) struct Cache {
     at: f64,
     /// Shared so a frame clones a pointer, not the report.
     report: Arc<Value>,
+    /// The flat list's positions, grouped from this report only once.
+    entries: Arc<[Entry_]>,
     error: Option<String>,
 }
 
@@ -66,10 +69,11 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let o = app.ui.preflight_panel.options.clone();
     let Some(st) = app.session.active() else { return Cache::default() };
     let (uid, revision) = (st.uid, st.revision);
-    let board = o.active_only.then(|| app.view().map_or(0, |v| v.artboard));
+    let saved_print = o.output == 1 && o.saved_print_scope;
+    let board = (o.active_only && !saved_print).then(|| app.view().map_or(0, |v| v.artboard));
     let trim =
         (o.output == 1 || o.output == 0 && st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(vectorcraft_render::effects::stroke::trim_key);
-    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits(), trim));
+    let key = Some((uid, revision, o.output, board, saved_print, o.min_ppi.to_bits(), trim));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
     let due = force || c.key != key || now - c.at >= RECHECK;
@@ -77,14 +81,17 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     if due || links_changed {
         let output = ["pdf", "print", "screen"].get(o.output).copied().unwrap_or("pdf");
         let mut params = json!({ "output": output, "minPpi": o.min_ppi });
-        if let Some(i) = board {
+        if saved_print {
+            params["savedPrintScope"] = json!(true);
+        } else if let Some(i) = board {
             params["artboards"] = json!([i]);
         }
         let (report, error) = match app.session.preflight_panel_report(&params) {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         };
-        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), error };
+        let entries = PreflightRows::grouped_entries(&report).into();
+        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), entries, error };
     }
     if due
         && o.output == 1
@@ -158,6 +165,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
 type Pending = RefCell<Vec<(&'static str, Value)>>;
 
 /// A line of the findings list.
+#[derive(Debug)]
 enum Entry_ {
     /// The check at this index of the report.
     Heading(usize),
@@ -170,11 +178,17 @@ enum Entry_ {
 struct PreflightRows<'a> {
     checks: &'a [Value],
     findings: &'a [Value],
-    entries: Vec<Entry_>,
+    entries: &'a [Entry_],
 }
 
 impl<'a> PreflightRows<'a> {
-    fn new(report: &'a Value) -> Self {
+    fn new(report: &'a Value, entries: &'a [Entry_]) -> Self {
+        let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
+        let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
+        Self { checks, findings, entries }
+    }
+
+    fn grouped_entries(report: &Value) -> Vec<Entry_> {
         let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
         let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
         let mut entries = Vec::new();
@@ -182,7 +196,7 @@ impl<'a> PreflightRows<'a> {
             entries.push(Entry_::Heading(c));
             entries.extend(findings.iter().enumerate().filter(|(_, f)| f["kind"] == check["kind"]).map(|(f, _)| Entry_::Finding(f)));
         }
-        Self { checks, findings, entries }
+        entries
     }
 }
 
@@ -273,12 +287,12 @@ fn output_names(lang: crate::i18n::Lang) -> [&'static str; 3] {
     [crate::i18n::tr(lang, "PDF"), crate::i18n::tr(lang, "Print"), screen]
 }
 
-/// The Output, Minimum PPI, Active Artboard Only and Recheck controls; true when Recheck was pressed.
+/// The output, threshold, artboard scope and Recheck controls; true when Recheck was pressed.
 fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let current = app.ui.preflight_panel.options.clone();
     let outputs: Vec<Entry<usize>> =
         output_names(crate::i18n::current()).into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
-    let (mut output, mut ppi, mut active_only, mut force) = (None, None, None, false);
+    let (mut output, mut ppi, mut active_only, mut saved_print, mut force) = (None, None, None, None, false);
     FieldGroup::new(tl!("Preflight Options").to_owned()).show(ui, |ui, _| {
         Field::new(tl!("Output:").to_owned()).show(ui, |ui, _| {
             // The output also resets Minimum PPI: keep both until the choice is confirmed.
@@ -298,7 +312,21 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .landed()
                 .and_then(|v| *v);
         });
-        active_only = Checkbox::new(Bind::given(current.active_only)).label(tl!("Active Artboard Only").to_owned()).show(ui).events.landed().copied();
+        if current.output == 1 {
+            saved_print = Checkbox::new(Bind::given(current.saved_print_scope))
+                .label(tl!("Use Print Artboard Settings").to_owned())
+                .show(ui)
+                .events
+                .landed()
+                .copied();
+        }
+        active_only = Checkbox::new(Bind::given(current.active_only))
+            .label(tl!("Active Artboard Only").to_owned())
+            .enabled(!(current.output == 1 && current.saved_print_scope))
+            .show(ui)
+            .events
+            .landed()
+            .copied();
         force = Button::new(tl!("Recheck").to_owned()).show(ui).clicks == 1;
     });
     let options = &mut app.ui.preflight_panel.options;
@@ -311,6 +339,9 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     if let Some(on) = active_only {
         options.active_only = on;
+    }
+    if let Some(on) = saved_print {
+        options.saved_print_scope = on;
     }
     force
 }
@@ -337,11 +368,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
-    results(app, ui, document, &cache.report);
+    results(app, ui, document, &cache.report, &cache.entries);
 }
 
-fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value) {
-    let rows = PreflightRows::new(report);
+fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value, entries: &[Entry_]) {
+    let rows = PreflightRows::new(report, entries);
     let pending = Pending::default();
     let can_relink = crate::dialogs::relink::can_ask(app);
     let list = FindingsList::new(tl!("Findings")).id(ui.scope_id().with(("preflight-findings", document)));

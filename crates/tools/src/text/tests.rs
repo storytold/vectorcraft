@@ -22,6 +22,43 @@ fn editing(text: &str) -> (Document, NodeId, TypeTool) {
     (d, id, tool)
 }
 
+#[test]
+fn idle_type_hover_guides_clear_when_leaving_canvas() {
+    let (doc, _) = crate::testutil::doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+}
+
+#[test]
+fn type_hover_exit_preserves_the_caret_edit() {
+    let (mut doc, _) = crate::testutil::doc_with_rect();
+    let text_id = doc.alloc_id();
+    let text = TextObject::point(Point::new(300.0, 300.0), "text", CharStyle::default());
+    doc.insert(Some(doc.layers[0].id), 1, Node::new(text_id, NodeKind::Text(Box::new(text)))).unwrap();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(text_id, 1);
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.editing, Some(text_id));
+    assert_eq!(tool.caret, 1);
+    assert!(tool.wants_text());
+}
+
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
     let (sel, p) = (Selection::default(), paint());
     tool.key(&cx(d, &sel, &p), k, mods)
@@ -638,6 +675,30 @@ fn double_and_triple_click_select_word_and_paragraph() {
     tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     tool.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
     assert_eq!(tool.sel(), (0, 10), "paragraph");
+}
+
+/// While editing with no text selected the caret is its own overlay, which the canvas blinks
+/// (#6406), at the caret's place; with text selected there is none.
+#[test]
+fn the_caret_is_an_overlay_of_its_own() {
+    let (d, id, mut tool) = editing("Blink");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let t = TypeTool::text(&c, id).unwrap().clone();
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    let (top, bot) = vectorcraft_text::caret_position(&lay, tool.sel().0);
+    let o = tool.overlays(&c);
+    let carets: Vec<_> = o.iter().filter(|o| matches!(o, Overlay::TextCaret { .. })).collect();
+    assert_eq!(carets, [&Overlay::TextCaret { a: t.xf * top, b: t.xf * bot, dashed: false, at: 0 }], "{o:?}");
+    assert!(!o.iter().any(|o| matches!(o, Overlay::Line { color: [0, 0, 0], .. })), "no black line besides it: {o:?}");
+    let (a, b) = (t.xf * top.midpoint(bot), {
+        let (p, q) = vectorcraft_text::caret_position(&lay, 3);
+        t.xf * p.midpoint(q)
+    });
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, a.x + 0.1, a.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, b.x + 0.1, b.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
+    assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. })), "a selection has no caret");
 }
 
 #[test]

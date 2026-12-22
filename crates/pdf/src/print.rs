@@ -45,7 +45,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{document_inks, print_inks};
+pub use plates::{InklessImages, document_inks, print_inks};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
@@ -58,6 +58,15 @@ use plates::Separator;
 
 /// Most pages of a job, copies and inks included.
 pub const MAX_PAGES: usize = 2000;
+
+/// Whether a PDF print job can hold the data of `image` as it is, damaged or not: a JPEG whose
+/// headers read up to and including its scan's, with no more pixels than are written. A job that
+/// separates or converts the colors writes the data of one it can't decode. A JPEG cut off before
+/// the scan has no [`header_size`](vectorcraft_doc::ImageBlob::header_size) and is left out.
+pub fn print_holds_jpeg(image: &vectorcraft_doc::ImageBlob) -> bool {
+    matches!(image.mime.as_str(), "image/jpeg" | "image/jpg")
+        && image.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= crate::images::max_embed_pixels())
+}
 
 const SEPARATION_PLACEMENT_WARNING: &str =
     "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
@@ -265,14 +274,19 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     if !set.output.overprint_black {
         return losses;
     }
-    let mut spots = doc.spot_names();
-    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    let spots = overprint_black_spots(doc);
     let op = OverprintBlack::default();
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
     losses
+}
+
+fn overprint_black_spots(doc: &Document) -> Vec<String> {
+    let mut spots = doc.spot_names();
+    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    spots
 }
 
 /// Replace each symbol instance in `doc`'s layers and patterns whose own fill or stroke changes

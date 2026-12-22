@@ -15,6 +15,7 @@ use craft_geom::Point;
 use egui::{Pos2, Rect, Response, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_tools::drawn::objects_on_canvas;
 
 use super::BodyKind;
 use super::outline::{hit_at, hit_with};
@@ -340,7 +341,11 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         Payload::Art(art) => {
             if app.session.active().is_some_and(|d| d.uid == art.document) {
                 let (dx, dy) = (at.x - art.grab.x, at.y - art.grab.y);
-                run(app, "object.move", json!({"ids": art.ids, "dx": dx, "dy": dy, "copy": drop.op == DropOperation::Copy}))
+                let mut params = json!({"ids": art.ids, "dx": dx, "dy": dy, "copy": drop.op == DropOperation::Copy});
+                if let Some(st) = app.session.active() {
+                    params = objects_on_canvas(&st.doc, art.ids.iter().copied(), params);
+                }
+                run(app, "object.move", params)
             } else {
                 run(
                     app,

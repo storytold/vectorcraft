@@ -32,6 +32,21 @@ impl Renderer {
         ctx.stroke_path(&screen);
     }
 
+    /// Fill effected geometry within the existing visible band when its valid device bounds
+    /// extend far beyond the view. The caller has already set paint and fill rule from the
+    /// original geometry.
+    pub(crate) fn fill_effect_path(ctx: &mut RenderContext, f: &Frame, bp: &BezPath) {
+        let control = bp.control_box();
+        if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
+            #[cfg(test)]
+            SHAPES_CUT.with(|count| count.set(count.get() + 1));
+            let clipped = guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f));
+            ctx.fill_path(&clipped);
+        } else {
+            ctx.fill_path(bp);
+        }
+    }
+
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
     /// glyph of live type ([`Self::outline_type`]). Both paths use the band without stroke reach
     /// when the shape extends far past the view.
@@ -128,15 +143,14 @@ impl Renderer {
 
     /// Paint the fills and strokes of `n` over the paths of `p`.
     fn draw_items(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, rule: FillRule, p: ShapePaths<'_>) {
-        // Bounds only matter to gradients and patterns (their geometry is relative to the whole
-        // object, also when it was cut).
-        let solid = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None);
-        let needs_bounds = n.appearance.items.iter().any(|i| match i {
-            AppearanceItem::Fill(fl) => !solid(&fl.paint),
-            AppearanceItem::Stroke(st) => !solid(&st.paint),
-        });
+        // Gradients and patterns use the whole path even when it was cut. Measure it once,
+        // when a painted row first needs it; solid rows and skipped rows need no bounds.
         let bp = p.whole;
-        let bounds = if needs_bounds { bp.bounding_box() } else { Rect::ZERO };
+        let bounds = OnceCell::new();
+        let paint_bounds = |paint: &vectorcraft_color::Paint| match paint {
+            vectorcraft_color::Paint::Solid { .. } | vectorcraft_color::Paint::None => Rect::ZERO,
+            _ => *bounds.get_or_init(|| bp.bounding_box()),
+        };
         for item in &n.appearance.items {
             match coverage_item(f, item).as_ref() {
                 AppearanceItem::Fill(fl) => {
@@ -153,8 +167,7 @@ impl Renderer {
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, bp, rule, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, &mut self.stats.contour_fallbacks) {
-                        self.fold_alpha(ctx, f.ink, &fl.paint);
+                    } else if self.set_shape_fill_paint(ctx, f, &fl.paint, paint_bounds(&fl.paint), p.bands.is_none()) {
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(p.fill());
                     }
@@ -169,6 +182,7 @@ impl Renderer {
                     if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
+                    let bounds = paint_bounds(&st.paint);
                     match p.bands {
                         None => self.draw_stroke(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds),
                         // The cut line changes as the view pans, so no stroke cache keeps its outline.
@@ -212,6 +226,25 @@ impl Renderer {
         #[cfg(test)]
         CONTROL_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
         bp.control_box()
+    }
+
+    /// Set the shape fill paint, folding object opacity into a regular display RGB fill directly.
+    /// The opaque paint would be overwritten before the path is drawn.
+    fn set_shape_fill_paint(&mut self, ctx: &mut RenderContext, f: &Frame, fill: &vectorcraft_color::Paint, bounds: Rect, uncut: bool) -> bool {
+        if self.alpha < 1.0
+            && uncut
+            && f.ink == Ink::Display
+            && let vectorcraft_color::Paint::Solid { color: color @ vectorcraft_color::Color::Rgb { .. }, .. } = fill
+        {
+            ctx.set_paint(f.ink.color(color, self.alpha));
+            return true;
+        }
+        if paint::set_fill_paint(ctx, fill, bounds, f, &mut self.stats.contour_fallbacks) {
+            self.fold_alpha(ctx, f.ink, fill);
+            true
+        } else {
+            false
+        }
     }
 
     /// Multiply the folded object opacity into a solid paint.

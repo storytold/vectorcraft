@@ -754,6 +754,11 @@ fn outline_on_plane(n: &mut Node) -> bool {
     n.projection().is_some() && !vectorcraft_render::effects::has_solid(n) && !vectorcraft_render::effects::has_revolve(n)
 }
 
+/// Reject projected outline preparation that leaves a character stroke incomplete.
+fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
+    vectorcraft_render::effects::try_live_outlines(prepare).map_err(|_| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))
+}
+
 /// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
 /// ([`vectorcraft_render::effects::reshape_type_checked`]). The group keeps the type's name,
 /// transparency, opacity mask, raster effects and plane attachment. Returns an error when
@@ -761,7 +766,7 @@ fn outline_on_plane(n: &mut Node) -> bool {
 fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
     use vectorcraft_render::effects;
 
-    let runs = effects::has_geometry(&n.appearance.effects).then(|| effects::outline_text(n)).flatten();
+    let runs = if effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let mut g = if let Some(mut runs) = runs {
         let mut letters = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
@@ -805,7 +810,7 @@ fn validate_live_clip_plane_outlines(d: &Document, live: NodeId) -> Result<()> {
         let Some(n) = d.node(id).filter(|n| effects::has_geometry(&n.appearance.effects)) else { continue };
         let mut n = n.clone();
         if outline_on_plane(&mut n) {
-            effects::outline_text(&n)
+            complete_plane_strokes(|| effects::outline_text(&n))?
                 .and_then(|outlines| effects::reshape_type_checked(Some(d), &n, &outlines))
                 .ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
         }
@@ -1181,7 +1186,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             // Check the original ancestors before separating paint can insert a new clip group.
             let preserve_runs = !reshaped && !n.visible && matches!(clips, Clips::Holder(_)) && clipping_ancestor_reshapes_runs(d, tid);
             // Separate the frame and character paint from the clipping region.
-            let parts = super::flatten::separate_clipping_type(d, tid, on_plane)
+            let mut separate = || super::flatten::separate_clipping_type(d, tid, on_plane);
+            let parts = if on_plane { complete_plane_strokes(separate)? } else { separate() }
                 .map_err(|_| EngineError::Other(if on_plane { INCOMPLETE_PLANE_OUTLINES } else { INCOMPLETE_CLIPPING_OUTLINES }.into()))?;
             if let Some(parts) = parts {
                 let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
@@ -1232,7 +1238,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            let children = outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
+            let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
+            let children = if on_plane { complete_plane_strokes(children)? } else { children() };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
             // Preserve the clipping region when glyph paths would change its geometry.
@@ -1511,6 +1518,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 // Another font: none of the old one's versions or Variable Font settings.
                 if font.is_some() || style.is_some() {
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                 }
                 if let Some(v) = size {
@@ -1591,6 +1599,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(f) = &font {
                     st.font_family = f.clone();
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                     if style.is_none() {
                         super::textedit::fit_font_style(st);
@@ -1599,6 +1608,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(f) = &style {
                     st.font_style = f.clone();
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                 }
                 if let Some(v) = size {

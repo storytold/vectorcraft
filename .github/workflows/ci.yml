@@ -81,6 +81,7 @@ jobs:
       test-shards: 5
       shard-command: cargo xtask ci shard
       archive-command: cargo xtask ci archive
+      add-swap: true
       shard-archives: true
       after-archive-command: cargo xtask ci doctests
       lint-command: cargo xtask ci checks
@@ -169,7 +170,7 @@ jobs:
       actions: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Delete the old rolling entries before the save

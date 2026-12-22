@@ -196,6 +196,8 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
 #[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
+    allow_snapping: bool,
+    snap_to_size_reference: bool,
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
     /// View › Snap to Point.
@@ -219,6 +221,8 @@ impl SnapChecks {
     pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
+            allow_snapping: prefs.allow_snapping,
+            snap_to_size_reference: prefs.snap_to_size_reference,
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
@@ -237,6 +241,7 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
     let preference =
         |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
     let sections = [
+        vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
         vec![
             toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
             toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
@@ -249,6 +254,11 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
             preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
+        ],
+        vec![
+            preference(tl!("Snap to Size Reference"), "snapToSizeReference", checks.snap_to_size_reference),
+            CommandRow { label: tl!("Mark Size Reference"), check: None, id: "select.markSizeReference", params: json!({}) },
+            CommandRow { label: tl!("Clear Size Reference"), check: None, id: "select.clearSizeReference", params: json!({}) },
         ],
     ];
     let mut ran = None;
@@ -766,7 +776,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::transform(app),
             SnapChecks::of(app),
             inputs::selection(app, ctx),
-            (inputs::stroke_profiles(app), session.fill_active),
+            (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),

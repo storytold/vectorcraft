@@ -142,11 +142,12 @@ impl<'a> EditPoints<'a> {
     }
 
     /// Every point, in the order of their numbers.
-    fn each(&self) -> Box<dyn Iterator<Item = Point> + '_> {
-        match self {
-            Self::Grid(g) => Box::new(g.points.iter().map(|q| q.p)),
-            Self::Outline(path) => Box::new(path.anchors().map(|(.., a)| a.p)),
-        }
+    fn each(&self) -> impl Iterator<Item = Point> + '_ {
+        let (grid, outline) = match self {
+            Self::Grid(g) => (g.points.as_slice(), &[][..]),
+            Self::Outline(path) => (&[][..], path.subpaths.as_slice()),
+        };
+        grid.iter().map(|q| q.p).chain(outline.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)))
     }
 
     /// The numbers of the points `keep` accepts.
@@ -302,19 +303,26 @@ impl MeshEdit {
     /// The picked points that still apply: of editable meshes `shown` accepts, in range.
     fn live(&self, cx: &ToolContext, shown: &dyn Fn(NodeId) -> bool) -> MeshPoints {
         let editable = cx.doc.editable();
-        let mut out: Vec<(NodeId, usize, Vec<usize>)> = vec![];
+        let mut out = MeshPoints::new();
+        let mut current_id = None;
+        let mut len = 0;
         for &(id, i) in self.picked.iter() {
-            if out.last().is_none_or(|(last, ..)| *last != id) {
-                let len = if shown(id) && editable(id) { cx.doc.node(id).and_then(EditPoints::of).map_or(0, |q| q.count()) } else { 0 };
-                out.push((id, len, vec![]));
+            if current_id != Some(id) {
+                len = if shown(id) && editable(id) { cx.doc.node(id).and_then(EditPoints::of).map_or(0, |q| q.count()) } else { 0 };
+                current_id = Some(id);
             }
-            if let Some((_, len, v)) = out.last_mut()
-                && i < *len
+            if i >= len {
+                continue;
+            }
+            if let Some((last, indices)) = out.last_mut()
+                && *last == id
             {
-                v.push(i);
+                indices.push(i);
+            } else {
+                out.push((id, vec![i]));
             }
         }
-        out.into_iter().filter(|(.., v)| !v.is_empty()).map(|(id, _, v)| (id, v)).collect()
+        out
     }
 
     /// A press at `p` on `grab`, among the meshes `ids`: a handle drag, or a point picked as
@@ -454,9 +462,7 @@ impl MeshEdit {
             }
         }
         self.focus = self.picked.first().copied().filter(|_| self.picked.len() == 1);
-        let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
-        meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some())).collect()
+        self.selection_results(inside)
     }
 
     /// A Lasso's picks: the points `inside` it are picked alone, or added to the picked points
@@ -480,9 +486,18 @@ impl MeshEdit {
         }
         self.click = None;
         self.focus = self.focus.filter(|f| self.picked.contains(f));
-        let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
-        meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picks(id))).collect()
+        self.selection_results(inside)
+    }
+
+    /// Report each contiguous run of the same mesh in the input order.
+    fn selection_results(&self, inside: &[(NodeId, usize)]) -> Vec<(NodeId, bool)> {
+        inside
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|run| {
+                let id = run[0].0;
+                (id, self.picks(id))
+            })
+            .collect()
     }
 
     /// Are any points of mesh `id` picked?
@@ -587,6 +602,21 @@ mod tests {
     use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
+
+    #[test]
+    fn selection_results_keep_contiguous_mesh_runs_in_input_order() {
+        let a = NodeId(1);
+        let b = NodeId(2);
+        let mut edit = MeshEdit::default();
+        assert_eq!(edit.marquee(&[(a, 0), (a, 1), (b, 0)], false), [(a, true), (b, true)]);
+        let interleaved = [(a, 0), (a, 1), (b, 0), (a, 2)];
+        let selected = [(a, true), (b, true), (a, true)];
+        assert_eq!(edit.marquee(&interleaved, false), selected);
+        edit.unfocus();
+        assert_eq!(edit.lasso(&interleaved, true, false), selected);
+        assert_eq!(edit.selection().len(), 4);
+        assert_eq!(edit.lasso(&interleaved, false, true), [(a, false), (b, false), (a, false)]);
+    }
 
     #[test]
     fn keep_restores_focus_when_picks_come_back() {
