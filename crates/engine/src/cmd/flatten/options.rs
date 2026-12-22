@@ -292,6 +292,12 @@ impl FlattenOptions {
         self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys))
     }
 
+    /// Whether a group's image is opaque and shaped by a clipping path alone: in a file without
+    /// transparency, with Clip Complex Regions on.
+    pub(super) fn clips_opaque_images(&self) -> bool {
+        self.no_transparency.is_some() && self.clip_complex_regions && !self.preserve_alpha
+    }
+
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.
     pub(crate) fn rasterize_all(&self, regions: usize) -> bool {
         self.balance <= 0.0 || (self.balance < 100.0 && regions as f64 > 10f64.powf(self.balance / 20.0))

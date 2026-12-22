@@ -14,6 +14,7 @@
 
 use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 
 use super::obj::V;
@@ -64,10 +65,32 @@ enum Space {
     Gray,
     Rgb,
     Cmyk,
-    /// The inks' full colours.
-    Inks(Vec<Color>),
+    Inks(Vec<Ink>),
     /// One this doesn't read: its corners are unread.
     Other,
+}
+
+/// A named color or ink of a mesh's color space.
+#[derive(Debug, Clone, PartialEq)]
+struct Ink {
+    /// Its full color.
+    color: Color,
+    name: String,
+    /// It is a spot ink: neither a process plate nor a named process color.
+    spot: bool,
+}
+
+impl Ink {
+    /// The ink in the form [`ink`] reads.
+    fn read(a: &[V]) -> Option<Ink> {
+        let name = a.iter().find(|v| matches!(v, V::Str(_))).and_then(V::text).unwrap_or_default();
+        let spot = match a.last().and_then(V::text).as_deref() {
+            Some("Spot") => true,
+            Some("Process") => false,
+            _ => !PROCESS_PLATES.contains(&name.as_str()),
+        };
+        Some(Ink { color: ink(a)?, name, spot })
+    }
 }
 
 impl Space {
@@ -80,11 +103,11 @@ impl Space {
                 _ => Space::Other,
             },
             Some(V::Arr(a)) => match a.last().and_then(V::text).as_deref() {
-                Some("Process" | "Spot") => ink(a).map_or(Space::Other, |c| Space::Inks(vec![c])),
+                Some("Process" | "Spot") => Ink::read(a).map_or(Space::Other, |i| Space::Inks(vec![i])),
                 Some("NChannel") => {
                     let inks: Vec<&Vec<V>> = a.iter().filter_map(|v| if let V::Arr(i) = v { Some(i) } else { None }).collect();
                     let count = a.len().checked_sub(2).and_then(|i| a.get(i)).and_then(V::num);
-                    let read: Option<Vec<Color>> = inks.iter().map(|i| ink(i)).collect();
+                    let read: Option<Vec<Ink>> = inks.iter().map(|i| Ink::read(i)).collect();
                     match read {
                         Some(read) if !read.is_empty() && read.len() <= MAX_INKS && count == Some(read.len() as f64) => Space::Inks(read),
                         _ => Space::Other,
@@ -114,13 +137,13 @@ impl Space {
             Space::Rgb => Color::rgb(u(0)?, u(1)?, u(2)?),
             Space::Cmyk => Color::cmyk(u(0)?, u(1)?, u(2)?, u(3)?),
             Space::Inks(inks) => match inks.as_slice() {
-                [one] => one.tinted(u(0)?),
+                [one] => one.color.tinted(u(0)?),
                 // Several inks overprint: their CMYK at their tints, added up. The tints come in
                 // the opposite order to the inks.
                 many => {
                     let mut sum = [0.0f32; 4];
                     for (i, ink) in many.iter().rev().enumerate() {
-                        let Color::Cmyk { c, m, y, k } = *ink else { return None };
+                        let Color::Cmyk { c, m, y, k } = ink.color else { return None };
                         let t = u(i)?;
                         for (s, v) in sum.iter_mut().zip([c, m, y, k]) {
                             *s += v * t;
@@ -132,6 +155,27 @@ impl Space {
             },
             Space::Other => return None,
         })
+    }
+
+    /// The inks the components `c` paint with, each with its place among the space's inks (below
+    /// [`MAX_INKS`]) and whether it is a spot ink. An RGB color other than white counts as one
+    /// process ink.
+    fn painted<'a>(&'a self, c: &'a [f64]) -> Vec<(usize, &'a str, bool)> {
+        match self {
+            // Its component is lightness: 1 is white.
+            Space::Gray if c.iter().any(|v| *v < 1.0) => vec![(0, "Black", false)],
+            Space::Cmyk => PROCESS_PLATES.iter().zip(c).enumerate().filter(|(_, (_, t))| **t > 0.0).map(|(at, (p, _))| (at, *p, false)).collect(),
+            Space::Inks(inks) => inks
+                .iter()
+                .rev()
+                .zip(c)
+                .enumerate()
+                .filter(|(_, (i, t))| **t > 0.0 && (i.spot || (i.color != Color::WHITE && i.color != Color::cmyk(0.0, 0.0, 0.0, 0.0))))
+                .map(|(at, (i, _))| (at, i.name.as_str(), i.spot))
+                .collect(),
+            Space::Rgb if c.iter().any(|v| *v < 1.0) => vec![(0, "DeviceRGB", false)],
+            Space::Gray | Space::Rgb | Space::Other => vec![],
+        }
     }
 }
 
@@ -171,6 +215,15 @@ pub(super) struct MeshReader {
     pub patches: Vec<GradientMesh>,
     /// The points of [`Self::patches`].
     points: usize,
+    /// The first spot ink a corner paints with.
+    spot: Option<String>,
+    /// Whether any corner paints with a process ink.
+    process: bool,
+    /// Whether any corner paints with a spot ink other than [`Self::spot`].
+    second_spot: bool,
+    /// The inks of the current `/CS` already noted ([`Self::note_inks`]), a bit for each place
+    /// among them.
+    noted: u32,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -182,7 +235,7 @@ impl MeshReader {
         let key = vals.get(at).and_then(V::text).unwrap_or_default();
         let value = at.checked_sub(1).and_then(|i| vals.get(i));
         match key.as_str() {
-            "CS" => self.space = Space::read(value),
+            "CS" => (self.space, self.noted) = (Space::read(value), 0),
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
             "P" => self.at = pair(value),
@@ -194,6 +247,9 @@ impl MeshReader {
                         let n: Vec<f64> = a.iter().take(64).map(V::num).collect::<Option<_>>().unwrap_or_default();
                         let comps = self.space.components();
                         let color = comps.and_then(|k| self.space.color(n.get(..k)?));
+                        if let Some(c) = comps.and_then(|k| n.get(..k)) {
+                            self.note_inks(c);
+                        }
                         let rest = comps.and_then(|k| n.get(k..)).map(<[f64]>::to_vec).unwrap_or_default();
                         self.corners.push(RawCorner { color, rest });
                     } else {
@@ -233,6 +289,36 @@ impl MeshReader {
             }
             _ => {}
         }
+    }
+
+    /// Note the inks a corner with the components `c` paints with, and give how many names that
+    /// looked at. A name can be long and a mesh can have many corners, so an ink's name is looked at
+    /// once for each `/CS`, and none is once the mesh mixes inks. Only the first spot ink's is kept.
+    fn note_inks(&mut self, c: &[f64]) -> usize {
+        if self.mixes_inks() {
+            return 0;
+        }
+        let mut looked_at = 0;
+        for (at, name, spot) in self.space.painted(c) {
+            let bit = 1 << at;
+            if self.noted & bit != 0 {
+                continue;
+            }
+            self.noted |= bit;
+            looked_at += 1;
+            match &self.spot {
+                _ if !spot => self.process = true,
+                None => self.spot = Some(name.to_string()),
+                Some(first) => self.second_spot |= first != name,
+            }
+        }
+        looked_at
+    }
+
+    /// Does the mesh mix a spot ink with another ink, at a corner or between corners? Its points
+    /// have plain colors, so such a mix loses its inks.
+    pub fn mixes_inks(&self) -> bool {
+        self.spot.is_some() && (self.process || self.second_spot)
     }
 
     /// The four corners of a patch, in the document.
@@ -1081,6 +1167,77 @@ mod tests {
             Color::cmyk(0.0, 0.5, 1.0, 0.0),
         );
         check(vec![rose, cyan], &[0.5, 1.0, 1.0], &[1.0, 0.0, 1.0], Color::cmyk(0.6, 0.6, 0.4, 0.2), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    }
+
+    /// An ink's name is looked at once for each color space however many corners it paints, and no
+    /// name is once the mesh mixes inks.
+    #[test]
+    fn an_inks_name_is_looked_at_once_for_each_color_space() {
+        let ink = |name: &str, kind: &str| {
+            let mut v: Vec<V> = [0.0, 1.0, 0.0, 0.0].map(V::Num).to_vec();
+            v.extend([V::Name("DeviceCMYK".into()), V::Str(name.as_bytes().to_vec()), V::Name(kind.into())]);
+            V::Arr(v)
+        };
+        let space = |reader: &mut MeshReader, cs: V| reader.entry(&[cs, V::Name("CS".into())], Affine::IDENTITY);
+        let long = "a".repeat(10_000);
+        let mut reader = MeshReader::default();
+        space(&mut reader, ink(&long, "Spot"));
+        assert_eq!([1.0, 0.5, 1.0].map(|t| reader.note_inks(&[t])), [1, 0, 0]);
+        space(&mut reader, ink(&long, "Spot"));
+        assert_eq!([0.0, 1.0, 1.0].map(|t| reader.note_inks(&[t])), [0, 1, 0]);
+        assert!(!reader.mixes_inks(), "one spot ink");
+        space(&mut reader, ink("Berry", "Spot"));
+        assert_eq!(reader.note_inks(&[1.0]), 1);
+        assert!(reader.mixes_inks());
+        space(&mut reader, ink("Harbor", "Spot"));
+        assert_eq!(reader.note_inks(&[1.0]), 0, "the mesh mixes inks already");
+        assert!(reader.mixes_inks());
+        // Two inks of one space, first painted at different corners.
+        let mut reader = MeshReader::default();
+        space(&mut reader, V::Arr(vec![ink("Rose", "Process"), ink("Moss", "Process"), V::Num(2.0), V::Name("NChannel".into())]));
+        assert_eq!([[1.0, 0.0], [1.0, 1.0], [1.0, 1.0]].map(|c| reader.note_inks(&c)), [1, 1, 0]);
+        assert!(!reader.mixes_inks(), "process colors");
+    }
+
+    /// A mesh that paints a spot ink with another ink, at a corner or between corners, mixes inks.
+    /// One spot ink alone doesn't, nor do process plates and named process colors, nor an ink at 0.
+    #[test]
+    fn a_spot_ink_with_another_ink_is_a_mix() {
+        let ink = |name: &str, kind: &str, color: [f64; 4]| {
+            let mut v: Vec<V> = color.map(V::Num).to_vec();
+            v.extend([V::Name("DeviceCMYK".into()), V::Str(name.as_bytes().to_vec()), V::Name(kind.into())]);
+            V::Arr(v)
+        };
+        let magenta = [0.0, 1.0, 0.0, 0.0];
+        let two =
+            |a: &str, b: &str| V::Arr(vec![ink(a, "Separation", magenta), ink(b, "Separation", magenta), V::Num(2.0), V::Name("NChannel".into())]);
+        let mixes = |a: (V, &[f64]), b: (V, &[f64])| {
+            let mut reader = MeshReader::default();
+            square(&mut reader, [a.1, b.1, b.1, b.1], [vec![(a.0, "CS")], vec![(b.0, "CS")], vec![], vec![]]);
+            assert!(!reader.unread);
+            reader.mixes_inks()
+        };
+        let named = |n: &str| V::Name(n.into());
+        // Tints, then opacity.
+        let (first, second, both): (&[f64], &[f64], &[f64]) = (&[0.0, 1.0, 1.0], &[1.0, 0.0, 1.0], &[0.5, 1.0, 1.0]);
+        for (b, tints) in [("Berry", both), ("Black", both), ("Berry", second)] {
+            assert!(mixes((two("Harbor", b), first), (two("Harbor", b), tints)), "Harbor and {b} {tints:?}");
+        }
+        assert!(!mixes((two("Harbor", "Berry"), first), (two("Harbor", "Berry"), first)), "one of the inks");
+        assert!(!mixes((two("Cyan", "Black"), both), (two("Cyan", "Black"), both)), "process plates");
+        // A color space for each corner.
+        let spot = || (ink("Harbor", "Spot", magenta), &[1.0, 1.0] as &[f64]);
+        assert!(mixes(spot(), (ink("Berry", "Spot", magenta), &[1.0, 1.0])));
+        assert!(mixes(spot(), (named("DeviceCMYK"), &[0.0, 0.5, 0.0, 0.0, 1.0])));
+        assert!(mixes(spot(), (named("DeviceGray"), &[0.0, 1.0])), "black");
+        assert!(mixes((ink("Black", "Spot", magenta), &[1.0, 1.0]), (named("DeviceGray"), &[0.0, 1.0])));
+        assert!(!mixes(spot(), (named("DeviceGray"), &[1.0, 1.0])), "white in gray");
+        assert!(mixes(spot(), (named("DeviceRGB"), &[1.0, 0.5, 1.0, 1.0])));
+        assert!(!mixes(spot(), (named("DeviceRGB"), &[1.0, 1.0, 1.0, 1.0])), "white");
+        assert!(!mixes(spot(), (named("DeviceCMYK"), &[0.0, 0.0, 0.0, 0.0, 1.0])), "paper");
+        assert!(!mixes(spot(), spot()), "one spot ink");
+        assert!(!mixes(spot(), (ink("White", "Process", [0.0; 4]), &[1.0, 1.0])));
+        assert!(!mixes((ink("Rose", "Process", magenta), &[1.0, 1.0]), (named("DeviceCMYK"), &[0.0, 0.5, 0.0, 0.0, 1.0])), "a process color");
     }
 
     /// A corner holding anything but numbers is unread: skipping it would shift the numbers after

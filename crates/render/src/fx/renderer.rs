@@ -153,6 +153,7 @@ impl Renderer {
                 && e.short == short
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
+                && !e.failed.has_more_room()
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, content, key, fx, reach + Vec2::new(dx, dy), owner, (&inputs, &short), paint);
@@ -164,7 +165,7 @@ impl Renderer {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
                 self.stats.contour_fallbacks += e.contour_fallbacks;
-                crate::paint::add_decode_failures(e.failed);
+                e.failed.count_again();
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
@@ -246,7 +247,7 @@ impl Renderer {
                 let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
-                let decoded = crate::paint::decode_failures();
+                let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
@@ -261,7 +262,7 @@ impl Renderer {
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
-                let failed = crate::paint::decode_failures() - decoded;
+                let failed = crate::paint::DecodeFailures::since(decoded);
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
                 // A silhouette drawn over moved rasters makes a moved shadow.
@@ -269,6 +270,8 @@ impl Renderer {
                 off.flush();
                 let mut pm = vello_cpu::Pixmap::new(w, h);
                 off.render(&mut pm, &mut self.resources);
+                drop(off);
+                let failed = failed.in_raster(raster_room);
                 // What the raster is made from, for its object once it moves (`move_shadow`).
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
@@ -464,23 +467,27 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
-        let fallbacks = self.stats.contour_fallbacks;
+        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
-        // The frame charges the silhouette once: when it draws the moved raster, or draws the silhouette.
+        // The frame charges the silhouette, and counts the images that failed to decode in it,
+        // once: when it draws the moved raster, or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        let failed = decoded.take();
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
+        drop(off);
+        let failed = failed.in_raster(raster_room);
         if self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contour_fallbacks, e.charge, e.short) = (contour_fallbacks, charge, short.to_vec());
+            (e.contour_fallbacks, e.charge, e.short, e.failed) = (contour_fallbacks, charge, short.to_vec(), failed);
             self.shadows.insert(key, e);
         }
     }

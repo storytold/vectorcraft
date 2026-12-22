@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::kind::NodeKind;
 use super::{Arc, Color, Deserialize, Node, Paint, Serialize, yes};
 
@@ -24,6 +26,40 @@ impl OpacityMask {
     pub fn new(art: Node, clip: bool) -> Self {
         Self { art: Arc::new(art), clip, invert: false, disabled: false, linked: true }
     }
+
+    /// What identifies this mask while its art stays in memory.
+    pub fn id(&self) -> MaskId {
+        MaskId { art: Arc::as_ptr(&self.art) as usize, clip: self.clip, invert: self.invert }
+    }
+
+    /// The masks that drawing `parts` uses more than once, with the objects that use each. The
+    /// parts a clipping path paints ([`Node::clip_paint`]) are copies of it, so they share its
+    /// mask. A writer that draws a shared mask once does work that grows with the number of masks
+    /// nested in one another; drawing the mask for each part doubles the work at every level. The
+    /// objects read are the parts and the members of the plain groups in them, hidden ones
+    /// included, and not the art of the masks.
+    pub fn shared_by<'a>(parts: impl IntoIterator<Item = &'a Arc<Node>>) -> HashMap<MaskId, Vec<&'a Arc<Node>>> {
+        let mut uses: HashMap<MaskId, Vec<&Arc<Node>>> = HashMap::new();
+        let mut left: Vec<&Arc<Node>> = parts.into_iter().collect();
+        while let Some(n) = left.pop() {
+            if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+                uses.entry(m.id()).or_default().push(n);
+            }
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                left.extend(children);
+            }
+        }
+        uses.retain(|_, users| users.len() > 1);
+        uses
+    }
+}
+
+/// An opacity mask by the address of its art and how it applies ([`OpacityMask::id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MaskId {
+    art: usize,
+    clip: bool,
+    invert: bool,
 }
 
 /// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity

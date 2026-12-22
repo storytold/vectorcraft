@@ -685,6 +685,7 @@ pub struct WebRender {
 /// (Appearance of Black › Printing / Exporting).
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
+    let doc = doc.without_template_sublayers();
     let (region, scale) = region(&doc, s)?;
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
     let doc = filled.as_ref().unwrap_or(&doc);

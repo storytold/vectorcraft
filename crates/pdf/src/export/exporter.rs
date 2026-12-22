@@ -51,6 +51,7 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
@@ -68,8 +69,7 @@ impl<'a> Exporter<'a> {
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
-            transparent: None,
-            blends: None,
+            see_through: HashMap::new(),
             out: Arc::default(),
             convert: true,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -216,10 +216,13 @@ pub(super) fn color(c: &Color) -> krilla::color::Color {
 }
 
 /// Fill the page (with a margin) with a grey level (0 = black, 255 = white) at `opacity`: mask
-/// backdrops.
+/// backdrops. The fill stops at [`MAX_COORD`], past which no art is written, and has no margin
+/// when the transform of `s` takes the margin past it.
 #[inline(never)]
 pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
-    let Some(p) = to_path(s, &page.inflate(1.0, 1.0).to_path(0.1)) else { return };
+    let limits = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    let filled = |margin: f64| to_path(s, &page.inflate(margin, margin).intersect(limits).to_path(0.1));
+    let Some(p) = filled(1.0).or_else(|| filled(0.0)) else { return };
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);

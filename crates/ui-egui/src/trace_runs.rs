@@ -236,7 +236,7 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     }
     traced.hand_in(&mut app.session);
     match app.run(run.command(), run.params().clone()) {
-        Ok(v) if r.from_panel => crate::panels::image_trace::traced(app, &v),
+        Ok(_) if r.from_panel => crate::panels::image_trace::traced(app),
         Ok(_) => {}
         Err(e) => app.status(format!("Image Trace failed: {e}")),
     }

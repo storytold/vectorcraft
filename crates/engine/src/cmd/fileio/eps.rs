@@ -420,7 +420,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // a page on the first artboard because no art shows has that artboard's color.
     let fills = pages.iter().filter_map(|(b, ..)| *b).chain(blank.then_some(0));
     let filled = super::export::with_artboard_fills(doc, p, fills).map_err(|e| bad(C, e))?;
-    let doc = &*filled;
+    // The page is drawn without template sublayers; the editing data keeps them.
+    let art = filled.without_template_sublayers();
+    let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
@@ -465,7 +467,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     for (board, region, origin) in pages {
         let editable = if set.editable {
             let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
-            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
                     enc.warnings.push(w);
