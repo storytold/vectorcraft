@@ -22410,13 +22410,17 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its preview, and `object.expand` fails and changes nothing; a file placed inside the placed one gives its preview
-with both. The images, symbols, patterns, swatches, brushes and composite fonts that the art uses join the document.
-Where the document has a different one of the same name, the new one gets a free name (`Star 2`), and a color linked to a
-swatch that the document defines differently keeps its color without the link. Both commands fail and change nothing when
-these resources can't join the document, when placed documents in the envelope contain each other or are placed in one
-another more than 8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256
-nested placed documents need to be read.
+gives its preview, and `object.expand` fails and changes nothing. A file placed inside the placed one becomes its art
+too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
+can fail instead, changing nothing, when it also expands symbol instances. The images, symbols, patterns, swatches,
+brushes and composite fonts that the art uses join the document. Where the document has a different image, symbol,
+pattern, brush or composite font of the same name, the new one gets a free name (`Star 2`). A swatch that the document
+defines differently is not copied, and a color linked to it keeps its color without the link. The spot swatch of an
+embedded image's plate is the exception: the plate and the colors linked to that swatch use a swatch with a numbered
+name, which is added when the document has no matching one. Both commands fail and change nothing when these resources
+can't join the document, when placed documents in the envelope contain each other or are placed in one another more than
+8 files deep (`object.expand` counts from the files inside the placed one), or when more than 256 nested placed
+documents need to be read.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out

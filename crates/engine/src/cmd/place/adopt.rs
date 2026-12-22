@@ -138,6 +138,9 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
             NodeKind::Mesh(mesh) => {
                 for point in mesh.points.iter_mut().filter(|p| p.swatch.is_some()) {
                     f(Ref::Swatch(&mut point.swatch));
+                    if point.swatch.is_none() {
+                        point.tint = 1.0;
+                    }
                 }
             }
             NodeKind::Image(im) => {
@@ -160,7 +163,12 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
                 .flatten()
                 .for_each(|paint| paint_refs(paint, f));
             if let Some(graph) = extras.graph.as_deref_mut() {
+                let own_legend_fill = graph.label_styles.legend_fill_is_own();
                 vectorcraft_doc::swatches::graph_paints_mut(graph).for_each(|paint| paint_refs(paint, f));
+                // A black legend fill of the labels' own stays theirs when it loses its link.
+                if own_legend_fill && !graph.label_styles.legend_fill_is_own() {
+                    graph.label_styles.legend_fill_set = true;
+                }
             }
         }
         // A color-masked image's masked pixels come along, and the key they were made from
@@ -1662,7 +1670,7 @@ mod reference_tests {
     use craft_geom::{Point, Rect, shapes};
     use serde_json::json;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, Effect, GradientMesh, GraphSpec, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, GradientMesh, GraphKind, GraphSpec, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject};
 
     /// The swatch of a mesh point and of a graph, the brush and symbol on a type path and the
     /// texture of a 3D material, by the names `art` ([`art`]) gives them; `-` for no swatch.
@@ -1745,6 +1753,43 @@ mod reference_tests {
             let symbol = target.symbols.iter().find(|s| s.name == leaf).map(|s| &s.art.appearance);
             assert_eq!(symbol, Some(&source.symbols[0].art.appearance));
             assert_eq!(target.images.get(&texture), source.images.get("texture"));
+        }
+    }
+
+    /// A mesh point that loses its swatch link has tint 1, as every unlinked point has, and keeps
+    /// its color. A linked one keeps its tint.
+    #[test]
+    fn editable_placement_resets_the_tint_of_a_mesh_point_that_loses_its_link() {
+        let red = Color::rgb8(255, 0, 0);
+        let shown = red.tinted(0.5);
+        let source = holding(red, 0, 1);
+        for (mut target, swatch, tint) in [(Document::new(10.0, 10.0), Some("Mesh Ink"), 0.5), (holding(Color::BLACK, 0, 1), None, 1.0)] {
+            let mut art = art();
+            let NodeKind::Mesh(mesh) = &mut art[0].kind else { panic!("a mesh") };
+            mesh.points[0].set_paint(&Paint::Solid { color: shown, swatch: Some("Mesh Ink".into()), tint: 0.5 });
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::Mesh(mesh) = &art[0].kind else { panic!("a mesh") };
+            assert_eq!(mesh.points[0].paint(), Paint::Solid { color: shown, swatch: swatch.map(str::to_owned), tint });
+        }
+    }
+
+    /// A black legend fill linked to a swatch stays the legend labels' own when it loses the link,
+    /// so a pie with Legends in Wedges does not pick their fill. The default black stays the default.
+    #[test]
+    fn editable_placement_keeps_a_black_legend_fill_that_loses_its_link() {
+        let source = holding(Color::BLACK, 0, 1);
+        let linked = Paint::Solid { color: Color::BLACK, swatch: Some("Graph Ink".into()), tint: 1.0 };
+        for (fill, picks) in [(linked, false), (Paint::solid(Color::BLACK), true)] {
+            let mut target = holding(Color::rgb8(255, 0, 0), 0, 1);
+            let mut art = art();
+            let graph = art[1].extras_if_any().unwrap().graph.as_deref_mut().unwrap();
+            (graph.kind, graph.legend, graph.pie_legend_in_wedges) = (GraphKind::Pie, true, true);
+            graph.label_styles.legend = Some(CharStyle { fill, ..Default::default() });
+            assert_eq!(graph.picks_legend_fill(), picks, "before placement");
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let graph = art[1].extras().graph.as_deref().unwrap();
+            assert_eq!(graph.label_styles.legend.as_ref().unwrap().fill, Paint::solid(Color::BLACK));
+            assert_eq!(graph.picks_legend_fill(), picks, "after placement");
         }
     }
 }
