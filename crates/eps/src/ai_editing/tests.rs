@@ -14090,6 +14090,52 @@ fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page
     }
 }
 
+/// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
+/// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
+/// of a linked opacity mask.
+#[test]
+fn large_canvas_graph_design_copies_keep_their_unlinked_masks() {
+    // GUARDS: the graph's scale to 1/10 also scaled these masks, which the reader leaves at the
+    // size they are written at.
+    let (on_layer, in_mask) = (Rect::new(20.0, 20.0, 40.0, 60.0), Rect::new(120.0, 30.0, 160.0, 70.0));
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let graph = |doc: &mut Document, r: Rect| {
+        let mut copy = square(doc, r, Color::gray(0.5));
+        for _ in 0..2 {
+            let mut mask = OpacityMask::new(copy, true);
+            mask.linked = false;
+            copy = square(doc, r, Color::gray(0.5));
+            copy.extras_mut().mask = Some(Box::new(mask));
+        }
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = group(doc, vec![copy], false);
+        graph.extras_mut().graph = Some(Box::default());
+        graph
+    };
+    let drawn = graph(&mut doc, on_layer);
+    let masking = graph(&mut doc, in_mask);
+    let mut masked = square(&mut doc, Rect::new(110.0, 20.0, 170.0, 80.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(masking, true)));
+    put(&mut doc, drawn);
+    put(&mut doc, masked);
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (back, notes) = crate::ai_alone_on_page(&p.data, (20_000.5, 100.0), 1.0, crate::NameEncoding::default()).unwrap();
+    // Each object with an unlinked mask, and the mask's art.
+    let mut pairs = vec![];
+    for layer in &back.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+            if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.linked) {
+                pairs.push([n, &*mask.art].map(|n| n.geometric_bounds().unwrap()));
+            }
+        });
+    }
+    let same = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-2);
+    for want in [on_layer, in_mask] {
+        let found = pairs.iter().filter(|pair| pair.iter().all(|r| same(*r, want))).count();
+        assert_eq!(found, 2, "{want:?}: {pairs:?} {notes:?}");
+    }
+}
+
 /// The record is written in the order the reader reads it: on `%_` lines the group holding the
 /// grid, its dictionary with the options, the contents' block and the kind, then the distorted art
 /// on plain lines and the plugin's `XP`. While the contents are edited, the group holds them and

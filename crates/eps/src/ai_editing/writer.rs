@@ -179,6 +179,8 @@ pub(super) struct Writer<'a> {
     pub(super) mask_canvas_scale: f64,
     /// Ordinary expanded symbol artwork already has reduced stroke and effect lengths.
     expanded_mask_art: bool,
+    /// Expanded pattern tiles already reach layer units through to_art.
+    pattern_mask_art: bool,
     pub(super) body: String,
     pub(super) warnings: Vec<String>,
     /// The lock and hidden state (`A`, `Xw`) the last operators set; `None` at a layer's start.
@@ -406,6 +408,7 @@ impl<'a> Writer<'a> {
             to_art,
             mask_canvas_scale: 1.0,
             expanded_mask_art: false,
+            pattern_mask_art: false,
             grad_space: to_art,
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
             canvas: Affine::new([1.0, 0.0, 0.0, -1.0, origin.0, origin.1]) * to_art,
@@ -1232,7 +1235,7 @@ impl<'a> Writer<'a> {
     /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
     fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
         let mut art = mask.art.clone();
-        if self.reduces_mask(mask) {
+        if self.reduces_mask(mask) && !self.pattern_mask_art {
             Arc::make_mut(&mut art).transform(
                 Affine::scale(1.0 / self.mask_canvas_scale),
                 vectorcraft_doc::Scaling {
@@ -1657,9 +1660,11 @@ impl<'a> Writer<'a> {
                 self.instance_space *= *xf;
                 self.nest += 1;
                 self.drawn += 1;
+                let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
                     self.state(locked, hidden);
@@ -1883,7 +1888,9 @@ impl<'a> Writer<'a> {
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
+                let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                 self.node(&art_node);
+                self.expanded_mask_art = expanded_mask_art;
                 self.drawn -= 1;
                 self.nest -= 1;
             }

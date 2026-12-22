@@ -156,3 +156,78 @@ pub(super) fn style_distance(face: &FontFace, weight: f32, italic: bool) -> f32 
 pub(super) fn weight_distance(face_weight: f32, face_italic: bool, weight: f32, italic: bool) -> f32 {
     (face_weight - weight).abs() + if face_italic != italic { 250.0 } else { 0.0 }
 }
+
+/// Whether `style` asks for a family's regular face: no style, Regular, or a name a family gives
+/// that face instead (DejaVu Sans calls it Book; others Roman or Normal).
+pub(super) fn is_regular_style(style: &str) -> bool {
+    matches!(norm(style).as_str(), "" | "regular" | "book" | "roman" | "normal")
+}
+
+/// Whether a face named `face` is the style `asked`: the same name once normalized, or, for no
+/// style or Regular, a regular face's other name ([`is_regular_style`]: Book). Only that way round:
+/// a family can have a Book face apart from its Regular, so Book asked of a family without one is
+/// a substitute.
+pub(super) fn answers_style(face: &str, asked: &str) -> bool {
+    let asked = norm(asked);
+    norm(face) == asked || (matches!(asked.as_str(), "" | "regular") && is_regular_style(face))
+}
+
+/// A loaded face's width in percent of normal, as the font catalog measures a cataloged face's: a
+/// named instance's `wdth` setting, else the face's OS/2 width class, else the width its style
+/// name implies.
+fn face_width(face: &FontFace) -> f32 {
+    use craft::font_catalog::style_width;
+    if !face.variations.is_empty() {
+        return face.variations.iter().find(|(t, _)| t == b"wdth").map_or_else(|| style_width(&face.style), |(_, w)| w.clamp(25.0, 400.0));
+    }
+    const PERCENT: [f32; 9] = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0];
+    usize::from(face.traits.likeness.width).checked_sub(1).and_then(|i| PERCENT.get(i).copied()).unwrap_or_else(|| style_width(&face.style))
+}
+
+/// A style asked of a family that has no face of that name, to rank the family's faces by
+/// ([`StyleAsked::rank`]).
+pub(super) struct StyleAsked<'a> {
+    style: &'a str,
+    weight: f32,
+    italic: bool,
+    width: f32,
+    regular: bool,
+}
+
+/// How far a face is from a [`StyleAsked`]; the lower, the nearer ([`rank_order`]).
+pub(super) type StyleRank = (bool, f32, f32, bool);
+
+impl<'a> StyleAsked<'a> {
+    pub(super) fn new(style: &'a str) -> Self {
+        Self {
+            style,
+            weight: style_weight(style),
+            italic: style_italic(style),
+            width: craft::font_catalog::style_width(style),
+            regular: is_regular_style(style),
+        }
+    }
+
+    /// How far a face of width `width` (percent of normal), `weight` and slant `italic`, named
+    /// `name`, is from the style. A regular face is asked for by slant first, then width, so an
+    /// italic doesn't stand in for an upright face and a condensed face doesn't stand in for the
+    /// family's face of normal width whatever its weight; other styles by [`weight_distance`]
+    /// (which weighs slant too) first, width breaking ties. Last, a face named for the style
+    /// ([`answers_style`]: Book for Regular) before one that isn't.
+    pub(super) fn rank(&self, width: f32, weight: f32, italic: bool, name: &str) -> StyleRank {
+        let slant = self.regular && italic != self.italic;
+        let (width, weight) = ((width - self.width).abs(), weight_distance(weight, italic, self.weight, self.italic));
+        let (first, second) = if self.regular { (width, weight) } else { (weight, width) };
+        (slant, first, second, !answers_style(name, self.style))
+    }
+
+    /// [`Self::rank`] for a loaded face.
+    pub(super) fn face_rank(&self, face: &FontFace) -> StyleRank {
+        self.rank(face_width(face), face.weight, face.italic, &face.style)
+    }
+}
+
+/// The order of two [`StyleRank`]s, the nearer first.
+pub(super) fn rank_order(a: &StyleRank, b: &StyleRank) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3))
+}

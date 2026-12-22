@@ -1140,6 +1140,7 @@ fn a_file_link_names_its_local_path() {
     assert_eq!(file_path("file:/x.png").as_deref(), Some("/x.png"));
     assert_eq!(file_path("file:///a.png#page=2").as_deref(), Some("/a.png"));
     // The link Copy writes reads back as the path it came from.
+    assert_eq!(file_path("file:///a%252Fb.png").as_deref(), Some("/a%2Fb.png"));
     let path = "/home/a/my #1 50%?.png";
     assert_eq!(file_path(&super::write::file_uri(path)).as_deref(), Some(path));
 }
@@ -1157,11 +1158,15 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
     assert_eq!(file_path("file:////server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
     assert_eq!(file_path(r"file:////server\share/photo.png").as_deref(), Some(r"\\server\share\photo.png"));
     assert_eq!(file_path("file:////server/share%5Cphotos%5Ca.png").as_deref(), Some(r"\\server\share\photos\a.png"));
+    assert_eq!(file_path("file://server/share%2fphotos/a.png").as_deref(), Some(r"\\server\share\photos\a.png"));
     for path in [r"C:\a\my #1.png", r"\\server\my share\my #1.png"] {
         assert_eq!(file_path(&file_uri(path)).as_deref(), Some(path));
     }
     assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
     assert_eq!(file_path("file:////%3F/C:/").as_deref(), Some(r"C:\"));
+    assert_eq!(file_path("file:////%3F/C:%5Ca.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3f/C:%2fa.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3F/C|%5Ca.png"), None);
     assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
 }
 
@@ -1170,7 +1175,11 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
 fn a_file_link_without_a_rooted_file_path_is_refused() {
     use super::read::file_path;
     assert_eq!(file_path("file:rel.png"), None);
+    assert_eq!(file_path("file:C:relative.png"), None);
+    assert_eq!(file_path("file:%66ile:/absolute.png"), None);
     assert_eq!(file_path("file:///a%00b.png"), None);
+    assert_eq!(file_path("file:///bad%2.png"), None);
+    assert_eq!(file_path("file:///a.png#bad\nfragment"), None);
     assert_eq!(file_path("https://h/a.png"), None);
     assert_eq!(file_path("/a.png"), None);
 }
