@@ -1669,6 +1669,39 @@ fn baking_text_scale_places_a_freeform_fill_only_for_another_grid() {
     }
 }
 
+/// Type that draws nothing keeps its fitted gradients fitted under an uneven scale: empty type, whose
+/// box is one line high and has no width, blanks alone, and type of which no line fits its frame.
+#[test]
+fn baking_text_scale_leaves_gradients_fitted_on_type_that_draws_nothing() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let fitted = |kind| Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone()))));
+    let line = Rect::new(0.0, -9.0, 0.0, 3.0);
+    let blanks = Rect::new(0.0, -9.0, 8.0, 3.0);
+    // The text, its box, its measured ink, and whether its gradients stay fitted.
+    let cases = [
+        ("", line, None, true),
+        ("", line, Some((line, None)), true),
+        ("  ", blanks, Some((blanks, None)), true),
+        ("Type", Rect::ZERO, Some((Rect::ZERO, None)), true),
+        ("Type", blanks, Some((blanks, Some(blanks))), false),
+        // Ink measured with another box says nothing about this one.
+        ("Type", blanks, Some((line, None)), false),
+    ];
+    for (text, bounds, ink, stays) in cases {
+        for (fill, stroke) in [(GradientKind::Radial, GradientKind::Radial), (GradientKind::Radial, GradientKind::Linear)] {
+            let style = CharStyle { fill: fitted(fill), stroke: fitted(stroke), stroke_width: 2.0, ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, text, style.clone());
+            t.xf = Affine::scale_non_uniform(3.0, 1.0);
+            (t.cached_bounds, t.cached_ink) = (Some(bounds), ink);
+            assert_eq!(t.try_scale_text_attributes(), Ok(true));
+            let now = &t.runs[0].style;
+            assert_eq!((now.fill == style.fill, now.stroke == style.stroke), (stays, stays), "{text:?} in {bounds:?}, {stroke:?} stroke");
+        }
+    }
+}
+
 /// Type that is joined to other type keeps its fitted gradients fitted.
 #[test]
 fn baking_text_scale_to_join_leaves_gradients_fitted() {

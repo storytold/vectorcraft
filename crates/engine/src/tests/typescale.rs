@@ -418,6 +418,31 @@ fn scale_text_attributes_keeps_a_fitted_radial_gradient_as_drawn() {
     near(after.aspect, ellipse.aspect);
 }
 
+/// Scale Text Attributes leaves a fitted gradient fitted on type that draws nothing, also when the
+/// type was not measured before the command: text typed into it later is fitted anew.
+#[test]
+fn scale_text_attributes_leaves_a_gradient_fitted_on_blank_type() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let radial = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Radial, stops))));
+    let mut s = session();
+    for blank in ["", "   "] {
+        let id = create(&mut s, 12.0);
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": 300, "sy": 100})).unwrap();
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.runs[0].text = blank.into();
+        t.runs[0].style.fill = radial.clone();
+        (t.cached_bounds, t.cached_ink) = (None, None);
+        let size = t.runs[0].style.h_scale;
+        s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+        let style = text(&s, id).runs[0].style.clone();
+        near(style.h_scale, 3.0 * size);
+        assert_eq!(style.fill, radial, "{blank:?}");
+    }
+}
+
 /// Scaling type without its strokes keeps the character stroke's weight on the page, and Scale Text
 /// Attributes then keeps that weight and the size of the pattern tiles on the characters.
 #[test]

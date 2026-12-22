@@ -77,7 +77,8 @@ impl TextObject {
     /// An error leaves the object untouched.
     ///
     /// Under an uneven scale a gradient fitted to the type is placed where it is drawn when fitting
-    /// it to the scaled type would reshape it. It is measured on [`Self::local_bounds`].
+    /// it to the scaled type would reshape it. It is measured on [`Self::local_bounds`]. Type that
+    /// draws nothing keeps its gradients fitted, so they fit the characters typed into it later.
     pub fn try_scale_text_attributes(&mut self) -> Result<bool, &'static str> {
         self.bake_scale(true)
     }
@@ -110,7 +111,7 @@ impl TextObject {
         // written so that an even scale stays exact and `sx * sy` can't overflow.
         let stroke_scale = sy * (sx / sy).sqrt();
         // Unplaced run gradients fit the layout bounds.
-        let fitted_to = (keep_fitted && !crate::node::keeps_gradient_fit(grow)).then(|| self.local_bounds());
+        let fitted_to = (keep_fitted && !crate::node::keeps_gradient_fit(grow) && self.draws_characters()).then(|| self.local_bounds());
         let mut baked = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
             let Some(mut style) = Self::scaled_char_style(&run.style, scale) else { return Ok(false) };
@@ -448,6 +449,11 @@ impl TextObject {
     pub fn ink(&self) -> Option<Option<Rect>> {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
+    }
+    /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
+    /// type of blanks alone, or type none of whose lines fit its frame.
+    fn draws_characters(&self) -> bool {
+        self.runs.iter().any(|run| !run.text.is_empty()) && self.ink() != Some(None)
     }
     /// How far the characters' strokes paint past their glyphs, in document space: they scale
     /// with the type.
