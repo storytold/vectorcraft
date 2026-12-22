@@ -19,6 +19,7 @@ pub(super) enum Kind {
     Edge,
     Artboard,
     Bleed,
+    /// A user slice's edge, with Snap to Slices on.
     Slice,
     Guide,
     Glyph,
@@ -917,7 +918,8 @@ impl Targets {
         }
     }
 
-    /// The edges and the center of `r` as targets: a point lines up with them and lands on the center.
+    /// The edges of `r` as targets of `kind` a point lines up with and, but for a bleed, its center,
+    /// which a point lands on too.
     fn push_rect(&mut self, r: Rect, kind: Kind) {
         let c = r.center();
         for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
@@ -939,12 +941,13 @@ impl Targets {
         self.with_slice_rects(cx, cx.doc.user_slices_laid_out().filter(|(id, _)| Some(*id) != skip).map(|(_, r)| r))
     }
 
-    /// [`Self::with_slices`] for a dragged artboard: the slices' whole rectangles, since the box
+    /// [`Self::with_slices`] for a moved or resized artboard: the slices' whole rectangles, since the box
     /// Clip to Artboard clips them to moves with the artboard, and its old edge would hold it.
     pub(crate) fn with_whole_slices(self, cx: &ToolContext) -> Self {
         self.with_slice_rects(cx, cx.doc.slices.iter().map(|s| s.rect))
     }
 
+    /// These targets and, with Snap to Slices on, the first [`BUDGET`] finite `rects`, sorted in.
     fn with_slice_rects(mut self, cx: &ToolContext, rects: impl Iterator<Item = Rect>) -> Self {
         if !cx.snap_to_slices || cx.doc.slices.is_empty() {
             return self;

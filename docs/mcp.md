@@ -15065,10 +15065,11 @@ Guides change where a snapped point lands:
   visual box differ from the geometric one, except in a proportional resize in which they scale with the box. Strokes
   in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
-  the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; an artboard snaps to the whole
-  slice). A slice resized with the Slice Selection tool snaps to the other slices. An object slice adds no target of its
-  own, since its object is one already. Hidden slices (`view.slices.hide`) are left out; locked ones are not. A drag
-  keeps the setting it began with.
+  the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
+  snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
+  not snap. An object slice adds no target of its own, since its object is one already. Hidden slices
+  (`view.slices.hide`) are left out; locked ones are not. Change the setting between drags: a drag under way can keep
+  the targets it began with.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.

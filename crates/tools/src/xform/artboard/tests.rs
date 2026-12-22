@@ -141,7 +141,7 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -97.0);
 }
 
-/// An artboard moved or copied lines up with a user slice with Snap to Slices on.
+/// An artboard moved, copied or resized lines up with a user slice with Snap to Slices on.
 #[test]
 fn moving_snaps_to_slices_with_snap_to_slices_on() {
     let mut d = two_boards();
@@ -155,18 +155,28 @@ fn moving_snaps_to_slices_with_snap_to_slices_on() {
         assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], dx);
         let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
         assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], dx, "copied");
+        // The left handle, dragged as far.
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 600.0 + dx, "resized");
     }
 }
 
-/// A slice clipped at the dragged artboard's own edge does not hold the artboard there.
+/// A slice clipped at the dragged artboard's own edge does not hold the artboard there: the
+/// artboard lines up with the whole slice, while a copy of it lines up with the slice as drawn.
 #[test]
 fn a_slice_past_the_artboard_does_not_hold_it_in_place() {
     let mut d = two_boards();
     let id = d.alloc_id();
-    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(710.0, 20.0, 910.0, 60.0), options: Default::default() });
+    // Drawn at x 710–800, with its center at 755; the whole slice's center is at 820.
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(710.0, 20.0, 930.0, 60.0), options: Default::default() });
     let (s, p) = (Selection::default(), paint());
     let c = ToolContext { snap_to_slices: true, ..cx(&d, &s, &p) };
-    assert_eq!(drag_board2(&c, &mut ArtboardTool::default(), 3.0, 0.0)["dx"], 3.0);
+    let mut t = ArtboardTool::default();
+    assert_eq!(drag_board2(&c, &mut t, 3.0, 0.0)["dx"], 3.0);
+    assert_eq!(drag_board2(&c, &mut t, 127.0, 0.0)["dx"], 130.0, "the whole slice's right edge");
+    let copy = ev(PointerKind::Drag, 752.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], 55.0, "the drawn slice's center");
 }
 
 /// An artboard moved, copied or resized lines up with a guide object only while the guides show,
