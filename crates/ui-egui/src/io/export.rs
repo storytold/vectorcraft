@@ -194,6 +194,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         options.remove("range");
         Value::Object(options)
     });
+    let svg_before = svg_defaults.as_ref().map(|_| app.ui.svg_options.clone());
     let params = expanded.as_ref().unwrap_or(params);
     // Background Export: encoded and written from this snapshot while editing goes on. The
     // encoder is told the file it writes (an exporter plug-in gets its name and extension).
@@ -309,6 +310,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         if let Some(written) = written
             && crate::dialogs::export_as::remember(app, export_as_scope, f.id, written)
             && let Some(options) = svg_defaults
+            && svg_before.as_ref() == Some(&app.ui.svg_options)
         {
             app.ui.svg_options = options;
         }
