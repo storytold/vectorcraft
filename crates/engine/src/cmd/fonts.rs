@@ -2717,7 +2717,7 @@ mod tests {
             })
             .unwrap();
             let d = &s.doc().unwrap().doc;
-            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
+            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], false, None, false);
             assert_eq!(report.fonts.iter().any(|(family, ..)| family == "Source Serif 4"), fill || stroke);
         }
     }
