@@ -219,10 +219,10 @@ pub(crate) fn export_preset(app: &mut VectorcraftApp, name: &str, then: impl FnO
 }
 
 /// The file name Export Preset… suggests for preset `name`: the name made safe as a file name, as
-/// Export Library… makes a library's (`library::file_stem_for`), with the `.vcexportpresets`
-/// extension.
+/// Export Library… makes a library's (`library::file_stem_for`), followed by today's date and
+/// the `.vcexportpresets` extension.
 pub(crate) fn preset_file_name(name: &str) -> String {
-    format!("{}.{}", vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
+    crate::io::dated_settings_filename(&vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
 }
 
 /// `list` (the rows of `document.exportPresets.list`) made the rows for the saved presets `saved`:

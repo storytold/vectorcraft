@@ -81,6 +81,11 @@ Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (fo
 
 A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` (see [From a checkout](#from-a-checkout)) and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
+## Add fonts in the browser
+
+In the web app, `type.addSessionFonts` with `{}` opens **Type > Add Font Files**.
+Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser session.
+
 ## Create a font from artboards
 
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
@@ -7062,7 +7067,7 @@ With `ids`, `guides: true` also deletes the selected ruler guides. The command r
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
 is rejected. `null` for `guides`, `keepEmpty` or `keepJoined` counts as leaving the key out.
-A clipping group or layer left without art releases its mask in the same undo step.
+A clipping group or layer left without art releases its mask in the same undo step, even when ruler guides or empty sublayers remain.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected
@@ -7844,6 +7849,11 @@ With only ruler guides selected, the Transform panel and the Properties panel's 
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
 `object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
 status bar shows "Finish the active edit first." instead.
+With a single ruler guide selected, the same panels also show its Angle in degrees counter-clockwise from horizontal
+(0° horizontal and 90° vertical). Setting Angle turns that guide to the requested orientation in one undo step,
+using the shorter turn modulo 180° because the guide is an undirected line. Selecting multiple guides leaves the
+Angle field disabled and the existing relative Rotate field available. Transform Pattern Only disables both fields,
+regardless of the number of selected guides.
 
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
@@ -10787,6 +10797,13 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
+Object › Repeat › Nest Repeat › Radial, Grid or Mirror wraps the selected live repeat in another live repeat,
+without an intermediate group. It selects the outer repeat, while the inner repeat and its source remain editable.
+The corresponding commands take `nest: true` to make a new outer repeat instead of switching the selected repeat's
+kind. With `nest` omitted or false, the command switches the selected repeat only when `ids` is omitted. Passing
+explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
+Open Repeat Options After Making a Repeat just like the ordinary menu actions.
+
 `object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
 `boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
 outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
@@ -12988,8 +13005,8 @@ the colour bars are process, spot and black-tint patches. Layers whose Print opt
 {printable: false}`) are left out unless `includeNonPrinting` (or `createLayers`) is on.
 
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
-objects that reach the trim edge (within 0.5 pt) on a side whose bleed is more than 0.5 pt but end before the bleed
-edge, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
+objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
+is more than 0.5 pt, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
 visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
 layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
 itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
@@ -13001,6 +13018,10 @@ without Include Bleed. With Include Bleed the page's trim is the artboard and th
 warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
 Document Setup raises the bleed on a side, the status bar counts the objects that stop short of the new bleed on the
 sides OK raised, on every artboard.
+
+When `document.exportPdf` exports an artboard with a positive bleed, the same check also warns if
+the measured bounds of artwork centered on another artboard reach that bleed without crossing
+the trim. Artwork on a page excluded from the export can trigger the warning.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.exportPdf","params":{"path":"/tmp/press.pdf","preset":"Press Quality","marks":{"trim":true,"registration":true,"colorBars":true,"pageInfo":true}}}}
@@ -14434,14 +14455,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
-  Repeat › Radial, Grid and Mirror, chosen in the app without params, make the repeat and then open Repeat Options on
+  Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
   inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
   is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
   after a standalone make (another edit or an Undo), an undo group or interaction is in progress, or
   Stop Playing/Recording has put the make in an Action, Cancel leaves the document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
   is still computing (a Shape Builder merge) is applied first and counts as a later edit. A make inside an open undo group joins the group's step and stays
-  on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
+  on Cancel. A dialog opened in place of this one keeps the make. Other calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
   journal, and so out of an Action being recorded, and removes the make from the redo stack. A selection change or
@@ -14541,7 +14562,12 @@ default: the Swatches panel and the Fill and Stroke Swatches popovers list every
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
-on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
+(off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
+button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
+on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
+menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
+and Add Menu Item submenus), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -14755,6 +14781,10 @@ The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_ge
 default view) and to the mouse; they change what the tools show and how far a target pulls, and only Construction
 Guides change where a snapped point lands:
 
+- `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
+  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
+  pointer after changing this setting during a drag to update the preview before releasing. If snapping
+  does not resume, start a new drag.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
@@ -15334,6 +15364,9 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
+Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
+choices carry forward unless the new document starts with a customized Default Graphic Style.
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -15506,14 +15539,15 @@ The shipped Film & Video profile starts its documents with View › Show Transpa
 The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
 setting applies to its documents.
 
-A profile also sets the default fill and stroke of its documents (VectorCraft's own rule). When the profile's Default
-Graphic Style differs from the shipped one (white fill, 1 pt black stroke, with the shipped colors converted to the
-document's color mode), `file.new` resets new art to that style's fills, strokes and effects, at full opacity and not
-linked to the style, and `paint.default` (Default Fill and Stroke) gives the defaults and the selected art the same
-look; type still gets a black fill and no stroke. With the shipped style, `file.new` leaves the fill and stroke as they
-were. For example, to start with no fill and a 0.25 pt red stroke: edit the profile with `file.newProfiles.edit`, draw a
-path with that fill and stroke, select it, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the
-path and save.
+A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
+strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
+sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
+every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
+for new type.
+With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
+color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
+with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 
 A built-in preset names its category's profile in `file.newPresets` (`profile`). Saved and Recent presets keep the
 profile of the preset they were made from. `file.new {profile: "Print"}` picks a profile for any settings, and
@@ -15547,7 +15581,8 @@ with the defaults.
   attributes, with the profile's colors converted to the document's color mode and the swatches, patterns, symbols and
   brushes they paint with added. A composite font of the profile that those attributes name replaces the document's
   composite font of that name, as `type.compositeFonts.import` does. A category without a file gives the shipped
-  defaults. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
+  defaults. A profile with the shipped Default Graphic Style, including an older copy, uses the destination
+  document's native white fill and 1 pt black stroke. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
   [Normal Character Style] take the new definitions and keep their overrides. New art then starts as `paint.default`

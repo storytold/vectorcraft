@@ -708,12 +708,8 @@ pub(crate) fn default_black(mode: ColorMode) -> Color {
 
 /// The shipped fill and stroke in the document's color mode.
 pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
-    match mode {
-        ColorMode::Rgb => PaintDefaults::default(),
-        ColorMode::Cmyk => {
-            PaintDefaults { fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), stroke: Paint::solid(default_black(mode)), ..Default::default() }
-        }
-    }
+    let appearance = Appearance::default_art_for_mode(mode);
+    PaintDefaults { fill: appearance.fill_paint(), stroke: appearance.stroke_paint(), ..Default::default() }
 }
 
 /// Initialize the shipped template for a newly created document, while preserving any user choice.
@@ -746,7 +742,10 @@ pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     let g = d.graphic_styles.iter().find(|g| g.name == DEFAULT_GRAPHIC_STYLE)?;
     let same =
         |o: &GraphicStyle| (&o.appearance, o.opacity, o.blend, o.isolate, o.knockout) == (&g.appearance, g.opacity, g.blend, g.isolate, g.knockout);
-    if same(&GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art())) {
+    if [ColorMode::Rgb, ColorMode::Cmyk]
+        .into_iter()
+        .any(|mode| same(&GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art_for_mode(mode))))
+    {
         return None;
     }
     if d.color_mode != ColorMode::Rgb {

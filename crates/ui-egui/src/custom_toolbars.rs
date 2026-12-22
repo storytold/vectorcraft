@@ -11,7 +11,8 @@
 //! items take tools out: VectorCraft's own way to fill a toolbar without a drag. The same menu's Add
 //! Command submenu searches the Command Palette's results and the menu bar's items, and its Add Menu
 //! Item submenu lists the menu bar ([`items`]); both add a command button after the tools, which runs
-//! what the command's menu item runs (`toolbar.addCommand`, `toolbar.removeCommand`). A button shows
+//! what the command's menu item runs (`toolbar.addCommand`, `toolbar.removeCommand`). With User Interface › Add
+//! Tool… Menu in Submenus on, the menu lists the tools in an Add Tool submenu instead (VectorCraft's own). A button shows
 //! its command's icon where it has one, and its Rename Button… gives it a label of its own
 //! (`toolbar.renameCommand`); command buttons are VectorCraft's own. Each toolbar is listed under
 //! Window › Toolbars, where its item shows or hides it. Window › Toolbars › Manage Toolbars (also in
@@ -29,7 +30,9 @@ use std::collections::BTreeSet;
 
 use craft::behavior::IconId;
 use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
+use craft::behavior::overlay::Side;
 use craft::ui::buttons::{Arrangement, Button, IconButton};
+use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::dialog::DialogResult;
 use craft::ui::display::{Divider, Shade, Text};
@@ -1061,9 +1064,15 @@ pub(crate) fn command_query_id(id: u32) -> egui::Id {
 /// buttons by their full names, which a click takes out, and the Add Command submenu: a search field
 /// over the Command Palette's results other than tools and the menu bar's items, whose first
 /// [`COMMAND_RESULTS`] matches a click adds at the end (dimmed: on the toolbar already), and the Add
-/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). `columns`: the
-/// rail's columns; `measured`: the rail measures its footer, which draws the buttons alone.
-pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, columns: usize, measured: bool) {
+/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). The menu opens under the + button;
+/// with User Interface › Add Tool… Menu Beside the Toolbar on (`addToolMenuBeside`), it opens beside `placed`, level
+/// with the + button, after the toolbar in reading order, or before it when it does not fit after it and there is more room before, or
+/// under or over the + button's row when it fits on neither side. `columns`: the
+/// rail's columns; `measured`: the rail measures its footer, which draws the buttons alone; `placed`: where the dock
+/// shows the toolbar, none while it measures.
+/// With `addToolSubmenus` on, the menu shows its available removal commands first, followed by the Add Tool,
+/// Add Command, and Add Menu Item submenus.
+pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, columns: usize, measured: bool, placed: Option<egui::Rect>) {
     let Some(bar) = app.ui.custom_toolbars.iter().find(|b| b.id == id) else { return };
     let held: Vec<&'static str> = bar.slots.iter().flatten().filter_map(|id| tool_info(id).map(|t| t.id)).collect();
     let name = bar.name.clone();
@@ -1078,7 +1087,15 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
     let command = |verb: &str, tool: &str| CommandRef::with_params(verb, json!({ "tool": tool, "toolbar": name }));
     let query_id = command_query_id(id);
     let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
-    Menu::new(tl!("Add Tool…")).opened_by(&plus, Trigger::Click).show(ui, |ui, _| {
+    let submenus = app.session.prefs.add_tool_submenus;
+    let mut menu = Menu::new(tl!("Add Tool…")).opened_by(&plus, Trigger::Click);
+    if let Some(bar) = placed.filter(|_| app.session.prefs.add_tool_menu_beside) {
+        // The anchor spans the toolbar's width, so the menu clears every column of it, not only the + button's. A menu
+        // that fits on neither side opens below or above the anchor instead, as every side-placed menu does.
+        let beside = egui::Rect::from_x_y_ranges(bar.x_range(), plus.rect.y_range());
+        menu = menu.anchor(Anchor::Rect(beside)).side(Side::End);
+    }
+    menu.show(ui, |ui, _| {
         if !held.is_empty() {
             MenuItem::heading(crate::i18n::colon(tl!("Remove Tool"))).show(ui);
             for tool in held.iter().filter_map(|id| tool_info(id)) {
@@ -1086,20 +1103,31 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
             }
             Divider::horizontal().show(ui);
         }
-        for (cat, tools) in crate::edit_toolbar::sections() {
-            MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
-            for tool in tools {
-                MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
+        let tool_rows = |ui: &mut egui::Ui| {
+            for (cat, tools) in crate::edit_toolbar::sections() {
+                MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
+                for tool in tools {
+                    MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);
+                }
             }
-        }
-        Divider::horizontal().show(ui);
-        if !looks.is_empty() {
-            MenuItem::heading(crate::i18n::colon(tl!("Remove Command"))).show(ui);
-            for look in &looks {
-                let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": name }));
-                MenuItem::command(removed).label(look.name().to_string()).show(ui);
+        };
+        let remove_command_rows = |ui: &mut egui::Ui| {
+            if !looks.is_empty() {
+                MenuItem::heading(crate::i18n::colon(tl!("Remove Command"))).show(ui);
+                for look in &looks {
+                    let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": name }));
+                    MenuItem::command(removed).label(look.name().to_string()).show(ui);
+                }
+                Divider::horizontal().show(ui);
             }
+        };
+        if submenus {
+            remove_command_rows(ui);
+            Menu::submenu_row(ui, tl!("Add Tool"), |ui, _| tool_rows(ui));
+        } else {
+            tool_rows(ui);
             Divider::horizontal().show(ui);
+            remove_command_rows(ui);
         }
         Menu::submenu_row(ui, tl!("Add Command"), |ui, cx| {
             // The field drives the submenu: Up and Down move its active row and Enter runs it, while

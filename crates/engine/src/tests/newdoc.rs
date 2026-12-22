@@ -335,16 +335,18 @@ fn new_doc_mm(s: &mut Session, p: Value) -> (f64, f64) {
     (mm(b.width()), mm(b.height()))
 }
 
-/// Print lists the ISO and the JIS B4 and B5 by name after A5, and the B4 and B5 of earlier versions
+/// Print lists the ISO and JIS B3, B4 and B5 by name after A5, and the B4 and B5 of earlier versions
 /// still name the ISO sizes.
 #[test]
-fn print_has_iso_and_jis_b4_and_b5() {
+fn print_has_iso_and_jis_b3_through_b5() {
     let mut s = Session::new();
     let print = presets(&mut s, "Print");
     let names: Vec<&str> = print.iter().map(|p| p["name"].as_str().unwrap()).collect();
     let at = names.iter().position(|n| *n == "A5").unwrap_or_else(|| panic!("{names:?}"));
-    assert_eq!(names[at + 1..at + 5], ["B4 (ISO)", "B5 (ISO)", "B4 (JIS)", "B5 (JIS)"]);
+    assert_eq!(names[at + 1..at + 7], ["B3 (ISO)", "B4 (ISO)", "B5 (ISO)", "B3 (JIS)", "B4 (JIS)", "B5 (JIS)"]);
     assert!(!names.contains(&"B4") && !names.contains(&"B5"), "{names:?}");
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (ISO)", "presetCategory": "Print"})), (353.0, 500.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (JIS)", "presetCategory": "Print"})), (364.0, 515.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (JIS)"})), (257.0, 364.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5 (jis)"})), (182.0, 257.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (ISO)"})), (250.0, 353.0));
@@ -1036,9 +1038,78 @@ fn a_pristine_new_document_starts_art_in_its_own_color_mode() {
     s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
     s.execute("paint.default", &json!({})).unwrap();
     assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    s.execute("graphicStyle.apply", &json!({"name": "Default Graphic Style", "ids": [id]})).unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
     assert_eq!((&s.paint.fill, &s.paint.stroke), (&white, &black));
     assert!(s.docs[0].doc.layers[0].children().is_none_or(Vec::is_empty));
     assert!(s.docs[1].doc.layers[0].children().is_none_or(Vec::is_empty));
+}
+
+#[test]
+fn a_legacy_profile_uses_process_defaults_and_keeps_custom_styles() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, Node, Symbol, pattern::PatternDef};
+    let mut profile = Document::new(100.0, 100.0);
+    profile.color_mode = ColorMode::Cmyk;
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let index = profile.graphic_style_index(DEFAULT_GRAPHIC_STYLE).unwrap();
+    let mut path =
+        Node::path(profile.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 12.0, 12.0)), Appearance::default_art());
+    path.extras_mut().graphic_style = Some(profile.graphic_styles[index].id);
+    profile.symbols.push(Symbol { name: "Linked".into(), art: Arc::new(path.clone()), dynamic: false });
+    path.id = profile.alloc_id();
+    let edited = Paint::solid(Color::rgb8(240, 140, 90));
+    path.appearance.set_fill(edited.clone());
+    profile.symbols.push(Symbol { name: "Edited".into(), art: Arc::new(path), dynamic: false });
+    let pattern_art = [0, 1]
+        .into_iter()
+        .map(|i| {
+            let mut node = (*profile.symbols[i].art).clone();
+            node.id = profile.alloc_id();
+            Arc::new(node)
+        })
+        .collect();
+    profile.patterns.push(PatternDef::new("Profile Pattern", pattern_art));
+    let base = settings.document_from_profile(profile.clone());
+    let expected = Appearance::default_art_for_mode(ColorMode::Cmyk);
+    assert_eq!(base.graphic_styles[index].appearance, expected);
+    assert_eq!(*base.symbols[0].art.appearance, expected);
+    assert_eq!(base.symbols[0].art.extras().graphic_style, Some(base.graphic_styles[index].id));
+    assert_eq!(base.symbols[1].art.appearance.fill_paint(), edited);
+    let art = &base.patterns[0].art;
+    assert_eq!(*art[0].appearance, expected);
+    assert_eq!(art[0].extras().graphic_style, Some(base.graphic_styles[index].id));
+    assert_eq!(art[1].appearance.fill_paint(), edited);
+    let mut rgb_profile = base;
+    rgb_profile.color_mode = ColorMode::Rgb;
+    let rgb_settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Rgb, ..Default::default() };
+    let rgb = rgb_settings.document_from_profile(rgb_profile);
+    assert_eq!(rgb.graphic_styles[index].appearance, Appearance::default_art());
+    profile.graphic_styles[index].appearance.stroke_mut().unwrap().width = 3.0;
+    let expected = profile.graphic_styles[index].clone();
+    let customized = settings.document_from_profile(profile);
+    assert_eq!(customized.graphic_styles[index], expected);
+}
+
+#[test]
+fn only_inherited_profile_text_keeps_its_implicit_normal_fill() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, ColorMode, Document, Node, NodeKind, Symbol, TextObject};
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (fill, normal) in [(Color::rgb8(200, 50, 20), Some(black)), (Color::BLACK, None)] {
+        let mut profile = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let style = CharStyle { fill: Paint::solid(fill), ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::ZERO, "Symbol text", style);
+        let art = Arc::new(Node::new(profile.alloc_id(), NodeKind::Text(Box::new(text))));
+        profile.symbols.push(Symbol { name: "Text".into(), art, dynamic: false });
+        let doc = settings.document_from_profile(profile);
+        assert_eq!(doc.normal_char_default_color, normal, "retained text fill {fill:?}");
+        let NodeKind::Text(text) = &doc.symbols[0].art.kind else { panic!("expected text") };
+        assert_eq!(text.runs[0].style.fill, Paint::solid(fill));
+    }
 }
 
 #[test]

@@ -451,6 +451,10 @@ fn text_mut(d: &mut Document, id: NodeId) -> Option<&mut vectorcraft_doc::TextOb
 /// style). Type in the art (opacity masks included), symbols, graph designs, pattern tiles and the
 /// art of brushes counts.
 fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, usize> {
+    uses_where(d, kind, |_| true)
+}
+
+fn uses_where(d: &Document, kind: Kind, include_run: impl Fn(&vectorcraft_doc::TextRun) -> bool) -> std::collections::HashMap<Option<String>, usize> {
     let mut n = std::collections::HashMap::new();
     let mut count = |name: &Option<String>| *n.entry(name.clone()).or_insert(0) += 1;
     let brushes = vectorcraft_brush::library(d);
@@ -460,7 +464,7 @@ fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, u
         vectorcraft_doc::swatches::walk_with_masks(tree, &mut |node| {
             if let NodeKind::Text(t) = &node.kind {
                 match kind {
-                    Kind::Char => t.runs.iter().for_each(|r| count(&r.style.style_name)),
+                    Kind::Char => t.runs.iter().filter(|r| include_run(r)).for_each(|r| count(&r.style.style_name)),
                     Kind::Para => (0..t.paragraph_count()).for_each(|i| count(&t.para_at(i).style_name)),
                 }
             }
@@ -469,9 +473,18 @@ fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, u
     n
 }
 
-/// Whether any stored character runs rely on the document's style baselines.
-pub(crate) fn has_character_style_users(d: &Document) -> bool {
-    !uses(d, Kind::Char).is_empty()
+/// Whether any stored character run uses the supplied implicit Normal fill.
+pub(crate) fn has_implicit_character_fill(d: &Document, color: Option<vectorcraft_color::Color>) -> bool {
+    if Kind::Char.attrs(d, NORMAL_CHAR).is_some_and(|attrs| attrs.contains_key("fill")) {
+        return false;
+    }
+    let explicit_styles: std::collections::HashSet<_> =
+        d.char_styles.iter().filter(|style| style.attrs.contains_key("fill")).map(|style| style.name.as_str()).collect();
+    let fill = vectorcraft_color::Paint::solid(color.unwrap_or(vectorcraft_color::Color::BLACK));
+    !uses_where(d, Kind::Char, |run| {
+        run.inline.is_none() && run.style.fill == fill && run.style.style_name.as_deref().is_none_or(|name| !explicit_styles.contains(name))
+    })
+    .is_empty()
 }
 
 /// How many runs (char) or paragraphs (para) use `name` (see [`uses`]).

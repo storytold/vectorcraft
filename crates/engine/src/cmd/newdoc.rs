@@ -505,9 +505,7 @@ impl DocSettings {
     /// profile's colors converted as Document Color Mode converts them). The profile's art,
     /// layers and artboards are left out: the document has one empty layer.
     pub fn document_from_profile(&self, mut profile: Document) -> Document {
-        if profile.color_mode != self.color_mode {
-            super::colormgmt::set_color_mode(&mut profile, self.color_mode, true, None, super::colormgmt::Grays::Profile);
-        }
+        convert_profile_to_mode(&mut profile, self.color_mode);
         let profile_next_id = profile.peek_next_id();
         let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();
@@ -561,10 +559,8 @@ impl DocSettings {
         d.fix_next_id();
         let layer = d.alloc_id();
         d.layers = vec![Arc::new(Node::layer(layer, "Layer 1", LayerColor::Preset(0)))];
-        // A customized profile that retains type keeps its Normal baseline for new text too:
-        // its existing inherited runs must remain users of that same style. With no retained
-        // type, start with the new document's own implicit black.
-        if super::textstyles::has_character_style_users(&d) {
+        // Retained runs that use the profile's implicit fill keep that Normal baseline.
+        if d.normal_char_default_color != profile_normal_color && super::textstyles::has_implicit_character_fill(&d, profile_normal_color) {
             d.normal_char_default_color = profile_normal_color;
         }
         // Images only the profile's art used stay behind: an image is kept when an object of the new
@@ -800,8 +796,10 @@ pub const CATEGORIES: &[Category] = &[
             ("A3", 297.0, 420.0, MM),
             ("A4", 210.0, 297.0, MM),
             ("A5", 148.0, 210.0, MM),
+            ("B3 (ISO)", 353.0, 500.0, MM),
             ("B4 (ISO)", 250.0, 353.0, MM),
             ("B5 (ISO)", 176.0, 250.0, MM),
+            ("B3 (JIS)", 364.0, 515.0, MM),
             ("B4 (JIS)", 257.0, 364.0, MM),
             ("B5 (JIS)", 182.0, 257.0, MM),
         ],
@@ -1354,15 +1352,10 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e @ EngineError::Cancelled) => return Err(e),
         Err(e) => return Err(bad(C, format!("the {name} profile can't be read: {e}"))),
     };
-    if src.color_mode != mode {
-        super::colormgmt::set_color_mode(&mut src, mode, true, None, super::colormgmt::Grays::Profile);
-    }
+    convert_profile_to_mode(&mut src, mode);
     // A profile without a Default Graphic Style gives the shipped one, as a new document from it
     // starts with the shipped fill and stroke.
-    let look = match src.graphic_style(DEFAULT_GRAPHIC_STYLE) {
-        Some(g) => g.clone(),
-        None => Document::new_with_mode(1.0, 1.0, mode).graphic_style(DEFAULT_GRAPHIC_STYLE).cloned().unwrap_or_else(shipped_default_style),
-    };
+    let look = src.graphic_style(DEFAULT_GRAPHIC_STYLE).cloned().unwrap_or_else(|| shipped_default_style(mode));
     let normal = super::textstyles::style_attrs(&src, false, super::textstyles::NORMAL_CHAR).unwrap_or_default();
     let chars = s.prefs.override_char_color;
     // A composite font the style names comes with it, in place of the document's of its name, as
@@ -1432,7 +1425,47 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The shipped Default Graphic Style: white fill, 1 pt black stroke.
-fn shipped_default_style() -> GraphicStyle {
-    GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, vectorcraft_doc::Appearance::default_art())
+fn convert_profile_to_mode(profile: &mut Document, mode: ColorMode) {
+    let default_style = profile.graphic_style_index(DEFAULT_GRAPHIC_STYLE).filter(|_| super::newart::redefined_default_style(profile).is_none());
+    if profile.color_mode != mode {
+        super::colormgmt::set_color_mode(profile, mode, true, None, super::colormgmt::Grays::Profile);
+    }
+    if let Some(index) = default_style {
+        let old = profile.graphic_styles[index].clone();
+        let next = vectorcraft_doc::Appearance::default_art_for_mode(mode);
+        if old.appearance != next {
+            for art in profile
+                .layers
+                .iter_mut()
+                .chain(profile.symbols.iter_mut().map(|s| &mut s.art))
+                .chain(profile.graph_designs.iter_mut().map(|g| &mut g.art))
+                .chain(profile.patterns.iter_mut().flat_map(|p| &mut p.art))
+            {
+                update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
+            }
+            profile.graphic_styles[index].appearance = next;
+        }
+    }
+}
+
+fn update_shipped_style_art(n: &mut Node, old: &GraphicStyle, next: &vectorcraft_doc::Appearance, inherited: bool) {
+    let link = n.extras().graphic_style;
+    let follows = match link {
+        Some(id) => old.id == id && super::style::in_sync(n, old),
+        None => inherited,
+    };
+    if follows && old.appearance.approx_eq(&n.appearance) {
+        *n.appearance = next.clone();
+    }
+    let inherited = follows && n.appearance == vectorcraft_doc::Appearance::default();
+    for child in n.children_mut().into_iter().flatten() {
+        update_shipped_style_art(Arc::make_mut(child), old, next, inherited);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        update_shipped_style_art(Arc::make_mut(&mut mask.art), old, next, false);
+    }
+}
+
+fn shipped_default_style(mode: ColorMode) -> GraphicStyle {
+    GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, vectorcraft_doc::Appearance::default_art_for_mode(mode))
 }

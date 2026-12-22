@@ -59,6 +59,8 @@ pub(crate) struct Cache {
     at: f64,
     /// Shared so a frame clones a pointer, not the report.
     report: Arc<Value>,
+    /// The flat list's positions, grouped from this report only once.
+    entries: Arc<[Entry_]>,
     error: Option<String>,
 }
 
@@ -84,7 +86,8 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         };
-        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), error };
+        let entries = PreflightRows::grouped_entries(&report).into();
+        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), entries, error };
     }
     if due
         && o.output == 1
@@ -158,6 +161,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
 type Pending = RefCell<Vec<(&'static str, Value)>>;
 
 /// A line of the findings list.
+#[derive(Debug)]
 enum Entry_ {
     /// The check at this index of the report.
     Heading(usize),
@@ -170,11 +174,17 @@ enum Entry_ {
 struct PreflightRows<'a> {
     checks: &'a [Value],
     findings: &'a [Value],
-    entries: Vec<Entry_>,
+    entries: &'a [Entry_],
 }
 
 impl<'a> PreflightRows<'a> {
-    fn new(report: &'a Value) -> Self {
+    fn new(report: &'a Value, entries: &'a [Entry_]) -> Self {
+        let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
+        let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
+        Self { checks, findings, entries }
+    }
+
+    fn grouped_entries(report: &Value) -> Vec<Entry_> {
         let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
         let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
         let mut entries = Vec::new();
@@ -182,7 +192,7 @@ impl<'a> PreflightRows<'a> {
             entries.push(Entry_::Heading(c));
             entries.extend(findings.iter().enumerate().filter(|(_, f)| f["kind"] == check["kind"]).map(|(f, _)| Entry_::Finding(f)));
         }
-        Self { checks, findings, entries }
+        entries
     }
 }
 
@@ -337,11 +347,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
-    results(app, ui, document, &cache.report);
+    results(app, ui, document, &cache.report, &cache.entries);
 }
 
-fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value) {
-    let rows = PreflightRows::new(report);
+fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value, entries: &[Entry_]) {
+    let rows = PreflightRows::new(report, entries);
     let pending = Pending::default();
     let can_relink = crate::dialogs::relink::can_ask(app);
     let list = FindingsList::new(tl!("Findings")).id(ui.scope_id().with(("preflight-findings", document)));

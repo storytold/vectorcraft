@@ -813,6 +813,13 @@ impl Tool for GradientTool {
         self.gesture.as_ref().is_some_and(|g| g.began) || self.free.as_ref().is_some_and(freeform::Gesture::began)
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.gesture.is_none() && self.free.is_none() {
+            self.snap.clear();
+            self.lines.hover_ended();
+        }
+    }
+
     /// The vector a drag on the art has drawn so far.
     fn readout(&self, _cx: &ToolContext) -> Option<crate::Readout> {
         let (start, end) = self.gesture.as_ref().filter(|g| g.began)?.vector?;

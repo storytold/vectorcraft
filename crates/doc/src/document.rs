@@ -295,7 +295,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
-            graphic_styles: default_graphic_styles().into(),
+            graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
