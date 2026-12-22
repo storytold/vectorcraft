@@ -164,9 +164,14 @@ pub(crate) fn move_art(app: &VectorcraftApp) -> bool {
 /// color, White and Black.
 pub(crate) const FILLS: [&str; 3] = ["None", "White", "Black"];
 
-/// The background colors [`FILLS`] stand for, White and Black in the document's color mode.
+/// The background colors [`FILLS`] stand for in the active document.
 pub(crate) fn fill_colors(app: &VectorcraftApp) -> [Option<Color>; 3] {
-    if app.session.active().is_some_and(|d| d.doc.color_mode == ColorMode::Cmyk) {
+    fill_colors_for_mode(app.session.active().map_or(ColorMode::Rgb, |d| d.doc.color_mode))
+}
+
+/// The background colors [`FILLS`] stand for, White and Black in the given color mode.
+pub(crate) fn fill_colors_for_mode(mode: ColorMode) -> [Option<Color>; 3] {
+    if mode == ColorMode::Cmyk {
         [None, Some(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0))]
     } else {
         [None, Some(Color::WHITE), Some(Color::BLACK)]
