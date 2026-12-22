@@ -30,7 +30,7 @@ fn two() -> Vec<GradientStop> {
 }
 
 fn three() -> Vec<GradientStop> {
-    insert_stop(&Gradient::default(), 0.5).0
+    insert_stop(&Gradient::default(), 0.5, None, false).0
 }
 
 #[test]
@@ -381,6 +381,40 @@ fn a_bar_click_adds_a_stop_and_selects_it() {
     assert_eq!((c, offsets(v)), ("paint.editGradient", vec![0.0, 30.0, 100.0]));
     assert_eq!(v["keepModel"], json!(true), "the sampled color keeps its model");
     assert_eq!(a[1], GradientTool::select_stop(1));
+}
+
+#[test]
+fn a_bar_click_samples_two_overlapping_spot_inks() {
+    use vectorcraft_color::{Color, Swatch};
+    use vectorcraft_doc::ColorMode;
+
+    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
+    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+    let (mut d, s) = graded(vec![
+        GradientStop { swatch: Some("A".into()), opacity: 0.2, ..GradientStop::new(0.0, a) },
+        GradientStop { swatch: Some("B".into()), opacity: 0.8, ..GradientStop::new(1.0, b) },
+    ]);
+    d.color_mode = ColorMode::Cmyk;
+    for (name, color) in [("A", a), ("B", b)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = GradientTool::default();
+    let pos = Point::new(130.0, 150.0);
+    tool.pointer(&cx, &ev(PointerKind::Down, pos));
+    let actions = tool.pointer(&cx, &ev(PointerKind::Up, pos));
+    let (cmd, params) = exec(&actions[0]);
+    let added = &params["stops"][1];
+
+    assert_eq!(cmd, "paint.editGradient");
+    // 70% of A under 30% of B: the cyan of both prints over each other.
+    for (ink, want) in [("c", 1.0 - 0.3 * 0.7), ("m", 0.2 * 0.7), ("y", 0.5 * 0.3), ("k", 0.0)] {
+        let got = added["color"][ink].as_f64().unwrap();
+        assert!((got - want).abs() < 0.005, "{ink}: {got} against {want}");
+    }
+    let opacity = added["opacity"].as_f64().unwrap();
+    assert!((opacity - (0.2 + 0.6 * 0.3)).abs() < 0.005, "{opacity}");
 }
 
 #[test]

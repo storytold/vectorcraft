@@ -173,10 +173,15 @@ impl Renderer {
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
             band_extra_stack_work: 0,
-            banded_pixels: 0,
+            band_pixels: Default::default(),
+            band_shared: Default::default(),
             twice_drawn: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
+            shared_masks: Default::default(),
+            masks_drawn: 0,
+            mask_art_depth: 0,
+            masks_retried: 0,
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
@@ -201,6 +206,7 @@ impl Renderer {
             stack_work: 0,
             stack_budget: u64::MAX,
             stack_spent: 0,
+            made_stacks_only: false,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -399,7 +405,7 @@ impl Renderer {
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
         let mut pixels = if matches!(output, FrameOutput::BlackCoverage) && !ink::needs_black_coverage(opts) {
             P::blank(usize::from(w) * usize::from(h))
         } else if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
@@ -411,7 +417,7 @@ impl Renderer {
             let before = self.stats;
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let band_fallbacks = crate::rasterize_band_fallbacks();
-            let decode_failures = crate::paint::decode_failures();
+            let decode_failures = crate::paint::DecodeMark::now();
             let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
@@ -419,7 +425,7 @@ impl Renderer {
             // Each ink pass starts with the same symbol, offscreen, and extra band allowances.
             // Banded frames also give each pass the same starting stack allowance and charge both passes.
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
             let mut k: Vec<u8> =
                 self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
@@ -430,15 +436,15 @@ impl Renderer {
                 self.stats = before;
                 crate::fx::restore_band_work_fallbacks(work_fallbacks);
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
-                crate::paint::restore_decode_failures(decode_failures);
+                decode_failures.restore();
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
                 self.ink_retry = false;
             }
@@ -452,7 +458,7 @@ impl Renderer {
                 P::from_bytes(pixels)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
-                    self.black_coverage(budgets, initial_band_work, banded, |r, ink| {
+                    self.black_coverage(budgets, initial_band_work.clone(), banded, |r, ink| {
                         r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h)
                     })
                 } else {
@@ -480,19 +486,20 @@ impl Renderer {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if display && !bytes.is_empty() {
+        // The visibility passes draw with new renderers, which make every stack in the frame.
+        if display && !bytes.is_empty() && !self.leaves_stacks_out() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
                 let stats = self.stats;
                 let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
                 let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
                 self.stats = stats;
                 drawn
             });
@@ -541,12 +548,12 @@ impl Renderer {
     fn black_coverage(
         &mut self,
         budgets: (u64, u32, u64, u64, u64),
-        band_work: (u64, u64, u64),
+        band_work: (u64, u64, fx::BandPixels),
         banded: bool,
         mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>,
     ) -> Vec<u8> {
         (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
         let stats = self.stats;
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
         let deferred = self.stats.stacks_deferred;
@@ -571,6 +578,19 @@ impl Renderer {
         self.stack_spent = spent;
     }
 
+    /// Whether the frames drawn from now on use only the stacks' pixels made already. The images of
+    /// any other stack are left out, not decoded for it, and counted in
+    /// [`FrameStats::stacks_deferred`], and nothing is spent of the budget: such a frame is only
+    /// for use when that count is 0.
+    pub fn set_made_stacks_only(&mut self, only: bool) {
+        self.made_stacks_only = only;
+    }
+
+    /// Whether this frame draws only the stacks made and has left an image of another out.
+    pub(crate) fn leaves_stacks_out(&self) -> bool {
+        self.made_stacks_only && self.stats.stacks_deferred > 0
+    }
+
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
     /// before it ([`Self::set_stack_spent`]).
     pub fn stack_work(&self) -> u64 {
@@ -592,7 +612,8 @@ impl Renderer {
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
         self.band_extra_stack_work = 0;
-        self.banded_pixels = 0;
+        self.band_pixels = Default::default();
+        self.band_shared.clear();
         #[cfg(test)]
         {
             self.symbol_nodes = SYMBOL_START.get();
@@ -600,6 +621,9 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        self.shared_masks = Default::default();
+        self.mask_art_depth = 0;
+        self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
@@ -1010,7 +1034,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
         let mut draw = |r: &mut Self, ink| {
             ctx.reset();
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -1028,7 +1052,7 @@ impl Renderer {
             let banded = crate::fx::draws_in_bands(opts);
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work.clone();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
             let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {

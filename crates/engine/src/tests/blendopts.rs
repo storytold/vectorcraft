@@ -1231,3 +1231,60 @@ fn a_picked_start_matches_its_pairs_again() {
     s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null, 1]})).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "an unchanged start recorded an undo step");
 }
+
+/// `rings` is off for a new blend, set per blend by `object.blend.options` as one undo step (and
+/// none when it does not change), refused unless it is a boolean, reported by `object.blend.info`,
+/// kept in the native file, and with nothing selected it is what new blends start with.
+#[test]
+fn rings_is_a_blend_option_new_blends_start_without() {
+    let mut s = session();
+    let g = make(&mut s, 0.0, json!({}));
+    assert!(!spec(&s, g).1.rings, "off by default");
+    sel(&mut s, &[g]);
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(false));
+    let depth = s.doc().unwrap().history.undo.len();
+    for bad in [json!({"rings": "yes"}), json!({"rings": 1})] {
+        assert!(s.execute("object.blend.options", &bad).is_err(), "{bad}");
+        assert!(!spec(&s, g).1.rings, "{bad}");
+    }
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert!(spec(&s, g).1.rings);
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "no undo step when nothing changes");
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(true));
+    let d = &s.doc().unwrap().doc;
+    let back = vectorcraft_format::load(&vectorcraft_format::save(d, false)).unwrap();
+    assert_eq!(&back.layers, &d.layers);
+    let old: BlendSpec = serde_json::from_value(json!({"spacing": {"steps": 4}, "orientation": "alignToPage"})).unwrap();
+    assert!(!old.rings && serde_json::to_value(&old).unwrap().get("rings").is_none());
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert!(s.prefs.blend_options.is_some_and(|d| d.rings));
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(true));
+    let made = make(&mut s, 100.0, json!({}));
+    assert!(spec(&s, made).1.rings, "a new blend takes the setting");
+    let off = make(&mut s, 200.0, json!({"rings": false}));
+    assert!(!spec(&s, off).1.rings, "an explicit value wins");
+}
+
+#[test]
+fn adding_keys_keeps_the_blends_rings_option_unless_overridden() {
+    let mut s = session();
+    let on = make(&mut s, 0.0, json!({"rings": true}));
+    let key = rect(&mut s, 200.0, 0.0, 10.0);
+    sel(&mut s, &[on, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(spec(&s, extended).1.rings, "the blend keeps rings on with the default off");
+
+    let key = rect(&mut s, 300.0, 0.0, 10.0);
+    sel(&mut s, &[extended, key]);
+    let off = id_of(&s.execute("object.blend.make", &json!({"rings": false})).unwrap());
+    assert!(!spec(&s, off).1.rings, "an explicit value turns rings off");
+
+    s.execute("object.blend.options", &json!({"defaults": true, "rings": true})).unwrap();
+    let key = rect(&mut s, 400.0, 0.0, 10.0);
+    sel(&mut s, &[off, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(!spec(&s, extended).1.rings, "the blend keeps rings off with the default on");
+}

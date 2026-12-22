@@ -764,6 +764,37 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     assert_eq!(hpgl::automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
 }
 
+/// The pens and the check leave the template sublayers of a layer out of the layer's own fill, as
+/// the plot does.
+#[test]
+fn automatic_pens_leave_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node};
+
+    // A red-filled layer whose only art is a black square in a sublayer.
+    let doc = |template: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0));
+        let square = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::solid(Color::rgb8(0, 0, 0)), Paint::None, 0.0));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(std::sync::Arc::new(square));
+        }
+        let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+        art.appearance.set_fill(Paint::solid(Color::rgb8(255, 0, 0)));
+        art.children_mut().unwrap().push(std::sync::Arc::new(notes));
+        d.layers = vec![std::sync::Arc::new(art)];
+        d
+    };
+    let red = "#ff0000".to_string();
+    assert!(hpgl::automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
+    assert_eq!(hpgl::automatic_pens(&doc(true), &json!({})), Ok(vec![]));
+    let whole = json!({"useArtboards": false});
+    assert!(hpgl::automatic_pens(&doc(false), &whole).unwrap().contains(&red));
+    assert!(hpgl::check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
+}
+
 /// A placed document opened with only its preview is plotted with its file's art (the plot reads
 /// the file), so the check and the pens of a dialog measure that art as the export does.
 #[test]

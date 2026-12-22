@@ -1,3 +1,5 @@
+use vectorcraft_doc::placed_document::PlacedSwatchLinks;
+
 use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
@@ -662,65 +664,20 @@ impl Scratch {
             }
         }
         let prepare = self.prepared_placements.insert(p.key.clone());
-        let clashing: BTreeSet<&str> =
-            read.doc.swatches_iter().filter(|w| self.doc.swatch(&w.name).is_some_and(|ours| ours != *w)).map(|w| w.name.as_str()).collect();
-        let aliases: std::collections::BTreeMap<String, String> = if self.alias_swatches {
-            read.doc
-                .swatches_iter()
-                .filter(|w| self.doc.swatch(&w.name).is_none())
-                .map(|w| {
-                    let alias = format!("{prefix}swatch/{}", w.name);
-                    (w.name.clone(), alias)
-                })
-                .collect()
-        } else {
-            Default::default()
-        };
-        let alias_swatches = self.alias_swatches;
-        let defined: BTreeSet<&str> = if alias_swatches {
-            read.doc.swatches_iter().map(|w| w.name.as_str()).chain(std::iter::once(vectorcraft_color::swatch::REGISTRATION)).collect()
-        } else {
-            BTreeSet::new()
-        };
-        if alias_swatches || !clashing.is_empty() {
-            let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| {
-                if link.as_ref().is_some_and(|k| clashing.contains(k.as_str()) || (alias_swatches && !defined.contains(k.as_str()))) {
-                    *link = None;
-                    true
-                } else if let Some(alias) = link.as_ref().and_then(|k| aliases.get(k)) {
-                    *link = Some(alias.clone());
-                    true
-                } else {
-                    false
-                }
-            };
+        let links = PlacedSwatchLinks::new(&read.doc, &p.key, &self.doc, self.alias_swatches, |w| self.doc.swatch(&w.name).map(|ours| ours == w));
+        if links.changes() {
+            let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| links.relink(link);
             // Dependencies use this file's aliases and conflict policy too, never the mounted
             // table's definitions from an unrelated placement.
-            for source in read.doc.swatches_iter() {
-                if let Some(alias) = aliases.get(&source.name) {
-                    let mut swatch = source.clone();
-                    swatch.paint.map_links(&mut relink);
-                    self.placed_swatches.insert(alias.clone(), swatch);
-                }
-            }
+            self.placed_swatches.extend(links.private_swatches(&read.doc));
             // The placement's own opacity mask names the swatches of the document that holds it.
             let own_mask = g.extras_mut().mask.take();
             vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
             g.extras_mut().mask = own_mask;
             if prepare {
-                // The symbols its art places are the document's under this prefix.
-                for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
-                    vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut relink);
-                }
-                // Pattern tiles belong to this file; nested placements check their own definitions.
-                for source in &read.doc.patterns {
-                    let name = format!("{prefix}{}", source.name);
-                    if let Some(p) = self.doc.patterns.iter_mut().find(|p| p.name == name) {
-                        for a in &mut p.art {
-                            vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut relink);
-                        }
-                    }
-                }
+                // The symbols and pattern tiles its art uses are the document's under this prefix;
+                // nested placements check their own definitions.
+                vectorcraft_doc::placed_document::relink_resources(&mut self.doc, &prefix, &links);
             }
             for b in &mut self.brushes {
                 for a in b.art_mut() {
