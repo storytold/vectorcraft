@@ -496,7 +496,10 @@ impl Scratch {
                     self.placed_swatches.insert(alias.clone(), swatch);
                 }
             }
+            // The placement's own opacity mask names the swatches of the document that holds it.
+            let own_mask = g.extras_mut().mask.take();
             vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
+            g.extras_mut().mask = own_mask;
             if prepare {
                 // The symbols its art places are the document's under this prefix.
                 for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
@@ -1786,6 +1789,67 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// The opacity mask on a placed document keeps its links to the swatches of the document that
+    /// holds it, while the placed file's art and its masks follow the file's definitions.
+    #[test]
+    fn a_placed_documents_own_opacity_mask_keeps_its_swatch_links() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::{Paint, Swatch};
+        use vectorcraft_doc::{Appearance, OpacityMask, swatches::walk_with_masks};
+
+        fn links(n: &Node) -> Vec<Option<String>> {
+            let mut out = vec![];
+            walk_with_masks(n, &mut |n| {
+                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                    Paint::Solid { swatch, .. } => Some(swatch.clone()),
+                    _ => None,
+                }));
+            });
+            out
+        }
+        let red = Color::rgb8(255, 0, 0);
+        let spot = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let filled = |d: &mut Document, name: &str| {
+            Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+                Appearance::basic(Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+            )
+        };
+        let dir = Folder::new("flatten-placement-mask-swatches");
+        let path = dir.file("source.vectorcraft");
+        let mut source = Document::new(100.0, 50.0);
+        source.swatches.extend([spot("Shared", red), spot("File only", red)]);
+        let mut art = filled(&mut source, "Shared");
+        let mask = filled(&mut source, "Shared");
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut host = s.doc().unwrap().doc.as_ref().clone();
+        host.swatches.extend([spot("Shared", Color::BLACK), spot("Host only", Color::BLACK)]);
+        // No swatch of the document is named "File only": the mask's link to it stays unresolved.
+        let names = ["Shared", "Host only", "File only"];
+        let members: Vec<_> = names.iter().map(|name| Arc::new(filled(&mut host, name))).collect();
+        let mask = Node::group(host.alloc_id(), members);
+        host.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut d = host.with_placed_art().into_owned();
+        d.swatches = host.swatches.clone();
+        let n = d.node(id).unwrap().clone();
+        for alias in [false, true] {
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.alias_swatches = alias;
+            let plain = sc.plain(&n);
+            assert!(plain.is_container(), "the placed document gives its art");
+            let mask = &plain.extras().mask.as_ref().unwrap().art;
+            assert_eq!(links(mask), names.map(|name| Some(name.to_string())), "alias {alias}");
+            let art: Vec<_> = plain.children().into_iter().flatten().flat_map(|c| links(c)).collect();
+            assert_eq!(art, [None, None], "alias {alias}: the file's fill and its mask's fill are unlinked");
+        }
     }
 
     /// A symbol instance in a scaled placed document gives the art that the same object outside a

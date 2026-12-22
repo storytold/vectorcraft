@@ -4528,6 +4528,58 @@ mod tests {
         }
     }
 
+    /// A Tints brush tints a color linked to a swatch in the swatch's own color model and an unlinked
+    /// one in RGB. The opacity mask on a placed document covers what the canvas shows when the placed
+    /// file defines a swatch of the same name differently.
+    #[test]
+    fn coverage_keeps_the_tints_of_a_placed_documents_own_opacity_mask() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_color::Swatch;
+        use vectorcraft_doc::OpacityMask;
+
+        use crate::tests_links::{Folder, place, session, write};
+
+        let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = Folder::new("flatten-coverage-mask-tints");
+        let path = dir.file("source.vectorcraft");
+        let ink = |color| Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true };
+        let solid = |d: &mut Document, r: Rect, color| {
+            Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+        };
+        let mut source = Document::new(100.0, 50.0);
+        source.swatches.push(ink(Color::BLACK));
+        let art = solid(&mut source, Rect::new(0.0, 0.0, 100.0, 50.0), Color::BLACK);
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut host = s.doc().unwrap().doc.as_ref().clone();
+        let lab = Color::lab(50.0, 75.0, 60.0);
+        host.swatches.push(ink(lab));
+        let half = solid(&mut host, Rect::new(0.0, -25.0, 100.0, 25.0), Color::rgb(0.5, 0.5, 0.5));
+        let kind = BrushKind::Art(ArtBrush { art: half, colorization: Colorization::Tints, ..Default::default() });
+        vectorcraft_brush::store(&mut host, &[Brush { name: "Half".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::Solid { color: lab, swatch: Some("Ink".into()), tint: 1.0 }, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Half".into());
+        // The 100 by 50 page is centered on (200, 150).
+        let line = shapes::line(craft_geom::Point::new(150.0, 150.0), craft_geom::Point::new(250.0, 150.0));
+        let mask = Node::path(host.alloc_id(), line, look);
+        host.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+
+        let d = host.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let (coverage, normalize_while_rendering) = coverage_document(&d, std::slice::from_ref(&n));
+        assert!(!normalize_while_rendering, "coverage draws the placed document's prepared art");
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut alpha = |d: &Document| renderer.render_region(d, Rect::new(140.0, 110.0, 260.0, 190.0), 1.0, false).pixel(60, 40)[3];
+        let want = alpha(&isolated_doc(&d, vec![n]));
+        assert!((1..255).contains(&want), "the mask shows part of the art: {want}");
+        // The art is opaque, so its coverage is the mask's value.
+        let got = alpha(&coverage);
+        assert!(got.abs_diff(want) <= 1, "coverage {got}, drawn {want}");
+    }
+
     #[test]
     fn flatten_coverage_defers_placed_effects_until_paint_is_opaque() {
         use crate::tests_links::{Folder, session, write};
