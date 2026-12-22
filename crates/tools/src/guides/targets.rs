@@ -2162,8 +2162,8 @@ impl Targets {
     /// [`Self::snap_scale`], with the edges of `edges` landing on the targets in place of the
     /// edges of `bx`. `edges` is a box in `bx`'s frame, such as the selection's geometric bounds
     /// inside the visual bounds that Use Preview Bounds shows. With its `true`, the margins between
-    /// the two boxes keep their size as `bx` scales, as `object.setBounds` keeps them; with `false`
-    /// they scale with it, as `object.transform` scales them. The scale stays one of `bx`.
+    /// the two boxes keep their size as `bx` scales, as `object.setBounds` keeps them with Scale
+    /// Strokes & Effects off; with `false` they scale with it, as `object.transform` scales them. The scale stays one of `bx`.
     #[allow(clippy::too_many_arguments)]
     pub fn snap_scale_edges(
         &self,
