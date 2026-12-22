@@ -450,6 +450,16 @@ pub(crate) enum Opened {
 }
 
 impl PluginDialog {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let uid = match &self.kind {
+            Opened::Filter { doc, .. } => *doc,
+            Opened::Export { document, .. } => document.map(|(uid, _)| uid),
+            Opened::Generate { edit, .. } => edit.as_ref().and_then(|target| target.doc),
+            Opened::Import { .. } => None,
+        }?;
+        Some((self.id, uid))
+    }
+
     /// Whether the dialog is an importer's whose Open opens a file the picker chose, which is read off the UI thread
     /// where the app can.
     #[cfg(test)]
