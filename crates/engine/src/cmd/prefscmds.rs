@@ -205,6 +205,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("touching", "Touching"), ("enclosed", "Fully Enclosed"), ("directional", "Drag Direction")])
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
+    p!("selectBlendsAndEnvelopesByArt", "Selection & Anchor Display", "Selection", "Select Blends and Envelopes by Artwork", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),
@@ -334,6 +335,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
+    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),

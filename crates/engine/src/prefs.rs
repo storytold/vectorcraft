@@ -235,6 +235,7 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    pub select_blends_and_envelopes_by_art: bool,
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
@@ -343,6 +344,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
+    /// Snap selection resizes to a size marked in the current document.
+    pub snap_to_size_reference: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -888,6 +891,7 @@ impl Default for Prefs {
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_blends_and_envelopes_by_art: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
             scissors_cut_width_profile: false,
@@ -963,6 +967,7 @@ impl Default for Prefs {
             rotation_level_guides: false,
             snap_to_last_location: false,
             allow_snapping: true,
+            snap_to_size_reference: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
