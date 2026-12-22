@@ -1861,8 +1861,11 @@ impl Session {
             return None;
         }
         let measure = self.bounds_measure();
-        let start =
-            (*it.move_box.get_or_init(|| vectorcraft_render::effects::preview::oriented_bounds_with(&it.doc, &it.selection.objects, measure)))?;
+        let start = (*it.move_box.get_or_init(|| {
+            let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());
+            let shown = vectorcraft_doc::hit::drawn_document(&it.doc, objects.iter().copied());
+            vectorcraft_render::effects::preview::oriented_bounds_with(&shown, &objects, measure)
+        }))?;
         let moved = start.to_local(Point::new(e, f)).to_vec2();
         Some(vectorcraft_doc::OrientedBox { rect: start.rect + moved, ..start })
     }
@@ -2824,7 +2827,7 @@ impl Session {
                 .active()
                 .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
                 .unwrap_or_default();
-            let transform_box = if self.measures_deferred_box() { self.transform_box(&objects).zip(color) } else { None };
+            let transform_box = if self.measures_deferred_box() { self.shown_box(&objects).zip(color) } else { None };
             (overlays, transform_box)
         } else {
             (vec![], None)
