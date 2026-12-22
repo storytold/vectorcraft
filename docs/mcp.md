@@ -17231,10 +17231,12 @@ Screens doesn't write EPS.
 
 ## Production Preflight
 
-`document.preflight {output?: "pdf"|"print"|"screen", minPpi?: 1..9600, artboards?: [index, …]}`
+`document.preflight {output?: "pdf"|"print"|"screen", minPpi?: 1..9600, artboards?: [index, …], savedPrintScope?: bool}`
 checks the active document without editing it or writing an export. Defaults: PDF, 300 ppi
 (96 ppi for Screen), all artboards. Indices are zero based. Print uses the saved Print settings
-with the requested artboards, including page scaling; PDF and Screen check visible art on them.
+with the requested artboards, including page scaling. PDF and Screen check visible art on those artboards.
+For Print, set `savedPrintScope: true` and omit `artboards` to use the saved Print Artboards mode, including Ignore Artboards.
+That explicit scope reports `savedPrintScope: true` and the printed artboard indices in `artboards`, or `null` when artboards are ignored.
 
 The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each with `status`
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
