@@ -364,8 +364,23 @@ fn split_caret() -> Vec<Overlay> {
     caret_marks(&serde_json::json!({"x": 20, "y": 100, "text": text, "size": 20}), text.find('ש').unwrap())
 }
 
+/// The caret `marks` moved by `by`.
+fn moved(marks: &[Overlay], by: craft_geom::Vec2) -> Vec<Overlay> {
+    marks
+        .iter()
+        .map(|mark| match mark {
+            Overlay::TextCaret { a, b, dashed, at } => Overlay::TextCaret { a: *a + by, b: *b + by, dashed: *dashed, at: *at },
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
 /// [`ToolMarks`] on a canvas whose clock only the test moves.
-struct MarkFrames(craft::ui::testing::Frames);
+struct MarkFrames {
+    frames: craft::ui::testing::Frames,
+    /// [`ToolMarks::typing`].
+    typing: bool,
+}
 
 impl MarkFrames {
     /// More than the frame by which egui wakes a pass early.
@@ -373,9 +388,9 @@ impl MarkFrames {
 
     /// A canvas at rest that has shown no caret yet.
     fn new() -> Self {
-        let mut frames = Self(craft::ui::testing::Frames::new());
-        frames.0.still_clock();
-        frames.0.record_paint();
+        let mut frames = Self { frames: craft::ui::testing::Frames::new(), typing: true };
+        frames.frames.still_clock();
+        frames.frames.record_paint();
         for _ in 0..3 {
             frames.show(&[], 1);
         }
@@ -384,24 +399,25 @@ impl MarkFrames {
 
     /// The strokes painted for `marks` in one frame that gets `events`, `secs` after the last one. The document is at
     /// `revision`.
-    fn frame(&mut self, secs: f64, events: Vec<egui::Event>, marks: &[Overlay], revision: u64) -> Vec<(Color32, Vec<Pos2>)> {
+    fn frame(&mut self, secs: f64, events: Vec<egui::Event>, marks: &[Overlay], revision: u64) -> Vec<(Color32, f32, Vec<Pos2>)> {
         use craft::ui::canvas::with_canvas_space;
 
-        self.0.advance(secs);
-        self.0.frame(events, |ui| {
+        let typing = self.typing;
+        self.frames.advance(secs);
+        self.frames.frame(events, |ui| {
             with_canvas_space(ui, CanvasSpace::new(view(), 1.0), |ui| {
                 let options = PathOptionsSettings::default();
-                ToolMarks { common: Common::new(), overlays: marks, options, edit: Some((1, revision)) }.show_at(ui, view().rect);
+                ToolMarks { common: Common::new(), overlays: marks, options, edit: Some((1, revision)), typing }.show_at(ui, view().rect);
             });
         });
-        let mut paint = self.0.take_paint().unwrap();
+        let mut paint = self.frames.take_paint().unwrap();
         paint.textures_delta.clear();
         crate::tests::labels::flat_painted_shapes(&paint.shapes)
             .into_iter()
             .filter_map(|shape| match shape {
-                egui::Shape::LineSegment { points, stroke } => Some((stroke.color, points.to_vec())),
+                egui::Shape::LineSegment { points, stroke } => Some((stroke.color, stroke.width, points.to_vec())),
                 egui::Shape::Path(path) => match path.stroke.color {
-                    egui::epaint::ColorMode::Solid(color) => Some((color, path.points)),
+                    egui::epaint::ColorMode::Solid(color) => Some((color, path.stroke.width, path.points)),
                     _ => None,
                 },
                 _ => None,
@@ -410,7 +426,7 @@ impl MarkFrames {
     }
 
     /// [`Self::frame`] at the time of the last one, with no events.
-    fn show(&mut self, marks: &[Overlay], revision: u64) -> Vec<(Color32, Vec<Pos2>)> {
+    fn show(&mut self, marks: &[Overlay], revision: u64) -> Vec<(Color32, f32, Vec<Pos2>)> {
         self.frame(0.0, vec![], marks, revision)
     }
 
@@ -420,7 +436,7 @@ impl MarkFrames {
         for _ in 0..3 {
             self.show(marks, revision);
         }
-        self.0.repaint_delay().map(|wait| wait.as_secs_f64())
+        self.frames.repaint_delay().map(|wait| wait.as_secs_f64())
     }
 
     /// Shows `marks` until they turn off, and checks that nothing is painted for them then.
@@ -454,16 +470,7 @@ fn the_text_caret_blinks_and_starts_over_when_it_moves() {
     assert_eq!(frames.frame(off + MarkFrames::LATE, vec![], &marks, 1), shown, "every mark of the caret is on again");
 
     // A caret that moves while it is off shows at once.
-    let moved: Vec<_> = carets
-        .iter()
-        .map(|mark| match mark {
-            Overlay::TextCaret { a, b, dashed, at } => {
-                let by = craft_geom::Vec2::new(12.0, 0.0);
-                Overlay::TextCaret { a: *a + by, b: *b + by, dashed: *dashed, at: *at }
-            }
-            other => panic!("{other:?}"),
-        })
-        .collect();
+    let moved = moved(&carets, craft_geom::Vec2::new(12.0, 0.0));
     let mut frames = MarkFrames::new();
     frames.turn_off(&carets, 1);
     assert!(!frames.show(&moved, 1).is_empty(), "moving it turns it on");
@@ -488,28 +495,55 @@ fn the_blink_starts_over_for_a_move_among_hidden_text() {
     assert!(!frames.show(&after, 1).is_empty(), "the move turns the caret on");
 }
 
-/// Without window focus, or with motion off, the caret stays on and asks for no pass.
+/// While the keys go to another window or to another control, or with motion off, the caret stays on and asks for no
+/// pass. A caret that gets the keys back starts its blink over.
 #[test]
-fn the_text_caret_stays_on_without_window_focus_or_motion() {
+fn the_text_caret_stays_on_without_the_keys_or_motion() {
     use craft::behavior::MotionMode;
     use craft::ui::runtime::env::RootEnv;
 
     let marks = split_caret();
+    let steady = |frames: &mut MarkFrames, why: &str| {
+        for _ in 0..4 {
+            assert!(!frames.frame(0.4, vec![], &marks, 1).is_empty(), "on {why}");
+            assert_eq!(frames.wait(&marks, 1), None, "nothing to wait for {why}");
+        }
+    };
     let mut frames = MarkFrames::new();
     frames.turn_off(&marks, 1);
-    assert!(!frames.frame(0.0, vec![egui::Event::WindowFocused(false)], &marks, 1).is_empty(), "losing the focus turns it on");
-    for _ in 0..4 {
-        assert!(!frames.frame(0.4, vec![], &marks, 1).is_empty(), "on without focus");
-        assert_eq!(frames.wait(&marks, 1), None, "nothing to wait for without focus");
-    }
+    assert!(!frames.frame(0.0, vec![egui::Event::WindowFocused(false)], &marks, 1).is_empty(), "losing the window focus turns it on");
+    steady(&mut frames, "without window focus");
+    frames.frame(0.0, vec![egui::Event::WindowFocused(true)], &marks, 1);
+    frames.turn_off(&marks, 1);
+    frames.typing = false;
+    steady(&mut frames, "while another control has the focus");
+    frames.typing = true;
+    frames.turn_off(&marks, 1);
 
     let mut frames = MarkFrames::new();
-    frames.0.root(RootEnv::default().motion(MotionMode::Off));
-    frames.show(&marks, 1);
-    for _ in 0..4 {
-        assert!(!frames.frame(0.4, vec![], &marks, 1).is_empty(), "on with motion off");
-        assert_eq!(frames.wait(&marks, 1), None, "nothing to wait for with motion off");
-    }
+    frames.frames.root(RootEnv::default().motion(MotionMode::Off));
+    steady(&mut frames, "with motion off");
+}
+
+/// A fully clipped caret asks for no pass.
+#[test]
+fn a_text_caret_off_the_canvas_asks_for_no_pass() {
+    let caret = split_caret();
+    let mut frames = MarkFrames::new();
+    assert!(frames.wait(&caret, 1).is_some(), "setup: this caret blinks");
+    assert_eq!(frames.wait(&moved(&caret, craft_geom::Vec2::new(0.0, 1000.0)), 1), None);
+
+    let caret_at = |x| [Overlay::TextCaret { a: Point::new(x, 80.0), b: Point::new(x, 120.0), dashed: false, at: 0 }];
+    let width = frames.show(&caret_at(80.0), 1).iter().map(|(_, width, _)| *width).reduce(f32::max).expect("a painted caret stroke");
+    let edge = view().rect.right();
+    let fringe = 1.0 / frames.frames.ctx.pixels_per_point();
+    let x = f64::from(edge + width / 4.0);
+    assert!(frames.wait(&caret_at(x), 1).is_some(), "a caret with part of its stroke inside the canvas asks for a pass");
+    let x = f64::from(edge + width / 2.0 + fringe / 4.0);
+    assert!(frames.wait(&caret_at(x), 1).is_some(), "a caret within fringe reach asks for a pass");
+    // Half a point beyond the stroke and its fringe, the caret is fully clipped.
+    let x = f64::from(edge + width / 2.0 + fringe + 0.5);
+    assert_eq!(frames.wait(&caret_at(x), 1), None, "a fully clipped caret just past the edge asks for no pass");
 }
 
 #[test]

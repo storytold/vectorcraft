@@ -46,6 +46,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
     let edit = app.session.active().map(|d| (d.uid, d.revision));
+    let typing = app.canvas.type_editor.is_some_and(|editor| craft::ui::runtime::focus::has(ui.ctx(), editor));
     ui.push_id("tool-lines", |ui| {
         KeptLines { common: Common::new(), lists }.show_at(ui, rect);
     });
@@ -55,7 +56,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     }
     for (i, list) in lists.into_iter().enumerate() {
         ui.push_id(("tool-marks", i), |ui| {
-            ToolMarks { common: Common::new(), overlays: list, options, edit }.show_at(ui, rect);
+            ToolMarks { common: Common::new(), overlays: list, options, edit, typing }.show_at(ui, rect);
         });
     }
     // Over the marks, which run through it.
@@ -190,15 +191,10 @@ fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
 struct CaretPlace {
     /// [`ToolMarks::edit`].
     edit: Option<(u64, u64)>,
+    /// Whether the keys go to the caret ([`ToolMarks::takes_keys`]).
+    keys: bool,
     /// Each mark's offset in the text and its top. The other end is left out: the direction tick's depends on the zoom.
     marks: Vec<(usize, craft_geom::Point)>,
-}
-
-impl CaretPlace {
-    fn of(overlays: &[Overlay], edit: Option<(u64, u64)>) -> Self {
-        let marks = overlays.iter().filter_map(|o| if let Overlay::TextCaret { a, at, .. } = o { Some((*at, *a)) } else { None }).collect();
-        Self { edit, marks }
-    }
 }
 
 /// The place of the text carets in the last pass, and the pass time since which they have been there.
@@ -250,6 +246,21 @@ struct ToolMarks<'a> {
     /// The active document's uid and revision: an edit that leaves the text caret in place, such as a forward
     /// Delete, starts its blink over too.
     edit: Option<(u64, u64)>,
+    /// Whether the Type tool's editor has the focus, and not a panel's field or another control.
+    typing: bool,
+}
+
+impl ToolMarks<'_> {
+    /// Whether what the user types goes to the text caret: the editor and the window both have the focus.
+    fn takes_keys(&self, ctx: &egui::Context) -> bool {
+        self.typing && ctx.input(|i| i.focused)
+    }
+
+    /// Whether a text caret is on the canvas, so that its blink shows.
+    fn caret_in(&self, view: &CanvasView, margin: f32) -> bool {
+        let clip = view.rect.expand(margin);
+        self.overlays.iter().any(|o| matches!(o, Overlay::TextCaret { a, b, .. } if visible_run(view, *a, *b, clip).is_some()))
+    }
 }
 
 impl Component for ToolMarks<'_> {
@@ -282,7 +293,8 @@ impl Component for ToolMarks<'_> {
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
-        let place = CaretPlace::of(self.overlays, self.edit);
+        let marks = self.overlays.iter().filter_map(|o| if let Overlay::TextCaret { a, at, .. } = o { Some((*at, *a)) } else { None }).collect();
+        let place = CaretPlace { edit: self.edit, keys: self.takes_keys(&cx.ctx), marks };
         let now = cx.now();
         let blink = cx.memory::<CaretBlink>();
         if blink.place != place {
@@ -293,12 +305,14 @@ impl Component for ToolMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let _painter = ui.content_painter(cx);
+        // Half the stroke width plus one physical pixel for the antialiasing fringe.
+        let margin = ui.draw().width(StrokeWidth::Thick) / 2.0 + 1.0 / cx.ctx.pixels_per_point();
         // The carets blink as the framework's text fields do, which asks for a pass only when they turn on or off. They
-        // stay on without window focus.
-        let is_caret = |o: &Overlay| matches!(o, Overlay::TextCaret { .. });
-        let blinks = self.overlays.iter().any(is_caret) && cx.ctx.input(|i| i.focused);
+        // stay on while the keys go elsewhere.
+        let blinks = self.takes_keys(&cx.ctx) && self.caret_in(&space.view, margin);
         let carets = !blinks || cx.blink(cx.recall::<CaretBlink>().since);
-        paint(&ui.draw(), &space.view, self.overlays.iter().filter(|o| carets || !is_caret(o)), &self.options, cx.style);
+        let shown = self.overlays.iter().filter(|o| carets || !matches!(o, Overlay::TextCaret { .. }));
+        paint(&ui.draw(), &space.view, shown, &self.options, cx.style);
         for o in self.overlays {
             if let Overlay::SelectionMarquee { enclosed, pointer, .. } = o {
                 let (current, other) = badge_rule(*enclosed);
