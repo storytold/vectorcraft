@@ -546,7 +546,7 @@ impl Renderer {
             *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
                 image.clone(),
                 place,
-                failed,
+                failed.clone(),
                 image_left_out,
                 showed_still,
                 lobe_fallback,
@@ -587,7 +587,7 @@ impl Renderer {
                 made,
                 inputs,
                 moved,
-                failed: failed.clone(),
+                failed,
                 lobe_fallback,
                 rasterize_band_fallbacks: band_fallbacks,
                 band_request,
