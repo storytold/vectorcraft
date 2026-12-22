@@ -179,7 +179,17 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Guides", &["guideColor", "guideStyle", "lockGuidesByDefault", "cmdRulerDragArtboardGuides"]),
             section(
                 "Grid",
-                &["__snapToGrid", "forceSnapToGrid", "gridColor", "gridStyle", "gridlineEvery", "gridSubdivisions", "gridsInBack", "showPixelGrid"],
+                &[
+                    "__snapToGrid",
+                    "forceSnapToGrid",
+                    "preferSnapTargetsOverGrid",
+                    "gridColor",
+                    "gridStyle",
+                    "gridlineEvery",
+                    "gridSubdivisions",
+                    "gridsInBack",
+                    "showPixelGrid",
+                ],
             ),
             section("Pattern Editing", &["patternTileEdgeColor"]),
             section("Perspective Grid", &["openPerspectiveGridOptions"]),
@@ -209,6 +219,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
+            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[

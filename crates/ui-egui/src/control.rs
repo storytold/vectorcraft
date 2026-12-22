@@ -1954,9 +1954,7 @@ fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Resu
         (None, None) if method != "ui.dialog.set" || action.is_some() => Vec::new(),
         (None, None) => return Err("missing `field`".into()),
     };
-    for (field, value) in fields {
-        crate::prefs_dialog::set_field(app, &field, value)?;
-    }
+    crate::prefs_dialog::set_fields(app, &fields)?;
     // A set with an `action` replies `{dialog, result}`: the window as the set left it, as `ui.inspect` shows it, and
     // the answer's result. Under a read root, the folder preferences the request may not read are left out, as
     // `ui.inspect` leaves them out.

@@ -298,6 +298,9 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 /// the toolbar holds its command and [`check_label`] takes it and it is not empty. The saved
 /// preferences and a workspace switched to read their toolbars back through here, and the command
 /// icon set is registered when a kept toolbar holds one of its commands ([`icons::register_for`]).
+/// A button for a command that a click can't run without values becomes the button of the command
+/// that asks for them, when a toolbar can hold that one ([`items::saved_id`]), and keeps its own
+/// label. When several saved buttons become one, the first of their labels that can stay is its label.
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -307,23 +310,32 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             s.retain(|id| vectorcraft_tools::plugin_tool::kept_in_toolbars(id) && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
-        for id in &mut b.commands {
-            let now = items::current_id(id);
-            if now != *id {
-                if let Some(label) = b.labels.remove(id) {
-                    b.labels.entry(now.clone()).or_insert(label);
-                }
-                *id = now;
-            }
-        }
+        let labels = std::mem::take(&mut b.labels);
+        let label = |id: &String| labels.get(id).and_then(|label| check_label(label).ok()).filter(|label| !label.is_empty());
         let mut commands = BTreeSet::new();
-        b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && commands.insert(id.clone()));
+        b.commands.retain_mut(|id| {
+            let now = items::saved_id(id);
+            if now.trim().is_empty() || now.starts_with("tool:") {
+                return false;
+            }
+            if let Some(label) = label(id) {
+                b.labels.entry(now.clone()).or_insert_with(|| label.to_string());
+            }
+            if !commands.insert(now.clone()) {
+                return false;
+            }
+            *id = now;
+            true
+        });
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
-        b.labels.retain(|id, label| {
-            *label = label.trim().to_string();
-            held.contains(id) && !label.is_empty() && check_label(label).is_ok()
-        });
+        b.labels.retain(|id, _| held.contains(id));
+        // A canonical label left over from an older save is a fallback.
+        for id in held {
+            if let Some(label) = label(id) {
+                b.labels.entry(id.clone()).or_insert_with(|| label.to_string());
+            }
+        }
         let old = std::mem::take(&mut b.last_used);
         for slot in &b.slots {
             // The tools of plug-ins at the start of a group lead it only while they are installed, so each of them
@@ -1764,6 +1776,62 @@ mod tests {
         let kept = |at: &str| bars[0].last_used.get(slot(at)).map(String::as_str);
         assert_eq!((kept("pen"), kept(gone)), (Some("curvature"), Some(gone)));
         assert_eq!(kept("curvature"), None, "a built-in tool after the first never leads the group");
+    }
+
+    /// A saved button for a command that a click can't run without values becomes the button of the
+    /// command that asks for them, with its own label: Save Swatch Library… saved as
+    /// `swatch.library.save` opens the Save Swatch Library dialog. Align, which needs a direction and
+    /// has no such command, keeps its button, as does Eyedropper Options, whose command no toolbar
+    /// holds.
+    #[test]
+    fn saved_buttons_for_commands_that_need_values_hold_the_commands_that_ask_for_them() {
+        let mut bars = vec![CustomToolbar {
+            commands: ["swatch.library.save", "object.align", "eyedropper.setOptions", "object.group"].map(String::from).to_vec(),
+            ..blank(1, "Mine".into())
+        }];
+        bars[0].labels.insert("swatch.library.save".into(), "Save Swatches".into());
+        sanitize(&mut bars);
+        assert_eq!(bars[0].commands, ["ui.saveSwatchLibrary", "object.align", "eyedropper.setOptions", "object.group"]);
+        assert_eq!(bars[0].labels.get("ui.saveSwatchLibrary").map(String::as_str), Some("Save Swatches"));
+        assert!(!bars[0].labels.contains_key("swatch.library.save"));
+
+        let old = ("swatch.library.save", "Save Swatches");
+        let current = ("ui.saveSwatchLibrary", "Save Library");
+        for buttons in [[old, current], [current, old]] {
+            let mut bars = vec![CustomToolbar {
+                commands: buttons.map(|(id, _)| id.to_owned()).to_vec(),
+                labels: buttons.into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect(),
+                ..blank(1, "Mine".into())
+            }];
+            sanitize(&mut bars);
+            assert_eq!(bars[0].commands, [current.0]);
+            assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(buttons[0].1));
+        }
+
+        // Only one of the two has a label that can stay: the button keeps it, whichever comes first.
+        for (buttons, blank_label, labeled) in
+            [([old.0, current.0], None, current), ([current.0, old.0], None, old), ([old.0, current.0], Some(old.0), current)]
+        {
+            let mut bars = vec![CustomToolbar {
+                commands: buttons.map(String::from).to_vec(),
+                labels: blank_label.map(|id| (id, " ")).into_iter().chain([labeled]).map(|(id, label)| (id.to_owned(), label.to_owned())).collect(),
+                ..blank(1, "Mine".into())
+            }];
+            sanitize(&mut bars);
+            assert_eq!(bars[0].commands, [current.0]);
+            assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(labeled.1));
+        }
+
+        let canonical = "file.exportForScreens";
+        let menu_alias = "menu:File › Export › Export for Screens…";
+        let mut bars = vec![CustomToolbar {
+            commands: ["document.exportForScreens", menu_alias, canonical].map(String::from).to_vec(),
+            labels: [(menu_alias.into(), "Export Assets".into()), (canonical.into(), "Export Screens".into())].into(),
+            ..blank(1, "Mine".into())
+        }];
+        sanitize(&mut bars);
+        assert_eq!(bars[0].commands, [canonical]);
+        assert_eq!(bars[0].labels.get(canonical).map(String::as_str), Some("Export Assets"));
     }
 
     /// A hidden toolbar that `window.toolbar.dock` or `window.toolbar.float` shows brings back the

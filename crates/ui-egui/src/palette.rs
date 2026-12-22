@@ -49,8 +49,8 @@ const WRAPPED: &[(&str, &str)] = &[
 /// Symbol makes a symbol of the selection, Gradient Vector gives the selection the default
 /// gradient, Define Perspective Grid makes the document's grid, Select Slice deselects the
 /// slices, and Find Next goes on from the last Find and Replace search or opens its dialog, as
-/// its menu item does.
-const PICK_RUNS: &[&str] = &[
+/// its menu item does. A key press runs them too.
+pub(crate) const PICK_RUNS: &[&str] = &[
     "script.stop",
     "script.console.clear",
     "plugin.clearCache",

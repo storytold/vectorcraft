@@ -31,7 +31,6 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, GradientStop, Paint};
-use vectorcraft_doc::dimension::DimensionInk;
 use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
@@ -392,12 +391,12 @@ fn swatch_view_for_document(app: &VectorcraftApp, doc: Option<&Document>, profil
     (PickerSwatches::new(libraries, tl!("Open a document to see its swatches.")), kept)
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum SwatchPreview {
     Picker,
     Recolor,
     Raster,
-    Dimension(Option<DimensionInk>),
+    /// A dimension's paint: `None` for Dimension Tool Options, whose rows and picker follow the active document.
+    Dimension(Option<super::dimension::PickedInk>),
 }
 
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
@@ -451,8 +450,9 @@ fn drawn_in_print(
     let gamut = gamut_of(profiles.clone());
     dialog.swatches_drawn(move |at| {
         let (color, shown, keeps_native, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
-        Some(match preview {
-            SwatchPreview::Dimension(ink) => super::dimension::printed_picker_color(*shown, ink),
+        Some(match &preview {
+            SwatchPreview::Dimension(Some(ink)) => ink.printed(*shown),
+            SwatchPreview::Dimension(None) => super::dimension::printed_picker_color(*shown, None),
             SwatchPreview::Recolor if *keeps_native => {
                 *mapped.get_or_init(|| crate::panels::color::printable_native_display(&profiles, color, *shown))
             }
