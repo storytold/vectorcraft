@@ -71,9 +71,10 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 
 /// Applies the geometry effects of the objects in the opacity masks of `n` before replacing their
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
-/// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
-/// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
-/// budget runs out or refuses art.
+/// placing `n` places what the masks show. Takes the objects of symbol and live art, and those the
+/// geometry effects add, opacity masks included, from `left`, up to the symbol art limit.
+/// Replacements stop when the budget runs out or refuses art, and a mask whose geometry effects
+/// add more objects than are left stays as it is.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
     if *left == 0 || !masks_change(n) {
         return;
@@ -89,12 +90,14 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep.
 fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, depth: usize) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n) {
+    if nodes.left() == 0 || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n) {
         return;
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
         let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
-        crate::group::members_as_drawn(Some(doc), &mut art);
+        if !members_as_drawn(doc, &mut art, nodes) {
+            return;
+        }
         members_as_art(doc, &mut art, outline, nodes, &[], 0);
         masks_as_art(doc, &mut art, outline, nodes, depth + 1);
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
@@ -106,6 +109,14 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, depth);
         }
     }
+}
+
+/// Applies the geometry effects of the members of `n` ([`crate::group::members_as_drawn`]) and
+/// takes the objects they add, opacity masks included, from `nodes`: `false` when `nodes` refuses them.
+fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes) -> bool {
+    let before = n.count_with_masks();
+    crate::group::members_as_drawn(Some(doc), n);
+    nodes.charge_count(n.count_with_masks().saturating_sub(before) as u64)
 }
 
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
@@ -124,7 +135,9 @@ fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Sy
         if let Some(mut art) = outline(n).filter(|art| nodes.charge_with_masks(art)) {
             let mut inside = shown.to_vec();
             inside.push(symbol.clone());
-            crate::group::members_as_drawn(Some(doc), &mut art);
+            if !members_as_drawn(doc, &mut art, nodes) {
+                return;
+            }
             members_as_art(doc, &mut art, outline, nodes, &inside, depth + 1);
             art.name = n.name.clone();
             (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
@@ -146,7 +159,9 @@ fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Sy
         if art.children().is_some_and(Vec::is_empty) || !nodes.charge_with_masks(&art) {
             return;
         }
-        crate::group::members_as_drawn(Some(doc), &mut art);
+        if !members_as_drawn(doc, &mut art, nodes) {
+            return;
+        }
         members_as_art(doc, &mut art, outline, nodes, shown, depth + 1);
         *n = art;
     } else if let Some(children) = n.children_mut() {

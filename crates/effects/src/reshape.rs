@@ -1426,7 +1426,8 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// Count `count` more objects, as [`Self::charge`] counts those of art.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });

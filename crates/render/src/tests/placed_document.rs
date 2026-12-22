@@ -833,7 +833,8 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
 
 /// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
 /// effect on the placed document or on a group around it, a raster effect or an envelope makes of
-/// it, the same in each frame.
+/// it, or an envelope with Distort Pattern Fills of a pattern whose tile holds it, the same in each
+/// frame.
 #[test]
 fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
     let _serial = serial();
@@ -845,8 +846,29 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
         d.insert(Some(l), 0, wrap(placed)).unwrap();
     };
     let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
+    let envelope = |content: Arc<Node>, options| {
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![content],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options,
+            frame: Box::new(Affine::IDENTITY),
+        };
+        Node::new(NodeId(60), envelope)
+    };
+    // A rectangle over the box of the placed document, filled with one tile that holds it.
+    let tiled = |d: &mut Document, placed: Arc<Node>| {
+        let area = Rect::new(10.0, 10.0, 90.0, 50.0);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Placed", vec![placed]);
+        def.tile = area;
+        d.patterns.push(def);
+        let fill = Paint::Pattern { pattern: "Placed".into(), xf: Affine::translate((10.0, 10.0)) };
+        Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
+    };
     type Make<'a> = &'a dyn Fn(&mut Document);
-    let cases: [(&str, Make); 4] = [
+    let cases: [(&str, Make); 5] = [
         ("own-effect", &|d| own(d, moved())),
         ("group-effect", &|d| {
             around(d, &|placed| {
@@ -856,19 +878,13 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
             })
         }),
         ("raster-effect", &|d| own(d, effect("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100})))),
-        ("envelope", &|d| {
-            around(d, &|placed| {
-                let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-                let envelope = NodeKind::Envelope {
-                    content: vec![placed],
-                    kind: Box::new(kind),
-                    fidelity: 50.0,
-                    editing: false,
-                    options: Default::default(),
-                    frame: Box::new(Affine::IDENTITY),
-                };
-                Node::new(NodeId(60), envelope)
-            })
+        ("envelope", &|d| around(d, &|placed| envelope(placed, Default::default()))),
+        ("envelope-pattern", &|d| {
+            let placed = d.remove(NodeId(50)).unwrap();
+            let shape = tiled(d, placed);
+            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, envelope(shape, options)).unwrap();
         }),
     ];
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };

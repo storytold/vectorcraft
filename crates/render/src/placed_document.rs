@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -844,13 +845,24 @@ pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Doc
 }
 
 /// Does `n` hold a placed document, in it, in the opacity masks of the objects in it, or in the art
-/// of the symbols they show?
+/// of the symbols they show? With an envelope whose Distort Pattern Fills makes tiles part of its
+/// art, the art of the patterns they paint with counts too.
 fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut shows = false;
     let mut seen = HashSet::new();
+    // The patterns found, each once, and those whose art is not walked yet.
+    let (mut patterns, mut tiles) = (HashSet::new(), vec![]);
+    let mut distorts = false;
     let mut left = vec![n];
     while let Some(n) = left.pop() {
         n.walk(&mut |c| {
+            for paint in node_paints(c).chain(override_paints(c)) {
+                if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
+                    && patterns.insert(pattern.as_str())
+                {
+                    tiles.push(pattern);
+                }
+            }
             let mut symbol = |name: &str| {
                 if let Some(s) = symbols.symbol(name)
                     && seen.insert(s.name.as_str())
@@ -862,6 +874,7 @@ fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
                 NodeKind::PlacedDocument(_) => shows = true,
                 NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
                 NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
+                NodeKind::Envelope { options, .. } => distorts |= options.patterns(),
                 _ => {}
             }
             if let Some(m) = &c.extras().mask {
@@ -870,6 +883,10 @@ fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
         });
         if shows {
             return true;
+        }
+        if distorts {
+            let art = tiles.drain(..).filter_map(|name| symbols.document().pattern(name)).flat_map(|def| &def.art);
+            left.extend(art.map(|a| &**a));
         }
     }
     false
