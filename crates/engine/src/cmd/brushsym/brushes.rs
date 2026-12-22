@@ -170,23 +170,31 @@ fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) 
     }
 }
 
-/// The appearance of an object, the separate appearance of its type path, and those its Shaper edits
-/// give edges, which a hidden edge takes again when it reappears. A face draws no stroke, so the
-/// strokes in a face's look don't count.
-fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+/// The appearance of an object and the separate appearance of its type path, if present.
+fn own_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
     };
-    let edges = n.extras().shaper.iter().flat_map(|spec| spec.edge_looks());
-    std::iter::once(&*n.appearance).chain(type_path).chain(edges)
+    std::iter::once(&*n.appearance).chain(type_path)
 }
 
-/// Whether a stroke in `n`, including its type paths, Shaper edits and opacity masks, paints with brush `name`.
-fn paints_with(n: &Node, name: &str) -> bool {
+/// [`own_appearances`] and the looks its Shaper edits give edges, which a hidden edge takes again
+/// when it reappears. A face draws no stroke, so the strokes in a face's look don't count.
+fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+    own_appearances(n).chain(n.extras().shaper.iter().flat_map(|spec| spec.edge_looks()))
+}
+
+/// Whether [`set_brush_in`] has a stroke of brush `name` to change in `n`: every Shaper look counts,
+/// also one that is never drawn.
+fn holds_brush(n: &Node, name: &str) -> bool {
     let mut hit = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        hit |= art_appearances(m).flat_map(|a| &a.items).any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.as_deref() == Some(name)));
+        let looks = m.extras().shaper.iter().flat_map(|spec| spec.looks());
+        hit |= own_appearances(m)
+            .chain(looks)
+            .flat_map(|a| &a.items)
+            .any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.as_deref() == Some(name)));
     });
     hit
 }
@@ -204,12 +212,12 @@ fn set_brush_in(n: &mut Node, from: &str, to: Option<&str>) {
         spec.looks_mut().for_each(|look| set_stroke_brush(&mut look.items, from, to));
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && paints_with(&mask.art, from)
+        && holds_brush(&mask.art, from)
     {
         set_brush_in(Arc::make_mut(&mut mask.art), from, to);
     }
     for c in n.children_mut().into_iter().flatten() {
-        if paints_with(c, from) {
+        if holds_brush(c, from) {
             set_brush_in(Arc::make_mut(c), from, to);
         }
     }
@@ -235,7 +243,7 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
     let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     for n in trees.chain(patterns.flat_map(|p| &mut p.art)) {
-        if paints_with(n, from) {
+        if holds_brush(n, from) {
             set_brush_in(Arc::make_mut(n), from, to);
         }
     }

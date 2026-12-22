@@ -1320,6 +1320,55 @@ fn a_shaper_look_that_never_draws_does_not_use_its_brush() {
     spec.edges.push(painted.clone());
     spec.edges.push(EdgeEdit { erase: true, paint: None, ..painted });
     assert!(is_unused(&mut s, "3 pt. Round"), "a face draws no stroke, and the edge was erased later");
+
+    // Renaming and deleting the brush still change these looks.
+    let looks_with = |s: &Session, brush: &str| {
+        let n = node(s, group);
+        let spec = n.extras().shaper.as_deref().unwrap();
+        spec.looks().filter(|look| look.stroke().is_some_and(|stroke| stroke.brush.as_deref() == Some(brush))).count()
+    };
+    assert_eq!(looks_with(&s, "3 pt. Round"), 2);
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!((looks_with(&s, "3 pt. Round"), looks_with(&s, "Round Nib")), (0, 2));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(looks_with(&s, "Round Nib"), 0);
+}
+
+/// An edge painted or erased again after its source moved, which gives it another anchor, no longer
+/// uses the brush it had.
+#[test]
+fn a_shaper_edge_edited_again_after_its_source_moved_drops_its_old_brush() {
+    use vectorcraft_doc::shaper::STROKE_PREFIX;
+    let mut s = session();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 150, "x2": 250, "y2": 150})).unwrap()["id"].clone();
+    let scribble = |s: &mut Session, points: Value| {
+        let made = s.execute("shaper.scribble", &json!({"points": points})).unwrap();
+        assert!(made["strokes"].as_u64().unwrap() > 0, "{made}");
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let brush_strokes = |s: &mut Session, group: NodeId, brush: &str| {
+        let n = node(s, group);
+        let shown = n.children().unwrap().iter().filter(|c| c.name.as_deref().is_some_and(|name| name.starts_with(STROKE_PREFIX)));
+        let ids: Vec<u64> = shown.map(|c| c.id.0).collect();
+        s.execute("brush.apply", &json!({"name": brush, "ids": ids})).unwrap();
+    };
+    // Slides the line along itself, so that the circle cuts it at other places.
+    let slide = |s: &mut Session| {
+        s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0], "ids": [line]})).unwrap();
+    };
+    let group = scribble(&mut s, json!([[60, 140], [70, 160], [80, 140], [90, 160]]));
+    brush_strokes(&mut s, group, "3 pt. Round");
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    slide(&mut s);
+    brush_strokes(&mut s, group, "6 pt. Flat");
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"), "the edges were painted again");
+
+    // Erase the line's right end, then paint the strokes left: no edge keeps the second brush.
+    slide(&mut s);
+    let group = scribble(&mut s, json!([[210, 140], [220, 160], [230, 140], [240, 160]]));
+    brush_strokes(&mut s, group, "3 pt. Round");
+    assert!(unused(&mut s).iter().any(|name| name == "6 pt. Flat"), "the right end was erased and the rest painted again");
 }
 
 /// A stroke in the tile that pattern editing's Cancel puts back counts as a use, as `brush.delete`
