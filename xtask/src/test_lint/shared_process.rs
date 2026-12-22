@@ -212,8 +212,10 @@ fn unmarked_value(condition: &str) -> Option<bool> {
         ];
         return tests.into_iter().find(|(call, _)| last(rest, call).is_some()).map(|(_, value)| value);
     }
-    // `args().any(|a| a == NAME)`, and the same with `all` and `!=`.
+    // `args().any(|a| a == NAME)`, and the same with `all` and `!=`. `args().skip(1)` passes over the
+    // path of the program.
     let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let rest = rest.strip_prefix(".skip(1)").unwrap_or(rest);
     let compares = |predicate: String, op: &str, value: bool| {
         let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
         let body = body.strip_prefix('{').and_then(|body| body.strip_suffix('}')).unwrap_or(body);
@@ -1252,6 +1254,7 @@ mod tests {
             "matches!(std::env::var_os(CHILD), None)",
             "!std::env::args().any(|a| a == NAME)",
             "std::env::args().all(|a| a != NAME)",
+            "!std::env::args().skip(1).any(|a| a == NAME)",
         ] {
             assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
         }
@@ -1267,6 +1270,7 @@ mod tests {
             "matches!(std::env::var(CHILD).as_deref(), Ok(\"1\"))",
             "std::env::args().any(|a| a == NAME)",
             "std::env::args().any(|a| &a == NAME)",
+            "std::env::args().skip(1).any(|a| a == NAME)",
         ] {
             assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
         }
