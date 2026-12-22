@@ -2635,8 +2635,7 @@ fn a_gradient_fill_still_fits_the_art_when_its_stroke_is_outlined() {
     );
     let mut stroke = stroke(1.0);
     stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
-    let pieces =
-        stroke_pieces(&Document::new(100.0, 100.0), &art_brush(source, ArtScale::Stretch), &line(500.0, 500.0, 600.0, 500.0), &stroke);
+    let pieces = stroke_pieces(&Document::new(100.0, 100.0), &art_brush(source, ArtScale::Stretch), &line(500.0, 500.0, 600.0, 500.0), &stroke);
     let [piece] = pieces.as_slice() else { panic!("one piece of art") };
     let [fill, outline] = piece.children().expect("the stroke is outlined beside the fill").as_slice() else { panic!("a fill and an outline") };
     let Some(Paint::Gradient(g)) = fill.appearance.fill().map(|f| &f.paint) else { panic!("gradient fill") };

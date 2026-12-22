@@ -19,8 +19,8 @@ use super::edit::{outermost, roots_in_paint_order, selected_roots};
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
-    CommandSpec, Result, Session, appearance_owner, bad, check_numbers, cmd, color_param, find_command, given, given_objects, has_doc,
-    has_selection, named_ids, number_or, ok, owns_members_appearance, str_param, switch_or,
+    CommandSpec, Result, Session, appearance_owner, bad, check_numbers, cmd, color_param, find_command, given, given_objects, has_doc, has_selection,
+    named_ids, number_or, ok, owns_members_appearance, str_param, switch_or,
 };
 use crate::EngineError;
 
