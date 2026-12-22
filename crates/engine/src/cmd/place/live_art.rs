@@ -11,9 +11,10 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::super::{Result, bad};
 use super::adopt::{adopt, each_mut, placed_documents};
 
-/// A copy of `d` in which the placed documents that `n`, an object of `d`, shows give art that
-/// names the copy's resources; `None` when `n` shows no placed document. No object of that art
-/// has an id in `own`, the ids `n` holds. A file that can't be read shows its
+/// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
+/// give art that names the copy's resources; `None` when they show no placed document. The files
+/// in the opacity mask and effects of `n` itself, which stay live, are left out. No object of
+/// that art has an id in `own`, the ids `n` holds. A file that can't be read shows its
 /// preview, as on the canvas. An error when resources can't join the document, when the files
 /// show each other or go more than [`MAX_DEPTH`] files deep, or when more than
 /// [`MAX_PLACED_READS`] nested files need to be read.
@@ -22,7 +23,8 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
     if !super::super::links::with_brush_art(d).has_placed() {
         return Ok(None);
     }
-    let mut waiting: VecDeque<_> = placed_documents(d, std::slice::from_ref(n)).into_iter().map(|p| (p, 0)).collect();
+    let content: Vec<Node> = n.children().into_iter().flatten().map(|c| Node::clone(c)).collect();
+    let mut waiting: VecDeque<_> = placed_documents(d, &content).into_iter().map(|p| (p, 0)).collect();
     if waiting.is_empty() {
         return Ok(None);
     }
@@ -142,4 +144,49 @@ fn previews_by_content(d: &Document, art: &mut Node) -> Option<Document> {
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{EnvelopeKind, LinkInfo, OpacityMask, PageBox, PlacedDocument};
+
+    /// The files in an envelope's own opacity mask, which stays live when the envelope expands,
+    /// are left out; those in its content are not.
+    #[test]
+    fn the_files_in_an_envelopes_own_mask_are_left_out() {
+        let placed = |id: u64| {
+            let file = PlacedDocument {
+                link: LinkInfo::new("card.vectorcraft"),
+                key: "card".into(),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 10.0,
+                height: 10.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(file)))
+        };
+        let envelope = |content: Node| {
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(warp),
+                fidelity: 100.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            Node::new(NodeId(100), kind)
+        };
+        let mut d = Document::new(10.0, 10.0);
+        d.insert(d.default_layer(), 0, placed(101)).unwrap();
+        let reads = |n: &Node| with_placed_art(&d, n, &HashSet::new(), "object.envelope.expand").unwrap().is_some();
+
+        let mut masked = envelope(Node::group(NodeId(102), vec![]));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed(103), true)));
+        assert!(!reads(&masked));
+        assert!(reads(&envelope(placed(104))));
+    }
 }

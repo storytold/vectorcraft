@@ -1655,3 +1655,96 @@ mod separated_image_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use craft_geom::{Point, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, Effect, GradientMesh, GraphSpec, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject};
+
+    /// The swatch of a mesh point and of a graph, the brush and symbol on a type path and the
+    /// texture of a 3D material, by the names `art` ([`art`]) gives them; `-` for no swatch.
+    fn names_in(art: &[Node; 4]) -> [String; 5] {
+        let [mesh, graph, text, solid] = art;
+        let NodeKind::Mesh(mesh) = &mesh.kind else { panic!("a mesh") };
+        let Some(Paint::Solid { swatch, .. }) = &graph.extras().graph.as_ref().unwrap().series_paints[0].fill else { panic!("a solid fill") };
+        let NodeKind::Text(text) = &text.kind else { panic!("type") };
+        let path = text.type_path_paint.as_ref().unwrap();
+        let link = |swatch: &Option<String>| swatch.clone().unwrap_or_else(|| "-".into());
+        [
+            link(&mesh.points[0].swatch),
+            link(swatch),
+            path.stroke().unwrap().brush.clone().unwrap(),
+            path.effects[0].params["graphics"][0]["symbol"].as_str().unwrap().into(),
+            solid.appearance.material_texture_keys().next().unwrap().into(),
+        ]
+    }
+
+    /// A gradient mesh, a graph, area type whose frame has a brushed stroke and a graphic on its
+    /// 3D effect, and a path with a textured 3D material.
+    fn art() -> [Node; 4] {
+        let linked = |name: &str| Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some(name.into()), tint: 1.0 };
+        let extrude = |params| Effect { id: "threeD.extrude".into(), params, visible: true };
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+
+        let corners = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)];
+        let mut points = corners.map(|(x, y)| MeshPoint::new(Point::new(x, y), Color::WHITE, 1.0, Default::default())).to_vec();
+        points[0].set_paint(&linked("Mesh Ink"));
+        let mesh = Node::new(NodeId(1), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+
+        let mut graph = Node::group(NodeId(2), vec![]);
+        let series = SeriesPaint { fill: Some(linked("Graph Ink")), ..Default::default() };
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_paints: vec![series], ..Default::default() }));
+
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Nib".into());
+        look.effects.push(extrude(json!({"graphics": [{"symbol": "Leaf"}]})));
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: frame.clone() };
+        text.type_path_paint = Some(Box::new(look));
+
+        let mut solid = Node::path(NodeId(4), frame, Appearance::default_art());
+        solid.appearance.effects.push(extrude(json!({"material": {"maps": {"baseColor": {"key": "texture"}}}})));
+        [mesh, graph, Node::new(NodeId(3), NodeKind::Text(Box::new(text))), solid]
+    }
+
+    /// A document with a resource under each name that [`art`] uses.
+    fn holding(color: Color, brush: usize, texture: u8) -> Document {
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.extend(["Mesh Ink", "Graph Ink"].map(|name| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: false }));
+        let leaf =
+            Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(leaf) });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), ..vectorcraft_brush::defaults()[brush].clone() }]);
+        d.images.insert("texture".into(), ImageBlob::new("image/png", vec![texture]));
+        d
+    }
+
+    /// Placed art brings in what its gradient meshes, graphs, type paths and 3D materials use. A
+    /// name that the document has for something else is changed, or unlinked for a swatch.
+    #[test]
+    fn editable_placement_brings_in_what_meshes_graphs_type_paths_and_materials_use() {
+        let red = Color::rgb8(255, 0, 0);
+        let source = holding(red, 0, 1);
+        for (mut target, swatches, want) in [
+            (Document::new(10.0, 10.0), red, ["Mesh Ink", "Graph Ink", "Nib", "Leaf", "texture"]),
+            (holding(Color::BLACK, 1, 2), Color::BLACK, ["-", "-", "Nib 2", "Leaf 2", "texture 2"]),
+        ] {
+            let mut art = art();
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let names = names_in(&art);
+            assert_eq!(names, want);
+            for name in ["Mesh Ink", "Graph Ink"] {
+                assert_eq!(target.swatch(name).map(|w| &w.paint), Some(&Paint::solid(swatches)), "{name}");
+            }
+            let [.., nib, leaf, texture] = names;
+            let brushes = vectorcraft_brush::library(&target);
+            assert_eq!(brushes.iter().find(|b| b.name == nib).map(|b| &b.kind), Some(&vectorcraft_brush::defaults()[0].kind));
+            let symbol = target.symbols.iter().find(|s| s.name == leaf).map(|s| &s.art.appearance);
+            assert_eq!(symbol, Some(&source.symbols[0].art.appearance));
+            assert_eq!(target.images.get(&texture), source.images.get("texture"));
+        }
+    }
+}

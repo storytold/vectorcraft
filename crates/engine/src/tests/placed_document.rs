@@ -2970,7 +2970,7 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     d.images.insert("photo".into(), ImageBlob::new("image/png", bytes));
     let mut masked = rect(4, 75.0, 100.0, look(BLUE));
     let star = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
-    // The mask's groups have the ids of the document's first objects, such as the envelope's.
+    // The mask's groups have the ids of the document's first objects: its layer and the placed object.
     let groups = (6..40).chain(1..5).map(|id| Arc::new(Node::group(NodeId(id), vec![])));
     let mut mask = OpacityMask::new(Node::group(NodeId(40), std::iter::once(Arc::new(star)).chain(groups).collect()), true);
     mask.linked = false;
