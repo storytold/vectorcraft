@@ -389,18 +389,25 @@ fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips
 #[test]
 fn an_envelope_clipping_in_a_repeat_or_blend_applies_effects_and_keeps_its_pattern_fill() {
     use vectorcraft_doc::{PatternDef, pattern::pattern_paint};
-    let regions = |effects: Vec<Effect>| {
+    let offset_path = || fx("path.offsetPath", json!({"offset": 10}));
+    let exported = |effects: Vec<Effect>| {
         let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
         appearance.effects = effects;
-        repeat_and_blend(&arched_square(10, appearance)).map(|live| {
-            let clips = clips_in([&crate::expand_live_deep(None, &live)]);
-            clips.iter().map(|c| clip_outline(c).expect("an unpainted clipping path clips")).collect::<Vec<_>>()
-        })
+        repeat_and_blend(&arched_square(10, appearance)).map(|live| clips_in([&crate::expand_live_deep(None, &live)]))
     };
-    let (plain, offset) = (regions(vec![]), regions(vec![fx("path.offsetPath", json!({"offset": 10}))]));
-    for (plain, offset) in plain.iter().zip(&offset) {
+    let region = |clip: &Node| clip_outline(clip).expect("an unpainted clipping path clips");
+    for (plain, offset) in exported(vec![]).iter().zip(&exported(vec![offset_path()])) {
         assert!(plain.len() > 1 && plain.len() == offset.len());
-        assert!(plain.iter().zip(offset).all(|(plain, offset)| plain != offset), "Offset Path reshapes the region");
+        for (plain, offset) in plain.iter().zip(offset) {
+            assert_ne!(region(offset), region(plain), "Offset Path reshapes the region");
+            // The effect on the shape the envelope has already bent.
+            let mut late = Node::clone(plain);
+            for shape in late.children_mut().unwrap() {
+                Arc::make_mut(shape).appearance.effects.push(offset_path());
+            }
+            assert_ne!(region(&late), region(plain));
+            assert_ne!(region(offset), region(&late), "Offset Path applies before the envelope bends the contents");
+        }
     }
 
     let mut doc = Document::new(400.0, 400.0);
