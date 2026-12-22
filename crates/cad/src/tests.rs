@@ -1210,8 +1210,14 @@ fn art_at_no_opacity_is_left_out_before_dxf_2004() {
     let layer = d.add_layer(Some("Clear"));
     let on_layer = square(&mut d);
     d.insert(Some(layer), 0, on_layer).unwrap();
-    d.node_mut(layer).unwrap().opacity = 0.0;
-    for version in [DxfVersion::R12, DxfVersion::R14, DxfVersion::R2000] {
+    // The look and the clipping of a layer whose art is left out give no warning.
+    let clear = d.node_mut(layer).unwrap();
+    clear.opacity = 0.0;
+    clear.blend = vectorcraft_color::BlendMode::Multiply;
+    if let NodeKind::Layer { clip, .. } = &mut clear.kind {
+        *clip = true;
+    }
+    for version in [DxfVersion::R12, DxfVersion::R13, DxfVersion::R14, DxfVersion::R2000] {
         for group_blocks in [false, true] {
             let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, colors: ColorDepth::Aci256, ..opts(d) }).unwrap();
             let (out, only) = (run(&d), run(&alone));
@@ -1222,23 +1228,56 @@ fn art_at_no_opacity_is_left_out_before_dxf_2004() {
     }
 }
 
-/// From 2004 an entity at 0% opacity keeps it. An IMAGE entity has none in any version, so an image
-/// at 0% opacity is left out with its file.
+/// From 2004 images keep their opacity and their layer's, as fills do, 0% included. Before, an image
+/// at 0% opacity is left out with its file, and a partly transparent one is written opaque with a
+/// warning.
 #[test]
-fn an_image_at_no_opacity_is_left_out_with_its_file() {
-    let mut d = image_and_fill_doc(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
-    let ids: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
-    for id in ids {
-        d.node_mut(id).unwrap().opacity = 0.0;
+fn images_keep_their_opacity_from_dxf_2004() {
+    let all_kinds = ["LWPOLYLINE", "HATCH", "IMAGE"];
+    for (layer, object, alpha) in [(1.0, 1.0, None), (1.0, 0.5, Some(128)), (0.5, 0.5, Some(64)), (1.0, 0.0, Some(0)), (0.0, 1.0, Some(0))] {
+        let mut d = image_and_fill_doc(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let ids: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        for id in ids {
+            d.node_mut(id).unwrap().opacity = object;
+        }
+        let id = d.layers[0].id;
+        d.node_mut(id).unwrap().opacity = layer;
+        let run = |version| export(&d, &DxfOptions { version, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
+        let written = alpha.map(|a| (0x0200_0000 | a).to_string());
+        for version in [DxfVersion::R2004, DxfVersion::R2018] {
+            let out = run(version);
+            assert_eq!((kinds(&out), out.images.len()), (all_kinds.map(String::from).to_vec(), 1), "{version:?}, {layer} × {object}");
+            for e in entities(&out) {
+                assert_eq!(get(&e, 440), written.as_deref(), "{version:?}, {layer} × {object}: {e:?}");
+            }
+            assert!(art_warnings(&out).is_empty(), "{:?}", out.warnings);
+        }
+        for version in [DxfVersion::R14, DxfVersion::R2000] {
+            let old = run(version);
+            let shown = alpha != Some(0);
+            assert_eq!(old.images.len(), usize::from(shown), "{version:?}, {layer} × {object}");
+            assert_eq!(kinds(&old).iter().any(|k| k == "IMAGE"), shown, "{version:?}, {layer} × {object}");
+            assert!(shown || entities(&old).is_empty(), "{:?}", kinds(&old));
+            assert!(entities(&old).iter().all(|e| get(e, 440).is_none()), "{:?}", entities(&old));
+            let warned = art_warnings(&old).iter().any(|w| w.contains("transparency"));
+            assert_eq!(warned, shown && alpha.is_some(), "{version:?}, {layer} × {object}: {:?}", old.warnings);
+        }
     }
-    let out = export(&d, &opts(&d)).unwrap();
-    assert_eq!(kinds(&out), ["LWPOLYLINE", "HATCH"]);
-    let clear = 0x0200_0000.to_string();
-    assert!(entities(&out).iter().all(|e| get(e, 440) == Some(clear.as_str())), "{:?}", entities(&out));
-    assert!(out.images.is_empty());
-    let old = export(&d, &DxfOptions { version: DxfVersion::R2000, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
-    assert!(entities(&old).is_empty() && old.images.is_empty(), "{:?}", kinds(&old));
-    assert!(art_warnings(&old).is_empty(), "{:?}", old.warnings);
+}
+
+/// An image alone gives the transparency warning before 2004, and only when it is written.
+#[test]
+fn a_transparent_image_warns_before_dxf_2004() {
+    let mut d = image_and_fill_doc(Paint::None);
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().opacity = 0.5;
+    let run = |version, include_images| export(&d, &DxfOptions { version, include_images, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
+    let warned = |o: &DxfOutput| o.warnings.iter().any(|w| w.contains("transparency"));
+    let old = run(DxfVersion::R2000, true);
+    assert_eq!(kinds(&old), ["IMAGE"]);
+    assert!(warned(&old), "{:?}", old.warnings);
+    assert!(!warned(&run(DxfVersion::R2000, false)), "left out by Include Placed Images");
+    assert!(!warned(&run(DxfVersion::R12, true)), "R12 has no images");
 }
 
 /// A gradient is written as one colour, without its stops' opacity: one whose every stop is at 0%

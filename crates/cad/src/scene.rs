@@ -699,13 +699,15 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
-        // A layer at 0% opacity keeps its DXF layer. An IMAGE entity has no opacity in any version.
-        let opaque_image = matches!(n.kind, NodeKind::Image(_)) && self.is_clear(n.opacity);
-        if !layer && (opaque_image || self.left_out(n.opacity)) {
+        // A layer whose art is left out keeps its DXF layer, and its look loses nothing.
+        let left_out = self.left_out(n.opacity);
+        if left_out && !layer {
             return;
         }
-        stroke::note_baked_lobe_fallback(n);
-        self.note_losses(n);
+        if !left_out {
+            stroke::note_baked_lobe_fallback(n);
+            self.note_losses(n);
+        }
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
@@ -808,7 +810,9 @@ impl<'a> Scene<'a> {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        self.warn(CLIPPING);
+        if !self.left_out(1.0) {
+            self.warn(CLIPPING);
+        }
         let paint = first.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
@@ -897,30 +901,31 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Whether art at `opacity` (times the containers') draws nothing.
-    fn is_clear(&self, opacity: f32) -> bool {
-        self.opacity * opacity <= 0.0
-    }
-
     /// Whether art at `opacity` (times the containers') is left out: it draws nothing, and the
     /// version has no transparency to write it with (before 2004), so it would be opaque.
     fn left_out(&self, opacity: f32) -> bool {
-        !self.o.version.true_color() && self.is_clear(opacity)
+        !self.o.version.true_color() && self.opacity * opacity <= 0.0
+    }
+
+    /// The transparency of an entity at `opacity` (times the containers'): `None` when it is opaque,
+    /// and before 2004, which has none, with a warning.
+    fn alpha(&mut self, opacity: f32) -> Option<u8> {
+        let opacity = (self.opacity * opacity).clamp(0.0, 1.0);
+        if opacity >= 0.998 {
+            None
+        } else if self.o.version.true_color() {
+            Some((opacity * 255.0).round() as u8)
+        } else {
+            self.warn(NO_TRANSPARENCY);
+            None
+        }
     }
 
     /// The entity style of colour `rgb` at `opacity` (times the containers'), with an optional
     /// stroke weight (points) and linetype.
     fn style(&mut self, rgb: [u8; 3], opacity: f32, weight: Option<f64>, linetype: Option<String>) -> EntityStyle {
         let v = self.o.version;
-        let opacity = (self.opacity * opacity).clamp(0.0, 1.0);
-        let alpha = if opacity >= 0.998 {
-            None
-        } else if v.true_color() {
-            Some((opacity * 255.0).round() as u8)
-        } else {
-            self.warn(NO_TRANSPARENCY);
-            None
-        };
+        let alpha = self.alpha(opacity);
         EntityStyle {
             aci: nearest_aci(rgb, self.o.colors),
             rgb: (self.o.colors == ColorDepth::True).then(|| u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])),
@@ -1516,7 +1521,7 @@ impl<'a> Scene<'a> {
         def.reactors.push((reactor, handle));
         let def = def.handle;
         let layer = self.layer.clone();
-        let style = EntityStyle { aci: 7, ..EntityStyle::default() };
+        let style = EntityStyle { aci: 7, alpha: self.alpha(1.0), ..EntityStyle::default() };
         self.e.entity("IMAGE", handle, self.owner, &layer, &style, "AcDbRasterImage");
         self.e.int(90, 0);
         self.e.xyz(10, at.x, at.y);

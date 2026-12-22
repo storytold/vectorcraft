@@ -17027,9 +17027,11 @@ software that the call does not give: version `2000` (the oldest version that ha
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
 cutting paths alone: fills as their outlines, no image files), and `rasterFormat: "png"`. DXF Options has the same choice as its Preset menu,
 which shows Custom again once a field it sets is changed. What DXF can't hold (gradients and patterns as one colour,
-blending, opacity masks, raster effects, clipping) comes back in `warnings`. Before 2004, DXF has no transparency:
-transparent art is written opaque with a warning, and objects, fills and strokes at 0% opacity are left out without
-one. Images at 0% opacity and gradients whose every stop is at 0% opacity are left out in every version. In R13 and later, an image that can't be decoded is left out with
+blending, opacity masks, raster effects, clipping) comes back in `warnings`. From 2004 on,
+entities, images included, hold their opacity. Before 2004, DXF has no transparency: transparent art is written opaque
+with a warning, and objects, fills and strokes at 0% opacity are left out without one. A gradient whose every stop is
+at 0% opacity is left out in every version. A text entity takes the color of the character fill, or that of the
+character stroke when the fill paints nothing and the stroke has a weight; type with neither is left out. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
 
