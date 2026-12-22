@@ -22568,8 +22568,10 @@ are kept as drawn, or where the closed key has such points and a segment takes u
 and a smaller share than in the closed contour. Width profiles and pen recordings with room for more samples pick up
 readings at interior anchors before their points move, including on stroke rows copied whole. A closed key's width
 profile is placed from the start of its path. Blended readings between each key's moved knots use that key's source curve.
-Pressure, tilt and wheel are simplified in the step's coordinates. Copied angle recordings keep their moved samples
-and whole turns. Matching appearance stacks pair strokes by row. Different stacks pair the top strokes.
+A copied width profile keeps the source width at its own points and at interior anchors. The curve between them runs
+through those points, and a smooth start follows that curve. Pressure, tilt and wheel are simplified in the step's coordinates. Copied angle recordings are
+simplified after moving to the step, keeping their whole turns. Matching appearance stacks pair strokes by row.
+Different stacks pair the top strokes.
 In a mitered stroke, a corner that an open contour's end opens into is allowed a miter ratio (miter length divided by
 stroke width) of at most 1 plus the closed key's ratio at that corner times the step's distance from the open key
 (0 to 1). The closed key contributes when the corresponding stroke uses a miter join and its limit allows the ratio.

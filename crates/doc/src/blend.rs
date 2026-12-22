@@ -1995,7 +1995,7 @@ fn prepare_fold_samples(appearance: &mut Appearance, from: &[f64], to: &[f64], c
         .collect()
 }
 
-/// Move copied pen recordings to the step and simplify the pressure, tilt and wheel readings.
+/// Move copied pen recordings to the step, then simplify them in step coordinates.
 fn fit_copied_pen_samples(s: &mut StrokeLayer, fractions: Option<FractionMap<'_>>) {
     let Some((from, to)) = fractions else { return };
     let move_at = |p| moved_fraction(p, from, to);
@@ -2004,8 +2004,10 @@ fn fit_copied_pen_samples(s: &mut StrokeLayer, fractions: Option<FractionMap<'_>
             *p = PressureProfile::from_samples(recording.points.into_iter().map(|(at, value)| (move_at(at), value)));
         }
     }
-    for p in [&mut s.bearing, &mut s.rotation].into_iter().flatten() {
-        p.points.iter_mut().for_each(|q| q.0 = move_at(q.0));
+    for p in [&mut s.bearing, &mut s.rotation] {
+        if let Some(recording) = p.take() {
+            *p = AngleProfile::from_unwrapped_samples(recording.points.into_iter().map(|(at, value)| (move_at(at), value)));
+        }
     }
 }
 
@@ -8400,6 +8402,28 @@ mod tests {
 
         points.push((1.0, 1.0));
         assert!(pen_samples_at_anchors(&points, &anchors, |at| at).is_none());
+    }
+
+    /// A copied rotation on a contour with many anchors is simplified and still turns as far.
+    #[test]
+    fn a_dense_closed_keys_copied_rotation_keeps_its_turns_within_the_sample_budget() {
+        let segments = PressureProfile::MAX_POINTS / 2 + 1;
+        let line_points: Vec<_> = (0..=segments).map(|i| (i as f64, 0.0)).collect();
+        let line = stroked_key(&line_points, false, |s| s.paint = Paint::None);
+        let mut contour = line_points;
+        // The return leg has two long sides, so the turn at the line's end changes fraction.
+        contour.extend((1..segments).rev().map(|i| (i as f64, 128.0)));
+        let degrees = 4.0 * 360.0;
+        let closed = stroked_key(&contour, true, |s| {
+            s.rotation = Some(AngleProfile { points: vec![(0.0, 0.0), (1.0, degrees)] });
+        });
+        let step = Lerp::new(&line, &closed, (Some(0), Some(0))).at(0.5);
+        let rotation = step.appearance.stroke().unwrap().rotation.as_ref().unwrap();
+        assert!(rotation.points.len() <= PressureProfile::MAX_POINTS);
+        assert_eq!(rotation.unwrapped_at(1.0) - rotation.unwrapped_at(0.0), degrees);
+        let key_turn = arc_fraction(&closed.path_data().unwrap().subpaths[0], segments);
+        let step_turn = arc_fraction(&step.path_data().unwrap().subpaths[0], segments);
+        assert!((rotation.unwrapped_at(step_turn) - degrees * key_turn).abs() < 1.2, "{rotation:?}");
     }
 
     /// A sample on a straight recording in the folded contour can be needed in the step.
