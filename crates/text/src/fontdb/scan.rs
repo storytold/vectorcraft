@@ -163,10 +163,11 @@ pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64)
     file_face_names_counted(path, max_faces, max_read).0
 }
 
-/// Like [`file_face_names`], but reads at most `max_faces` faces and `max_read` bytes. Returns the
+/// Like [`file_face_names`], but limits the scan to `max_faces` faces and `max_read` bytes. Returns the
 /// styles and the number of bytes read. Skips the `cmap` table, so [`FontTraits::thai`] is false.
-/// For a suitcase font, reads the resource fork whole if it fits within `max_read` and applies the
-/// limits to each font in the fork. A longer fork gives no styles and sets the last value to true.
+/// For a suitcase font, skips a resource fork whose length exceeds `max_read`, returning no styles,
+/// zero bytes, and true. Otherwise, reads the fork with a one-byte check for growth past the limit
+/// and applies the limits to each font in a fork that fits.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn file_face_names_counted(path: &Path, max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
     file_face_names_reading(path, max_faces, max_read, false)
@@ -177,15 +178,13 @@ pub(super) fn file_face_names_counted(path: &Path, max_faces: u32, max_read: u64
 #[cfg(not(target_arch = "wasm32"))]
 fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap: bool) -> (Vec<FaceStyle>, u64, bool) {
     if crate::suitcase::is_suitcase(path) {
-        let fork = crate::suitcase::fork_len(path);
-        if fork > max_read {
+        if crate::suitcase::fork_len(path) > max_read {
             return (vec![], 0, true);
         }
-        let faces = crate::suitcase::read_fonts(path)
-            .into_iter()
-            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap, &mut 0))
-            .collect();
-        return (faces, fork, false);
+        let (fonts, bytes, too_long) = crate::suitcase::read_fonts_within(path, max_read);
+        let faces =
+            fonts.into_iter().flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap, &mut 0)).collect();
+        return (faces, bytes, too_long);
     }
     let mut read = 0;
     let faces = match std::fs::File::open(path) {

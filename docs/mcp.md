@@ -15047,7 +15047,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   boolean.
 - `loadDocumentFonts` (off by default): Preferences › Type › Load fonts from the document's Fonts folder. On, a document
   that opens without some of its fonts uses the exact matches in the `Fonts` folder next to it while it is open, as with
-  `document.open`'s `loadDocumentFonts` (see `text.useDocumentFonts`). It is VectorCraft's own option.
+  `document.open`'s `loadDocumentFonts` (see `text.useDocumentFonts`). New from Template uses the template's folder,
+  and recovery uses the recovered document's original folder. It is VectorCraft's own option.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
   matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.
@@ -21776,20 +21777,24 @@ folder and no folder search.
 `text.useDocumentFonts {}` uses the fonts in the `Fonts` folder next to the document (and its subfolders) from where
 they are, in VectorCraft only, while a document that needs them is open. It takes the exact matches of the fonts the
 active document uses that aren't installed, copies and installs nothing, adds no undo step and doesn't mark the document
-as modified. `document.open {path, loadDocumentFonts: true}` does the same as the document opens and lists them in
-`documentFonts`; Preferences › Type › Load fonts from the document's Fonts folder (`loadDocumentFonts`, off by default)
-supplies an omitted `loadDocumentFonts`. The answer is `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`, and
-`text.documentFonts {}` lists the same `fonts` later, with `looked`: whether the last search that completed without
-being cut short by a search limit was in the current `Fonts` folder, even if no fonts matched. `looked` is false
-when there is no such folder. `document.open` doesn't look when there is no such folder
-or it is outside the automation read roots. An installed font always comes first. Of several files with a font, the
+as modified.
+
+- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`.
+- `document.open {path, loadDocumentFonts: true}` loads the fonts as the document opens. It adds `documentFonts` to
+  the reply only when it loaded fonts and includes search notes in `warnings`. The `loadDocumentFonts` preference
+  supplies the option when it is omitted. The command skips a missing folder or one outside the automation read roots.
+- `text.documentFonts {}` returns `{fonts, looked}` with the same font rows. `looked` is true after a complete
+  search of the current `Fonts` folder, even if no fonts matched. It is false when there is no such folder.
+
+An installed font always comes first. Of several files with a font, the
 first by path is used, or the one with the version the type names. Two documents with the same file share it. Two
 different files of one font both stay loaded: type that names no
 version is drawn from the one loaded first, and `drawnFrom` and a note name that file. Closing the last document that
 needs a font releases it; saving the document in another folder doesn't. A damaged file, or one larger than 256 MB, is
 not loaded and is named in `notes` (in `warnings` of `document.open`), 10 files at most, with a count of the rest. At
-most 1000 fonts are looked for and 1 GB is read, and a search ends after 10 seconds; a note tells when one of these
-limits was reached. Links are not followed, and folders more than 8 levels below the `Fonts` folder are skipped.
+most 1000 fonts are looked for and 1 GB is read. The command checks the 10-second limit before each file read.
+Search notes report limits that were reached and the count of unreadable folder entries. Links are not followed, and
+folders more than 8 levels below the `Fonts` folder are skipped.
 Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
 document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
 

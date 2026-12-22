@@ -33,7 +33,8 @@ pub struct LookedAt {
     pub readable: bool,
     /// Whether the resource fork exceeds the per-file search limit.
     pub too_long: bool,
-    /// The bytes read of it, at most [`WantedFonts::SEARCH_READ`].
+    /// The bytes read. A resource fork skipped because of its length contributes zero bytes.
+    /// A fork that grows after the length check can contribute one byte past [`WantedFonts::SEARCH_READ`].
     pub bytes: u64,
 }
 

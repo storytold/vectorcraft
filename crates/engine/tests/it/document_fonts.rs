@@ -361,10 +361,9 @@ fn package_and_pdf_see_the_fonts_a_document_uses_from_beside_it() {
     let r = s.execute("file.package", &json!({"folder": *dir, "name": "handoff", "report": false})).unwrap();
     let packaged = PathBuf::from(r["folder"].as_str().unwrap()).join("Fonts").join("Print.ttf");
     assert_eq!(std::fs::read(packaged).unwrap(), bytes);
-    // The PDF names the font it embeds.
-    s.execute("document.open", &json!({"path": pdf, "embeddedFonts": false})).unwrap();
-    let fonts = s.execute("text.fonts", &json!({})).unwrap();
-    assert!(fonts.as_array().unwrap().iter().any(|f| f["status"] == "exact" && f["resolved"]["family"] == family), "{fonts}");
+    let bytes = std::fs::read(pdf).unwrap();
+    let widths = vectorcraft_pdf::open_pdf(&bytes, None).unwrap().page_widths();
+    assert!(widths.embedded().any(|name| name == "BesidePrintSans-Regular"));
 }
 
 /// Reverted, the document keeps the fonts; so does a batch that fails after it closed the document.
@@ -380,7 +379,9 @@ fn a_revert_and_a_failed_batch_keep_the_fonts() {
     assert!(failed.is_err());
     assert_eq!((status(&mut s, family), files(&mut s).len()), ("exact".to_string(), 1));
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["looked"], true);
     s.execute("file.revert", &json!({})).unwrap();
+    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["looked"], false);
     assert_eq!((status(&mut s, family), files(&mut s).len()), ("exact".to_string(), 1));
 
     s.execute("text.create", &json!({"x": 10, "y": 80, "text": "Type", "font": second})).unwrap();
@@ -395,4 +396,59 @@ fn a_revert_and_a_failed_batch_keep_the_fonts() {
     s.execute("text.useDocumentFonts", &json!({})).unwrap();
     assert_eq!(files(&mut s).len(), 2);
     assert_eq!(status(&mut s, second), "exact");
+}
+
+#[test]
+fn a_discarded_batch_releases_fonts_and_restores_the_search_state() {
+    let family = "Beside Discard Sans";
+    let dir = TempDir::new("beside-discard");
+    let (_, path) = package(&dir, "pkg", family, &[("Discard.ttf", &font(family, "Version 1.000"))]);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path, "loadDocumentFonts": false})).unwrap();
+    let result = s.execute("command.batch", &json!({"discard": true, "commands": [{"command": "text.useDocumentFonts"}]})).unwrap();
+    assert_eq!(result["results"][0]["fonts"][0]["family"], family);
+    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap(), json!({"fonts": [], "looked": false}));
+    assert_eq!(status(&mut s, family), "missing");
+}
+
+#[test]
+fn a_new_document_from_a_template_uses_the_templates_fonts() {
+    let family = "Beside Template Sans";
+    let dir = TempDir::new("beside-template");
+    let (folder, path) = package(&dir, "pkg", family, &[("Template.ttf", &font(family, "Version 1.000")), ("Broken.ttf", b"bad font")]);
+    let mut s = Session::new();
+    let off = s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
+    assert!(off.get("documentFonts").is_none());
+    let stand_in = type_width(&s);
+    s.execute("file.close", &json!({})).unwrap();
+
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    let on = s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
+    assert_eq!(on["documentFonts"][0]["file"], json!(folder.join("Fonts/Template.ttf")));
+    assert!(on["warnings"].to_string().contains("Broken.ttf"), "{on}");
+    assert!(s.doc().unwrap().path.is_none());
+    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["looked"], true);
+    assert!(type_width(&s) > stand_in);
+}
+
+#[test]
+fn closing_all_documents_releases_shared_faces_and_other_versions() {
+    use vectorcraft_text::FontDb;
+
+    let family = "Beside Close All Sans";
+    let dir = TempDir::new("beside-close-all");
+    let one = font(family, "Version 1.000");
+    let (_, first) = package(&dir, "first", family, &[("One.ttf", &one)]);
+    let (_, second) = package(&dir, "second", family, &[("Shared.ttf", &one)]);
+    let (_, third) = package(&dir, "third", family, &[("Two.ttf", &font(family, "Version 2.000"))]);
+    name_version(&third, "Version 2.000");
+    let mut s = Session::new();
+    for path in [&first, &second, &third] {
+        assert_eq!(open(&mut s, path)["documentFonts"][0]["family"], family);
+    }
+    let db = FontDb::global();
+    let ids = ["Version 1.000", "Version 2.000"].map(|v| db.face_version(family, "Regular", Some(v)).unwrap().id());
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(s.execute("file.closeAll", &json!({})).unwrap()["closed"], 3);
+    assert!(ids.into_iter().all(|id| db.face_by_id(id).is_none()));
 }

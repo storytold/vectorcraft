@@ -600,6 +600,11 @@ impl SameContent {
 }
 
 impl DocState {
+    /// Keep the fonts loaded for this document alive while a snapshot uses them.
+    pub fn document_fonts(&self) -> Option<Arc<cmd::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
     /// The document on the current history row, before any interaction preview.
     pub fn history_document(&self) -> &Arc<Document> {
         self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)

@@ -573,6 +573,7 @@ pub struct Package {
     root: Option<PathBuf>,
     info: Option<String>,
     doc: std::sync::Arc<Document>,
+    document_fonts: Option<std::sync::Arc<super::documentfonts::DocumentFonts>>,
     /// The read roots in force where the package was prepared: [`Package::write`] collects under
     /// them.
     scope: crate::file_access::ScopeHandle,
@@ -621,14 +622,20 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let root = folder.map(|f| Path::new(f).join(&name));
     let info = if o.report { Some(super::docinfo::report(s, false)?) } else { None };
     // The package's document leaves out an Export for Screens folder outside the read roots.
-    let doc = s.doc()?.doc.clone();
+    let st = s.doc()?;
+    let doc = st.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
-    let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
+    let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None })
+    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None, document_fonts: st.document_fonts() })
 }
 
 impl Package {
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    pub fn document_fonts(&self) -> Option<std::sync::Arc<super::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
     /// `{replaces: [path…]}` when `check` holds for files it would write there.
     pub fn asking(self, check: Option<ReplaceCheck>) -> Self {
@@ -659,7 +666,8 @@ fn collect_and_write(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
-    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check } = package;
+    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check, document_fonts: _document_fonts } =
+        package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
     let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };

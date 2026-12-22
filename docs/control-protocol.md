@@ -925,8 +925,8 @@ without being cut short by a search limit.
 `ui.dialog.set {field: "useForDocument", value: true}` then
 `ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
 open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that
-was closed or reverted meanwhile are not used. While a download runs, the button is dimmed and the confirm returns an
-error, since closing the dialog stops its download.
+was closed or reverted meanwhile are not used. While a folder search or download runs, the button is dimmed and
+confirmation returns an error naming the operation in progress.
 `ui.dialog.set {field: "discard", value: true}` then `ui.dialog.confirm` is Find Fonts: the dialog closes and Type ›
 Find Font opens (dialog `findFont`) with the first missing font selected. `ui.dialog.set {field: "searchFolder",
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears

@@ -117,6 +117,31 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 }
 
 #[test]
+fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
+    let folder = dir.join("Fonts");
+    std::fs::create_dir(&folder).unwrap();
+    let family = "Beside Recovered Sans";
+    let bytes = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideRecoveredSans-Regular")).unwrap();
+    std::fs::write(folder.join("Recovered.ttf"), bytes).unwrap();
+    std::fs::write(folder.join("Broken.ttf"), b"bad font").unwrap();
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().links_from = Some(dir.join("original.vectorcraft").to_string_lossy().into_owned());
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Recovered", "font": family})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(saved["saved"].as_array().unwrap().len(), 1);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], family);
+    assert_eq!(fonts["looked"], true);
+}
+
+#[test]
 fn recovered_missing_or_corrupt_carried_fonts_report_the_actual_refusal() {
     for missing in [true, false] {
         let (store, id) = carried_font_copy();

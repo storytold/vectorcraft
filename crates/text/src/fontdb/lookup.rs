@@ -280,16 +280,19 @@ impl FontDb {
         self.document_faces().into_iter().find(|f| f.keys.postscript.contains(&key))
     }
 
-    /// Every installed face that [`find_postscript`](Self::find_postscript) could give for `name`
-    /// (its PostScript name ignoring case and anything but letters and digits), its answer first,
-    /// then the others in load order, at most 16 in all: copies of one font in
+    /// Every loaded, installed, or document face with PostScript name `name`
+    /// (ignoring case and anything but letters and digits), the first loaded match first,
+    /// then the others in load order, with document faces last, at most 16 in all: copies of one font in
     /// other families (`SampleSerif` beside `Sample Serif`) or versions, and names that differ
     /// only in case. Each family that has one is loaded from the system fonts whole, as
-    /// [`versions`](Self::versions) loads one. Empty when no installed font has the name.
+    /// [`versions`](Self::versions) loads one. Empty when no face has the name.
     pub fn postscript_faces(&self, name: &str) -> Vec<Arc<FontFace>> {
-        let Some(first) = self.find_postscript(name) else { return vec![] };
         let key = norm(name);
-        let mut families: Vec<String> = vec![first.family.clone()];
+        if key.is_empty() {
+            return vec![];
+        }
+        let first = self.find_postscript(name).filter(|f| !self.is_document_face(f.id));
+        let mut families: Vec<String> = first.iter().map(|f| f.family.clone()).collect();
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
         for f in self.catalog().faces().iter().filter(named) {
             if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
@@ -299,10 +302,14 @@ impl FontDb {
         for family in &families {
             self.load_family_files(family);
         }
-        let mut out = vec![first.clone()];
+        let named = |f: &Arc<FontFace>| f.keys.postscript.contains(&key);
         let faces = self.read_faces();
-        let others = faces.iter().filter(|f| f.id != first.id && f.keys.postscript.contains(&key));
-        out.extend(others.take(MAX_POSTSCRIPT_FACES - 1).cloned());
+        let others = faces.iter().filter(|f| first.as_ref().is_none_or(|first| f.id != first.id)).cloned();
+        let mut out: Vec<_> = first.iter().cloned().chain(others.filter(named)).take(MAX_POSTSCRIPT_FACES).collect();
+        drop(faces);
+        if out.len() < MAX_POSTSCRIPT_FACES {
+            out.extend(self.document_faces().into_iter().filter(named).take(MAX_POSTSCRIPT_FACES - out.len()));
+        }
         out
     }
 

@@ -131,6 +131,16 @@ impl State {
         self.name() == "searching"
     }
 
+    fn beside_refusal(&self) -> Option<&'static str> {
+        if self.download.running() {
+            Some("a font download is running; stop it before using the fonts next to the document")
+        } else if self.searching() {
+            Some("a font folder search is running; stop it before using the fonts next to the document")
+        } else {
+            None
+        }
+    }
+
     /// Can Add Fonts run: files are chosen, no search is still finding more, and no download runs, which
     /// closing the dialog would stop?
     fn can_add(&self) -> bool {
@@ -228,9 +238,11 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &DialogHost, params: &Va
     if dialog.state.discard {
         return Ok(());
     }
-    // Use for This Document closes the dialog, which would stop the download.
-    if dialog.state.beside.asked && dialog.state.download.asked().is_none() && dialog.state.download.running() {
-        return Err("a font download is running; stop it before using the fonts next to the document".into());
+    if dialog.state.beside.asked
+        && dialog.state.download.asked().is_none()
+        && let Some(reason) = dialog.state.beside_refusal()
+    {
+        return Err(reason.into());
     }
     dialog.state.download.check_confirm(app)
 }
@@ -248,7 +260,7 @@ impl StackDialog for MissingFontsDialog {
 
     /// Find Fonts (`discard`): Type › Find Font on the first font the document misses, to replace it;
     /// this Missing Fonts dialog doesn't come back. Otherwise (agents), what the download's fields ask,
-    /// and stay open; with `useForDocument`, Use for This Document, unless a download runs; with
+    /// and stay open; with `useForDocument`, Use for This Document, unless a search or download runs; with
     /// `searchFolder`, search that folder, and stay open; else Add Fonts, which needs chosen files.
     fn confirm(&mut self, _: &Context) -> Option<Answer> {
         let state = &self.state;
@@ -257,7 +269,7 @@ impl StackDialog for MissingFontsDialog {
         } else if let Some(ask) = state.download.asked() {
             Act::Download(ask)
         } else if state.beside.asked {
-            if state.download.running() {
+            if state.beside_refusal().is_some() {
                 return None;
             }
             Act::Beside
@@ -282,6 +294,7 @@ impl StackDialog for MissingFontsDialog {
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Answer>> {
         let searching = self.state.searching();
         let can_add = self.state.can_add();
+        let can_use_beside = self.state.beside_refusal().is_none();
         let downloading = self.state.download.running();
         let state_name = self.state.name().to_string();
         let lines = progress(&Value::Object(self.state.status.clone()));
@@ -337,8 +350,7 @@ impl StackDialog for MissingFontsDialog {
                         act = Some(Act::Download(ask));
                     }
                     Row::new().show(ui, |ui, _| {
-                        // The dialog closes for it, which would stop a download.
-                        if beside.button(ui, !searching && !downloading) {
+                        if beside.button(ui, can_use_beside) {
                             act = Some(Act::Beside);
                         }
                         if !next.is_empty()

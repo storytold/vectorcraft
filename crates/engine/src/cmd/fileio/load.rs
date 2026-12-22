@@ -1,7 +1,6 @@
 //! `document.open`: every readable format into a new document.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
@@ -1295,13 +1294,8 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
-    /// The document's use of the fonts loaded from the files that came with it
-    /// ([`LoadOptions::load_document_fonts`]): dropped with a file that never opens.
-    fonts: Option<std::sync::Arc<crate::cmd::documentfonts::DocumentFonts>>,
-    /// Notes from searching for fonts next to the document, reported in the open reply.
-    font_notes: Vec<String>,
-    /// The Fonts folder where the automatic search completed without being cut short by a search limit.
-    looked_for_document_fonts: Option<PathBuf>,
+    /// The loaded fonts and search notes, held until the document opens.
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1423,9 +1417,7 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
-        fonts: None,
-        font_notes: Vec::new(),
-        looked_for_document_fonts: None,
+        document_fonts: None,
     };
     if ask && file.choice.is_none() && file.ask().is_some() {
         return Ok(file);
@@ -1514,22 +1506,7 @@ impl ReadFile {
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
-        // Before the type is laid out below.
-        if self.opts.load_document_fonts
-            && let Some((fonts, looked, notes)) = crate::cmd::documentfonts::load(&self.loaded.doc, self.path.as_deref())
-        {
-            if fonts.is_some() {
-                vectorcraft_text::FontDb::global().refresh_unavailable_notes(&mut self.loaded.warnings, &self.loaded.doc);
-            }
-            self.fonts = fonts;
-            self.looked_for_document_fonts = looked;
-            self.font_notes = notes;
-        }
-        for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
-            if !self.loaded.warnings.contains(&note) {
-                self.loaded.warnings.push(note);
-            }
-        }
+        self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts);
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
@@ -1625,21 +1602,42 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
-    if let Some(warnings) = r["warnings"].as_array_mut() {
-        warnings.extend(file.font_notes.into_iter().map(Value::String));
-    }
-    if file.looked_for_document_fonts.is_some() || file.fonts.is_some() {
-        let st = s.doc_mut()?;
-        st.looked_for_document_fonts = file.looked_for_document_fonts;
-        st.document_fonts = file.fonts;
-        if st.document_fonts.is_some() {
-            r["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
-        }
-    }
+    attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
     }
     Ok(r)
+}
+
+/// Load fonts next to the file when enabled and measure its type in the available fonts.
+fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Option<crate::cmd::documentfonts::Loaded> {
+    let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
+    let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
+    if fonts_loaded {
+        vectorcraft_text::FontDb::global().refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+    }
+    for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
+    fonts
+}
+
+/// Keep the fonts with the opened document and report the search in the reply.
+fn attach_document_fonts(s: &mut Session, reply: &mut Value, fonts: Option<crate::cmd::documentfonts::Loaded>) -> Result<()> {
+    if let Some((held, looked, notes)) = fonts {
+        if let Some(warnings) = reply["warnings"].as_array_mut() {
+            warnings.extend(notes.into_iter().map(Value::String));
+        }
+        let st = s.doc_mut()?;
+        st.looked_for_document_fonts = looked;
+        st.document_fonts = held;
+        if st.document_fonts.is_some() {
+            reply["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
@@ -1660,7 +1658,11 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     clear_resolved_link_warnings(&mut loaded);
-    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
+    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true) } else { None };
+    vectorcraft_doc::cancel::check()?;
+    let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    attach_document_fonts(s, &mut reply, fonts)?;
+    Ok(reply)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -2428,5 +2430,56 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     {
         let _ = (a, b);
         false
+    }
+}
+
+#[cfg(test)]
+mod document_font_tests {
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
+        let folder = dir.join("Fonts");
+        std::fs::create_dir(&folder).unwrap();
+        let family = "Beside Measured Pdf";
+        let name = "Beside-Measured-Pdf-Regular";
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", name)).unwrap();
+        std::fs::write(folder.join("Measured.ttf"), font).unwrap();
+        let page = PdfPage {
+            resources: format!(
+                "/Font << /F << /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding \
+                 /FirstChar 109 /LastChar 109 /Widths [500] >> >>"
+            ),
+            ..PdfPage::new(300.0, 200.0, "BT /F 24 Tf 20 50 Td (mmmmmmm) Tj ET")
+        };
+        let bytes = pdf_with(&[page], &[], None);
+        let path = dir.join("measurement.pdf").to_string_lossy().into_owned();
+        let read = |use_fonts| {
+            read_for_open("measurement.pdf", &bytes, Some(path.clone()), &json!({"textAs": "text", "loadDocumentFonts": use_fonts}), false, false)
+                .unwrap()
+        };
+        let before = read(false);
+        let after = read(true);
+        assert!(after.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()));
+        let first_text = |d: &Document| {
+            let mut text = None;
+            d.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && text.is_none()
+                {
+                    text = Some((**t).clone());
+                }
+            });
+            text.unwrap()
+        };
+        let before = first_text(before.document());
+        let after = first_text(after.document());
+        let mut measured = before.clone();
+        crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+        assert!(before.cached_bounds.is_some());
+        assert_ne!(before.cached_bounds, measured.cached_bounds, "the font changes the bounds");
+        assert_eq!(after.cached_bounds, measured.cached_bounds);
     }
 }

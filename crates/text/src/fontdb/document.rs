@@ -23,7 +23,9 @@ pub(super) struct DocumentFace {
 /// A font a document uses from a file of its own ([`FontDb::document_fonts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentFont {
+    /// The font's family name.
     pub family: String,
+    /// The face's style name within the family.
     pub style: String,
     /// The file the font is in.
     pub file: PathBuf,
@@ -436,5 +438,22 @@ mod tests {
         assert!(db.face_by_id(made.id()).is_some());
         assert!(db.release_document_fonts(1));
         assert!(db.face_by_id(made.id()).is_none());
+    }
+
+    #[test]
+    fn postscript_matches_include_document_faces_after_loaded_faces() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let dir = Folder::new("postscript");
+        let name = "DocumentPostScriptFixture-Regular";
+        let first = dir.font("first.ttf", ("PostScript First Fixture", "Regular", "Version 1.000", name));
+        let second = dir.font("second.ttf", ("PostScript Second Fixture", "Regular", "Version 1.000", name));
+        assert!(db.use_document_fonts(1, read(&db, &first)));
+        assert!(db.use_document_fonts(2, read(&db, &second)));
+        let families = || db.postscript_faces(name).into_iter().map(|f| f.family.clone()).collect::<Vec<_>>();
+        assert_eq!(families(), ["PostScript First Fixture", "PostScript Second Fixture"]);
+
+        let loaded = named_copy(true, ("PostScript Loaded Fixture", "Regular", "Version 1.000", name)).unwrap();
+        assert_eq!(db.add_font(loaded), 1);
+        assert_eq!(families(), ["PostScript Loaded Fixture", "PostScript First Fixture", "PostScript Second Fixture"]);
     }
 }

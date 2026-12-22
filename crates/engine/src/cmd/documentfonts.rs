@@ -23,6 +23,8 @@ use crate::DocState;
 
 /// The most bytes of font files read for a document at once.
 const MAX_READ_BYTES: u64 = 1 << 30;
+/// Reserve one extra byte in case a resource fork grows past the search limit.
+const LOOK_BYTES: u64 = WantedFonts::SEARCH_READ + 1;
 /// The caps on the search of a folder that came with a document. Every file read may be kept: which
 /// ones are used is settled by path and version, not by the order they are listed in.
 const LIMITS: Limits = Limits { seconds: 10.0, entries: 100_000, folders: 1_000, depth: 8, files: 2_000, per_item: 2_000, hits: 2_000 };
@@ -45,6 +47,7 @@ fn folder_limits(remaining: Option<Duration>) -> Limits {
     Limits { seconds, ..LIMITS }
 }
 
+/// Commands to load and list the active document's fonts.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -146,14 +149,13 @@ impl Visitor for AnySize {
     }
     fn items(&self, path: &Path) -> Vec<usize> {
         // As much as one look may read is set aside first, so files read at once stay within the most.
-        const LOOK: u64 = WantedFonts::SEARCH_READ;
-        let room = |bytes: u64| bytes.checked_add(LOOK).filter(|b| *b <= MAX_READ_BYTES);
+        let room = |bytes: u64| bytes.checked_add(LOOK_BYTES).filter(|b| *b <= MAX_READ_BYTES);
         if self.bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, room).is_err() {
             self.spent.store(true, Ordering::Relaxed);
             return vec![];
         }
         let look = self.fonts.0.look_at(path);
-        self.bytes.fetch_sub(LOOK.saturating_sub(look.bytes), Ordering::Relaxed);
+        self.bytes.fetch_sub(LOOK_BYTES.saturating_sub(look.bytes), Ordering::Relaxed);
         if look.too_long {
             self.failures().push((path.to_path_buf(), TOO_LARGE_TO_SEARCH));
         } else if !look.readable {
@@ -175,7 +177,7 @@ pub struct Search {
     rules: Option<Rules>,
 }
 
-type FolderFiles = (Vec<(PathBuf, Vec<usize>)>, bool);
+type FolderFiles = (Vec<(PathBuf, Vec<usize>)>, bool, u64);
 
 /// How far the search for one font is.
 struct Need {
@@ -278,6 +280,7 @@ impl Search {
         let mut needs: Vec<Need> = self.versions.iter().map(|v| Need { versions: v.clone(), spare: None, met: false }).collect();
         let mut failed: Vec<(PathBuf, String)> = vec![];
         let mut searched = None;
+        let mut unreadable = 0;
         let mut cut_short = false;
         'folders: for folder in &self.places {
             if needs.iter().all(|need| need.versions.is_empty()) {
@@ -292,7 +295,8 @@ impl Search {
                 break;
             }
             let files = match self.files_in(folder, limits, &mut bytes, &mut failed) {
-                Ok((files, whole)) => {
+                Ok((files, whole, unread)) => {
+                    unreadable += unread;
                     if vectorcraft_doc::cancel::is_cancelled() {
                         return Found::default();
                     }
@@ -335,7 +339,10 @@ impl Search {
         if cut_short {
             found.notes.push(CUT_SHORT.into());
         }
-        if !cut_short && !self.truncated {
+        if unreadable > 0 {
+            found.notes.push(format!("unreadable entries in the document's Fonts folder: {unreadable}"));
+        }
+        if !cut_short && !self.truncated && unreadable == 0 {
             found.looked = searched.cloned();
         }
         failed.sort();
@@ -350,11 +357,12 @@ impl Search {
         for face in needs.into_iter().filter(|need| !need.met).filter_map(|need| need.spare) {
             found.add(face);
         }
-        found
+        if vectorcraft_doc::cancel::is_cancelled() { Found::default() } else { found }
     }
 
     /// The font files in `folder` and its subfolders that provide wanted fonts, by path, each with
-    /// the indexes of those fonts, and whether the whole folder was searched; or why it wasn't.
+    /// the indexes of those fonts, whether the search finished within its limits, and the number of
+    /// unreadable entries. An error gives the reason the search failed.
     /// `bytes`: what was read so far. The files that couldn't be searched go to `failed`.
     fn files_in(
         &self,
@@ -373,7 +381,7 @@ impl Search {
                 break progress;
             }
             if vectorcraft_doc::cancel::is_cancelled() {
-                return Ok((vec![], true));
+                return Ok((vec![], true, 0));
             }
             std::thread::sleep(LOOK_EVERY);
         };
@@ -385,7 +393,7 @@ impl Search {
         let whole = progress.stopped().is_none() && !visitor.spent.load(Ordering::Relaxed);
         let mut files = progress.hits;
         files.sort();
-        Ok((files, whole))
+        Ok((files, whole, progress.unreadable))
     }
 
     /// The faces of the file at `path` that provide the fonts `items`, each with the font it
@@ -441,7 +449,7 @@ fn hold(held: &mut Option<Arc<DocumentFonts>>, faces: Vec<Arc<FontFace>>) {
 
 /// What [`load`] gives: the document's use of the fonts loaded, the folder whose search completed,
 /// and notes on files that weren't loaded and fonts drawn from another file.
-type Loaded = (Option<Arc<DocumentFonts>>, Option<PathBuf>, Vec<String>);
+pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<PathBuf>, Vec<String>);
 
 /// Load the fonts `d`, read from the file `beside` and not open yet, lacks. It may run on another
 /// thread; open documents are laid out again at the next [`Session::poll_fonts`].
@@ -620,7 +628,7 @@ mod tests {
     fn looking_at_files_counts_toward_the_most_bytes_read() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
         let wanted = [WantedFont { family: "Source Sans 3".into(), style: "Regular".into(), installed: None }];
-        let last = MAX_READ_BYTES - WantedFonts::SEARCH_READ;
+        let last = MAX_READ_BYTES - LOOK_BYTES;
         let files = AnySize::new(&wanted, last);
         assert_eq!(files.items(&path), [0]);
         let read = files.bytes.load(Ordering::Relaxed) - last;
@@ -658,6 +666,44 @@ mod tests {
         assert!(!looked_in_current_folder(s.doc().unwrap()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_entries_leave_the_folder_search_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = vectorcraft_testkit::TempDir::new("document-font-unreadable");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let search = Search {
+            wanted: vec![WantedFont { family: "Beside Unreadable Sans".into(), style: "Regular".into(), installed: None }],
+            truncated: false,
+            versions: vec![BTreeSet::from([None])],
+            places: vec![dir.to_path_buf()],
+            rules: None,
+        };
+        let enforced = std::fs::read_dir(&locked).is_err();
+        let found = search.read_until(None, 0);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            assert!(found.looked.is_none());
+            assert_eq!(found.notes, ["unreadable entries in the document's Fonts folder: 1"]);
+        } else {
+            assert_eq!(found.looked.as_deref(), Some(dir.to_path_buf().as_path()));
+        }
+    }
+
+    #[test]
+    fn a_canceled_search_discards_notes_even_with_no_folders_left() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let search = Search { wanted: vec![], truncated: true, versions: vec![], places: vec![], rules: None };
+        let token = CancelToken::new();
+        token.cancel();
+        let found = scope(&token, None, || search.read_until(None, 0));
+        assert!(found.notes.is_empty() && found.faces.is_empty() && found.looked.is_none());
+    }
+
     #[test]
     fn a_read_past_its_deadline_says_that_it_was_cut_short() {
         let dir = vectorcraft_testkit::TempDir::new("document-font-deadline");
@@ -692,7 +738,7 @@ mod tests {
             places: vec![dir.to_path_buf()],
             rules: None,
         };
-        let found = search.read_until(None, MAX_READ_BYTES - WantedFonts::SEARCH_READ);
+        let found = search.read_until(None, MAX_READ_BYTES - LOOK_BYTES);
         let note = format!("a.ttf wasn't loaded: {TOO_MUCH}");
         assert!(found.notes.iter().any(|warning| warning.ends_with(&note)), "{:?}", found.notes);
         assert!(found.looked.is_none());
@@ -701,7 +747,7 @@ mod tests {
     // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[cfg(target_os = "macos")]
     #[test]
-    fn an_oversized_resource_fork_counts_toward_the_read_limit() {
+    fn an_oversized_resource_fork_costs_no_bytes_to_scan() {
         let dir = vectorcraft_testkit::TempDir::new("document-font-fork");
         let path = dir.join("Suitcase");
         std::fs::write(&path, b"").unwrap();
@@ -715,5 +761,6 @@ mod tests {
         let visitor = AnySize::new(&[], 0);
         assert!(visitor.items(&path).is_empty());
         assert_eq!(visitor.failures().as_slice(), &[(path, TOO_LARGE_TO_SEARCH)]);
+        assert_eq!(visitor.bytes.load(Ordering::Relaxed), 0);
     }
 }

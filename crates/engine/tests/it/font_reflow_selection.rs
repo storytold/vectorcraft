@@ -732,3 +732,24 @@ fn a_discarded_font_refresh_preserves_the_selected_story_range() {
     assert_eq!(whole_story(&mut session, frames), story);
     assert_eq!(undo_steps(&session), undo, "refreshing fonts and discarding the preview adds no undo step");
 }
+
+#[test]
+fn a_failed_document_font_batch_restores_the_type_range() {
+    let family = "Beside Failed Range Sans";
+    let folder = vectorcraft_testkit::TempDir::new("beside-failed-range");
+    std::fs::create_dir(folder.join("Fonts")).unwrap();
+    let bytes = named_copy(true, (family, "Regular", "Version 1.000", "BesideFailedRangeSans-Regular")).unwrap();
+    std::fs::write(folder.join("Fonts/Range.ttf"), bytes).unwrap();
+    let (mut session, frames, story, _) = story_with_its_last_middle_word_selected(family, true);
+    session.doc_mut().unwrap().links_from = Some(folder.join("story.vectorcraft").to_string_lossy().into_owned());
+    let before = session.tool_options();
+    let failed = session
+        .execute("command.batch", &json!({"commands": [{"command": "text.useDocumentFonts"}, {"command": "select.set", "params": {"ids": "x"}}]}));
+    assert!(failed.unwrap_err().to_string().contains("`select.set`"));
+    assert!(FontDb::global().find_postscript("BesideFailedRangeSans-Regular").is_none());
+    assert_eq!(whole_story(&mut session, frames), story);
+    let after = session.tool_options();
+    for key in ["editing", "anchor", "caret"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+}

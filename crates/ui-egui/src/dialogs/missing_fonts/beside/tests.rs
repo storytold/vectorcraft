@@ -180,6 +180,96 @@ impl Held {
 }
 
 #[test]
+fn a_queued_export_keeps_the_fonts_of_a_closed_document() {
+    let family = "BesideexportA";
+    let (root, mut app, _) = opened("export", &[family], &[family], true);
+    assert_eq!(missing(&mut app), json!(0));
+    let held = Arc::new(Held::default());
+    with_jobs(&mut app, held.clone());
+    let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let written = wrote.clone();
+    app.services.write_shared = Some(Arc::new(move |_, bytes| {
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(FontDb::global().has_family(family), "the font is available during export");
+        written.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }));
+
+    let r = crate::io::export(&mut app, Some("pdf"), Some(root.join("out.pdf").to_string_lossy().into_owned()), &json!({})).unwrap();
+    assert_eq!(r["background"], true);
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    assert!(app.session.documents().is_empty());
+    assert!(FontDb::global().has_family(family), "the queued export still uses the font");
+
+    std::thread::spawn(move || held.run_one()).join().unwrap();
+    assert!(wrote.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!FontDb::global().has_family(family), "the finished export released the font");
+    crate::background::poll(&mut app);
+}
+
+#[test]
+fn prepared_writes_keep_the_fonts_of_a_closed_document() {
+    use vectorcraft_engine::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    for (kind, family) in [("screens", "BesidescreenA"), ("package", "Besidepack AA"), ("save", "Besidepdfsave")] {
+        let (root, mut app, _) = opened(kind, &[family], &[family], true);
+        assert_eq!(missing(&mut app), json!(0));
+        let mut write = move |_: &str, bytes: &[u8]| {
+            assert!(!bytes.is_empty());
+            assert!(FontDb::global().has_family(family), "the font is available while writing {kind}");
+            Ok(())
+        };
+        let job: Box<dyn FnOnce() + Send> = match kind {
+            "screens" => {
+                let export = app.session.prepare_screen_export("document.exportForScreens", &json!({"folder": root.join("screens")})).unwrap();
+                Box::new(move || {
+                    export.write(&mut write).unwrap();
+                })
+            }
+            "package" => {
+                let package = app.session.prepare_package(&json!({"folder": root.join("package")})).unwrap();
+                Box::new(move || {
+                    let reply = package.write(&mut write).unwrap();
+                    assert_eq!(reply["fonts"], 1, "{reply}");
+                })
+            }
+            _ => {
+                let params = json!({"path": root.join("copy.pdf"), "options": {"thumbnails": true}});
+                let plan = save_plan(&app.session, SaveMode::Copy, &params).unwrap();
+                let save = save_job(&mut app.session, plan).unwrap();
+                Box::new(move || {
+                    save.write(write).unwrap();
+                })
+            }
+        };
+
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        assert!(app.session.documents().is_empty());
+        assert!(FontDb::global().has_family(family), "{kind} still uses the font");
+        std::thread::spawn(job).join().unwrap();
+        assert!(!FontDb::global().has_family(family), "{kind} released the font");
+    }
+}
+
+#[test]
+fn using_the_fonts_next_to_the_document_waits_for_the_folder_search() {
+    let (_root, mut app, _) = opened("search-beside", &["Besidesrch AA"], &[], false);
+    assert_eq!(fields(&app).unwrap()["canUseForDocument"], true);
+    host(&app, |h| {
+        let dialog = h.get_mut::<super::super::MissingFontsDialog>().unwrap();
+        dialog.state.status.insert("state".into(), json!("searching"));
+    });
+    ask(&app, json!(true)).unwrap();
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert!(reply["error"].as_str().unwrap().contains("a font folder search is running"), "{reply}");
+    assert!(!host(&app, |h| h.confirm_by_id(&ctx, dialog_id(KIND))));
+    assert_eq!(fields(&app).unwrap()["state"], "searching");
+}
+
+#[test]
 fn a_font_change_restarts_the_pending_read() {
     let (before, after) = ("Besideedit AA", "Besideedit BB");
     let (_root, mut app, _) = opened("edit", &[before], &[before, after], false);

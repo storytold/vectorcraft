@@ -1336,6 +1336,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         ungrown,
         link_paths,
         settings: None,
+        document_fonts: st.document_fonts(),
     };
     let replaced = export.replaced(s.replace_check.as_ref());
     let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
@@ -1452,6 +1453,7 @@ pub struct ScreenExport {
     /// write (the items hold the artboards grown by the bleed).
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
+    document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
 }
 
 impl Session {
@@ -1522,6 +1524,11 @@ impl ScreenExportSettings {
 }
 
 impl ScreenExport {
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    pub fn document_fonts(&self) -> Option<Arc<crate::cmd::documentfonts::DocumentFonts>> {
+        self.document_fonts.clone()
+    }
+
     /// Take the settings to remember after a successful write.
     pub fn take_settings(&mut self) -> Option<ScreenExportSettings> {
         self.settings.take()
@@ -1572,7 +1579,7 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, .. } = export;
+    let ScreenExport { o, rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
