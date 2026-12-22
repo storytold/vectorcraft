@@ -19,9 +19,9 @@ pub fn handle_factor(a: Anchor, out: bool, pos: Point) -> Option<f64> {
         return None;
     }
     let end = if out { a.h_out } else { a.h_in };
-    let d = pos - end;
     let v = end - a.p;
-    let dot = compensated_dot(d, v);
+    let ((dx, rx), (dy, ry)) = (difference(pos.x, end.x), difference(pos.y, end.y));
+    let dot = compensated_dot(Vec2::new(dx, dy), v) + compensated_dot(Vec2::new(rx, ry), v);
     let factor = 1.0 + dot / compensated_dot(v, v);
     if !factor.is_finite() {
         return None;
@@ -34,6 +34,13 @@ pub fn handle_factor(a: Anchor, out: bool, pos: Point) -> Option<f64> {
     let input_size = line.x.abs() * (pos.x.abs() + end.x.abs()) + line.y.abs() * (pos.y.abs() + end.y.abs());
     let tolerance = (f64::EPSILON * input_size).min(1e-9 * len);
     Some(if (dot / len).abs() <= tolerance { 1.0 } else { factor })
+}
+
+/// `a - b` and what its rounding lost: the two add up to the exact difference.
+fn difference(a: f64, b: f64) -> (f64, f64) {
+    let d = a - b;
+    let t = d - a;
+    (d, (a - (d - t)) - (b + t))
 }
 
 /// The dot product of `a` and `b` with the rounding of its first product added back, so two large
@@ -153,6 +160,12 @@ mod tests {
         let end = Point::new(3.0 * h, 4.0 * h);
         let a = Anchor { h_in: Point::new(-3000.0, -4000.0), h_out: end, ..a };
         assert_eq!(scale_handles(a, true, end + Vec2::new(-400.0, 300.0)), Some(a));
+
+        // The end is too small to change the point's coordinates when it is subtracted from them.
+        let (e, h, far) = (2.0_f64.powi(-26), 2.0_f64.powi(-20), 2.0_f64.powi(27));
+        let end = Point::new(4.0 * e, -3.0 * e);
+        let a = Anchor { p: end - Vec2::new(3.0 * h, 4.0 * h), h_out: end, ..a };
+        assert_eq!(scale_handles(a, true, Point::new(4.0 * far, -3.0 * far)), Some(a));
     }
 
     /// Distance across the handle's line hides neither a small change along it nor a retraction.
@@ -165,6 +178,11 @@ mod tests {
         let a = Anchor { p: Point::ZERO, h_in: Point::new(-100.0, 0.0), h_out: Point::new(1e-7, 0.0), kind: AnchorKind::Smooth };
         let got = scale_handles(a, true, Point::new(-1e-7, 1e9)).unwrap();
         assert_eq!((got.h_in, got.h_out), (Point::ZERO, Point::ZERO));
+
+        // Straight across from the anchor.
+        let a = Anchor { p: Point::ZERO, h_in: Point::new(-1000.0, -1000.0), h_out: Point::new(2e-7, 2e-7), kind: AnchorKind::Smooth };
+        let got = scale_handles(a, true, Point::new(1e8, -1e8)).unwrap();
+        assert!(got.h_in.distance(a.p) < 1e-9 && got.h_out.distance(a.p) < 1e-9, "{got:?}");
     }
 
     /// On an infinite canvas a handle can be 900,000,000 pt long, and 0.0004 pt is then about 40 px at
