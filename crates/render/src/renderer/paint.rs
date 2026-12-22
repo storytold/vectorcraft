@@ -168,8 +168,7 @@ impl Renderer {
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, bp, rule, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, &mut self.stats.contour_fallbacks) {
-                        self.fold_alpha(ctx, f.ink, &fl.paint);
+                    } else if self.set_shape_fill_paint(ctx, f, &fl.paint, bounds, p.bands.is_none()) {
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(p.fill());
                     }
@@ -227,6 +226,25 @@ impl Renderer {
         #[cfg(test)]
         CONTROL_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
         bp.control_box()
+    }
+
+    /// Set the shape fill paint, folding object opacity into a regular display RGB fill directly.
+    /// The opaque paint would be overwritten before the path is drawn.
+    fn set_shape_fill_paint(&mut self, ctx: &mut RenderContext, f: &Frame, fill: &vectorcraft_color::Paint, bounds: Rect, uncut: bool) -> bool {
+        if self.alpha < 1.0
+            && uncut
+            && f.ink == Ink::Display
+            && let vectorcraft_color::Paint::Solid { color: color @ vectorcraft_color::Color::Rgb { .. }, .. } = fill
+        {
+            ctx.set_paint(f.ink.color(color, self.alpha));
+            return true;
+        }
+        if paint::set_fill_paint(ctx, fill, bounds, f, &mut self.stats.contour_fallbacks) {
+            self.fold_alpha(ctx, f.ink, fill);
+            true
+        } else {
+            false
+        }
     }
 
     /// Multiply the folded object opacity into a solid paint.
