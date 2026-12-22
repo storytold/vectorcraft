@@ -338,11 +338,14 @@ fn light_list(params: &Value) -> &[Value] {
     params.get("lights").and_then(Value::as_array).filter(|list| list.len() <= vectorcraft_three_d::MAX_LIGHTS).map_or(&[], Vec::as_slice)
 }
 
-/// Whether a color picked for light `index` of the 3D effect `first` also goes to `other`: both have a single light, or
-/// lists of lights that differ in nothing but colors, and `other` takes a light color, which the classic effects don't.
+/// Whether a color picked for light `index` of the 3D effect `first` also goes to `other`.
+/// Both effects must take a light color and have either a single light or lists that differ only in color.
 /// A setting a light leaves out counts as its default. A color of another light that is not `#rrggbb` counts as a
 /// difference, since `effect.setParams` refuses a list with one.
 fn share_light_color(first: &Target, other: &Target, index: usize) -> bool {
+    if vectorcraft_effects::default_params(&first.effect).is_none_or(|defaults| defaults.get(LIGHT_COLOR).is_none()) {
+        return false;
+    }
     let Some(defaults) = vectorcraft_effects::default_params(&other.effect).filter(|defaults| defaults.get(LIGHT_COLOR).is_some()) else {
         return false;
     };

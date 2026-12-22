@@ -214,13 +214,16 @@ fn render_settings_wireframe_turns_the_mode_on_and_off_for_the_selection() {
 fn render_settings_shows_for_a_mixed_selection_in_either_order() {
     let mut app = app();
     let a = app.session.active().unwrap().selection.objects[0].0;
-    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233"}})).unwrap();
     let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
     app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
     let p = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
     for ids in [[a, c], [c, a], [a, p], [p, a]] {
         app.run("select.set", json!({ "ids": ids })).unwrap();
         assert!(painted_text(&mut app, show).contains("Render Settings"), "{ids:?}");
+        let mut fields = DialogFields::default();
+        super::mark_mixed(&app, &mut fields);
+        assert!(!fields.is_mixed("lightColor"), "{ids:?}");
     }
 }
 
