@@ -1207,6 +1207,7 @@ dependencies = [
  "craft-draw",
  "craft-font-catalog",
  "craft-font-manager",
+ "craft-font-store",
  "craft-host",
  "craft-i18n",
  "craft-imaging",

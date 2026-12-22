@@ -77,3 +77,7 @@ pub use report::{FlattenReport, Highlight, Overprints, report};
 
 /// The export warning given when flattening writes a gradient or mesh as an image.
 pub(crate) const GRADIENTS_RASTERIZED: &str = "gradients or meshes that meet transparency are written as images: see the flattener preset";
+
+/// The export warning given when the outline of a flattened opaque image can cover gaps in its art.
+pub(crate) const GAPS_COVERED: &str =
+    "transparent art is too complex to outline exactly: its opaque image can cover gaps in the art, which simpler paths or clipping paths avoid";

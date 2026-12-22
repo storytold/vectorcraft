@@ -714,6 +714,94 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A pattern whose art is an image there is no room to decode: every frame that draws the pattern
+/// names it ([`crate::DecodeFailures`]), from a new tile or from the tile kept.
+#[test]
+fn kept_tiles_name_the_images_there_was_no_room_to_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(10, 10, image::Rgba([151, 22, 93, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let blob = ImageBlob::new("image/png", png);
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (named, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("plum".into(), blob.clone());
+        let im =
+            ImageObject { key: "plum".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let start = tiles_rasterized();
+        let named = crate::with_decode_room(0, || {
+            [0, 1, 2].map(|_| {
+                let before = crate::decode_failures();
+                frame(&mut r, &d, 1.0);
+                crate::DecodeFailures::since(before).no_room_for(&blob)
+            })
+        });
+        (named, tiles_rasterized() - start)
+    });
+    assert_eq!(named, [true; 3]);
+    assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
+}
+
+/// A tile kept without an image there was no room to decode is drawn again when there is more room,
+/// and only then: with the same room, or once it has the image, later frames draw the tile kept.
+#[test]
+fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let mut run = 0;
+    let (frames, colors, blue) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        // Each run has an image that nothing has decoded.
+        run += 1;
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(10, 10, image::Rgba([19, 71, run, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("pine".into(), blob.clone());
+        let im =
+            ImageObject { key: "pine".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let mut colors = vec![];
+        // The image takes 400 bytes as RGBA.
+        let frames = [0, 0, 399, 399, 400, 0].map(|room| {
+            crate::with_decode_room(room, || {
+                let (before, drawn) = (crate::decode_failures(), tiles_rasterized());
+                colors.push(frame(&mut r, &d, 1.0).pixel(5, 5));
+                (tiles_rasterized() - drawn, crate::DecodeFailures::since(before).no_room_for(&blob))
+            })
+        });
+        (frames, colors, run)
+    });
+    assert_eq!(frames, [(1, true), (0, true), (1, true), (0, true), (1, false), (0, false)]);
+    let (paper, image) = ([255; 4], [19, 71, blue, 255]);
+    assert_eq!(colors, [paper, paper, paper, paper, image, image]);
+}
+
+/// A tile of a pattern without images, drawn again at each new zoom, doesn't add up the bytes of
+/// the shared store's images.
+#[test]
+fn tiles_without_images_do_not_read_the_image_store() {
+    use crate::images::PINNED_SCANS;
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (scans, tiles) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        let (scans, tiles) = (PINNED_SCANS.get(), tiles_rasterized());
+        for zoom in [1.0, 2.0, 3.0] {
+            frame(&mut r, &d, zoom);
+        }
+        (PINNED_SCANS.get() - scans, tiles_rasterized() - tiles)
+    });
+    assert!(tiles >= 3, "each zoom draws the tile again");
+    assert_eq!(scans, 0);
+}
+
 /// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
 #[test]
 fn kept_tiles_report_a_stroke_lobe_fallback() {
