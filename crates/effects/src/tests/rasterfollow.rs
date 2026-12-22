@@ -210,7 +210,9 @@ fn a_blend_draws_when_its_steps_do() {
         }
         Arc::new(n)
     };
-    let blend = |spacing, keys: [Arc<Node>; 2]| {
+    // The second key is 30 pt to the right of the first.
+    let blend = |spacing, mut keys: [Arc<Node>; 2]| {
+        Arc::make_mut(&mut keys[1]).transform(Affine::translate((30.0, 0.0)), true);
         let spec = Box::new(BlendSpec { spacing, ..Default::default() });
         Node::new(NodeId(2), NodeKind::Blend { children: keys.to_vec(), spec })
     };
@@ -221,10 +223,20 @@ fn a_blend_draws_when_its_steps_do() {
         ("hidden keys without paint", [key(false, 1.0, false), key(false, 1.0, false)], false),
         ("a clear key and an unpainted one", [key(true, 0.0, true), key(true, 1.0, false)], true),
     ] {
-        for spacing in [BlendSpacing::Steps(1), BlendSpacing::Steps(1000), BlendSpacing::Distance(1.0), BlendSpacing::SmoothColor] {
+        let spacings = [
+            // As few as one step.
+            BlendSpacing::Steps(0),
+            BlendSpacing::Steps(1),
+            BlendSpacing::Steps(1000),
+            BlendSpacing::Distance(1.0),
+            BlendSpacing::SmoothColor,
+        ];
+        for spacing in spacings {
             let n = blend(spacing, keys.clone());
             assert_eq!(draws(&n, &mut { MAX_LOOKED_AT }), expected, "{what}, {spacing:?}");
         }
+        let without_steps = blend(BlendSpacing::Distance(1000.0), keys);
+        assert!(!draws(&without_steps, &mut { MAX_LOOKED_AT }), "{what}, nearer than the distance between steps");
     }
     let clear = blend(BlendSpacing::Steps(1000), [key(false, 0.0, true), key(false, 0.0, true)]);
     let mut left = MAX_LOOKED_AT;

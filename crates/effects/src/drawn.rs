@@ -135,7 +135,7 @@ impl<'a> Drawn<'a> {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 let outer = std::mem::replace(&mut self.in_copies, true);
                 let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)))
-                    || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(children, spec));
+                    || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(n, children, spec));
                 self.in_copies = outer;
                 draws
             }
@@ -147,8 +147,8 @@ impl<'a> Drawn<'a> {
     /// what it draws from the nearer key or from between the two, so where `spec` can give more than
     /// one step, one nearer each key is looked at, not all of them. The anchors of the keys count as
     /// looked at for each step.
-    fn steps_draw(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
-        if keys.len() < 2 || matches!(spec.spacing, BlendSpacing::Steps(0)) {
+    fn steps_draw(&mut self, blend: &Node, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
+        if keys.len() < 2 {
             return false;
         }
         let mut anchors = 0;
@@ -158,8 +158,10 @@ impl<'a> Drawn<'a> {
         if !self.take(anchors.saturating_mul(2)) {
             return true;
         }
-        let spec = match spec.spacing {
-            BlendSpacing::Steps(1) => spec.clone(),
+        let spec = match (vectorcraft_doc::blend::blend_steps_made(blend), spec.spacing) {
+            // Keys nearer than the distance between steps have none.
+            (0, _) => return false,
+            (1, _) | (_, BlendSpacing::Steps(0 | 1)) => spec.clone(),
             _ => BlendSpec { spacing: BlendSpacing::Steps(2), ease: Default::default(), color_shift: 0.0, ..spec.clone() },
         };
         let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
