@@ -71,10 +71,10 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 
 /// Applies the geometry effects of the objects in the opacity masks of `n` before replacing their
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
-/// placing `n` places what the masks show. Takes the objects of symbol and live art, and those the
-/// geometry effects add, opacity masks included, from `left`, up to the symbol art limit.
-/// Replacements stop when the budget runs out or refuses art, and a mask whose geometry effects
-/// add more objects than are left stays as it is.
+/// placing `n` places what the masks show. Takes the objects that symbol and live art and geometry
+/// effects make, opacity masks included, from `left`, up to the symbol art limit: those that an
+/// effect takes away again count too. Replacements stop when the budget refuses art. It refuses
+/// copies before they are made, and a mask that takes more objects than are left stays as it is.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
     if *left == 0 || !masks_change(n) {
         return;
@@ -90,7 +90,7 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep.
 fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, depth: usize) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if nodes.left() == 0 || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n) {
+    if nodes.spent() || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n) {
         return;
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
@@ -100,6 +100,10 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
         }
         members_as_art(doc, &mut art, outline, nodes, &[], 0);
         masks_as_art(doc, &mut art, outline, nodes, depth + 1);
+        // Refused part of the way: the mask stays whole as it is.
+        if nodes.spent() {
+            return;
+        }
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
             mask.art = art;
         }
@@ -111,12 +115,23 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
     }
 }
 
+/// The art `make` gives, with what `nodes` has left as its placement limit
+/// ([`vectorcraft_doc::live::reserve_placement_work`]). Takes the objects it reserves from `nodes`, or
+/// the count it gives with the art when that is more. `None` when they do not fit: `nodes` then
+/// refuses all art.
+fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T> {
+    let room = usize::try_from(nodes.left()).unwrap_or(usize::MAX);
+    let mut left = room;
+    let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, make);
+    let fits = nodes.charge_count(if made.is_some() { (room - left) as u64 } else { u64::MAX });
+    made.filter(|_| fits).map(|(art, _)| art)
+}
+
 /// Applies the geometry effects of the members of `n` ([`crate::group::members_as_drawn`]) and
-/// takes the objects they add, opacity masks included, from `nodes`: `false` when `nodes` refuses them.
+/// takes the objects they make, opacity masks included, from `nodes`: `false` when `nodes` refuses
+/// them, with only some of the effects applied.
 fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes) -> bool {
-    let before = n.count_with_masks();
-    crate::group::members_as_drawn(Some(doc), n);
-    nodes.charge_count(n.count_with_masks().saturating_sub(before) as u64)
+    within(nodes, || (crate::group::members_as_drawn(Some(doc), n), 0)).is_some()
 }
 
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
@@ -125,14 +140,20 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes) -> bool {
 /// an instance leave its art as the canvas draws it. `nodes` limits replacements, and `shown` names
 /// the enclosing symbols.
 fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String], depth: usize) {
-    if nodes.left() == 0 || !n.visible || depth >= vectorcraft_doc::depth::MAX_DEPTH {
+    // With nothing left, the next replacement is refused.
+    if nodes.spent() || !n.visible || depth >= vectorcraft_doc::depth::MAX_DEPTH {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
             return;
         }
-        if let Some(mut art) = outline(n).filter(|art| nodes.charge_with_masks(art)) {
+        let art = within(nodes, || {
+            let art = outline(n);
+            let made = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, made)
+        });
+        if let Some(mut art) = art.flatten() {
             let mut inside = shown.to_vec();
             inside.push(symbol.clone());
             if !members_as_drawn(doc, &mut art, nodes) {
@@ -147,18 +168,18 @@ fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Sy
         if !(holds_instance(n) || holds_geometry(n)) {
             return;
         }
-        let mut art = if let Some(art) = crate::reshape::reshape(Some(doc), n, None) {
-            art
-        } else {
-            let mut expanded = crate::live::expanded_live_group(Some(doc), n);
-            // A distorted Repeater's boundary effects run before its own effects.
-            expanded.appearance.effects.extend(n.appearance.effects.iter().cloned());
-            expanded
-        };
         // Live evaluation draws instances without the `shown` guard, so charge its art too.
-        if art.children().is_some_and(Vec::is_empty) || !nodes.charge_with_masks(&art) {
-            return;
-        }
+        let art = within(nodes, || {
+            let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
+                let mut expanded = crate::live::expanded_live_group(Some(doc), n);
+                // A distorted Repeater's boundary effects run before its own effects.
+                expanded.appearance.effects.extend(n.appearance.effects.iter().cloned());
+                expanded
+            });
+            let made = art.count_with_masks();
+            (art, made)
+        });
+        let Some(mut art) = art.filter(|art| art.children().is_none_or(|c| !c.is_empty())) else { return };
         if !members_as_drawn(doc, &mut art, nodes) {
             return;
         }
@@ -172,10 +193,16 @@ fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Sy
 }
 
 /// The art symbol instance `n` draws, with its transparency, opacity mask and raster effects;
-/// `None` for other objects and for an instance of a symbol the document doesn't hold.
+/// `None` for other objects, for an instance of a symbol the document doesn't hold and for one whose
+/// art does not fit the placement limit.
 fn drawn_instance(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let art = symbol_overrides::instance_art(&symbols.symbol(symbol)?.art, n);
+    let source = &symbols.symbol(symbol)?.art;
+    // The art goes in a group for the instance.
+    if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks().saturating_add(1)) {
+        return None;
+    }
+    let art = symbol_overrides::instance_art(source, n);
     instance_as_art(Some(symbols.document()), n, Some(&art))
 }
 

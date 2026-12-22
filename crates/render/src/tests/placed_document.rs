@@ -831,6 +831,64 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+fn envelope(content: Arc<Node>, options: vectorcraft_doc::live::EnvelopeOptions) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![content],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options,
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(NodeId(60), envelope)
+}
+
+/// The options of an envelope with Distort Pattern Fills.
+fn bent_tiles() -> vectorcraft_doc::live::EnvelopeOptions {
+    vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() }
+}
+
+/// A rectangle over the box of the placed document of [`doc_with`], filled with one tile of the new
+/// pattern `name`, which holds `art`.
+fn tiled(d: &mut Document, name: &str, art: Arc<Node>) -> Arc<Node> {
+    let area = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![art]);
+    def.tile = area;
+    d.patterns.push(def);
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((10.0, 10.0)) };
+    Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
+}
+
+/// Pattern tiles that hold a placed document need its resources only where an envelope with Distort
+/// Pattern Fills makes them part of its art: not in a fill beside the envelope, and in a fill of the
+/// tiles it bends only when another such envelope bends those.
+#[test]
+fn only_the_tiles_an_envelope_bends_need_the_resources_of_placed_files() {
+    let _serial = serial();
+    let mut d = doc_with("bent-tiles", b"bent tiles");
+    d.with_placed_art();
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = tiled(&mut d, "Placed", placed);
+    let nested = tiled(&mut d, "Nested", shape.clone());
+    let plain = Arc::new(Node::path(NodeId(62), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), Appearance::default_art()));
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&envelope(shape.clone(), bent_tiles())), "the tiles the envelope bends");
+    for linked in [true, false] {
+        let mut masked = (*plain).clone();
+        let mut mask = vectorcraft_doc::OpacityMask::new((*shape).clone(), true);
+        mask.linked = linked;
+        masked.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(shows(&envelope(Arc::new(masked), bent_tiles())), linked, "a fill of a mask the envelope bends when it is linked");
+    }
+    let beside = Node::group(NodeId(63), vec![Arc::new(envelope(plain, bent_tiles())), shape]);
+    assert!(!shows(&beside), "a fill beside the envelope");
+    let once = envelope(nested, bent_tiles());
+    assert!(!shows(&once), "a fill of the tiles the envelope bends");
+    assert!(shows(&envelope(Arc::new(once), bent_tiles())), "a fill of the tiles, bent by the envelope around it");
+}
+
 /// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
 /// effect on the placed document or on a group around it, a raster effect or an envelope makes of
 /// it, or an envelope with Distort Pattern Fills of a pattern whose tile holds it, the same in each
@@ -846,27 +904,6 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
         d.insert(Some(l), 0, wrap(placed)).unwrap();
     };
     let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
-    let envelope = |content: Arc<Node>, options| {
-        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-        let envelope = NodeKind::Envelope {
-            content: vec![content],
-            kind: Box::new(kind),
-            fidelity: 50.0,
-            editing: false,
-            options,
-            frame: Box::new(Affine::IDENTITY),
-        };
-        Node::new(NodeId(60), envelope)
-    };
-    // A rectangle over the box of the placed document, filled with one tile that holds it.
-    let tiled = |d: &mut Document, placed: Arc<Node>| {
-        let area = Rect::new(10.0, 10.0, 90.0, 50.0);
-        let mut def = vectorcraft_doc::pattern::PatternDef::new("Placed", vec![placed]);
-        def.tile = area;
-        d.patterns.push(def);
-        let fill = Paint::Pattern { pattern: "Placed".into(), xf: Affine::translate((10.0, 10.0)) };
-        Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
-    };
     type Make<'a> = &'a dyn Fn(&mut Document);
     let cases: [(&str, Make); 5] = [
         ("own-effect", &|d| own(d, moved())),
@@ -881,10 +918,9 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
         ("envelope", &|d| around(d, &|placed| envelope(placed, Default::default()))),
         ("envelope-pattern", &|d| {
             let placed = d.remove(NodeId(50)).unwrap();
-            let shape = tiled(d, placed);
-            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+            let shape = tiled(d, "Placed", placed);
             let l = d.layers[0].id;
-            d.insert(Some(l), 0, envelope(shape, options)).unwrap();
+            d.insert(Some(l), 0, envelope(shape, bent_tiles())).unwrap();
         }),
     ];
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
