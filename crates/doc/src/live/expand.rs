@@ -64,6 +64,10 @@ pub struct Hooks<'a> {
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
     /// separate art, before an envelope maps it (`None` when it has no such clip).
     pub separate_clip: Outliner<'a>,
+    /// Distort Appearance and Distort Pattern Fills: a clip group with its clipping path as the
+    /// region it clips to and what that path paints as separate art, which then bends as other art
+    /// does.
+    pub separate_clip_paint: Outliner<'a>,
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
@@ -165,6 +169,29 @@ impl Warper<'_> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
     }
 
+    /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
+    /// art? In a clipping path, `n` gives only its region and paints nothing.
+    fn clip_paint_bends(&self, n: &Node) -> bool {
+        let strokes = self.options.distort_appearance && self.hooks.appearance.is_some();
+        let patterns = self.options.patterns() && self.hooks.pattern.is_some();
+        if !(strokes || patterns) || self.hooks.clipping || !n.clips() {
+            return false;
+        }
+        let bends = |i: &AppearanceItem| match i {
+            AppearanceItem::Fill(f) => patterns && f.visible && matches!(f.paint, Paint::Pattern { .. }),
+            AppearanceItem::Stroke(s) => strokes && s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none(),
+        };
+        n.children().and_then(|c| c.first()).filter(|clip| clip.visible).is_some_and(|clip| match &clip.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => clip.appearance.items.iter().any(bends),
+            NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces => {
+                let mut any = false;
+                clip.walk(&mut |piece| any |= piece.appearance.items.iter().any(bends));
+                any
+            }
+            _ => false,
+        })
+    }
+
     fn map_generated(&self, node: &Node, before: usize) -> Option<Node> {
         // Remapping nodes already charged by their producer should use those reservations.
         // Keep that credit local to this output so a later sibling pays for its own work.
@@ -241,6 +268,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if n.clips()
         && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
+    {
+        return map_node(&separated, w);
+    }
+    // A bent stroke outline or pattern tile in the clipping path itself would change its region.
+    if w.clip_paint_bends(n)
+        && let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n))
     {
         return map_node(&separated, w);
     }

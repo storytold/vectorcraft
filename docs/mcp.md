@@ -22506,7 +22506,10 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
+and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
+group and the outlined strokes. Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on

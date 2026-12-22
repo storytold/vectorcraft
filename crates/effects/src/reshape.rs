@@ -561,13 +561,15 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
-    let separate_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
+    let separate_type_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
+    let separate_clip_paint = |node: &Node| charge(0).then(|| separate_clip(node)).flatten();
     let hooks = Hooks {
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&clip_appearance),
-        separate_clip: Some(&separate_clip),
+        separate_clip: Some(&separate_type_clip),
+        separate_clip_paint: Some(&separate_clip_paint),
         symbols: transfer.doc,
         reserve: Some(&charge),
         ..Default::default()

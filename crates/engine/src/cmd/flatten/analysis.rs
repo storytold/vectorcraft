@@ -2467,10 +2467,25 @@ mod tests {
             let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
             let envelope = arched(&mut d, vec![group], EnvelopeOptions { distort_appearance, ..Default::default() });
             let plain = Scratch::new(d, Default::default()).plain(&envelope);
-            drawn_paths(&plain.children().unwrap()[1].children().unwrap()[0])
+            // With Distort Appearance the bent stroke is art of its own, over the clip group.
+            let mut group = &plain.children().unwrap()[1];
+            assert_ne!(group.clips(), distort_appearance);
+            if distort_appearance {
+                assert_eq!(group.children().unwrap().len(), 2);
+                group = &group.children().unwrap()[0];
+            }
+            assert!(group.clips());
+            let (region, rule) = effects::clip_outline(&group.children().unwrap()[0]).unwrap();
+            assert_eq!(rule, craft_geom::FillRule::EvenOdd);
+            region
         });
-        assert_eq!(shapes[0].len(), 2);
-        assert_eq!(shapes[0], shapes[1], "strokes do not change the compound clipping paths");
+        use craft_geom::Shape as _;
+        let [plain, with_stroke] = shapes.map(|region| {
+            let r = region.bounding_box();
+            [r.x0, r.y0, r.x1, r.y1, region.area()]
+        });
+        assert!(plain[4].abs() > 1.0);
+        assert!(plain.iter().zip(with_stroke).all(|(a, b)| (a - b).abs() < 1e-6), "strokes do not change the region: {plain:?} {with_stroke:?}");
     }
 
     #[test]
@@ -2518,8 +2533,14 @@ mod tests {
         stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
         let mut tiled = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
         tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(tiled.clone()), Arc::new(stroked.clone())], clip: true });
-        let over_clip = arched(&mut d, vec![group], options);
+        // Only the fill, as a clipping path's fills are drawn.
+        tiled.appearance.items.truncate(1);
+        let over_clips = [(&tiled, &stroked), (&stroked, &tiled)].map(|(clip, shown)| {
+            let mut clip = clip.clone();
+            clip.set_clipping_path(true);
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown.clone())], clip: true });
+            arched(&mut d, vec![group], options)
+        });
         let envelope = arched(&mut d, vec![stroked, tiled], options);
         let canvas = effects::try_live_outlines(|| effects::expanded_live_group_for_drawing(Some(&d), &envelope)).unwrap();
 
@@ -2531,10 +2552,18 @@ mod tests {
             let pattern = n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
             assert!(!pattern, "the bent tiles replace the pattern fill");
         });
-        let plain = sc.plain(&over_clip);
-        let clip = &plain.children().unwrap()[1].children().unwrap()[0];
-        assert!(matches!(clip.kind, NodeKind::Path { .. }));
-        assert!(clip.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })));
+        let [_, stroked, tiled] = plain.children().unwrap().as_slice() else { panic!("the frame, the stroke and the tiles: {plain:?}") };
+
+        // A clipping path's tiles bend behind the art it clips, and its stroke bends over the clip.
+        let [over_tiled, over_stroked] = over_clips.map(|over_clip| sc.plain(&over_clip).children().unwrap()[1].clone());
+        assert!(over_tiled.clips());
+        let [region, fill, shown] = over_tiled.children().unwrap().as_slice() else { panic!("the region, the tiles and the art: {over_tiled:?}") };
+        assert!(region.is_clipping_path() && !effects::clip_paints(region));
+        assert_eq!(drawn_paths(fill), drawn_paths(tiled));
+        assert_eq!(drawn_paths(shown), drawn_paths(stroked));
+        let [inner, stroke] = over_stroked.children().unwrap().as_slice() else { panic!("the clip group and the stroke: {over_stroked:?}") };
+        assert!(inner.clips() && !effects::clip_paints(&inner.children().unwrap()[0]));
+        assert_eq!(drawn_paths(stroke), drawn_paths(stroked));
     }
 
     #[test]

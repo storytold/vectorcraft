@@ -85,6 +85,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()
@@ -165,8 +166,154 @@ pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node 
 mod tests {
     use super::*;
     use craft_geom::shapes;
+    use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
     use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+
+    /// `n` bent by an arc envelope whose contents span the same box whatever `n` is.
+    fn bent(doc: &Document, n: Node, options: EnvelopeOptions) -> Node {
+        let frame = shapes::rectangle(Rect::new(-20.0, -20.0, 60.0, 60.0));
+        let frame = Node::path(NodeId(900), frame, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let envelope = Node::new(
+            NodeId(901),
+            NodeKind::Envelope {
+                content: vec![Arc::new(frame), Arc::new(n)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 40.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options,
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        (*expanded_live_group(Some(doc), &envelope).children().unwrap()[1]).clone()
+    }
+
+    fn square(id: u64, look: Appearance) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(5.0, 5.0, 30.0, 30.0)), look)
+    }
+
+    /// `clip` clipping a black square that covers it.
+    fn clipping(clip: Node) -> Node {
+        let shown = Node::path(
+            NodeId(20),
+            shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true })
+    }
+
+    fn paths(n: &Node) -> Vec<craft_geom::PathData> {
+        let mut out = vec![];
+        n.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                out.push(path.clone());
+            }
+        });
+        out
+    }
+
+    /// Whether any object in `n` has a pattern fill, and whether any has a stroke that paints.
+    fn unbent_paint(n: &Node) -> (bool, bool) {
+        let (mut pattern, mut stroke) = (false, false);
+        n.walk(&mut |c| {
+            for item in &c.appearance.items {
+                pattern |= matches!(item.paint(), Paint::Pattern { .. });
+                stroke |= matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.paint.is_none());
+            }
+        });
+        (pattern, stroke)
+    }
+
+    fn doc_with_tiles() -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        let art =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(art)]);
+        pattern.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
+        doc.patterns.push(pattern);
+        doc
+    }
+
+    #[test]
+    fn envelopes_bend_the_pattern_fill_and_stroke_of_a_clipping_path() {
+        let doc = doc_with_tiles();
+        let tiles = || vectorcraft_doc::pattern::pattern_paint("Tiles");
+        let line = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(tiles(), line(), 4.0);
+        let mut fill_only = look.clone();
+        fill_only.items.truncate(1);
+        let fill = paths(&bent(&doc, square(10, fill_only), options));
+        let stroke = paths(&bent(&doc, square(10, Appearance::basic(Paint::None, line(), 4.0)), options));
+        let region = bent(&doc, square(10, Appearance::default()), options).geometric_bounds().unwrap();
+        assert!(fill.len() > 2 && !stroke.is_empty());
+
+        let mut marked = square(10, look.clone());
+        marked.set_clipping_path(true);
+        // The pieces that geometry effects on a clipping path's fill and stroke leave.
+        let piece = |item: usize| {
+            let mut one = look.clone();
+            one.items = vec![look.items[item].clone()];
+            Arc::new(square(10, one))
+        };
+        let mut pieces = Node::group(NodeId(10), vec![piece(0), piece(1)]);
+        pieces.extras_mut().clip_pieces = true;
+        let mut layer = Node::layer(NodeId(22), "Clipping layer", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = clipping(square(10, look.clone())).children().unwrap().clone();
+        layer.set_clips(true);
+        for source in [clipping(square(10, look.clone())), clipping(marked), clipping(pieces), layer] {
+            let art = bent(&doc, source, options);
+            assert!(!art.clips(), "the stroke paints outside the clip");
+            let [inner, over] = art.children().unwrap().as_slice() else { panic!("the clip group and the stroke: {art:?}") };
+            let [clip, behind, _shown] = inner.children().unwrap().as_slice() else { panic!("the region, the tiles and the art: {inner:?}") };
+            assert!(inner.clips() && clip.is_clipping_path() && !crate::clip_paints(clip));
+            let clipped = clip.geometric_bounds().unwrap();
+            assert!((clipped.x0 - region.x0).abs() < 0.01 && (clipped.y1 - region.y1).abs() < 0.01, "{clipped:?} {region:?}");
+            assert_eq!(paths(behind), fill, "the tiles bend as those of a path that does not clip");
+            assert_eq!(paths(over), stroke, "the stroke bends as that of a path that does not clip");
+        }
+
+        let mut compound = Node::new(
+            NodeId(11),
+            NodeKind::Compound { children: vec![Arc::new(square(10, Appearance::default()))], rule: craft_geom::FillRule::EvenOdd },
+        );
+        compound.appearance = look.clone().into();
+        assert_eq!(unbent_paint(&bent(&doc, clipping(compound), options)), (false, false));
+
+        // The tiles follow Distort Pattern Fills alone, and without Distort Appearance nothing is taken apart.
+        let art = bent(&doc, clipping(square(10, look.clone())), EnvelopeOptions { distort_pattern_fills: false, ..options });
+        assert_eq!(unbent_paint(&art), (true, false));
+        let art = bent(&doc, clipping(square(10, look.clone())), EnvelopeOptions { distort_appearance: false, ..options });
+        assert!(art.clips() && unbent_paint(&art) == (true, true));
+    }
+
+    #[test]
+    fn envelopes_take_only_drawn_paint_out_of_a_clipping_path() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0);
+        let mut hidden = square(10, look.clone());
+        hidden.visible = false;
+        // The clipping path of `group` is still one path that holds its fill and stroke as they are.
+        let holds_its_paint = |group: &Node, paint| {
+            assert!(group.clips() && group.children().unwrap().len() == 2, "nothing is taken out: {group:?}");
+            let clip = &group.children().unwrap()[0];
+            assert!(matches!(clip.kind, NodeKind::Path { .. }), "{clip:?}");
+            assert_eq!(unbent_paint(clip), paint);
+        };
+        // A hidden clipping path paints nothing.
+        holds_its_paint(&bent(&doc, clipping(hidden), options), (true, true));
+
+        // A clip group that is a clipping path itself gives only its region.
+        let nested = bent(&doc, clipping(clipping(square(10, look))), options);
+        assert!(nested.clips());
+        holds_its_paint(&nested.children().unwrap()[0], (true, true));
+
+        // Distort Appearance does not outline a brushed stroke, so it stays on the clipping path.
+        let mut brushed = square(10, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        holds_its_paint(&bent(&doc, clipping(brushed), options), (false, true));
+    }
 
     #[test]
     fn review_refused_warp_charges_symbol_art() {
