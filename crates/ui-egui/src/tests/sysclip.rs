@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{AICB, BITMAP, EMF, Flavour, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::{SystemPaste, UNREADABLE, engine_flavour};
@@ -651,10 +651,13 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     let mut limits = ClipboardLimits::DEFAULT;
     limits.app_bytes = 64;
     let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
-    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &Arc::default()));
+    // On Windows the registered path format must observe the same limit, leaving
+    // the SVG, bitmap, metafile and text available even if it is omitted.
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, cfg!(windows), &Arc::default()));
     assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
-    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
+    let held: Vec<_> = [PRIVATE, OBJECTS, SVG, AICB, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
     assert_eq!(held, [SVG, PNG, TEXT]);
+    assert_eq!(cb.has(&[EMF]), cfg!(windows));
 
     let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)]);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
@@ -844,7 +847,7 @@ fn a_copy_while_the_worker_saves_writes_the_formats_at_once() {
 }
 
 /// Where the system clipboard carries enhanced metafiles (Windows), Copy writes an EMF of the
-/// copied art after the SVG and before the PNG, and that EMF alone pastes back as the path.
+/// copied art beside the other formats, and that EMF alone pastes back as the path.
 #[test]
 fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     let (mut app, board, hold) = app_with_busy_worker("");
@@ -852,7 +855,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, AICB, PNG, EMF, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -866,6 +869,31 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
         });
     }
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
+}
+
+/// Both writes carry editable paths on a Windows host, even with SVG and PDF off.
+/// The fake board never opens the system clipboard.
+#[test]
+fn ai3_copy_and_cut_publish_the_same_rectangle_alongside_other_formats() {
+    crate::sysclip::register_formats();
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    app.session.prefs.copy_as_svg = false;
+    app.session.prefs.copy_as_pdf = false;
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    let data = || board.lock().unwrap().flavours.iter().find(|f| f.mime == AICB).unwrap().data.clone();
+    let copied = data();
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, AICB, PNG, EMF]);
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(writes(&board), 2);
+    assert_eq!(data(), copied);
+    run(&mut app, "clipboard.importEps", json!({"dataBase64": vectorcraft_format::base64_encode(&copied)}));
+    let node = &app.session.clipboard.nodes[0];
+    assert!(node.path_data().unwrap().subpaths[0].closed);
+    let b = node.geometric_bounds().unwrap();
+    assert!((b.width() - 40.0).abs() < 0.01 && (b.height() - 20.0).abs() < 0.01);
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.

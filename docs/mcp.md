@@ -16623,15 +16623,19 @@ They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike
 
 Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type. In the
 Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
+Windows Copy and Cut also offer the entire selection as editable legacy paths under the registered format
+`ADOBE AI3` when it consists of simple opaque paths, compound paths and groups. This works independently
+of the SVG and PDF preferences. Text, images, transparency, clipping, live effects, complex paint or too
+much geometry leave this additional format out. The stored `copyAicb` and `aicbMode` choices remain unused.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
-metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
+(`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `application/x-vectorcraft-legacy-paths` (eligible
+paths in the Windows app), `image/emf` (Windows app) and `image/png` (PDF, EMF and PNG need objects with an area). For a caller with
 read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
 `clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
 the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
-and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one but the EMF has
+and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one except the two Windows formats has
 a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,

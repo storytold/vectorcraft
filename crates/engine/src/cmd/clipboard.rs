@@ -32,7 +32,7 @@ pub use craft_objects::{Report, model::Feature};
 #[cfg(feature = "craft-objects")]
 pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
+    AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
     names_a_picture,
 };
 pub use flavours::{ImageRead, read_image, read_pixels};

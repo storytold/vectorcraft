@@ -32,6 +32,10 @@ pub const BITMAP: &str = "image/*";
 /// where the platform offers it). Copy offers an EMF of the copied objects where the system
 /// clipboard carries one ([`Session::clipboard_metafile`]).
 pub const EMF: &str = "image/emf";
+/// Copy only. The Windows host maps this internal name to the registered format
+/// in §20 of the Illustrator File Format Specification, version 7.0. Unlike [`AI`],
+/// its bytes are an ASCII PostScript-form file, never PDF.
+pub const AICB: &str = "application/x-vectorcraft-legacy-paths";
 /// An EPS (or other PostScript) picture: what drawing and typesetting apps copy as vector art
 /// beside, or instead of, a PDF (#1499).
 pub const EPS: &str = "application/postscript";
@@ -214,7 +218,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard Formats",
             [],
             None,
-            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB), image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), image/emf (where the system clipboard carries enhanced metafiles: the Windows app), image/png (always; PDF, EMF and PNG only for objects with an area); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
+            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB), image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), application/x-vectorcraft-legacy-paths (Windows app, simple opaque paths and groups only), image/emf (Windows app), image/png (always; PDF, EMF and PNG only for objects with an area); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
             always,
             flavours
         ),
@@ -342,6 +346,23 @@ impl Clipboard {
         fileio::encode_with_warnings(&doc, "emf", &json!({})).map(Some)
     }
 
+    fn has_legacy_paths(&self) -> bool {
+        self.artboards.is_empty() && vectorcraft_eps::can_copy_legacy_paths(&self.nodes)
+    }
+
+    /// Path coordinates are already points. Give even a horizontal or vertical
+    /// unpainted path a non-empty artboard without changing its scale.
+    fn legacy_paths(&self) -> Option<Vec<u8>> {
+        if !self.has_legacy_paths() {
+            return None;
+        }
+        let mut b = self.bounds()?;
+        b.x1 = b.x1.max(b.x0 + 1.0);
+        b.y1 = b.y1.max(b.y0 + 1.0);
+        let doc = fileio::with_single_artboard(self.to_document(), b, "Clipboard");
+        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+    }
+
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
     fn image_bytes(&self) -> usize {
         self.images.values().fold(0usize, |sum, b| sum.saturating_add(b.bytes.len()))
@@ -354,8 +375,10 @@ impl Clipboard {
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || self.nodes.iter().all(type_only);
         // Art without an area (a lone guide-like line) has no page or picture.
-        let area = self.bounds().is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
-        [(TEXT, text), (SVG, svg), (PDF, pdf && area), (EMF, emf && area), (PNG, area && self.png_scale().is_some())]
+        let bounds = self.bounds();
+        let area = bounds.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
+        let paths = emf && bounds.is_some() && self.has_legacy_paths();
+        [(TEXT, text), (SVG, svg), (PDF, pdf && area), (AICB, paths), (EMF, emf && area), (PNG, area && self.png_scale().is_some())]
             .into_iter()
             .filter_map(|(m, on)| on.then_some(m))
             .collect()
@@ -411,6 +434,7 @@ impl Clipboard {
         match mime {
             TEXT => (self.text().or_else(svg).map(String::into_bytes), vec![]),
             SVG => (svg().map(String::into_bytes), vec![]),
+            AICB => (self.legacy_paths(), vec![]),
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => split(self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten()),
             _ => split(

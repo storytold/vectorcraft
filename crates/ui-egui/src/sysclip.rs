@@ -1,6 +1,6 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
+//! PDF, legacy paths and EMF on Windows, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
 //! or a copied file that is one of them or a DXF, DWG or HP-GL file) into the internal clipboard
 //! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
 //! inside a paste event (the web) Copy publishes SVG text and Paste takes SVG text, and the pictures
@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
-    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+    AI, AICB, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report,
+    SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -40,10 +40,16 @@ type Held = Option<Vec<u8>>;
 /// VectorCraft process pastes exactly.
 pub static VECTORCRAFT_CLIP: ClipFormat = ClipFormat { mime: PRIVATE, macos: "com.storytold.vectorcraft.clip.v1", windows: "VectorCraft Clip v1" };
 
+/// Illustrator File Format Specification v7.0, §20. Register only on Windows.
+#[cfg(windows)]
+static LEGACY_PATHS: ClipFormat = ClipFormat { mime: AICB, macos: "AICB", windows: "ADOBE AI3" }; // brand-ok: registered clipboard format
+
 /// Registers the app's own clipboard formats, so every system clipboard of the process writes and
 /// reads them under their platform names. Called once at startup.
 pub fn register_formats() {
     VECTORCRAFT_CLIP.register();
+    #[cfg(windows)]
+    LEGACY_PATHS.register();
 }
 
 /// The system clipboard's size limits: craft-libs' defaults, which the other Craft apps copy and
@@ -52,7 +58,7 @@ pub fn register_formats() {
 pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
-/// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, PNG and EMF as Include SVG Code (`svg`),
+/// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, legacy paths, PNG and EMF as Include SVG Code (`svg`),
 /// On Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them
 /// ([`InternalClipboard::flavour_types`]), and text last: type's text, or the SVG markup. The
 /// encoders' notes go to `notes`, each once.
@@ -67,7 +73,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
     let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
-    for mime in [SVG, PDF, PNG, EMF, TEXT].into_iter().filter(|m| types.contains(m)) {
+    for mime in [SVG, PDF, AICB, PNG, EMF, TEXT].into_iter().filter(|m| types.contains(m)) {
         if mime == TEXT
             && let Some(text) = clip.text()
         {
@@ -506,7 +512,7 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     if f.mime == RGBA8 {
         return rgba8_png(&f.data);
     }
-    let own = [PRIVATE, OBJECTS, TEXT, SVG, PDF, EPS, EMF, AI, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
+    let own = [PRIVATE, OBJECTS, TEXT, SVG, PDF, EPS, EMF, AI, AICB, DXF, DWG, HPGL, PNG].into_iter().find(|m| *m == f.mime);
     let mime = own.or(match f.mime {
         Cow::Borrowed(m) if m.starts_with("image/") => Some(m),
         _ => None,
@@ -1105,7 +1111,7 @@ pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<St
 
 /// Does a flavour of type `mime` load with `clipboard.importImage` ([`import_command`])?
 pub(crate) fn imports_as_image(mime: &str) -> bool {
-    ![PRIVATE, OBJECTS, TEXT, SVG, PDF, AI, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
+    ![PRIVATE, OBJECTS, TEXT, SVG, PDF, AI, AICB, EPS, EMF, DXF, DWG, HPGL].contains(&mime)
 }
 
 /// What a read of the system clipboard gave, for a read whose other failures read as nothing. A
@@ -1133,7 +1139,7 @@ pub(crate) fn import_command(f: &Flavour, center: Option<[f64; 2]>) -> (&'static
         SVG => ("clipboard.importSvg", json!({ "dataBase64": b64(), "center": center })),
         PDF => ("clipboard.importPdf", json!({ "dataBase64": b64(), "center": center })),
         AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true, "center": center })),
-        EPS => ("clipboard.importEps", json!({ "dataBase64": b64(), "center": center })),
+        EPS | AICB => ("clipboard.importEps", json!({ "dataBase64": b64(), "center": center })),
         EMF => ("clipboard.importEmf", json!({ "dataBase64": b64(), "center": center })),
         DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf", "center": center })),
         DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg", "center": center })),

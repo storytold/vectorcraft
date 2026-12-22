@@ -191,6 +191,74 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
             .is_some_and(|b| b.takes_colorize() && fits(&b.bytes) && b.coverage().is_some_and(|(_, _, c)| c.iter().all(|&v| v == 0 || v == 255)))
 }
 
+/// Can the whole selection go on the Windows clipboard as editable paths? Section 20 of
+/// [the v7 specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)
+/// calls for a complete ASCII file. Unlike Save, Copy must not
+/// rasterize, expand, or drop part of the selection to make this optional format.
+pub fn can_copy_legacy_paths(nodes: &[Node]) -> bool {
+    // Bound the extra work before allocating the file. A simple appearance writes
+    // each anchor once. Charge for the object's header and style too.
+    const MAX_ANCHORS: usize = 1 << 19;
+    fn supported(n: &Node, depth: usize, budget: &mut usize) -> bool {
+        let Some(left) = budget.checked_sub(4 + n.appearance.items.len()) else { return false };
+        *budget = left;
+        if depth > vectorcraft_doc::MAX_DEPTH
+            || !n.visible
+            || n.opacity != 1.0
+            || n.blend != BlendMode::Normal
+            || n.extras().mask.is_some()
+            || n.extras().graph.is_some()
+            || n.extras().perspective.is_some()
+            || n.extras().mounted_stroke_path.is_some()
+            || !n.appearance.effects.is_empty()
+        {
+            return false;
+        }
+        let mut stroke = false;
+        let mut fill = false;
+        for item in n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
+            if item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
+                return false;
+            }
+            match item {
+                AppearanceItem::Fill(f) if !stroke && !fill && matches!(f.paint, Paint::Solid { .. }) => fill = true,
+                AppearanceItem::Stroke(s) if !stroke && s.width.is_finite() && s.width > 0.0 && encoding::direct_stroke(s) => stroke = true,
+                _ => return false,
+            }
+        }
+        match &n.kind {
+            NodeKind::Path { path, guide: false, .. } => {
+                let Some(left) = budget.checked_sub(path.anchor_count()) else { return false };
+                *budget = left;
+                !path.is_empty()
+                    && path
+                        .subpaths
+                        .iter()
+                        .all(|sp| sp.anchors.len() >= 2 && sp.anchors.iter().all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()))
+            }
+            NodeKind::Compound { children, .. } => {
+                !children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && supported(c, depth + 1, budget))
+            }
+            NodeKind::Group { children, clip: false } => {
+                !fill && !stroke && !children.is_empty() && children.iter().all(|c| supported(c, depth + 1, budget))
+            }
+            _ => false,
+        }
+    }
+
+    let mut budget = MAX_ANCHORS;
+    // One layer encloses all the copied objects.
+    !nodes.is_empty() && nodes.iter().all(|n| supported(n, 2, &mut budget))
+}
+
+impl LegacyAiOutput {
+    /// Copy transfers paths, not their object names. A loss other than names disqualifies
+    /// the entire alternate format. Leave the other clipboard formats intact.
+    pub fn into_clipboard_paths(self) -> Option<Vec<u8>> {
+        (self.setting_notes.is_empty() && self.warnings.iter().all(|w| w == NAMES) && self.bytes.is_ascii()).then_some(self.bytes)
+    }
+}
+
 /// Write `doc`'s first artboard and every layer (all its art, on the artboard or not) as a
 /// legacy `.ai` file of version 7. Art space is y up, its origin at the artboard's left edge and
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place

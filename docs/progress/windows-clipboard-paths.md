@@ -1,0 +1,10 @@
+Windows Copy and Cut offer editable paths under the registered name `ADOBE AI3`
+([Illustrator File Format Specification 7.0, §20](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)).
+VectorCraft's existing legacy writer supplies a complete ASCII file. Straight segments,
+Bézier handles, open and closed paths, compound paths, groups, solid fills and ordinary
+strokes keep their point scale. Object names stay in the native copy.
+
+The additional format is omitted for the whole selection when any object needs
+unsupported paint, transparency, clipping, effects, text or images, or the selection
+exceeds the geometry budget. The other clipboard formats and the paste order are
+unchanged. The hidden legacy clipboard preferences still do not control conversion.

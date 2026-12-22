@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use crate::cmd::clipboard::{AI, AICB, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
 use crate::*;
 
 fn session() -> Session {
@@ -576,10 +576,11 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavour_types();
     assert!(!mimes(&s).contains(&EMF), "off by default");
+    assert!(!mimes(&s).contains(&AICB));
     s.clipboard_metafile = true;
     run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [TEXT, SVG, PDF, EMF, PNG]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, EMF, PNG]));
+    assert_eq!(mimes(&s), [TEXT, SVG, PDF, AICB, EMF, PNG]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, AICB, EMF, PNG]));
     let emf = s.clipboard_flavours().into_iter().find(|f| f.mime == EMF).expect("an EMF");
     let r = run(&mut s, "clipboard.importEmf", json!({"dataBase64": vectorcraft_format::base64_encode(&emf.data), "center": [200, 150]}));
     assert_eq!(r["count"], 1);
@@ -596,6 +597,85 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     assert_eq!((paths, images), (1, 0), "a path, not a picture");
     let b = node.geometric_bounds().unwrap();
     assert!((b.width() - 40.0).abs() < 0.05 && (b.height() - 40.0).abs() < 0.05, "{b:?}");
+}
+
+/// Original synthetic art: a stroked open cubic and a filled ring, grouped away from
+/// the origin. Read just the ASCII payload, without any native document alongside it.
+#[test]
+fn ai3_clipboard_keeps_path_geometry_paint_and_grouping_at_one_to_one() {
+    use craft_geom::{BezPath, FillRule, PathData, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut curve = BezPath::new();
+    curve.move_to((-80.0, 40.0));
+    curve.curve_to((-60.0, 5.0), (-20.0, 70.0), (-8.0, 30.0));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let line = Node::path(NodeId(1), PathData::from_bezpath(&curve), Appearance::basic(Paint::None, blue.clone(), 2.5));
+    let outer = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 50.0, 60.0)), Appearance::default());
+    let inner = Node::path(NodeId(3), shapes::ellipse(Rect::new(20.0, 30.0, 40.0, 50.0)), Appearance::default());
+    let mut ring = Node::new(NodeId(4), NodeKind::Compound { children: vec![outer.into(), inner.into()], rule: FillRule::EvenOdd });
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    ring.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::group(NodeId(5), vec![line.into(), ring.into()])];
+    let data = s.clipboard.flavour_data(AICB, || None).0.unwrap();
+    assert!(data.is_ascii() && data.starts_with(b"%!PS-") && data.ends_with(b"%%EOF\n"));
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let group = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::Group { children, clip: false } = &group.kind else { panic!("missing group") };
+    assert_eq!(children.len(), 2);
+    let line = &children[0];
+    assert_eq!(line.appearance.stroke_paint().color(), blue.color());
+    assert!((line.appearance.stroke().unwrap().width - 2.5).abs() < 0.001);
+    let curve = &line.path_data().unwrap().subpaths[0];
+    assert!(!curve.closed && curve.anchors.len() == 2);
+    let (a, b) = (&curve.anchors[0], &curve.anchors[1]);
+    assert!((b.p.x - a.p.x - 72.0).abs() < 0.001 && (b.p.y - a.p.y + 10.0).abs() < 0.001);
+    assert!((a.h_out.y - a.p.y + 35.0).abs() < 0.001 && (b.h_in.y - b.p.y - 40.0).abs() < 0.001);
+    let ring = &children[1];
+    assert_eq!(ring.appearance.fill_paint().color(), red.color());
+    let NodeKind::Compound { children, rule: FillRule::EvenOdd } = &ring.kind else { panic!("missing ring") };
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|n| n.path_data().unwrap().subpaths[0].closed));
+    assert!((ring.geometric_bounds().unwrap().x0 - b.p.x - 18.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_keeps_a_horizontal_path_even_without_a_painted_area() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut line = BezPath::new();
+    line.move_to((-72.0, 3.0));
+    line.line_to((0.0, 3.0));
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::path(NodeId(1), PathData::from_bezpath(&line), Appearance::default())];
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let data = s.clipboard.flavour_data(AICB, || None).0.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let path = doc.layers[0].children().unwrap()[0].path_data().unwrap();
+    let sp = &path.subpaths[0];
+    assert!(!sp.closed && sp.anchors.len() == 2);
+    assert!((sp.anchors[1].p.x - sp.anchors[0].p.x - 72.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_omits_the_whole_format_for_mixed_or_transparent_art() {
+    let mut s = session();
+    s.clipboard_metafile = true;
+    copy_red_square(&mut s);
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let square = s.clipboard.nodes[0].clone();
+    copy_text(&mut s, &["Type"]);
+    s.clipboard.nodes.push(square.clone());
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard.flavour_data(AICB, || None).0.is_none());
+    s.clipboard.nodes[0] = vectorcraft_doc::Node { opacity: 0.5, ..square };
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard_flavour_types().contains(&SVG));
 }
 
 /// A PNG of `side` × `side` noise pixels: noise keeps it about `side² × 3` bytes, as a photo.
