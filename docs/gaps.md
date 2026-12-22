@@ -800,7 +800,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
-- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Web:** the Pointer Events feed carries tilt and barrel rotation, including each coalesced move. The canvas derives bearing from the tilt axes. Verify these channels with a physical pen in a supported browser.
 - **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
@@ -1022,6 +1022,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
   ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
   directory and any third-party plug-ins (#710).
+- **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
   what the panel shows (headings, text, buttons, text, number and file fields, checkboxes, dropdowns, rows and groups

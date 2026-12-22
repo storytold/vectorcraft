@@ -34,7 +34,14 @@ use crate::dialogs::three_d_materials as materials;
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
 mod material_library;
+#[cfg(not(target_arch = "wasm32"))]
+mod material_source;
 pub(crate) mod raster;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_material_source(app: &mut VectorcraftApp) {
+    material_source::poll(app);
+}
 
 /// The panel's id (`window.panel`).
 pub const ID: &str = "threeD";

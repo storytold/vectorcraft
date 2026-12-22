@@ -667,6 +667,7 @@ mod tests {
             suggested_from: None,
             flattener: Some(FlattenOptions { line_art_ppi: 611.0, ..FlattenOptions::default() }),
             selection: false,
+            export_as_scope: None,
         };
         let parent = HostedPdfExport::new(vectorcraft_pdf::APP, vectorcraft_pdf::PdfSettings::default());
         let id = {

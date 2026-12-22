@@ -685,7 +685,7 @@ impl Palette {
     /// The palette colour closest to `c` (CIEDE2000), in its own model; `c` for an empty palette.
     pub fn nearest(&self, c: Color) -> Color {
         let l = c.to_lab();
-        self.0.iter().min_by(|a, b| delta_e2000(a.1, l).total_cmp(&delta_e2000(b.1, l))).map_or(c, |x| x.0)
+        self.0.iter().map(|(color, lab)| (*color, delta_e2000(*lab, l))).min_by(|a, b| a.1.total_cmp(&b.1)).map_or(c, |(color, _)| color)
     }
 }
 

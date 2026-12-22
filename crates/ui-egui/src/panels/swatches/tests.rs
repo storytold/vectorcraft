@@ -1,10 +1,11 @@
 use super::*;
 use crate::dialogs::swatch_options::KIND;
+use crate::tests::panel_harness::Panel;
 use crate::tests::picks::{answer_dialog, cancel_dialog, draw_dialogs, open_dialogs};
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
 use craft::ui::dialog::DialogId;
-use egui::Pos2;
+use egui::{Key, Modifiers, Pos2};
 use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
@@ -15,6 +16,32 @@ fn app() -> VectorcraftApp {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app
+}
+
+#[test]
+fn localized_swatch_labels_and_search_keep_document_names() {
+    use crate::i18n::LangExt as _;
+
+    let app = app();
+    let index = index_of(&app);
+    let previous = crate::i18n::current();
+    let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+    crate::i18n::set_current(japanese);
+    let labels = localized_labels(&groups(&app, &index, Kind::All, ""));
+    let translated = groups(&app, &index, Kind::All, "ホワイト");
+    let original = groups(&app, &index, Kind::All, "White");
+    let custom_group = localized_name("White", true).to_owned();
+    let custom_swatch = localized_name("Brights", false).to_owned();
+    let arbitrary_name = localized_name("My Studio Ink", false).to_owned();
+    crate::i18n::set_current(previous);
+    assert_eq!(labels.get(&SwatchKey::Swatch("White".into())).map(String::as_str), Some("ホワイト"));
+    assert_eq!(labels.get(&SwatchKey::Group("Brights".into())).map(String::as_str), Some("ビビッド"));
+    assert_eq!(custom_group, "White", "a swatch name does not translate a group");
+    assert_eq!(custom_swatch, "Brights", "a group name does not translate a swatch");
+    assert_eq!(arbitrary_name, "My Studio Ink");
+    for groups in [translated, original] {
+        assert!(groups.iter().flat_map(|group| &group.entries).any(|entry| entry.name == "White"));
+    }
 }
 
 /// One frame of the panel at `time` on the app's window context.
@@ -634,6 +661,153 @@ fn switching_documents_clears_the_selection() {
     frame(&mut app, &ctx, 1.0);
     frame(&mut app, &ctx, 1.5);
     assert!(selected(&app).is_empty());
+}
+
+/// Red's row, named with its value.
+const RED: &str = "Red, #ed1c24";
+
+/// The colour group Mine's row, holding one swatch.
+const MINE: &str = "Mine, 1 preset";
+
+/// The app with the colour group Mine, in a list view: groups are renamed in place in the list views.
+fn with_group() -> VectorcraftApp {
+    let mut app = app();
+    app.run("swatch.newGroup", json!({"name": "Mine", "colors": ["#123456"]})).unwrap();
+    app.ui.swatches_view = View::SmallList;
+    app
+}
+
+/// The panel on `app` with the row named `name` clicked, its rename field opened with F2 and `typed` typed into it.
+fn renaming(app: VectorcraftApp, name: &str, typed: &str) -> Panel {
+    let mut panel = Panel::new(app, show);
+    panel.click(name);
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text(typed);
+    assert!(panel.shows_value(typed), "the rename field of {name:?} holds {typed:?}");
+    panel
+}
+
+/// The colour groups' names.
+fn group_names(app: &VectorcraftApp) -> Vec<String> {
+    doc(app).swatch_groups.iter().map(|g| g.name.clone()).collect()
+}
+
+/// A swatch renamed in place (F2, a name, Enter) takes the new name as one undo step, and the art linked to it follows.
+#[test]
+fn a_swatch_renamed_in_place_takes_the_new_name_as_one_undo_step() {
+    let mut app = app();
+    app.run("swatch.edit", json!({"name": "Red", "global": true})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [id], "swatch": "Red"})).unwrap();
+    let mut panel = renaming(app, RED, "Signal");
+    let undo = undo_steps(&panel.app());
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let d = doc(&app);
+    assert!(d.swatch("Signal").is_some() && d.swatch("Red").is_none(), "renamed: {}", app.ui.status);
+    let fill = d.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().appearance.fill_paint();
+    assert!(matches!(fill, Paint::Solid { swatch: Some(s), .. } if s == "Signal"), "the art follows the swatch");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// A colour group renamed in place takes the new name as one undo step.
+#[test]
+fn a_color_group_renamed_in_place_takes_the_new_name() {
+    let mut panel = renaming(with_group(), MINE, "Ours");
+    let undo = undo_steps(&panel.app());
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    assert!(group_names(&app).contains(&"Ours".to_string()) && !group_names(&app).contains(&"Mine".to_string()), "{}", app.ui.status);
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// Enter on the swatch's own name changes nothing and records no undo step.
+#[test]
+fn renaming_in_place_to_the_same_name_records_nothing() {
+    let mut panel = renaming(app(), RED, "Red");
+    let before = doc(&panel.app());
+    let undo = undo_steps(&panel.app());
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    assert_eq!(doc(&app), before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
+#[test]
+fn forwarded_blank_and_unchanged_swatches_do_not_record_undo() {
+    let mut app = app();
+    let before = doc(&app);
+    let undo = undo_steps(&app);
+    for name in ["", " ", "Red", " Red "] {
+        rename_swatch_in_place(&mut app, "Red", name, "Red");
+        assert_eq!(doc(&app), before);
+        assert_eq!(undo_steps(&app), undo);
+    }
+}
+
+/// An empty name renames nothing, and neither does a name a swatch already has: swatches and colour groups share one
+/// set of names, and the status bar says why.
+#[test]
+fn an_empty_name_or_one_a_swatch_has_renames_nothing() {
+    for typed in [" ", "Red"] {
+        let mut panel = renaming(with_group(), MINE, typed);
+        let undo = undo_steps(&panel.app());
+        panel.key(Key::Enter, Modifiers::NONE);
+        let app = panel.app();
+        assert!(group_names(&app).contains(&"Mine".to_string()), "{typed:?} renames nothing");
+        assert_eq!(undo_steps(&app), undo, "{typed:?} records nothing");
+        if typed == "Red" {
+            assert!(app.ui.status.contains("already exists"), "the status names the taken name: {}", app.ui.status);
+        }
+    }
+}
+
+#[test]
+fn an_inline_group_rename_reports_an_existing_group_name() {
+    let mut groups = with_group();
+    groups.run("swatch.newGroup", json!({"name": "Team", "colors": ["#654321"]})).unwrap();
+    let mut panel = renaming(groups, MINE, "Team");
+    let before = group_names(&panel.app());
+    let undo = undo_steps(&panel.app());
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    assert_eq!(group_names(&app), before);
+    assert_eq!(undo_steps(&app), undo);
+    assert!(app.ui.status.contains("already exists"), "the status names the collision: {}", app.ui.status);
+}
+
+#[test]
+fn an_inline_swatch_rename_follows_the_unique_name_the_engine_uses() {
+    let mut panel = renaming(app(), RED, "Orange");
+    let undo = undo_steps(&panel.app());
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let doc = doc(&app);
+    assert!(doc.swatch("Red").is_none());
+    assert!(doc.swatch("Orange").is_some());
+    assert!(doc.swatch("Orange 2").is_some());
+    assert_eq!(app.ui.swatches_panel.state.selection.items, [SwatchKey::Swatch("Orange 2".into())]);
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// A rename left open in one document does not open in another document that has a swatch of the same name, and Enter
+/// there renames nothing.
+#[test]
+fn a_rename_left_open_does_not_carry_over_to_another_document() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("window.previousDocument", json!({})).unwrap();
+    let first = app.session.active().unwrap().uid;
+    let mut panel = renaming(app, RED, "X");
+    assert!(panel.shows_value("X"), "the rename field is open in the first document");
+    panel.app().run("window.nextDocument", json!({})).unwrap();
+    assert_ne!(panel.app().session.active().unwrap().uid, first, "the second document is active");
+    panel.frame();
+    panel.type_text("Y");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    assert_eq!(app.session.documents().len(), 2, "both documents stay open");
+    assert!(app.session.documents().iter().all(|st| st.doc.swatch("Red").is_some()), "no swatch is renamed");
 }
 
 /// A color swatch clicked in the panel becomes the Color Guide's base color (#3137).

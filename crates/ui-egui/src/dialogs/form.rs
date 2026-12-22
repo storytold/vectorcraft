@@ -150,7 +150,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
         .collect()
 }
 
-/// A colour as a JSON value holds it: `#rrggbb` is display sRGB as typed, a colour object is a colour of the working
+/// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
 /// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
@@ -386,6 +386,10 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
         }
         ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
     };
+    if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
+        let decimals = if matches!(&p.spec, ParamSpec::Int { .. }) { 0 } else { 12 };
+        row = row.popup_slider_under_thumb().popup_slider_close_on_enter().typed_decimals(decimals);
+    }
     if let Some(unit) = unit {
         row = row.unit(unit);
     }

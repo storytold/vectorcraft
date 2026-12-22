@@ -1523,6 +1523,131 @@ fn overprinting_colorized_doc(gray: Vec<u8>, color: Color, overprint: bool) -> D
     d
 }
 
+/// A Repeater whose copies have a distortion that the page cannot hold, as a writer that did not
+/// bake it meets it.
+pub(crate) fn distorted_repeater(d: &mut Document) -> Node {
+    let (art, boundary) = (red_rect(d), red_rect(d));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// Clip the copies of Repeater `n` to its boundary.
+pub(crate) fn clip_copies(n: &mut Node) {
+    let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+}
+
+/// A Grid Repeat of one cell that shows a black path and then `n`.
+pub(crate) fn after_a_path(d: &mut Document, n: Node) -> Node {
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(black), Arc::new(n)], 0.0, 0.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a Grid Repeat") };
+    (*rows, *cols) = (1, 1);
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A placed document, read as `key`, whose art is a black path in a group with a geometry effect and
+/// then `n`.
+pub(crate) fn placed_after_an_effect(d: &mut Document, key: &str, n: Node) -> Node {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(black)]);
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+    let art = Node::group(d.alloc_id(), vec![Arc::new(moved), Arc::new(n)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (Document::new(200.0, 200.0), art, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    d.images.insert(placed.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// The page reports a Repeater written without its distortion only when it holds art of one: not
+/// when that art, or the object that the Repeater is in, is taken back at the page limit.
+#[test]
+fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
+    for what in [
+        "alone",
+        "clipped",
+        "in a clipping group",
+        "after a path in a Grid Repeat",
+        "after a path in an envelope",
+        "after a group with an effect in a placed document",
+    ] {
+        let d = doc_with(|d| {
+            let mut n = distorted_repeater(d);
+            match what {
+                "clipped" => clip_copies(&mut n),
+                "in a clipping group" => {
+                    // The end of a clipping group can pass the limit after its art fit.
+                    let mut clip = red_rect(d);
+                    let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
+                    *clipping = true;
+                    clip.appearance = Appearance::default().into();
+                    n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+                }
+                "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                "after a path in an envelope" => {
+                    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                    let envelope = NodeKind::Envelope {
+                        content: vec![Arc::new(black), Arc::new(n)],
+                        kind: Box::new(warp),
+                        frame: Box::new(Affine::IDENTITY),
+                        options: Default::default(),
+                        fidelity: 0.0,
+                        editing: false,
+                    };
+                    n = Node::new(d.alloc_id(), envelope);
+                }
+                "after a group with an effect in a placed document" => n = placed_after_an_effect(d, "eps-repeater-page-limit", n),
+                _ => {}
+            }
+            vec![n]
+        });
+        let page = |max| crate::scene::Scene::new(&d, &opts(&d)).with_max_body(max).run();
+        let warned = |p: &crate::scene::Page| p.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let full = page(usize::MAX);
+        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "{what}: {}", full.body);
+        for max in 1..full.body.len() {
+            let page = page(max);
+            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "{what}, up to {max}: {:?}\n{}", page.warnings, page.body);
+        }
+    }
+}
+
+/// A Repeater whose copies pass what live art may generate is left out of the page, which then gives
+/// no warning about it, whatever else the object that holds it draws.
+#[test]
+fn a_distorted_repeater_past_the_generation_limit_is_not_reported() {
+    let d = doc_with(|d| {
+        let n = distorted_repeater(d);
+        vec![after_a_path(d, n)]
+    });
+    let mut seen = vec![];
+    for limit in 0..64 {
+        let page = vectorcraft_doc::live::with_generation_budget(limit, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        let warned = page.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let copies = page.body.contains("1 0 0 rg\n");
+        assert_eq!(warned, copies, "room for {limit}: {:?}\n{}", page.warnings, page.body);
+        seen.push((page.body.contains("0 0 0 rg\n"), copies));
+    }
+    assert!(seen.contains(&(true, false)) && seen.contains(&(true, true)), "the path alone, then with the copies: {seen:?}");
+}
+
 /// At the page limit the Level 2 passes of an overprinting colorized image are left out
 /// together: the image is never written with some of its inks.
 #[test]

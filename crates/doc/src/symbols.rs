@@ -124,6 +124,8 @@ pub struct SymbolBoxes<'a> {
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
+    /// How many objects of symbol art were read to find those depths ([`Self::shown`]).
+    depth_objects: Cell<u64>,
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
@@ -339,6 +341,7 @@ impl Document {
             names: OnceCell::new(),
             measured: RefCell::default(),
             depths: RefCell::default(),
+            depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
@@ -797,6 +800,22 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether transformed geometry or effect expansion fell back to an estimate.
     pub fn bounds_work_limit_hit(&self) -> bool {
         self.geometric_work_limit_hit() || self.preview_work_limited.get()
+    }
+
+    /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
+    /// work they allow once that limit was hit, the objects placed through 9-slice guides, the
+    /// objects read to find how deep symbols nest, and once for each symbol whose art they measured,
+    /// the objects, path points and Repeat copies of its art. The art of a symbol that holds an
+    /// instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
+    pub fn bounds_work_used(&self) -> u64 {
+        let placed = (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get());
+        let measured = self.measured.borrow();
+        measured
+            .keys()
+            .filter(|name| self.depth(name).is_some())
+            .filter_map(|name| self.symbol_art(name))
+            .fold(placed, |sum, art| sum.saturating_add(placement_work(art, false, true, true)))
+            .saturating_add(self.depth_objects.get())
     }
 
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
@@ -1273,7 +1292,9 @@ impl<'a> SymbolBoxes<'a> {
     fn shown(&self, art: &Node) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut names = vec![];
+        let mut objects = 0;
         art.walk(&mut |n| {
+            objects += 1;
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && seen.insert(symbol.as_str())
                 && self.symbol_art(symbol).is_some()
@@ -1281,6 +1302,7 @@ impl<'a> SymbolBoxes<'a> {
                 names.push(symbol.clone());
             }
         });
+        self.depth_objects.set(self.depth_objects.get().saturating_add(objects));
         names
     }
 }
@@ -1676,6 +1698,7 @@ mod tests {
         symbols.geometric_work.set(Some(32));
         assert!(placed.geometric_bounds_with(&symbols).is_some());
         assert!(symbols.bounds_work_limit_hit(), "the path alone exceeds the allowance");
+        assert!(symbols.bounds_work_used() >= MAX_SYMBOL_NODES, "a limit that was hit counts in full");
         assert_eq!(symbols.measured_placements.borrow().values().filter(|b| b.is_some()).count(), 0);
 
         let exact = d.symbol_boxes().with_exact_geometry();
@@ -2378,6 +2401,60 @@ mod tests {
         let s = d.symbol_boxes().quick();
         assert!(masked.visual_bounds_with(&s).is_some());
         assert_eq!(s.sliced_placed.get(), 13);
+        let used = s.bounds_work_used();
+        s.sliced_placed.set(0);
+        assert_eq!(used - s.bounds_work_used(), 13);
+    }
+
+    /// An instance that keeps its art's axes is measured by the art's box, and only the first one
+    /// measures the art.
+    #[test]
+    fn the_art_box_of_a_symbol_counts_as_work_once() {
+        let mut d = Document::new(200.0, 200.0);
+        let squares = (0..20).map(|_| rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0)).collect();
+        symbol(&mut d, "Row", squares);
+        let (a, b) = (instance(&mut d, "Row", Affine::IDENTITY), instance(&mut d, "Row", Affine::translate((50.0, 0.0))));
+        let s = d.symbol_boxes();
+        assert_eq!(s.bounds_work_used(), 0);
+        assert!(a.geometric_bounds_with(&s).is_some());
+        let used = s.bounds_work_used();
+        // Each square is an object with four points.
+        assert!(used >= 20 * 5, "{used}");
+        assert!(b.geometric_bounds_with(&s).is_some());
+        assert_eq!(s.bounds_work_used(), used);
+    }
+
+    /// Art that is read and never measured counts its objects, and not the copies of its Repeats.
+    #[test]
+    fn a_symbol_inside_itself_counts_the_objects_read_and_not_the_copies() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let mut spec = crate::RepeatSpec::grid(vec![tile], 0.0, 0.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (500, 500);
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let own = instance(&mut d, "Loop", Affine::IDENTITY);
+        symbol(&mut d, "Loop", vec![grid.clone(), own]);
+        let inner = instance(&mut d, "Loop", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![grid.clone(), inner]);
+        symbol(&mut d, "Grid", vec![grid]);
+        let work = |name: &str, d: &mut Document| {
+            let placed = instance(d, name, Affine::IDENTITY);
+            let s = d.symbol_boxes();
+            let square = placed.geometric_bounds_with(&s) == Some(SYMBOL_SQUARE);
+            (square, s.bounds_work_used())
+        };
+        // The group, the grid, its tile and the instance, for each symbol read.
+        assert_eq!(work("Loop", &mut d), (true, 4));
+        assert_eq!(work("Holder", &mut d), (true, 8));
+        // Art that is measured counts the copies too.
+        let (square, used) = work("Grid", &mut d);
+        assert!(!square && used >= 500 * 500, "{used}");
+        // Also when nothing in it has a box.
+        let empty = (0..20).map(|_| Node::group(d.alloc_id(), vec![])).collect();
+        symbol(&mut d, "Empty", empty);
+        // The 21 groups, read once for the depth and once for the box.
+        assert_eq!(work("Empty", &mut d), (true, 2 * 21));
     }
 
     #[test]

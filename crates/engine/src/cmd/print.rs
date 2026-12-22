@@ -423,17 +423,22 @@ pub(super) struct PreflightContext<'a> {
     pub bitmap: bool,
     pub pages: Vec<(Rect, Affine)>,
     pub warnings: Vec<String>,
+    /// Actual artboards in the saved Print scope; none when Print ignores artboards.
+    pub saved_artboards: Option<Vec<usize>>,
 }
 
 pub(super) fn preflight_context<'a>(
     s: &'a Session,
-    indices: &[usize],
+    indices: Option<&[usize]>,
     cache: Option<&mut PreviewArtCache>,
     changed_plates: &BTreeSet<vectorcraft_doc::NodeId>,
 ) -> Result<PreflightContext<'a>> {
     let state = s.doc()?;
-    let settings =
-        json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
+    let settings = if let Some(indices) = indices {
+        json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } })
+    } else {
+        json!({})
+    };
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &state.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
@@ -446,9 +451,14 @@ pub(super) fn preflight_context<'a>(
     let filled = full.with_artboard_fills(0..full.artboards.len());
     let mut pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(&full), &set).map_err(|e| pdf_error("document.preflight", e))?;
     let pages = printed_areas_with_transforms(&pv);
+    let saved_artboards = (indices.is_none() && !matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore)).then(|| {
+        let mut seen = BTreeSet::new();
+        pv.sheets.iter().filter_map(|sheet| sheet.artboard).filter(|index| seen.insert(*index)).collect()
+    });
+    pv.setting_notes.extend(super::printadvanced::bitmap_notes("document.preflight", filled.as_ref().unwrap_or(&full), &set)?);
     pv.warnings.append(&mut pv.setting_notes);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings })
+    Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings, saved_artboards })
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.

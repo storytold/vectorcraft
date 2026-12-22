@@ -481,6 +481,29 @@ fn save_keeps_the_remembered_transparency_dither() {
     assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
 }
 
+/// The panes and the saved file show the artboard's background color, and the remembered
+/// `includeArtboardFill: false`, which the dialog has no field for, leaves it out of both.
+#[test]
+fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    for (include, corner) in [(true, [0, 0, 255, 255]), (false, [0, 0, 0, 0])] {
+        app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": include})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty(), "the panes asked for their pictures");
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "panes, includeArtboardFill {include}");
+        save(&mut app);
+        let path = dir.join("Untitled-1.png");
+        assert_eq!(pixels(&path).get_pixel(0, 0).0, corner, "file, includeArtboardFill {include}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
+    }
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");
