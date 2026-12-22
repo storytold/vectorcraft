@@ -1055,6 +1055,16 @@ fn undo_of_a_pattern_in_a_document_of_the_other_mode_gives_that_documents_defaul
 }
 
 #[test]
+fn undo_of_a_pattern_changes_only_the_paint_that_takes_its_place() {
+    let mut s = session();
+    run(&mut s, "file.documentColorMode", json!({"mode": "cmyk", "convert": false}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    assert_eq!(s.paint.stroke, shipped(ColorMode::Rgb).1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), (shipped(ColorMode::Cmyk).0, shipped(ColorMode::Rgb).1));
+}
+
+#[test]
 fn a_converted_default_look_is_still_the_default_in_the_next_document() {
     let mut s = session();
     run(&mut s, "file.new", json!({"width": 400, "height": 300}));

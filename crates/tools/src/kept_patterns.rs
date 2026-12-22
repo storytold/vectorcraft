@@ -369,9 +369,21 @@ impl PaintDefaults {
     /// Give an untouched default fill or stroke the shipped color of `mode`, when its color is of the
     /// other mode. A paint chosen since the last reset stays as it is.
     pub fn follow_color_mode(&mut self, mode: ColorMode) {
+        self.follow_mode_in(mode, true, true);
+    }
+
+    /// [`PaintDefaults::follow_color_mode`] for the fill, the stroke or both.
+    fn follow_mode_in(&mut self, mode: ColorMode, fill: bool, stroke: bool) {
+        if !fill && !stroke {
+            return;
+        }
         let shipped = Appearance::default_art_for_mode(mode);
-        self.patterns.fill.follow(&mut self.fill, &shipped.fill_paint(), mode);
-        self.patterns.stroke.follow(&mut self.stroke, &shipped.stroke_paint(), mode);
+        if fill {
+            self.patterns.fill.follow(&mut self.fill, &shipped.fill_paint(), mode);
+        }
+        if stroke {
+            self.patterns.stroke.follow(&mut self.stroke, &shipped.stroke_paint(), mode);
+        }
     }
 
     /// Leave no paint of a pattern that `d`, the document in front (session id `front`), lacks: the
@@ -383,15 +395,13 @@ impl PaintDefaults {
     /// The fill and stroke look back over at most 30 patterns, falling back to the paint they had
     /// before any of them.
     ///
-    /// When `d` has just come to the front, or a paint has just taken a pattern's place, an untouched
-    /// default fill or stroke also takes the color mode of `d` ([`PaintDefaults::follow_color_mode`]).
+    /// An untouched default fill or stroke also takes the color mode of `d` when `d` has just come to
+    /// the front, or when that paint has just taken a pattern's place ([`PaintDefaults::follow_color_mode`]).
     pub fn settle_patterns(&mut self, d: &Document, front: u64, redone: bool) {
         let before = |seen: &[Paint], _: &Paint| seen.iter().rev().find(|p| !p.lacks(d)).cloned().unwrap_or(Paint::None);
         let fill = self.patterns.fill.settle(&mut self.fill, d, front, redone, before);
         let stroke = self.patterns.stroke.settle(&mut self.stroke, d, front, redone, before);
-        if fill || stroke {
-            self.follow_color_mode(d.color_mode);
-        }
+        self.follow_mode_in(d.color_mode, fill, stroke);
         let (fill, stroke) = (&self.fill, &self.stroke);
         self.patterns.template.settle(&mut self.appearance, d, front, redone, |_, now| {
             let mut a = now.clone()?;
