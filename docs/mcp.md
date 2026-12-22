@@ -11603,7 +11603,7 @@ becomes art beside it, with its raster effects, the fill under the clipped art a
 that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
 that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
 effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
-shape the region. A Pathfinder effect on a clipping group is baked into the region too, as the shapes the operation leaves (symbol instances and the painted frames of area type and type on a path take no part in it, and type without a geometry effect takes part by its glyphs alone);
+shape the region. A Pathfinder effect on a clipping group is baked into the region too, as the shapes the operation leaves (images, symbol instances and the painted frames of area type and type on a path take no part in it, and type that no geometry effect reshapes takes part by its glyphs alone);
 Crop Marks, Vector Halftone, 3D effects and Trap leave the region as it is (VectorCraft's own rule). Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
 fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
