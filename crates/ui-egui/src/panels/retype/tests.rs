@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
-use super::{ID, Size, show};
+use super::{Found, ID, Size, show};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
