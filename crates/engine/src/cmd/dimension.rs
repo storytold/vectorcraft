@@ -594,7 +594,7 @@ fn kept_paint(c: [u8; 3], mode: ColorMode, kept: &mut Option<DimensionInk>) -> P
 }
 
 /// Whether `c` is a CMYK color with every component from 0 to 1, as a kept color must be.
-pub(crate) fn cmyk_ink(c: Color) -> bool {
+pub fn cmyk_ink(c: Color) -> bool {
     matches!(c, Color::Cmyk { c, m, y, k } if [c, m, y, k].iter().all(|v| (0.0..=1.0).contains(v)))
 }
 

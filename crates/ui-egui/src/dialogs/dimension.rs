@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use vectorcraft_doc::dimension::{ArrowStyle, DimensionInk, DimensionInks, DimensionOptions};
 use vectorcraft_doc::{Arrowhead, ColorMode, NodeId};
-use vectorcraft_engine::cmd::dimension_option_paint;
+use vectorcraft_engine::cmd::{dimension_cmyk_ink, dimension_option_paint};
 use vectorcraft_text::FontDb;
 
 /// The key of the Tool Options dialog: its id on the host and the name `ui.dialog.set` and the control channel know it by.
@@ -412,7 +412,7 @@ fn option_bytes(color: Srgba) -> [u8; 3] {
 
 pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> Srgba {
     let rgb = option_bytes(color);
-    if let Some(ink) = ink.filter(|ink| ink.option == rgb) {
+    if let Some(ink) = ink.filter(|ink| ink.option == rgb && dimension_cmyk_ink(ink.color)) {
         return srgba(&ink.color);
     }
     let settings = color_key();
@@ -1179,6 +1179,8 @@ mod tests {
         let stored = vectorcraft_color::Color::BLACK;
         let rich = crate::panels::color::printable_color(true, stored);
         let paint = dimension_option_paint([0, 0, 0], ColorMode::Cmyk).color().unwrap();
+        let invalid = DimensionInk { option: [0, 0, 0], color: vectorcraft_color::Color::rgb8(255, 0, 0) };
+        assert_eq!(printed_picker_color(srgba(&stored), Some(invalid)), srgba(&paint));
         let mut panel = Panel::new(app, properties_section);
         panel.room(egui::vec2(1000.0, 1400.0));
         panel.frame();
