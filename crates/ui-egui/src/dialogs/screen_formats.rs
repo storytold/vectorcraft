@@ -555,7 +555,8 @@ pub(crate) fn settings(
     let id = shown_format(fields);
     let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
     // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too,
-    // and `none` and `transparent` alike for no color.
+    // and `none` and `transparent` alike for no color. An edit of another row keeps the color in the form it has.
+    let stored = ["background", "matte"].map(|key| (key, mine.get(key).cloned()));
     for (key, choices) in [("background", png_options::BACKGROUNDS), ("matte", png_options::MATTES)] {
         let Some(value) = mine.get_mut(key) else { continue };
         if value.as_str().is_some_and(|text| ["none", "transparent"].iter().any(|word| text.eq_ignore_ascii_case(word))) {
@@ -612,7 +613,15 @@ pub(crate) fn settings(
             if shown.changed
                 && let Some(values) = shown.values
             {
-                changed = Some(form::json_of(&params, &values));
+                let mut next = form::json_of(&params, &values);
+                for (key, color) in &stored {
+                    if let (Some(color), Some(value)) = (color, next.get_mut(*key))
+                        && mine.get(*key) == Some(value)
+                    {
+                        *value = color.clone();
+                    }
+                }
+                changed = Some(next);
             }
             picking = shown.pick_color.map(|request| (id, request));
         }
@@ -787,6 +796,11 @@ mod tests {
             let mut panel = export_panel();
             set(&panel, "settings", json!({"png": {"background": background}}));
             show_settings(&mut panel, "png", &[]);
+
+            panel.click_role("Interlaced", Role::CHECK_BOX);
+            panel.frame();
+            let png = fields(&panel)["settings"]["png"].clone();
+            assert_eq!((&png["interlaced"], &png["background"]), (&json!(true), &background), "another option's edit keeps the color's form");
 
             let picker = press_swatch(&mut panel, "Background Color:");
             assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
