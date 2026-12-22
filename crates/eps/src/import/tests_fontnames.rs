@@ -58,13 +58,28 @@ fn abbreviated_styles_in_postscript_names_are_spelled_out() {
 }
 
 /// A family can hold hyphens: the name splits before the part that names the style, not at its
-/// first hyphen (#13177).
+/// first hyphen, and a name with several hyphens and no such part is all family (#13177).
 #[test]
 fn a_missing_font_keeps_the_hyphenated_part_of_its_family() {
     assert_eq!(crate::family_style("28-Days-Later-Regular"), ("28 Days Later".to_string(), "Regular".to_string()));
     assert_eq!(crate::family_style("Zed-Grotesk-BoldItalic"), ("Zed Grotesk".to_string(), "Bold Italic".to_string()));
-    // No part names a style: the name splits at its first hyphen, as before.
+    // No part names a style: a name with one hyphen splits at it, as before; one with more is all
+    // family, in Regular.
     assert_eq!(crate::family_style("MyriadPro-BoldCond"), ("Myriad Pro".to_string(), "Bold Condensed".to_string()));
+    assert_eq!(crate::family_style("Black-Ops-One"), ("Black Ops One".to_string(), "Regular".to_string()));
+    // Shown type and the `.ai` text readers name the font the same way. With 28 Days Later
+    // installed under another PostScript name, the name is kept as well, so only the family and
+    // style are compared; the made-up names are installed nowhere.
+    let (family, style, _, _) = crate::import::text::document_font_kept("28-Days-Later-Regular", None, None);
+    assert_eq!((family.as_str(), style.as_str()), ("28 Days Later", "Regular"));
+    assert_eq!(
+        crate::import::text::document_font_kept("Zqx-Hyphen-Fixture-Regular", None, None),
+        ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, None)
+    );
+    assert_eq!(
+        crate::import::text::document_font_kept("Zqx-Hyphen-Fixture", None, None),
+        ("Zqx Hyphen Fixture".to_string(), "Regular".to_string(), None, None)
+    );
 }
 
 /// A face of that exact PostScript name gives its own family and style, however the name splits
