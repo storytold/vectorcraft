@@ -2379,7 +2379,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     }
     // Walk only pattern tiles reached by the artwork or its symbol definitions. The same
     // symbol scan, memoized definitions and shared node budget apply inside those tiles.
-    // Newly encountered pattern references are queued once, including nested patterns.
+    // Newly encountered pattern references are queued, including nested patterns.
     if scan.patterns_pending.is_empty() && scan.brushes_pending.is_empty() {
         return false;
     }
@@ -2389,14 +2389,15 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     }
     // Tiles and brush artwork are drawn through a placement that is not known here.
     scan.geometry_known = false;
+    let mut inspected = HashSet::new();
     loop {
         if let Some(name) = scan.patterns_pending.pop() {
+            let direct = scan.patterns_direct.contains(&name);
+            if !inspected.insert((name.clone(), direct)) {
+                continue;
+            }
             let Some(pattern) = patterns.get(name.as_str()) else { continue };
-            if pattern
-                .art
-                .iter()
-                .any(|tile| o.shows_transparency(doc, tile) || o.draws_see_through_image(tile) || scan.draws_transparent_symbol(tile))
-            {
+            if scan.inspect_pattern(&name, &pattern.art, direct) {
                 return true;
             }
         } else if let Some((brush, closed)) = scan.brushes_pending.pop() {
@@ -2406,6 +2407,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
                 }
                 _ => brush.art(),
             };
+            scan.pattern_scope = true;
             for art in art {
                 let count = art.count_with_masks() as u64;
                 if count > scan.nodes_left {
@@ -2416,6 +2418,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
                     return true;
                 }
             }
+            scan.pattern_scope = false;
         } else {
             break;
         }
@@ -2424,9 +2427,12 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     // Some prepared tile artwork (such as an outlined brush stroke) is transparent even
     // when its stored symbol or stroke is opaque. Keep the existing preparation for this
     // check, but remove unreachable tiles before any of their art can be expanded.
+    if scan.patterns_direct.is_empty() && scan.patterns_prepared.is_empty() {
+        return false;
+    }
     let mut reachable = doc.clone();
     reachable.patterns.retain(|p| scan.patterns_seen.contains(&p.name));
-    if reachable.patterns.is_empty() {
+    if !reachable.patterns.iter().any(|p| scan.needs_prepared_pattern(&p.name)) {
         return false;
     }
     let mut scratch = Scratch::new(reachable, o.clone());
@@ -2436,6 +2442,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         .doc
         .patterns
         .iter()
+        .filter(|p| scan.needs_prepared_pattern(&p.name))
         .flat_map(|p| &p.art)
         .any(|tile| scratch.o.shows_transparency(&scratch.doc, tile) || scratch.o.draws_see_through_image(tile))
 }
@@ -2453,7 +2460,14 @@ struct SymbolScan<'a> {
     geometry_known: bool,
     /// Pattern tiles encountered in the visible artwork and its symbol definitions.
     patterns_seen: HashSet<String>,
+    /// References that the ordinary path/compound fill expansion does not reach.
+    patterns_direct: HashSet<String>,
+    /// Tiles containing symbol or brush art whose prepared appearance needs checking.
+    patterns_prepared: HashSet<String>,
     patterns_pending: Vec<String>,
+    /// The current tile and whether nested fills share its unexpanded use.
+    current_pattern: Option<String>,
+    pattern_scope: bool,
     brushes: BrushLookup,
     brushes_seen: HashSet<(String, Option<Arc<str>>, bool)>,
     brushes_pending: Vec<(Arc<Brush>, bool)>,
@@ -2478,7 +2492,11 @@ impl<'a> SymbolScan<'a> {
             as_defined: HashMap::new(),
             geometry_known: true,
             patterns_seen: HashSet::new(),
+            patterns_direct: HashSet::new(),
+            patterns_prepared: HashSet::new(),
             patterns_pending: vec![],
+            current_pattern: None,
+            pattern_scope: false,
             brushes: BrushLookup::default(),
             brushes_seen: HashSet::new(),
             brushes_pending: vec![],
@@ -2488,16 +2506,43 @@ impl<'a> SymbolScan<'a> {
         }
     }
 
-    fn collect_pattern(&mut self, paint: &Paint) {
-        if let Paint::Pattern { pattern, .. } = paint
-            && self.patterns_seen.insert(pattern.clone())
-        {
-            self.patterns_pending.push(pattern.clone());
+    fn collect_pattern(&mut self, paint: &Paint, direct: bool) {
+        if let Paint::Pattern { pattern, .. } = paint {
+            let first = self.patterns_seen.insert(pattern.clone());
+            let newly_direct = direct && self.patterns_direct.insert(pattern.clone());
+            if first || newly_direct {
+                self.patterns_pending.push(pattern.clone());
+            }
         }
+    }
+
+    fn inspect_pattern(&mut self, name: &str, art: &[Arc<Node>], direct: bool) -> bool {
+        self.current_pattern = Some(name.to_owned());
+        self.pattern_scope = direct;
+        let shows = art.iter().any(|tile| {
+            (direct && (self.o.shows_transparency(self.doc, tile) || self.o.draws_see_through_image(tile))) || self.draws_transparent_symbol(tile)
+        });
+        self.current_pattern = None;
+        self.pattern_scope = false;
+        shows
+    }
+
+    fn mark_prepared_pattern(&mut self) {
+        if let Some(name) = &self.current_pattern {
+            self.patterns_prepared.insert(name.clone());
+        }
+    }
+
+    fn needs_prepared_pattern(&self, name: &str) -> bool {
+        self.patterns_direct.contains(name) || self.patterns_prepared.contains(name)
     }
 
     /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
     fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
+        self.draws_transparent_symbol_at(n, false)
+    }
+
+    fn draws_transparent_symbol_at(&mut self, n: &Node, painted_clip: bool) -> bool {
         if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
         }
@@ -2506,7 +2551,17 @@ impl<'a> SymbolScan<'a> {
                 if !item.visible() || item.paint().is_none() || matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0) {
                     continue;
                 }
-                self.collect_pattern(item.paint());
+                // Ordinary path and compound fills already had their tile expansion pass.
+                // Discover symbols inside those tiles, without treating their raw art as a
+                // fresh reason to expand them again. Clips, strokes and other uses do not
+                // have that pass, nor do symbol or brush definitions.
+                let ordinary_fill = matches!(item, AppearanceItem::Fill(_))
+                    && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                    && !painted_clip
+                    && !n.is_clipping_path()
+                    && self.path.is_empty()
+                    && !self.pattern_scope;
+                self.collect_pattern(item.paint(), !ordinary_fill);
                 if let AppearanceItem::Stroke(s) = item
                     && let Some(name) = &s.brush
                     && let Some(brush) = self.brushes.stroke(self.doc, s)
@@ -2521,6 +2576,7 @@ impl<'a> SymbolScan<'a> {
                         && s.dash.is_none()
                         && matches!(&n.kind, NodeKind::Path { path, .. } if !path.subpaths.is_empty() && path.subpaths.iter().all(|sub| sub.closed))
                         && n.stroke_path().is_some_and(|path| !vectorcraft_brush::pattern_has_open_tracks(&path));
+                    self.mark_prepared_pattern();
                     if self.brushes_seen.insert((name.clone(), s.brush_placement.clone(), closed)) {
                         self.brushes_pending.push((brush, closed));
                     }
@@ -2531,9 +2587,9 @@ impl<'a> SymbolScan<'a> {
                     if run.text.is_empty() || run.inline.is_some() {
                         continue;
                     }
-                    self.collect_pattern(&run.style.fill);
+                    self.collect_pattern(&run.style.fill, true);
                     if run.style.stroke_width > 0.0 {
-                        self.collect_pattern(&run.style.stroke);
+                        self.collect_pattern(&run.style.stroke, true);
                     }
                 }
             }
@@ -2547,7 +2603,7 @@ impl<'a> SymbolScan<'a> {
             return false;
         }
         if let NodeKind::Text(t) = &n.kind {
-            if n.type_path_shape().is_some_and(|shape| self.draws_transparent_symbol(&shape)) {
+            if n.type_path_shape().is_some_and(|shape| self.draws_transparent_symbol_at(&shape, true)) {
                 return true;
             }
             if t.runs.iter().any(|run| run.inline.is_some()) {
@@ -2567,9 +2623,10 @@ impl<'a> SymbolScan<'a> {
             }
         }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
-            return n.children().into_iter().flatten().any(|c| self.draws_transparent_symbol(c));
+            return n.children().into_iter().flatten().enumerate().any(|(i, c)| self.draws_transparent_symbol_at(c, i == 0 && n.clips()));
         };
         let Some(s) = self.symbols.symbol(name) else { return false };
+        self.mark_prepared_pattern();
         if let Some(at) = self.path.iter().position(|p| p == name) {
             self.cut = self.cut.min(at);
             return false;
@@ -3365,6 +3422,38 @@ mod tests {
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
         assert!(!symbol_art_shows_transparency(&d, &options), "an unpainted clipping path does not count");
+    }
+
+    #[test]
+    fn pattern_preflight_distinguishes_ordinary_fills_and_painted_clips() {
+        let region = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(region.width(), region.height());
+        let mut tile_art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        tile_art.opacity = 0.5;
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile_art)]));
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let ordinary = Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, ordinary).unwrap();
+        let options = FlattenOptions::default();
+        assert!(!symbol_art_shows_transparency(&d, &options), "ordinary fills already have their expansion pass");
+
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(paint, Paint::None, 0.0));
+        clip.set_clipping_path(true);
+        let opaque = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 25.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(opaque)], clip: true });
+        d.insert(Some(layer), 1, group).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "a painted clip sharing the ordinary fill's tile still counts");
+        Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[1]).visible = false;
+        assert!(!symbol_art_shows_transparency(&d, &options), "the hidden clip no longer paints the tile");
     }
 
     #[test]
