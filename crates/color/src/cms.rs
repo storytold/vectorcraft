@@ -676,6 +676,13 @@ pub fn profiles_generation() -> u64 {
     PROFILES_GENERATION.load(Ordering::Relaxed)
 }
 
+/// Whether ICC files `a` and `b` are one CMYK profile: the same bytes, or both the profile of one
+/// built-in press, which versions of the app pack differently. Inks need no conversion between them.
+pub fn same_cmyk_profile(a: &[u8], b: &[u8]) -> bool {
+    let press = |bytes| IccProfile::from_bytes(None, bytes).ok()?.builtin_cmyk();
+    a == b || press(a).is_some_and(|name| press(b) == Some(name))
+}
+
 /// Profile `name` as an ICC file to embed in an export: any RGB or CMYK profile of [`profiles`]
 /// (by its current or legacy name), or [`GRAY`]. Built-in profiles are written in code from the
 /// CMS: the RGB spaces from their primaries, the CMYK spaces as lookup tables sampled from their
@@ -908,8 +915,10 @@ impl Cms {
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
         let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
         let matches_destination = match &self.cmyk {
-            CmykSpace::Icc(_) => source.same_source_profile(self, ProfileKind::Cmyk),
-            CmykSpace::Device | CmykSpace::Generic(_) => profile.is_builtin_cmyk(&self.settings.cmyk),
+            CmykSpace::Icc(own) => {
+                source.same_source_profile(self, ProfileKind::Cmyk) || own.builtin_cmyk().is_some_and(|name| profile.builtin_cmyk() == Some(name))
+            }
+            CmykSpace::Device | CmykSpace::Generic(_) => profile.builtin_cmyk() == Some(self.settings.cmyk.as_str()),
         };
         if matches_destination {
             let [c, m, y, k] = values;

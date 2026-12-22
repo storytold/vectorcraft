@@ -1,5 +1,5 @@
 //! ICC profiles through `craft-cms` (pure Rust): built-in RGB spaces and user-supplied `.icc` files,
-//! and the profiles exports embed ([`encode_builtin`]), written in code from the CMS.
+//! and the profiles exports embed ([`super::icc_bytes`]), written in code from the CMS.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,7 +35,8 @@ enum Lookup {
     /// whole transform gives neighbouring shadows the same result.
     Exact,
     /// Through a lookup table over the whole transform, for many pixels: about three times as
-    /// fast, within about one 8-bit step from CMYK to sRGB.
+    /// fast. From a CMYK press to sRGB it is off by a third of an 8-bit step on average, and by up
+    /// to seven where one channel is at the edge of sRGB.
     Table,
 }
 
@@ -93,11 +94,11 @@ pub struct IccProfile {
     /// Unique to this instance: never reused, unlike its name or address.
     id: u64,
     pub kind: ProfileKind,
-    /// The file it was loaded from (empty for profiles made in code).
-    source: Vec<u8>,
+    /// The file it was loaded from (`None` for profiles made in code). Shared with `profile`.
+    source: Option<Arc<Vec<u8>>>,
     identity: OnceLock<String>,
-    /// Whether this holds the paper and tables of the built-in CMYK space it is named after.
-    generated_cmyk: OnceLock<bool>,
+    /// The built-in CMYK space this is named after, when it holds that space's paper and tables.
+    generated_cmyk: OnceLock<Option<&'static str>>,
     /// The source black in linear ProPhoto, measured with each intent's transform.
     source_black: [OnceLock<Option<f32>>; 4],
     catalog_lifetime: CatalogLifetime,
@@ -137,11 +138,78 @@ impl std::fmt::Debug for IccProfile {
 }
 
 /// The profile's description, if it has one.
-fn description(p: &Profile) -> Option<String> {
-    Some(p.description.trim_matches(char::from(0)).trim().to_string()).filter(|s| !s.is_empty())
+fn description(p: &Profile) -> Option<&str> {
+    Some(p.description.trim_matches(char::from(0)).trim()).filter(|s| !s.is_empty())
 }
 
-/// Whether two profiles have the same media white and convert through the same tables. Curves that
+/// `x` limited to 0..1. A value that is not a number, which a malformed curve or an input that
+/// isn't one gives, is 0.
+fn unit(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
+}
+
+/// Most bytes an ICC file may take.
+const MAX_PROFILE: usize = 10 << 20;
+/// Most values the lookup tables of a profile may hold together. A press profile has under a
+/// million; each transform built from the profile copies the tables it uses.
+const MAX_TABLE_VALUES: usize = 10_000_000;
+
+/// Refuse a file whose header says it is something this module can't convert with: craft-cms reads
+/// an unknown connection space as XYZ, and keeps unknown classes and versions.
+fn check_header(bytes: &[u8]) -> Result<(), CmsError> {
+    let bad = |what: &str| Err(CmsError::BadProfile(format!("its {what} isn't supported")));
+    if bytes.len() >= MAX_PROFILE {
+        return Err(CmsError::BadProfile(format!("it takes {} MB or more", MAX_PROFILE >> 20)));
+    }
+    if !bytes.get(8).is_some_and(|major| (2..=4).contains(major)) {
+        return bad("ICC version");
+    }
+    if !matches!(bytes.get(12..16), Some(b"scnr" | b"mntr" | b"prtr" | b"spac" | b"link" | b"abst" | b"nmcl")) {
+        return bad("profile class");
+    }
+    // A device link names its destination there, and is refused later.
+    if bytes.get(12..16) != Some(b"link") && !matches!(bytes.get(20..24), Some(b"XYZ " | b"Lab ")) {
+        return bad("connection space");
+    }
+    Ok(())
+}
+
+/// The data of tag `sig` in ICC `bytes`.
+fn tag_data<'a>(bytes: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
+    let entries = bytes.get(132..)?.chunks_exact(12).take(be32(bytes, 128)?);
+    let entry = entries.into_iter().find(|e| e.starts_with(sig))?;
+    let offset = be32(entry, 4)?;
+    bytes.get(offset..offset.checked_add(be32(entry, 8)?)?)
+}
+
+fn be32(b: &[u8], at: usize) -> Option<usize> {
+    b.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize)
+}
+
+/// The Unicode name of an ICC v2 `desc` tag, which craft-cms doesn't read. A file may leave the
+/// ASCII one empty.
+fn unicode_description(bytes: &[u8]) -> Option<String> {
+    let tag = tag_data(bytes, b"desc").filter(|t| t.starts_with(b"desc"))?;
+    // After the ASCII name: a language code, the length in UTF-16 units, and the text.
+    let at = be32(tag, 8)?.checked_add(12)?;
+    let start = at.checked_add(8)?;
+    let text = tag.get(start..start.checked_add(be32(tag, at.checked_add(4)?)?.checked_mul(2)?)?)?;
+    let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// The tone curve the `cicp` tag of an input or display RGB profile names, which takes the place of
+/// the file's own curves. `None` for PQ and HLG, which no ICC curve stands for: such a file
+/// converts with the curves it carries.
+fn cicp_curves(bytes: &[u8], p: &Profile) -> Option<[Curve; 3]> {
+    if p.color_space != ColorSpace::Rgb || !matches!(p.class, ProfileClass::Input | ProfileClass::Display) {
+        return None;
+    }
+    let tag = tag_data(bytes, b"cicp").filter(|t| t.starts_with(b"cicp"))?;
+    craft_cms::builtin::cicp_rgb(1, u16::from(*tag.get(9)?), false)?.trc
+}
+
+/// Whether two CMYK profiles have the same paper and convert through the same tables. Curves that
 /// change nothing don't count.
 fn same_tables(a: &Profile, b: &Profile) -> bool {
     let same = |a: &Option<Lut>, b: &Option<Lut>| match (a, b) {
@@ -152,7 +220,10 @@ fn same_tables(a: &Profile, b: &Profile) -> bool {
         (None, None) => true,
         _ => false,
     };
-    a.white_point == b.white_point && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
+    a.pcs == b.pcs
+        && a.class == b.class
+        && a.white_point == b.white_point
+        && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
 }
 
 impl IccProfile {
@@ -161,20 +232,27 @@ impl IccProfile {
         self.id
     }
 
-    pub fn from_profile(name: Option<String>, profile: Profile) -> Result<Self, CmsError> {
+    /// `profile` as made in code. One changed since it was made must have been encoded again
+    /// ([`Profile::with_encoded_bytes`]): its file is what gets embedded.
+    pub(super) fn from_profile(name: Option<String>, mut profile: Profile) -> Result<Self, CmsError> {
         let kind = match profile.color_space {
             ColorSpace::Rgb => ProfileKind::Rgb,
             ColorSpace::Cmyk => ProfileKind::Cmyk,
             ColorSpace::Gray => ProfileKind::Gray,
             other => return Err(CmsError::Unsupported(format!("profile colour space {other:?} is not RGB, CMYK or Gray"))),
         };
-        let name = name.or_else(|| description(&profile)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
+        // A display's white is the connection space's. ICC v4 has its media white say so, but some
+        // files, such as those earlier versions wrote, name D65 there.
+        if profile.class == ProfileClass::Display {
+            profile.white_point = Builtin::Srgb.profile().white_point;
+        }
+        let name = name.or_else(|| description(&profile).map(str::to_string)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             name,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
-            source: Vec::new(),
+            source: None,
             identity: OnceLock::new(),
             generated_cmyk: OnceLock::new(),
             source_black: Default::default(),
@@ -190,6 +268,7 @@ impl IccProfile {
     }
 
     pub fn from_bytes(name: Option<String>, bytes: &[u8]) -> Result<Self, CmsError> {
+        check_header(bytes)?;
         if !localized_text_fits(bytes) {
             return Err(CmsError::BadProfile(format!("its localized names take more than {} KB", MAX_LOCALIZED_TEXT >> 10)));
         }
@@ -199,8 +278,23 @@ impl IccProfile {
                 String::from_utf8_lossy(&tag.to_be_bytes())
             )));
         }
-        let p = Profile::parse(bytes).map_err(|e| CmsError::BadProfile(e.to_string()))?;
-        Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
+        let mut p = Profile::parse(bytes).map_err(|e| CmsError::BadProfile(e.to_string()))?;
+        let stages = p.a2b.iter().chain(&p.b2a).flatten().flat_map(|lut| &lut.stages);
+        let values: usize = stages.map(|s| if let Stage::Clut(table) = s { table.data().len() } else { 0 }).sum();
+        if values > MAX_TABLE_VALUES {
+            return Err(CmsError::BadProfile("its lookup tables are too large".into()));
+        }
+        // The file, which the changes below leave as it is.
+        let source = p.to_bytes();
+        if description(&p).is_none()
+            && let Some(name) = unicode_description(bytes)
+        {
+            p.description = name;
+        }
+        if let Some(curves) = cicp_curves(bytes, &p) {
+            p.trc = Some(curves);
+        }
+        Ok(Self { source: Some(source), ..Self::from_profile(name, p)? })
     }
 
     pub(super) fn with_document_lifetime(mut self) -> Self {
@@ -210,36 +304,31 @@ impl IccProfile {
 
     /// The profile as an ICC file: the bytes it was loaded from, else encoded.
     pub fn bytes(&self) -> Result<Vec<u8>, CmsError> {
-        Ok(if self.source.is_empty() { encode(&self.profile) } else { self.source.clone() })
+        Ok(self.source.as_ref().map_or_else(|| encode(&self.profile), |file| file.to_vec()))
     }
 
     pub(super) fn identity(&self) -> &str {
         self.identity.get_or_init(|| {
-            let digest = if self.source.is_empty() { Sha256::digest(encode(&self.profile)) } else { Sha256::digest(&self.source) };
+            let digest = self.source.as_ref().map_or_else(|| Sha256::digest(encode(&self.profile)), |file| Sha256::digest(file.as_slice()));
             format!("icc:{digest:x}")
         })
     }
 
-    /// Whether this is the profile generated for the built-in CMYK space `name`: its description,
-    /// paper and tables. Not its bytes: files of earlier versions pack the same tables differently.
-    pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
-        description(&self.profile).is_some_and(|d| d == name) && self.is_generated_cmyk()
-    }
-
-    fn is_generated_cmyk(&self) -> bool {
+    /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
+    /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
+    /// tables differently.
+    pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
         *self.generated_cmyk.get_or_init(|| {
-            self.kind == ProfileKind::Cmyk
-                && description(&self.profile)
-                    .filter(|name| super::BUILTIN_CMYK.contains(&name.as_str()))
-                    .and_then(|name| super::builtin_icc_bytes(&name).ok())
-                    .and_then(|bytes| Profile::parse(&bytes).ok())
-                    .is_some_and(|generated| same_tables(&self.profile, &generated))
+            let own = description(&self.profile).filter(|_| self.kind == ProfileKind::Cmyk)?;
+            let name = super::BUILTIN_CMYK.into_iter().find(|name| *name == own)?;
+            let generated = Profile::parse(&super::builtin_icc_bytes(name).ok()?).ok()?;
+            same_tables(&self.profile, &generated).then_some(name)
         })
     }
 
     /// The generated perceptual and saturation tables already map zero to press black.
     fn has_generated_cmyk_tables(&self) -> bool {
-        !self.source.is_empty() && self.is_generated_cmyk()
+        self.source.is_some() && self.builtin_cmyk().is_some()
     }
 
     fn channels(&self) -> usize {
@@ -274,7 +363,7 @@ impl IccProfile {
         let xf = self.to_xf(intent)?;
         let mut dst = [0.0f32; 3];
         xf.eval_fast(v, &mut dst).ok()?;
-        Some(dst.map(|x| x.clamp(0.0, 1.0)))
+        Some(dst.map(unit))
     }
 
     /// Device pixels `v` (RGB / CMYK / Gray, 0..1, the profile's channels a pixel, any number of
@@ -290,7 +379,7 @@ impl IccProfile {
             .get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent, Lookup::Table))
             .clone()?;
         xf.convert_f32(v, n, dst, 3, false).ok()?;
-        dst.iter_mut().for_each(|x| *x = x.clamp(0.0, 1.0));
+        dst.iter_mut().for_each(|x| *x = unit(*x));
         Some(())
     }
 
@@ -299,7 +388,7 @@ impl IccProfile {
         let xf = self.inverse_xf(intent)?;
         let mut dst = vec![0.0f32; self.channels()];
         xf.eval_fast(&rgb, &mut dst).ok()?;
-        Some(dst.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
+        Some(dst.into_iter().map(unit).collect())
     }
 
     /// sRGB → device values with black-point compensation when `bpc` asks for it and the intent is
@@ -318,10 +407,10 @@ impl IccProfile {
         let mut linear = [0.0f32; 3];
         transform.into.eval_fast(&rgb, &mut linear).ok()?;
         let [from, to] = transform.black.unwrap_or_default();
-        let linear = remap_black(linear, from, to).map(|x| x.clamp(0.0, 1.0));
+        let linear = remap_black(linear, from, to).map(unit);
         let mut out = vec![0.0f32; self.channels()];
         transform.out_of.eval_fast(&linear, &mut out).ok()?;
-        Some(out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect())
+        Some(out.into_iter().map(unit).collect())
     }
 
     /// Device values (RGB / CMYK / Gray, 0..1) → `dest`'s RGB, converted directly with `intent`:
@@ -335,14 +424,14 @@ impl IccProfile {
         src.resize(self.channels(), 0.0);
         let mut lin = [0.0f32; 3];
         t.to_linear.eval_fast(&src, &mut lin).ok()?;
-        let Some(to_dest) = &t.to_dest else { return Some(lin.map(|x| x.clamp(0.0, 1.0))) };
+        let Some(to_dest) = &t.to_dest else { return Some(lin.map(unit)) };
         if t.black > 0.0 {
             lin = lin.map(|x| (x - t.black) / (1.0 - t.black));
         }
-        let lin = lin.map(|x| x.clamp(0.0, 1.0));
+        let lin = lin.map(unit);
         let mut out = [0.0f32; 3];
         to_dest.eval_fast(&lin, &mut out).ok()?;
-        Some(out.map(|x| x.clamp(0.0, 1.0)))
+        Some(out.map(unit))
     }
 
     /// Convert a device pixel to D50 Lab through the linear transform into ProPhoto RGB.
@@ -454,10 +543,10 @@ impl IccProfile {
         let mut lin = [0.0f32; 3];
         t.into.eval_fast(v, &mut lin).ok()?;
         let [from, to] = t.black.unwrap_or_default();
-        let lin = remap_black(lin, from, to).map(|x| x.clamp(0.0, 1.0));
+        let lin = remap_black(lin, from, to).map(unit);
         let mut out = vec![0.0f32; dest.channels()];
         t.out_of.eval_fast(&lin, &mut out).ok()?;
-        Some((out.into_iter().map(|x| x.clamp(0.0, 1.0)).collect(), t.black.is_none()))
+        Some((out.into_iter().map(unit).collect(), t.black.is_none()))
     }
 
     fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
@@ -521,15 +610,15 @@ fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f
     lum.is_finite().then(|| lum.clamp(0.0, 0.5))
 }
 
-/// The colorants of RGB profile `p` with linear tone curves and no tables; `None` when `p` has no
-/// colorants or tone curves.
+/// The colorants of RGB profile `p` with linear tone curves; `None` when colors don't convert into
+/// `p` through its colorants and tone curves, but through tables, or not at all.
 fn linear_rgb(p: &Profile) -> Option<Profile> {
-    if p.color_space != ColorSpace::Rgb || p.matrix.is_none() || p.trc.is_none() {
+    if p.color_space != ColorSpace::Rgb || p.matrix.is_none() || p.trc.is_none() || p.b2a.iter().any(Option::is_some) {
         return None;
     }
     let mut linear = p.clone();
     linear.trc = Some([Curve::Identity, Curve::Identity, Curve::Identity]);
-    (linear.a2b, linear.b2a) = Default::default();
+    linear.a2b = Default::default();
     Some(linear.with_encoded_bytes())
 }
 
@@ -624,15 +713,13 @@ pub(super) fn gray_profile(name: &str) -> Profile {
 }
 
 /// The first tag signature the tag table of ICC `bytes` lists twice, which the ICC
-/// specification forbids. The parser reads every entry of the table, so a profile listing one
-/// description, copyright or table tag thousands of times, each pointing at the same large data,
-/// would decode and copy that data once per entry. A table it can't read is left to the parser.
+/// specification forbids: which of them counts depends on the parser. A table it can't read is
+/// left to the parser.
 pub(crate) fn repeated_tag(bytes: &[u8]) -> Option<u32> {
-    let be32 = |at: usize| bytes.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
-    let tags = be32(128)? as usize;
+    let tags = be32(bytes, 128)?;
     let mut seen = std::collections::HashSet::new();
     for i in 0..tags {
-        let sig = be32(i.checked_mul(12)?.checked_add(132)?)?;
+        let sig = u32::try_from(be32(bytes, i.checked_mul(12)?.checked_add(132)?)?).ok()?;
         if !seen.insert(sig) {
             return Some(sig);
         }
@@ -644,11 +731,10 @@ pub(crate) fn repeated_tag(bytes: &[u8]) -> Option<u32> {
 const MAX_LOCALIZED_TEXT: usize = 1 << 20;
 
 /// Whether the localized-name records of the `mluc` tags in ICC `bytes` take at most
-/// [`MAX_LOCALIZED_TEXT`] together. A parser copies each record into a string of its own, and records
-/// may all point at the same bytes, so a profile under a megabyte could make it allocate
-/// gigabytes. A table it can't read is left to the parser to refuse.
+/// [`MAX_LOCALIZED_TEXT`] together. Records may all point at the same bytes, so a reader that copies
+/// each, as those that open an export may, could need gigabytes for a profile under a megabyte. A
+/// table it can't read is left to the parser to refuse.
 pub(crate) fn localized_text_fits(bytes: &[u8]) -> bool {
-    let be32 = |b: &[u8], at: usize| b.get(at..at.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize);
     let Some(tags) = be32(bytes, 128) else { return true };
     let mut total = 0usize;
     for i in 0..tags {

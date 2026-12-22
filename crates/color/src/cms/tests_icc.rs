@@ -702,21 +702,191 @@ fn dark_grays_separate_to_distinct_inks() {
 }
 
 /// Inks carried with a built-in press's profile stay as they are when another version of the app
-/// wrote the file: the same tables under different bytes. K alone must not become four inks.
+/// wrote the file: the same tables, with curves around them that change nothing. K alone must not
+/// become four inks.
 #[test]
 fn inks_of_a_builtin_press_written_by_another_version_are_kept() {
     let black = [0.0, 0.0, 0.0, 1.0];
+    let kept = Some(Color::cmyk(0.0, 0.0, 0.0, 1.0));
     for name in BUILTIN_CMYK {
-        let mut written = icc_bytes(name).unwrap().to_vec();
-        // The creator signature, in the header.
-        written[80] ^= 1;
+        let mut written = parse(&icc_bytes(name).unwrap());
+        for lut in written.a2b.iter_mut().chain(&mut written.b2a).flatten() {
+            let line = craft_cms::Curve::gamma(1.0).unwrap();
+            lut.stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![line; lut.inputs]));
+        }
+        let written = Arc::new(IccProfile::from_profile(None, written).unwrap());
         let dest = Cms::new(&ColorSettings { cmyk: name.into(), ..ColorSettings::default() }).unwrap();
-        let kept = dest.tagged_cmyk(&Arc::new(IccProfile::from_bytes(None, &written).unwrap()), black);
-        assert_eq!(kept, Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), "{name}");
+        assert_eq!(dest.tagged_cmyk(&written, black), kept, "{name}");
+        let same = Cms { cmyk: CmykSpace::Icc(written), ..Cms::default() };
+        let current = IccProfile::from_bytes(None, &icc_bytes(name).unwrap()).unwrap();
+        assert_eq!(same.tagged_cmyk(&Arc::new(current), black), kept, "into {name}");
     }
-    // Another press under the same name converts.
+}
+
+/// A profile is a built-in press only with that press's own tables, read the same way.
+#[test]
+fn a_builtin_press_is_known_by_its_tables_and_connection_space() {
+    let generic = icc_bytes(GENERIC_CMYK).unwrap();
+    let mut other_creator = generic.to_vec();
+    other_creator[80] ^= 1;
+    assert!(same_cmyk_profile(&generic, &other_creator));
+    assert!(same_cmyk_profile(&other_creator, &generic));
+
+    let mut other_space = generic.to_vec();
+    other_space[20..24].copy_from_slice(b"XYZ ");
     let mut renamed = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
     renamed.description = GENERIC_CMYK.into();
-    let renamed = IccProfile::from_bytes(None, &icc::encode(&renamed.with_encoded_bytes())).unwrap();
-    assert_ne!(Cms::default().tagged_cmyk(&Arc::new(renamed), black), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    let renamed = icc::encode(&renamed.with_encoded_bytes());
+    for other in [&other_space, &renamed, &icc_bytes(FOGRA51_CMYK).unwrap().to_vec(), &Vec::new()] {
+        assert!(!same_cmyk_profile(&generic, other));
+        assert!(!same_cmyk_profile(other, &generic));
+    }
+}
+
+/// `icc` with tag `sig` holding `data` added.
+fn with_tag(icc: &[u8], sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let n = u32::from_be_bytes(icc[128..132].try_into().unwrap());
+    let table = 132 + n as usize * 12;
+    let mut out = icc[..128].to_vec();
+    out.extend((n + 1).to_be_bytes());
+    for entry in icc[132..table].as_chunks::<12>().0 {
+        let offset = u32::from_be_bytes(entry[4..8].try_into().unwrap()) + 12;
+        out.extend([&entry[..4], &offset.to_be_bytes(), &entry[8..]].concat());
+    }
+    out.extend([sig.as_slice(), &(icc.len() as u32 + 12).to_be_bytes(), &(data.len() as u32).to_be_bytes()].concat());
+    out.extend([&icc[table..], data].concat());
+    let len = out.len() as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    out
+}
+
+/// A `cicp` tag names the transfer curve of a display profile, over the curves the file carries.
+#[test]
+fn a_cicp_tag_names_the_tone_curve() {
+    let srgb = icc_bytes(SRGB).unwrap();
+    let gray = |icc: &[u8]| IccProfile::from_bytes(None, icc).unwrap().to_srgb(&[0.5; 3], Intent::RelativeColorimetric).unwrap();
+    let tagged = |transfer: u8| with_tag(&srgb, b"cicp", &[b"cicp\0\0\0\0".as_slice(), &[1, transfer, 0, 1]].concat());
+    // Linear light 0.5 is 0.7354 in sRGB.
+    assert!(gray(&tagged(8)).iter().all(|v| (v - 0.7354).abs() < 1e-3), "{:?}", gray(&tagged(8)));
+    assert!(gray(&tagged(13)).iter().all(|v| (v - 0.5).abs() < 1e-3));
+    // No ICC curve stands for PQ: the file's own curves count.
+    assert_eq!(gray(&tagged(16)), gray(&srgb));
+    // The file itself is kept as it was.
+    let linear = tagged(8);
+    assert_eq!(IccProfile::from_bytes(None, &linear).unwrap().bytes().unwrap(), linear);
+    // The tag has no meaning in an output profile.
+    let mut output = linear.clone();
+    output[12..16].copy_from_slice(b"prtr");
+    assert_eq!(gray(&output), gray(&srgb));
+}
+
+/// White stays white under absolute colorimetry for a display profile that names D65 as its media
+/// white, as earlier versions wrote them.
+#[test]
+fn a_display_profile_naming_d65_keeps_white_in_absolute_colorimetric() {
+    for name in [SRGB, DISPLAY_P3] {
+        let mut p = parse(&icc_bytes(name).unwrap());
+        p.white_point = [0.9505, 1.0, 1.0891];
+        let bytes = icc::encode(&p.with_encoded_bytes());
+        assert_eq!(parse(&bytes).version.0, 4);
+        let white = IccProfile::from_bytes(None, &bytes).unwrap().to_srgb(&[1.0; 3], Intent::AbsoluteColorimetric).unwrap();
+        assert!(white.iter().all(|v| (v - 1.0).abs() < 1e-3), "{name}: {white:?}");
+    }
+}
+
+#[test]
+fn a_header_the_engine_cannot_convert_with_is_refused() {
+    let srgb = icc_bytes(SRGB).unwrap();
+    let with = |at: usize, value: &[u8]| {
+        let mut icc = srgb.to_vec();
+        icc[at..at + value.len()].copy_from_slice(value);
+        IccProfile::from_bytes(None, &icc)
+    };
+    assert!(with(8, &[2]).is_ok());
+    for (at, value) in [(8, [5].as_slice()), (8, &[0]), (12, b"junk"), (20, b"junk")] {
+        assert!(matches!(with(at, value), Err(CmsError::BadProfile(_))), "{value:?} at {at}");
+    }
+}
+
+/// Neither a large file nor a small one whose tags share a large table may take much memory.
+#[test]
+fn oversized_profiles_are_refused() {
+    let mut padded = icc_bytes(SRGB).unwrap().to_vec();
+    padded.resize((10 << 20) - 1, 0);
+    assert!(IccProfile::from_bytes(None, &padded).is_ok());
+    padded.push(0);
+    assert!(matches!(IccProfile::from_bytes(None, &padded), Err(CmsError::BadProfile(_))));
+
+    // An 8-bit table of 33⁴ colors, read for two intents (7 million values) and for three.
+    let grid = 33usize;
+    let mut lut = [b"mft1\0\0\0\0".as_slice(), &[4, 3, grid as u8, 0]].concat();
+    for v in [1i32, 0, 0, 0, 1, 0, 0, 0, 1] {
+        lut.extend((v << 16).to_be_bytes());
+    }
+    let ramp: Vec<u8> = (0..=255).collect();
+    lut.extend(ramp.repeat(4));
+    lut.resize(lut.len() + grid.pow(4) * 3, 128);
+    lut.extend(ramp.repeat(3));
+    let read = |tags: &[&[u8; 4]]| {
+        let mut icc = icc_bytes(SRGB).unwrap().to_vec();
+        icc[12..24].copy_from_slice(b"prtrCMYKLab ");
+        IccProfile::from_bytes(None, &tags.iter().fold(icc, |icc, tag| with_tag(&icc, tag, &lut)))
+    };
+    read(&[b"A2B0", b"A2B1"]).unwrap();
+    assert!(matches!(read(&[b"A2B0", b"A2B1", b"A2B2"]), Err(CmsError::BadProfile(_))));
+}
+
+/// The name of a v2 profile whose ASCII description is empty is its Unicode one.
+#[test]
+fn a_unicode_only_description_names_the_profile() {
+    let mut icc = icc_bytes(SRGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let entry = (0..tags).map(|i| 132 + i * 12).find(|at| icc[*at..].starts_with(b"desc")).unwrap();
+    icc[entry..entry + 4].copy_from_slice(b"zzzz");
+    let name: Vec<u8> = "Druck Größe\0".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let desc = |units: u32| [b"desc\0\0\0\0\0\0\0\x01\0".as_slice(), &[0; 4], &units.to_be_bytes(), &name].concat();
+    let named = IccProfile::from_bytes(None, &with_tag(&icc, b"desc", &desc(name.len() as u32 / 2))).unwrap();
+    assert_eq!(named.name, "Druck Größe");
+    assert!(named.described());
+    // A length past the end of the tag leaves it without a name.
+    assert!(!IccProfile::from_bytes(None, &with_tag(&icc, b"desc", &desc(u32::MAX))).unwrap().described());
+}
+
+/// Tables of an RGB destination that lack the intent asked for don't stand in for it, whichever way
+/// colors reach them.
+#[test]
+fn an_rgb_destination_without_a_table_for_the_intent_has_no_transform() {
+    let mut p = parse(&icc_bytes(DISPLAY_P3).unwrap());
+    let press = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    let table = craft_cms::Clut::sample(vec![5; 3], 3, |i, o| o.copy_from_slice(i)).unwrap();
+    let mut lut = press.b2a[1].clone().unwrap();
+    lut.outputs = 3;
+    lut.stages = vec![craft_cms::pipeline::Stage::Clut(table)];
+    p.b2a[1] = Some(lut);
+    p.pcs = press.pcs;
+    let dest = IccProfile::from_profile(None, p).unwrap();
+    let source = IccProfile::from_bytes(None, &icc_bytes(PROPHOTO_RGB).unwrap()).unwrap();
+    let color = [0.2, 0.5, 0.7];
+    for bpc in [false, true] {
+        assert!(source.to_rgb_of(&dest, &color, Intent::RelativeColorimetric, bpc).is_some());
+        assert_eq!(source.to_rgb_of(&dest, &color, Intent::Saturation, bpc), None);
+    }
+    assert_eq!(dest.from_srgb(color, Intent::Saturation), None);
+}
+
+#[test]
+fn a_value_that_is_not_a_number_never_comes_out() {
+    let nan = f32::NAN;
+    for name in [DISPLAY_P3, GENERIC_CMYK] {
+        let p = IccProfile::from_bytes(None, &icc_bytes(name).unwrap()).unwrap();
+        let n = if name == GENERIC_CMYK { 4 } else { 3 };
+        let device = [nan, 0.5, 0.5, nan];
+        let mut pixels = [nan; 3];
+        for intent in [Intent::RelativeColorimetric, Intent::AbsoluteColorimetric] {
+            p.to_srgb_pixels(&device[..n], &mut pixels, intent).unwrap();
+            let one = p.to_srgb(&device[..n], intent).unwrap();
+            let back = p.from_srgb_with_bpc([nan, 0.5, 0.5], intent, true).unwrap();
+            assert!(pixels.iter().chain(&one).chain(&back).all(|v| (0.0..=1.0).contains(v)), "{name}: {pixels:?} {one:?} {back:?}");
+        }
+    }
 }

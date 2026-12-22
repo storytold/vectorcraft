@@ -368,7 +368,7 @@ impl ColorOut {
         if out.tagged
             && set.standard.is_pdfx()
             && let Some(intent) = intent_cmyk.and_then(|(name, _)| cms::icc_bytes(name).ok())
-            && ((none && !to_cmyk) || cms::icc_bytes(&out.cmyk_profile).is_ok_and(|own| own == intent))
+            && ((none && !to_cmyk) || cms::icc_bytes(&out.cmyk_profile).is_ok_and(|own| cms::same_cmyk_profile(&own, &intent)))
         {
             out.device_icc = Some(intent);
             out.untag_cmyk_images = none;
@@ -555,7 +555,9 @@ impl ColorOut {
     /// profile segments when Don't Include Profiles was set or CMYK colors are DeviceCMYK.
     fn cmyk_tag<'a>(&self, icc: Option<&'a [u8]>) -> crate::images::CmykTag<'a> {
         use crate::images::CmykTag;
-        let source = icc.filter(|icc| self.image_icc && self.device_icc.as_ref().is_none_or(|intent| !self.untag_cmyk_images && *icc != &**intent));
+        let source = icc.filter(|icc| {
+            self.image_icc && self.device_icc.as_ref().is_none_or(|intent| !self.untag_cmyk_images && !cms::same_cmyk_profile(icc, intent))
+        });
         match source {
             Some(icc) => CmykTag::Profile(icc),
             None if self.no_profiles || self.device_cmyk() => CmykTag::Removed,
@@ -606,7 +608,7 @@ impl ColorOut {
     /// available transforms and failures. A matching destination profile needs no transform.
     fn profile_cmyk_pixels(&self, d: &Dest, icc: &[u8]) -> Result<Option<Arc<CmykPixels>>, &'static str> {
         let dest_icc = d.cms.cmyk_icc_bytes().map_err(|_| CMYK_PROFILE_UNUSED)?;
-        if &*dest_icc == icc {
+        if cms::same_cmyk_profile(icc, &dest_icc) {
             return Ok(None);
         }
         let key: [u8; 32] = Sha256::digest(icc).into();
