@@ -220,6 +220,9 @@ mod tests {
         let mut session = crate::Session::new();
         drawing(&mut session, "Poster", "regular")?;
         drawing(&mut session, "Poster", "bold")?;
+        drawing(&mut session, "Other", "regular")?;
+        drawing(&mut session, "Other", "bold")?;
+        session.set_active(0);
         let folder = vectorcraft_testkit::TempDir::new("font-collection-journal");
         let start = session.journal.len();
         let mut params = json!({"format": "ttc", "documents": [0, 1]});
@@ -235,7 +238,14 @@ mod tests {
         params["path"] = json!(path);
         session.execute(CMD, &params)?;
         assert!(path.is_file());
-        assert_eq!(session.journal_for_action(start), [(CMD.to_owned(), params)]);
+        let step = json!({"format": "ttc", "path": path});
+        assert_eq!(session.journal_for_action(start), [(CMD.to_owned(), step.clone())], "the step leaves out the drawing indices");
+
+        // Played with a drawing of another family active, the step exports that family.
+        session.set_active(3);
+        assert_eq!(session.execute(CMD, &step)?["documents"], json!([2, 3]));
+        let names: Vec<_> = faces(&std::fs::read(&path).map_err(|e| bad(CMD, e.to_string()))?).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Other Regular", "Other Bold"]);
         Ok(())
     }
 

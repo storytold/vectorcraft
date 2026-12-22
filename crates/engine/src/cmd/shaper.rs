@@ -165,6 +165,18 @@ fn edge_selector(map: &BuilderMap, src: &[Arc<Node>], piece: &po::Shape) -> Opti
     let source = usize::try_from(piece.key).ok()?;
     Some(EdgeEdit { source, sides: side_sources(map, piece), anchor: relative(src, source, piece_point(&piece.path)?), erase: true, paint: None })
 }
+/// Add `edit` of the edge `piece` to the recipe in place of the earlier edits whose anchors lie on
+/// that edge. An edit whose anchor lies elsewhere stays, also when `piece` is the nearest edge to it:
+/// the edge it was made for can reappear.
+fn push_edge(spec: &mut ShaperSpec, src: &[Arc<Node>], piece: &po::Shape, edit: EdgeEdit) {
+    let bounds = src.get(edit.source).and_then(|n| n.geometric_bounds()).unwrap_or(Rect::ZERO);
+    let on_piece = |p: Point| {
+        let point = Point::new(bounds.x0 + p.x * bounds.width(), bounds.y0 + p.y * bounds.height());
+        piece.path.nearest(point).is_some_and(|(_, _, _, _, distance)| distance < 1e-5)
+    };
+    spec.edges.retain(|e| e.source != edit.source || e.sides != edit.sides || !on_piece(e.anchor));
+    spec.edges.push(edit);
+}
 fn selected_edge(map: &BuilderMap, src: &[Arc<Node>], edit: &EdgeEdit) -> Option<usize> {
     let point = absolute(src, edit.source, edit.anchor);
     pieces(map)
@@ -506,7 +518,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
                         if contained && let Some(mut e) = edge_selector(&map, &src, piece) {
                             e.erase = false;
                             e.paint = Some((*n.appearance).clone());
-                            spec.edges.push(e);
+                            push_edge(&mut spec, &src, piece, e);
                         }
                     }
                 }
@@ -724,8 +736,8 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let piece_ids = hits.edges.iter().copied().chain(hits.lines.iter().map(|i| map.edges.len() + i));
         for i in piece_ids {
-            if let Some(e) = pieces(&map).get(i).and_then(|p| edge_selector(&map, &src, p)) {
-                spec.edges.push(e);
+            if let Some((piece, e)) = pieces(&map).get(i).and_then(|p| Some((*p, edge_selector(&map, &src, p)?))) {
+                push_edge(&mut spec, &src, piece, e);
                 strokes += 1;
             }
         }
