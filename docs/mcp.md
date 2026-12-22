@@ -19563,9 +19563,17 @@ projection instead of staying live on the group, with one path for the glyphs of
 per glyph, and its hidden ones are left out. Create Outlines and Expand refuse if the type object's geometry effects
 are too complex to apply in full or their plug-in fails, is missing or is turned off, leaving the type editable.
 A fill or stroke of such type with a random Transform effect has its
-geometry effects applied too. Its inline graphics become symbol instances drawn on the plane: a Transform effect moves
-them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
-type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
+geometry effects applied too. Its inline graphics become symbol instances drawn on the plane while its visible geometry
+effects are all Transform effects, which move them with the letters. Any other visible geometry effect, such as Warp or
+Roughen, reshapes their art with the letters as the canvas draws it, and the graphics become that art instead of
+instances. Random Transform effects in that art, opacity masks included, are applied before its objects get ids of their
+own. Create Outlines and Expand refuse and leave the type editable when that art has more objects than the inline art
+limit, when the 9-slice guides of a symbol in it would cut the symbol's art into more objects than the canvas draws, when
+symbols in it nest more than 32 deep, when an object in it is nested too deep for its own geometry effects to be applied
+before the type's, when inline graphics nest deeper than the canvas draws them, when a random
+Transform on an object other than a path in it cannot be applied, or when a random Transform in it reaches a limit
+before it has made all its copies. In the clipping path of a group or layer, such
+type also goes on clipping by its glyphs alone on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
 Type without glyphs or frame paint is removed, except type that clips a group or layer.
 Type that is the clipping path of a group or layer goes on clipping by its letters, with a path per glyph: its underline
