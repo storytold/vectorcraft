@@ -369,7 +369,8 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
     match row {
         ColorRow::Setting { targets, key } => {
             // Objects with different colors all take the picked one, also when the first already has it.
-            let has = |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).and_then(Value::as_str).is_none_or(same);
+            let has =
+                |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).is_none_or(|stored| stored.as_str().is_some_and(same));
             if targets.iter().all(|(_, t)| has(t)) {
                 return Ok(());
             }

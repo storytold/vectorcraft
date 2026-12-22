@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use craft::behavior::{DisplayOrder, ItemSource, SelectionChange};
+use craft::behavior::{DisplayOrder, ItemSource, Mixed, SelectionChange};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
@@ -788,7 +788,8 @@ pub(super) fn answer_light_color(
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
         let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
-        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
+        let fill = if fields.is_mixed("lightColor") { Mixed::Mixed } else { Mixed::Same(color) };
+        let swatch = Swatch::new(tl!("Color"), fill).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color("lightColor", color);
         }

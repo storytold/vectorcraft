@@ -3,9 +3,9 @@
 //! surface rows, and the Map Art page with its surface outline on the artboard. Position (presets, rotation,
 //! perspective) is the page every 3D effect shares; the classic effects add the track cube to it ([`super::track_cube`]).
 
-use craft::behavior::CanvasView;
 use craft::behavior::geometry::quad::{BoxAllow, BoxRules, BoxState, Parts, ScaleRule};
 use craft::behavior::kurbo::{BezPath, Point, Rect, Size, Vec2};
+use craft::behavior::{CanvasView, Mixed};
 use craft::draw::ui::transform::{RotateZone, TransformBox};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
@@ -199,7 +199,8 @@ fn shading_custom() -> Param {
             fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
         }
         let color = shading_color(fields);
-        let swatch = Swatch::new(tl!("Color"), color).drawn(cx.drawn_color(color)).show(ui);
+        let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
+        let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color(SHADING_CUSTOM, color);
         }

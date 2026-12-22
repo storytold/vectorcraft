@@ -1439,6 +1439,7 @@ fn the_lights_color_picker_writes_to_the_objects_it_opened_for() {
     let classic = add(&mut app, "threeD.classicExtrude", json!({"lights": lights}));
     app.run("select.set", json!({"ids": [a, b, listed]})).unwrap();
     let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("Mixed"));
     let picker = press_well(&mut panel, "Color");
     panel.app().run("select.set", json!({"ids": [c]})).unwrap();
     let history = undo_len(&panel.app());
@@ -1453,6 +1454,9 @@ fn the_lights_color_picker_writes_to_the_objects_it_opened_for() {
     };
     assert_eq!([a, b, c, listed].map(|id| param(&panel, id, "lightColor")), ["#112233", "#112233", "#778899", "#aabbcc"].map(|hex| json!(hex)));
     assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#112233"));
 
     assert_eq!(param(&panel, listed, "lights"), lights);
     assert_eq!(param(&panel, classic, "lights"), lights);
