@@ -469,8 +469,12 @@ fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isol
 /// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
 /// "open" (non-isolated).
 fn page_group(d: &Document, artboard: usize) -> &'static str {
-    let bytes = export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap();
-    let t = String::from_utf8_lossy(&bytes).replace(' ', "");
+    group_in(&export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap())
+}
+
+/// [`page_group`] of a written file.
+fn group_in(bytes: &[u8]) -> &'static str {
+    let t = String::from_utf8_lossy(bytes).replace(' ', "");
     match (t.contains("/CS/DeviceCMYK"), t.contains("/S/Alpha")) {
         (false, _) => "none",
         (true, false) => "isolated",
@@ -563,6 +567,73 @@ fn each_page_counts_only_the_symbol_or_repeat_art_drawn_on_it() {
         };
         add(&mut d, n);
         assert_eq!([page_group(&d, 0), page_group(&d, 1)], ["none", "open"], "repeated {repeated}");
+    }
+}
+
+/// The group of a page of `d` with `copies` copies, when the export may draw `limit` symbol objects.
+fn page_group_within(d: &Document, limit: u64, copies: usize) -> &'static str {
+    let set = PdfSettings { compression: CompressionSettings { compress_text: false, ..Default::default() }, ..Default::default() };
+    let mut w = crate::export::Writer::new(d, &set, "Limit", None, d.color_mode == ColorMode::Cmyk).unwrap();
+    let mut ex = crate::export::Exporter::new(d, &set);
+    ex.symbol_limit = limit;
+    let moves: Vec<_> = (0..copies).map(|i| craft_geom::Vec2::new(100.0 * i as f64, 0.0)).collect();
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: Affine::IDENTITY,
+        window: None,
+        place: Affine::IDENTITY,
+        copies: &moves,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    w.absorb(ex);
+    group_in(&w.finish(&mut std::collections::HashSet::new(), false).unwrap().0)
+}
+
+#[test]
+fn symbol_art_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // A group of three squares, one of them multiplied: 4 objects.
+    let multiply = || filled(1.0, BlendMode::Multiply);
+    let art = Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ())), Arc::new(multiply())]);
+    let mut d = magenta(ColorMode::Cmyk);
+    let instance = symbol(&mut d, "Art", art);
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(3, 1, "none"), (4, 1, "open"), (7, 2, "none"), (8, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // Inline graphics are drawn whatever the limit.
+    let style = CharStyle { size: 40.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Art"), style)];
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    assert_eq!(page_group_within(&d, 3, 1), "open");
+
+    // The 9-slice guides cut the square into nine clip groups of a clipping path and a copy: 29
+    // objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut sliced = multiply();
+    let fill = sliced.appearance.fill_mut().unwrap();
+    fill.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
     }
 }
 

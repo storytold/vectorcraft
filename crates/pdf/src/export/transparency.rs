@@ -39,10 +39,10 @@ impl Written<'_> {
 
 impl Exporter<'_> {
     /// Whether an object on the page that shows `page`, or art it draws, shows transparency, which
-    /// CMYK pages put in a group of its own.
-    pub(super) fn shows_transparency(&mut self, page: Rect) -> bool {
+    /// CMYK pages put in a group of its own. The page may draw `room` more symbol objects.
+    pub(super) fn shows_transparency(&mut self, page: Rect, room: u64) -> bool {
         let doc = self.doc;
-        let mut search = Search::new(self, Sought::Transparency);
+        let mut search = Search::new(self, Sought::Transparency, room);
         if doc.layers.iter().any(|l| search.node(l, Some(page), At::default())) {
             return true;
         }
@@ -56,9 +56,9 @@ impl Exporter<'_> {
     }
 
     /// Whether blending on the page that shows `page`, including the art its objects draw, reaches
-    /// the paper.
-    pub(super) fn blends_with_paper(&self, page: Rect) -> bool {
-        let mut search = Search::new(self, Sought::Blending);
+    /// the paper. The page may draw `room` more symbol objects.
+    pub(super) fn blends_with_paper(&self, page: Rect, room: u64) -> bool {
+        let mut search = Search::new(self, Sought::Blending, room);
         self.doc.layers.iter().any(|l| search.node(l, Some(page), At::default()))
     }
 }
@@ -187,13 +187,18 @@ struct Search<'s, 'a> {
     brushed: vectorcraft_brush::Known,
     /// Remaining work for materialized art, uncached definitions and named art image entries.
     left: usize,
+    /// The symbol objects the page may still draw when it starts. An instance that holds more is
+    /// left out of the page, so it does not count.
+    room: u64,
+    /// The objects in the art of each symbol, by its address.
+    symbol_counts: HashMap<usize, u64>,
     /// The images found whose pixels were not looked at yet, by the address of their bytes and
     /// whether they are written at 16 bits.
     images: Images,
 }
 
 impl<'s, 'a> Search<'s, 'a> {
-    fn new(ex: &'s Exporter<'a>, sought: Sought) -> Self {
+    fn new(ex: &'s Exporter<'a>, sought: Sought, room: u64) -> Self {
         let written = Written { non_printing: ex.non_printing, layer_index: ex.layers.then_some(&ex.layer_index) };
         Self {
             ex,
@@ -205,6 +210,8 @@ impl<'s, 'a> Search<'s, 'a> {
             recursive_uses: 0,
             brushed: vectorcraft_brush::Known::new(),
             left: vectorcraft_doc::MAX_SYMBOL_NODES as usize,
+            room,
+            symbol_counts: HashMap::new(),
             images: HashMap::new(),
         }
     }
@@ -385,6 +392,11 @@ impl<'s, 'a> Search<'s, 'a> {
     /// what is sought. Only images in the drawn art are retained for a page search.
     fn relocated(&mut self, n: &Node, page: Option<Rect>, at: At) -> bool {
         let doc = self.ex.doc;
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !self.has_room(symbol)
+        {
+            return false;
+        }
         if let Some(page) = page {
             if !self.may_show(|search| search.relocated(n, None, at)) {
                 return false;
@@ -402,7 +414,11 @@ impl<'s, 'a> Search<'s, 'a> {
                     let source = vectorcraft_doc::placed_document::mounted_source_xf(n, *xf, self.mounted_origin);
                     let xf = source.unwrap_or(*xf);
                     let map = doc.symbol_slice_map(symbol, xf);
-                    let count = map.map_or(art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+                    let count = map.map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+                    // Art placed through 9-slice guides needs room for the most objects it can make.
+                    if map.is_some() && count > self.room {
+                        return false;
+                    }
                     let Some(left) = usize::try_from(count).ok().and_then(|count| self.left.checked_sub(count)) else { return true };
                     self.left = left;
                     let mut art = match map {
@@ -480,6 +496,14 @@ impl<'s, 'a> Search<'s, 'a> {
         let found = search(self) || !self.images.is_empty();
         self.images = images;
         found
+    }
+
+    /// Whether an instance of the symbol `name` can fit in the page's symbol objects, wherever it
+    /// is placed: placing the art makes at least as many objects as the art holds.
+    fn has_room(&mut self, name: &str) -> bool {
+        let Some(sym) = self.ex.symbols.symbol(name) else { return false };
+        let count = *self.symbol_counts.entry(std::ptr::from_ref(sym).addr()).or_insert_with(|| sym.art.count() as u64);
+        count <= self.room
     }
 
     /// Whether the exporter uses modified symbol art for this instance.
@@ -795,10 +819,11 @@ mod tests {
             d.insert(d.default_layer(), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
             let set = crate::PdfSettings::default();
             let mut ex = Exporter::new(&d, &set);
-            assert_eq!((ex.shows_transparency(page), ex.blends_with_paper(page)), (shows, blends), "{blend:?} at {opacity}");
+            let room = vectorcraft_doc::MAX_SYMBOL_NODES;
+            assert_eq!((ex.shows_transparency(page, room), ex.blends_with_paper(page, room)), (shows, blends), "{blend:?} at {opacity}");
             // The file is off a page that shows other art.
             let other = Rect::new(100.0, 100.0, 200.0, 200.0);
-            assert!(!ex.shows_transparency(other) && !ex.blends_with_paper(other), "{blend:?} at {opacity}: another page");
+            assert!(!ex.shows_transparency(other, room) && !ex.blends_with_paper(other, room), "{blend:?} at {opacity}: another page");
         }
     }
 
@@ -823,7 +848,7 @@ mod tests {
         }
         let set = crate::PdfSettings::default();
         let ex = Exporter::new(&d, &set);
-        let mut search = Search::new(&ex, Sought::Transparency);
+        let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
         assert!(!search.node(&instance(0), None, At::default()));
         assert_eq!(search.images.len(), 1);
         assert!(!search.images.iter().any(|((_, sixteen_bit), blob)| crate::images::is_see_through(blob, *sixteen_bit)));
@@ -849,10 +874,10 @@ mod tests {
             d.symbols.push(Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(art) });
             let set = crate::PdfSettings::default();
             let ex = Exporter::new(&d, &set);
-            let mut search = Search::new(&ex, Sought::Transparency);
+            let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
             assert!(!search.node(&inside, None, At::default()), "changed {changed}: opaque art shows no transparency");
             // Changed art past the limit counts as found; a recursive source use is skipped.
-            let mut search = Search::new(&ex, Sought::Transparency);
+            let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
             search.left = 7;
             assert_eq!(search.node(&inside, None, At::default()), changed, "changed {changed}: limit");
         }
