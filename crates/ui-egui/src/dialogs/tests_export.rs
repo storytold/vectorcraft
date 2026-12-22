@@ -456,6 +456,43 @@ fn inline_raster_batch_checks_the_rows_of_the_new_format_atomically() {
 }
 
 #[test]
+fn inline_raster_batch_retires_a_named_resolution_draft_at_the_same_value() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let (mut app, _) = app(1);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.frame();
+    set(&mut panel.app(), "__otherPpi", json!(true));
+    panel.frame();
+    let stored = fields(&panel.app())["ppi"].clone();
+    panel.click_role("Resolution:", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("250");
+    assert_ne!(fields(&panel.app())["ppi"], stored);
+
+    on_top(&panel.app(), |host, _, id| {
+        super::export_as::set_inline_batch(
+            host,
+            &json!({"dialog": id.value().to_string(), "fields": [
+                {"field": "ppi", "value": stored},
+                {"field": "interlaced", "value": true},
+            ]}),
+        )
+        .expect("the inline dialog handled the batch")
+        .unwrap();
+    })
+    .expect("the dialog is open");
+    panel.frame();
+    assert_eq!(fields(&panel.app())["ppi"], stored);
+    assert_eq!(fields(&panel.app())["interlaced"], true);
+    assert_eq!(fields(&panel.app())["__otherPpi"], true, "the Other row stays selected");
+}
+
+#[test]
 fn cancelling_the_inline_raster_destination_leaves_export_defaults_untouched() {
     let (mut app, written) = app(1);
     app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();

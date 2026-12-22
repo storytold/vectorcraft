@@ -279,16 +279,21 @@ pub(crate) fn set_inline_batch(host: &mut DialogHost, request: &Value) -> Option
     let read = |item: &Value| Some((item.get("field")?.as_str()?.to_owned(), item.get("value").cloned().unwrap_or(Value::Null)));
     let edits = list.iter().map(read).collect::<Option<Vec<_>>>()?;
     let mut staged = before.clone();
+    let mut named = std::collections::HashSet::with_capacity(edits.len());
     for (field, value) in edits {
         let rows = dialog_rows(&mut staged, None);
         if let Err(error) = set_param_field(&rows, &mut staged, &field, value) {
             return Some(Err(error));
         }
+        named.insert(field);
     }
-    for (key, _) in before.iter().filter(|(key, _)| !staged.contains(key)) {
+    // A named field replaces its on-screen draft even when its stored value is unchanged.
+    let removed: std::collections::HashSet<_> =
+        before.iter().map(|(key, _)| key).chain(named.iter().map(String::as_str)).filter(|key| !staged.contains(key)).collect();
+    for key in removed {
         dialog.clear_field(key);
     }
-    for (key, value) in staged.iter().filter(|(key, value)| before.get(key) != Some(*value)) {
+    for (key, value) in staged.iter().filter(|(key, value)| named.contains(*key) || before.get(key) != Some(*value)) {
         dialog.set_field(key, value.clone());
     }
     Some(Ok(Value::Null))
