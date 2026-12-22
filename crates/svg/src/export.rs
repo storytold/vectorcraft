@@ -32,7 +32,7 @@ mod text;
 mod variables;
 
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
-use nodes::{MaskLog, SymbolDef, SymbolKey};
+use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
@@ -188,6 +188,7 @@ fn write(
         suppress_identity: false,
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
+        shared_masks: SharedMasks::new(),
         region_boxes: None,
         art_reach: HashMap::new(),
         warnings: vec![],
@@ -438,6 +439,9 @@ struct Writer<'a> {
     knockout_filters: HashMap<String, String>,
     /// The masks written with the picture being written, which knockout shapes use again.
     masks: MaskLog,
+    /// While a part a clipping path paints is written: the masks its parts share
+    /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is written.
+    shared_masks: SharedMasks,
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.

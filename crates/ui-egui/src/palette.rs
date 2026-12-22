@@ -47,9 +47,8 @@ const WRAPPED: &[(&str, &str)] = &[
 /// selection's gradient matches, the six Asset Export commands open the Asset Export panel (#4864),
 /// Rename Artboards opens the Rename dialog for the selected artboards, New
 /// Symbol makes a symbol of the selection, Gradient Vector gives the selection the default
-/// gradient, Define Perspective Grid makes the document's grid, Select Slice deselects the
-/// slices, and Find Next goes on from the last Find and Replace search or opens its dialog, as
-/// its menu item does. A key press runs them too.
+/// gradient, Define Perspective Grid makes the document's grid, and Find Next goes on from the last
+/// Find and Replace search or opens its dialog, as its menu item does. A key press runs them too.
 pub(crate) const PICK_RUNS: &[&str] = &[
     "script.stop",
     "script.console.clear",
@@ -75,7 +74,6 @@ pub(crate) const PICK_RUNS: &[&str] = &[
     "symbol.new",
     "paint.setGradientGeom",
     "perspective.grid.set",
-    "object.slice.select",
     "edit.findNext",
 ];
 
@@ -1807,8 +1805,9 @@ mod tests {
     /// the menu bar, and commands that need a value no menu item gives, with a menu path of their own
     /// or without one. A pick of each one it leaves
     /// out (with no document, one object selected or several) changes neither the document, its
-    /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
-    /// query is still listed.
+    /// selection, history and layer state, the tool's state, nor the interface. Select Slices and
+    /// Highlight Variable are the exceptions: without a slice or a variable they clear the choice
+    /// their names say they make. Every [`PICK_RUNS`] query is still listed.
     /// These fixtures hold no remembered Export for Screens settings. On a document that holds
     /// some, a bare Export for Screens replaces them with empty ones.
     #[test]
@@ -1868,7 +1867,9 @@ mod tests {
             }
             changed
         };
-        let changed: Vec<&str> = ids.iter().copied().filter(|id| acts(id)).collect();
+        let clears = ["object.slice.select", "variable.highlight"];
+        assert_eq!(ids.iter().filter(|id| clears.contains(id)).count(), clears.len(), "both are left out: {ids:?}");
+        let changed: Vec<&str> = ids.iter().copied().filter(|id| !clears.contains(id) && acts(id)).collect();
         assert!(changed.is_empty(), "a pick of these does something: {changed:?}");
         for c in &dropped {
             assert!(c.shortcut.is_none() && crate::shortcut_editor::menu_bar_path(c.id).is_none(), "{}", c.id);
@@ -1901,8 +1902,9 @@ mod tests {
         for id in PICK_RUNS.iter().filter(|id| !session_only.contains(id)) {
             assert!(acts(id), "a pick of {id} does something");
         }
-        for id in PICK_RUNS.iter().chain(&["object.group", "select.key", "view.preciseCursors"]) {
-            assert!(listed.contains(*id), "{id} stays");
+        assert_eq!(before.iter().filter(|c| PICK_RUNS.contains(&c.id)).count(), PICK_RUNS.len(), "each of PICK_RUNS is checked above");
+        for id in ["object.group", "select.key", "view.preciseCursors"] {
+            assert!(listed.contains(id), "{id} stays");
         }
     }
 

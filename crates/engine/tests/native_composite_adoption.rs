@@ -103,13 +103,13 @@ fn kept_text(session: &mut Session, font: &CompositeFont) -> (NodeId, Node) {
 }
 
 #[test]
-fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_installed_font() {
+fn placing_a_document_whose_composite_font_names_an_installed_font_brings_it_under_a_free_name() {
     let _context = FontContext::hold();
-    assert!(FontDb::global().has_installed_family("Source Sans 3"), "CONTROL: the bundled test face is installed");
-    let mut source = destination(&[]);
-    source.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
-    let mut doc: Document = document(&source).clone();
-    *doc.composite_fonts = vec![CompositeFont::new("Source Sans 3", "NativeInstalledNamePart", "Regular")];
+    let incoming = CompositeFont::new("NativeInstalledName", "JetBrains Mono", "Regular");
+    let doc = font_document(&incoming);
+    let names = ("NativeInstalledName", "Regular", "1.0", "NativeInstalledName-Regular");
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap());
+    assert!(FontDb::global().has_installed_family("NativeInstalledName"), "CONTROL: the font is installed");
     let dir = TempDir::new("native-composite-installed");
     let path = dir.join("installed.vectorcraft");
     let options = vectorcraft_format::SaveOptions { include_linked: true, precision: None, ..Default::default() };
@@ -117,9 +117,50 @@ fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_ins
     for linked in [false, true] {
         let mut session = destination(&[]);
         let id = place(&mut session, &path, linked);
-        assert_eq!(placed_family(&session, id), "Source Sans 3", "the placed type keeps the installed family it was measured in");
+        assert_eq!(placed_family(&session, id), "NativeInstalledName 2", "the installed font keeps its name in the document");
         let fonts = &document(&session).composite_fonts;
-        assert!(fonts.is_empty(), "no composite font comes in for a name the source could not use: {fonts:?}");
+        assert_eq!(fonts.iter().map(|font| font.name.as_str()).collect::<Vec<_>>(), ["NativeInstalledName 2"]);
+        assert_eq!((&fonts[0].parts, &fonts[0].custom), (&incoming.parts, &incoming.custom), "the placed type keeps its composite font");
+    }
+}
+
+/// Type in an installed font, placed into a document whose composite font has the font's name, names
+/// the font by another spelling and keeps its glyphs.
+#[test]
+fn placed_type_in_an_installed_font_does_not_take_the_look_of_the_documents_composite_font() {
+    let _context = FontContext::hold();
+    let clash = CompositeFont::new("Native Placed Installed", "JetBrains Mono", "Regular");
+    let mut source = font_document(&clash);
+    source.composite_fonts = Vec::new().into();
+    let names = ("Native Placed Installed", "Regular", "1.0", "NativePlacedInstalled-Regular");
+    FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap());
+    let dir = TempDir::new("native-installed-family-placed");
+    let path = dir.join("installed-family.vectorcraft");
+    write_native(&path, &source);
+    let advances = |root: &Node| {
+        let mut found = Vec::new();
+        root.walk(&mut |node| {
+            if let NodeKind::Text(text) = &node.kind {
+                found.extend(vectorcraft_text::layout(FontDb::global(), text).glyphs.iter().map(|glyph| glyph.advance));
+            }
+        });
+        found
+    };
+    for linked in [false, true] {
+        let mut alone = destination(&[]);
+        let id = place(&mut alone, &path, linked);
+        assert_eq!(placed_family(&alone, id), "Native Placed Installed", "CONTROL: nothing hides the font");
+        let in_installed = advances(document(&alone).node(id).unwrap());
+        assert_eq!(in_installed.len(), 2, "CONTROL: both letters are laid out");
+        // Opened with its font: a new composite font can't take an installed font's name.
+        let mut front = Document::new(100.0, 80.0);
+        front.composite_fonts = vec![clash.clone()].into();
+        let mut session = Session::new();
+        session.add_document(front, None);
+        let id = place(&mut session, &path, linked);
+        assert_eq!(advances(document(&session).node(id).unwrap()), in_installed, "drawn in the installed font");
+        assert_eq!(placed_family(&session, id), "NativePlacedInstalled");
+        assert_eq!(document(&session).composite_fonts.as_slice(), std::slice::from_ref(&clash));
     }
 }
 
@@ -1439,6 +1480,18 @@ fn one_pattern_override(root: &Node) -> vectorcraft_doc::SymbolOverride {
     found.pop().unwrap()
 }
 
+/// The transform of the one symbol instance in `root`.
+fn only_instance_xf(root: &Node) -> craft_geom::Affine {
+    let mut found = Vec::new();
+    root.walk(&mut |node| {
+        if let NodeKind::SymbolInstance { xf, .. } = &node.kind {
+            found.push(*xf);
+        }
+    });
+    assert_eq!(found.len(), 1, "CONTROL: one symbol instance");
+    found.pop().unwrap()
+}
+
 fn override_pattern(override_: &vectorcraft_doc::SymbolOverride) -> String {
     use vectorcraft_color::Paint;
 
@@ -1469,12 +1522,18 @@ fn assert_override_native_roundtrip(source: &Document, path: &Path, incoming: &C
     assert!(!CompositeFont::same_name(&family, &incoming.name));
     let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
     assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+    // [`place`] centers the 100 x 80 page on (30, 25). Tiles are drawn in document coordinates, not
+    // in the instance's, so they keep their place on the art only when both take that move.
+    let moved = craft_geom::Affine::translate((-20.0, -15.0));
+    let placed_xf = only_instance_xf(document(&session).node(first).unwrap());
+    assert_eq!(placed_xf, moved * only_instance_xf(&source.layers[0]), "the instance takes the placement");
     let mut expected = original.clone();
     for paint in [&mut expected.fill, &mut expected.stroke].into_iter().flatten() {
-        let Paint::Pattern { pattern: name, .. } = paint else { panic!("CONTROL: both override paints are patterns") };
+        let Paint::Pattern { pattern: name, xf } = paint else { panic!("CONTROL: both override paints are patterns") };
         *name = pattern.clone();
+        *xf = moved * *xf;
     }
-    assert_eq!(imported, expected, "override paths, transforms, opacity and blend retain their source values");
+    assert_eq!(imported, expected, "override tiles move with the instance; paths, opacity and blend retain their source values");
     let used_symbol = only_symbol_name(document(&session).node(first).unwrap());
     assert_eq!(used_symbol, symbol, "plain base symbol still shares its unchanged art and options");
     assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(&used_symbol), Some(&options));
