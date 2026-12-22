@@ -10686,17 +10686,18 @@ fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
 fn type_that_lost_its_look_is_noted_unless_other_type_beside_the_copy_comes_in() {
     // GUARDS: other type in the look kept the note away even when it was hidden or had no story.
     // One copy beside other type (a text object of its own, not a copy) is the characters: not noted.
-    let (found, _, noted, notes) = open_rim_type("Made Up Effect", &format!("u\n{}{}U\n", look_copy(1), text_object(1)));
-    let mut texts: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
-    texts.sort_unstable();
-    assert_eq!(texts, ["Bang", "Side"], "{notes:?}");
-    assert!(!noted, "{notes:?}");
-    // Other type that doesn't show, or whose story the text document doesn't have, draws nothing
-    // beside the copy: noted.
-    for other in [format!("1 Xw\n{}0 Xw\n", text_object(1)), text_object(5)] {
+    // Other type that doesn't show (it comes in hidden), or whose story the text document doesn't
+    // have, draws nothing beside the copy: noted.
+    for (other, texts, expected) in [
+        (text_object(1), &["Bang", "Side"][..], false),
+        (format!("1 Xw\n{}0 Xw\n", text_object(1)), &["Bang", "Side"], true),
+        (text_object(5), &["Bang"], true),
+    ] {
         let (found, _, noted, notes) = open_rim_type("Made Up Effect", &format!("u\n{}{other}U\n", look_copy(1)));
-        assert!(found.iter().any(|(t, _)| t == "Bang"), "{other} {found:?}");
-        assert!(noted, "{other} {notes:?}");
+        let mut came_in: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
+        came_in.sort_unstable();
+        assert_eq!(came_in, texts, "{other} {notes:?}");
+        assert_eq!(noted, expected, "{other} {notes:?}");
     }
 }
 

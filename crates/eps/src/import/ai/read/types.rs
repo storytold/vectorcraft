@@ -365,13 +365,14 @@ pub(super) struct PlacedTail {
 
 /// Type whose art style wasn't taken as its appearance and whose drawn look was copies of the type,
 /// which are gone. The importer notes it ([`TYPE_STYLE_UNREAD`]) when the type comes in, unless
-/// other type its look showed does too.
+/// type in `beside` does too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeLeftPlain {
     /// The type's text slot.
     pub slot: NodeId,
     /// The text slots its look showed beside a single copy: with one of them filled, that copy was
-    /// the characters themselves, not the style's drawing.
+    /// the characters themselves, not the style's drawing. Empty when the look had several copies,
+    /// which are noted whatever is beside them.
     pub beside: Vec<NodeId>,
 }
 
