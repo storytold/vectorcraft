@@ -1276,14 +1276,19 @@ impl Session {
                     self.tool.set_option(k, v);
                 }
             }
+            // The press-start style predates a Keep Dimension Tool Options change made during the press.
+            if id == "dimension" {
+                let stored = self.effective_dimension_style();
+                let mut style = self.tool.options()["style"].clone();
+                for key in ["units", "precision", "scale"] {
+                    style[key] = stored[key].clone();
+                }
+                self.tool.set_option("style", &style);
+            }
             // An option set during the press stored every option the tool had then, the press's
             // changes included: those stored values are put back too.
             if stored {
                 self.keep_tool_settings();
-            }
-            // The press-start style predates a Keep Dimension Tool Options change made during the press.
-            if id == "dimension" {
-                self.refresh_dimension_style();
             }
         }
         r.map(drop)
@@ -2243,6 +2248,10 @@ impl Session {
             if eyedropper && let Some(v) = values.get("freeformPoint") {
                 self.note_freeform_point_pick(v);
             }
+        }
+        if preserve_dimension_measurement && id.unwrap_or(self.tool.id()) == "dimension" {
+            self.refresh_dimension_style();
+            return self.tool_options_of("dimension");
         }
         out
     }
