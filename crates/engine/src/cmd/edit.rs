@@ -2072,8 +2072,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
         for xf in placements {
+            let mut frames = HashMap::new();
             for (k, n) in clip.nodes.iter().enumerate() {
                 let mut c = d.reid(n);
+                if !clip.text_threads.is_empty() {
+                    pasted_frame_ids(n, &c, &mut frames);
+                }
                 // A pasted object never goes in as a clip group's clipping path, so a copied clipping
                 // path comes back as an ordinary path that the path commands work on (#9227).
                 c.set_clipping_path(false);
@@ -2159,6 +2163,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }
+            d.text_threads
+                .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
         }
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
@@ -2210,6 +2216,18 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         "renamed": imported.renamed,
         "warnings": imported.warnings,
     }))
+}
+
+/// Pair source and pasted area text frames before placement changes their parent.
+fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
+    if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
+        frames.insert(source.id, pasted.id);
+    }
+    if let (Some(source), Some(pasted)) = (source.children(), pasted.children()) {
+        for (source, pasted) in source.iter().zip(pasted) {
+            pasted_frame_ids(source, pasted, frames);
+        }
+    }
 }
 
 /// What pasted art goes beside: `id`, or the compound path holding it when the art cannot enter

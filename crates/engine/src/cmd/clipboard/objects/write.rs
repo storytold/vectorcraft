@@ -89,6 +89,7 @@ pub(super) struct Writer<'a> {
     pub(super) doc: Document,
     pub(super) payload: Payload,
     next_id: u32,
+    text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
     /// outside an open document.
@@ -110,6 +111,7 @@ impl<'a> Writer<'a> {
             doc: clip.to_document(),
             payload: Payload::new(generator),
             next_id: 0,
+            text_frames: HashMap::new(),
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
@@ -148,9 +150,43 @@ impl<'a> Writer<'a> {
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
         }
+        self.join_text_threads(&mut roots);
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
         self.payload
+    }
+
+    fn join_text_threads(&mut self, roots: &mut [co::Node]) {
+        if self.clip.text_threads.is_empty() {
+            return;
+        }
+        let mut joined = HashMap::new();
+        for thread in &self.clip.text_threads {
+            if thread.len() < 2 {
+                continue;
+            }
+            let Some(frames) = thread.iter().map(|id| self.text_frames.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            let Some(story) = text::thread_story(self, thread) else { continue };
+            let first = frames[0].1;
+            self.payload.stories[first.0 as usize] = co::Story { frames: frames.iter().map(|(id, _)| *id).collect(), ..story };
+            for (_, old) in frames.into_iter().skip(1) {
+                joined.insert(old, first);
+            }
+        }
+        if joined.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut stories = Vec::new();
+        for (index, story) in std::mem::take(&mut self.payload.stories).into_iter().enumerate() {
+            let old = co::StoryId(index as u32);
+            ids.push(co::StoryId(stories.len() as u32));
+            if !joined.contains_key(&old) {
+                stories.push(story);
+            }
+        }
+        self.payload.stories = stories;
+        remap_stories(roots, &joined, &ids);
     }
 
     pub(super) fn id(&mut self) -> CoId {
@@ -184,6 +220,9 @@ impl<'a> Writer<'a> {
             (NodeKind::Image(img), CoKind::Image(asset)) => node.transform = Some(img.xf * asset_scale(img, asset)),
             (NodeKind::Text(t), CoKind::Text(text)) => {
                 node.transform = Some(t.xf);
+                if !self.clip.text_threads.is_empty() {
+                    self.text_frames.insert(n.id, (node.id, text.story));
+                }
                 if let Some(story) = self.payload.stories.get_mut(text.story.0 as usize) {
                     story.frames.push(node.id);
                 }
@@ -673,6 +712,16 @@ impl<'a> Writer<'a> {
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.payload.add_asset("image/png", png);
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+fn remap_stories(nodes: &mut [co::Node], joined: &HashMap<co::StoryId, co::StoryId>, ids: &[co::StoryId]) {
+    for node in nodes {
+        match &mut node.kind {
+            CoKind::Text(text) => text.story = ids[joined.get(&text.story).copied().unwrap_or(text.story).0 as usize],
+            CoKind::Group(group) => remap_stories(&mut group.children, joined, ids),
+            _ => {}
+        }
     }
 }
 

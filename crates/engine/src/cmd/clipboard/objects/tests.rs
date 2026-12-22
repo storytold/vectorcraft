@@ -421,10 +421,10 @@ fn type_round_trips_through_craft_objects() {
     assert_eq!(o.plain_text(), "Along");
 }
 
-/// A story threaded through two area frames pastes as two frames, each holding its share of the
-/// story in thread order, and the report says the thread was not kept.
+/// Area frames keep their shared story and its order through the clipboard, even when their
+/// paint order differs from their thread order.
 #[test]
-fn a_threaded_story_is_shared_out_among_its_frames() {
+fn a_threaded_story_round_trips_in_frame_order() {
     let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
     let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
     payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
@@ -444,12 +444,29 @@ fn a_threaded_story_is_shared_out_among_its_frames() {
     payload.nodes = vec![frame(2, 200.0), frame(1, 0.0)];
     let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert!(report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    assert!(!report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    assert_eq!(back.text_threads, vec![vec![back.nodes[1].id, back.nodes[0].id]]);
     let (second, first) = (text_of(&back.nodes[0]), text_of(&back.nodes[1]));
     assert_xf(first.xf, Affine::IDENTITY);
     let (a, b) = (first.plain_text(), second.plain_text());
     assert!(a.starts_with("one") && !b.is_empty(), "{a:?} | {b:?}");
     assert_eq!(a + &b, text);
+    let out = to_objects(&back);
+    let [story] = out.stories.as_slice() else { panic!("the two frames should share a story") };
+    assert_eq!(story.text, text);
+    assert_eq!(story.frames, [out.nodes[1].id, out.nodes[0].id]);
+    let bytes = bundle::encode(&out, &Limits::DEFAULT).unwrap();
+    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    session.adopt_copy(clip);
+    session.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let doc = &session.active().unwrap().doc;
+    let [thread] = doc.text_threads.as_slice() else { panic!("the destination should have one thread") };
+    let first = text_of(doc.node(thread[0]).unwrap());
+    let second = text_of(doc.node(thread[1]).unwrap());
+    assert!(first.xf.translation().x < second.xf.translation().x);
+    assert_eq!(first.plain_text() + &second.plain_text(), text);
 }
 
 /// An image placed by a transform, with an effect, pastes as its fallback where it was.
