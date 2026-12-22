@@ -473,3 +473,26 @@ fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
         assert!(out.stdout.is_empty(), "{} bytes written", out.stdout.len());
     }
 }
+
+/// Original generated art: the command-line opt-out removes only the native attachment.
+#[test]
+fn convert_ai_native_copy_can_be_omitted_without_losing_other_editing_data() {
+    let input = tmp("native-copy-source.vectorcraft");
+    make(&input, 120, 80);
+    for extension in ["ai", "ait"] {
+        let full = tmp(&format!("native-copy-full.{extension}"));
+        let compact = tmp(&format!("native-copy-compact.{extension}"));
+        ok(&["convert", &input, &full]);
+        ok(&["convert", &input, &compact, "--no-native-copy"]);
+        let (full, compact) = (std::fs::read(&full).unwrap(), std::fs::read(&compact).unwrap());
+        let name = b"vectorcraft-editing.vectorcraft";
+        assert!(full.windows(name.len()).any(|w| w == name));
+        assert!(!compact.windows(name.len()).any(|w| w == name));
+        assert!(compact.windows(b"/AIPrivateData".len()).any(|w| w == b"/AIPrivateData"));
+        assert!(compact.len() < full.len());
+        let compact_path = tmp(&format!("native-copy-compact.{extension}"));
+        let opened: Value = serde_json::from_str(ok(&["run", "--in", &compact_path]).lines().next().unwrap()).unwrap();
+        assert_eq!(opened["result"]["restored"], false, "{opened}");
+        assert_eq!(info(&compact_path)["artboards"].as_array().unwrap().len(), 2);
+    }
+}

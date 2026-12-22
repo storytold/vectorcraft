@@ -1393,7 +1393,7 @@ fn a_canceled_pdf_does_not_write_its_editing_data() {
     let encode = || {
         let native = || {
             wrote.set(true);
-            Ok(vectorcraft_format::save(doc, false))
+            Ok(Some(vectorcraft_format::save(doc, false)))
         };
         cancel::scope(&token, None, || pdf::encode_carrying("document.exportPdf", doc, &json!({}), native, || Ok(None)))
     };

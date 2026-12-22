@@ -40,7 +40,7 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "file.save",
         "Save",
-        "{…as document.save} = document.save {path?, format?, options?, svg?: {…SVG options}}: .vectorcraft, .ai (a PDF that reopens editable), .pdf, .svg or .svgz (default: the document's own path and format)",
+        "{…as document.save} = document.save {path?, format?, options?, svg?: {…SVG options}}: .vectorcraft, .ai, .pdf, .svg or .svgz (default: the document's own path and format). Modern .ai saves embed the VectorCraft document (nativeCopy) and a separate copy for compatible editors (editingData) by default. Either can be turned off independently. With nativeCopy: false, exact reopening is lost. VectorCraft imports the remaining editing data or PDF pages. With pdfCompatible: false, PDF viewers show blank pages and only editors that support a retained editing copy can show the artwork.",
     ),
     ("file.export", "Export…", "{…as document.export} = document.export {path?, format?, artboard?, range?, scale?, …} (no path → dataBase64)"),
     (

@@ -574,7 +574,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
     // The editing data leaves out an Export for Screens folder outside the read roots.
-    let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
+    let native = || Ok(Some(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false)));
     let private = |art: &Document| {
         let art = art.without_edit_modes();
         if !has_pasteboard_art(&art) {
@@ -642,14 +642,14 @@ fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
-/// native document with its save options, whose pages may be left blank), and `private()`, the
+/// optional native document with its save options, whose pages may be left blank), and `private()`, the
 /// editing copy of the art for other apps with what it couldn't hold, on every page. It doesn't
 /// warn about art that stops short of the bleed ([`short_of_bleed`]), which PDF export does.
 pub(super) fn encode_carrying(
     cmd: &str,
     doc: &Document,
     p: &Value,
-    native: impl FnOnce() -> Result<Vec<u8>>,
+    native: impl FnOnce() -> Result<Option<Vec<u8>>>,
     private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
@@ -672,7 +672,7 @@ fn encode_carrying_at(
     p: &Value,
     modified: Option<i64>,
     bleed_check: bool,
-    native: impl FnOnce() -> Result<Vec<u8>>,
+    native: impl FnOnce() -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
@@ -709,11 +709,14 @@ fn encode_carrying_at(
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
-            opts.native = Some(native()?);
+            opts.native = native()?;
             if let Some((data, lost)) = private(doc)? {
                 opts.private_data = Some(data);
                 notes.extend(lost.into_iter().map(Note::loss));
             }
+            // AI can omit only the native copy while retaining its independent editing stream.
+            // Do not report the intentional omission as missing Preserve Editing input.
+            opts.settings.preserve_editing = opts.native.is_some();
         } else {
             opts.settings.preserve_editing = false;
             notes.push(Note::setting(EDITING_NEEDS_EVERY_ARTBOARD));
