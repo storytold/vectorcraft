@@ -357,13 +357,7 @@ pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
 /// Inks and grays keep their display colors. For screen or web colors, `cmyk` is false and all
 /// swatches draw raw. Recolor Artwork applies the native swatch. Other pickers return display RGB.
-fn drawn_in_print(
-    dialog: ColorPickerDialog,
-    view: &ViewSwatches,
-    cmyk: bool,
-    inks: Option<&Arc<cms::Cms>>,
-    native: bool,
-) -> ColorPickerDialog {
+fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, inks: Option<&Arc<cms::Cms>>, native: bool) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
     }
