@@ -102,7 +102,7 @@ impl PortFrame {
         }
         let live = node.live_shape();
         let (geometry, xf) = match (&node.kind, live) {
-            (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. })) => {
+            (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } | LiveShape::Figure { w, h, xf, .. })) => {
                 (PortGeometry::Bounds(Rect::new(0.0, 0.0, *w, *h)), *xf)
             }
             (_, Some(shape @ (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }))) => {

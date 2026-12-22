@@ -51,7 +51,7 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     } else {
         match live {
             LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
-            LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
+            LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Figure { .. } => live.polygon_outline(),
             LiveShape::Path { base, .. } => base.clone(),
             LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
         }
@@ -60,7 +60,7 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     let dormant_scale = dormant_radius_scale(&base);
     let radii: &mut [f64] = match live {
         LiveShape::Rectangle { radii, .. } => radii,
-        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } => radii,
+        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Figure { radii, .. } => radii,
         LiveShape::Path { radii, .. } => radii,
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     };
@@ -79,6 +79,7 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
         LiveShape::Rectangle { radii_relative: rel, .. }
         | LiveShape::Polygon { radii_relative: rel, .. }
         | LiveShape::Star { radii_relative: rel, .. }
+        | LiveShape::Figure { radii_relative: rel, .. }
         | LiveShape::Path { radii_relative: rel, .. } => {
             *rel = relative;
         }
@@ -125,9 +126,11 @@ impl<'a> LiveCorners<'a> {
                 }
                 (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
             }
-            Some(l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. })) => {
-                (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
-            }
+            Some(
+                l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. }
+                | LiveShape::Star { radii, kinds, radii_relative, .. }
+                | LiveShape::Figure { radii, kinds, radii_relative, .. }),
+            ) => (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative),
             Some(LiveShape::Path { base, radii, kinds, radii_relative }) => {
                 (Cow::Borrowed(base), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
             }
@@ -360,6 +363,14 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
         LiveShape::Star { r1, r2, points, xf, radii, kinds, .. } => {
             let outline = shapes::star(Point::ZERO, *r1, *r2, *points, 0.0).transformed(*xf);
             let n = 2 * *points as usize;
+            radii.resize(n, 0.0);
+            kinds.resize(n, CornerKind::Round);
+            edit(&outline, relative, radii, kinds, corners, radius, kind);
+            trim_vec_radii(radii, kinds);
+        }
+        LiveShape::Figure { figure, w, h, xf, radii, kinds, .. } => {
+            let outline = figure.outline(*w, *h).transformed(*xf);
+            let n = outline.anchor_count();
             radii.resize(n, 0.0);
             kinds.resize(n, CornerKind::Round);
             edit(&outline, relative, radii, kinds, corners, radius, kind);

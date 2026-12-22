@@ -334,6 +334,9 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    // No version reads live hearts, arrows and gears yet: they are saved as the plain paths they
+    // draw until the file format has a version for them.
+    d.live_figures_to_paths();
     d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
