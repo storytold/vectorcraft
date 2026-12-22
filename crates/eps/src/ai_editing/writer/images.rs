@@ -291,15 +291,10 @@ impl Writer<'_> {
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
     /// Separation space ([`Self::inked`]), with the overprint of its color.
     /// A copy of an image written already is left out where its pixels would go past the limit on
-    /// image data ([`Self::image_data_fits`]).
+    /// image data ([`Self::image_data_fits`]), except in a styled image, which is written or left
+    /// out as a whole ([`Self::styled_image_fits`]).
     /// True when the image is written as an image.
     pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
-        self.image_copy(n, im, xy, true)
-    }
-
-    /// [`Self::image`], where `limited` is off for the copy of a styled image on `%_` lines: its
-    /// object was started already, and [`Self::styled_image_fits`] checked the limit for it.
-    pub(super) fn image_copy(&mut self, n: &Node, im: &ImageObject, xy: Xy, limited: bool) -> bool {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
@@ -338,7 +333,7 @@ impl Writer<'_> {
             Some([x0, y0, x1, y1]) => RASTER_LEAD.len() + samples.bytes_of((x1 - x0) as usize * (y1 - y0) as usize),
             None => RASTER_LEAD.len() + samples.bytes(),
         };
-        if limited && copied && !self.image_data_fits(bytes) {
+        if copied && !self.images_fit && !self.image_data_fits(bytes) {
             return false;
         }
         // The image, and where it is cut, the clipping group and its clipping path.
@@ -604,6 +599,7 @@ impl Writer<'_> {
     /// Whether image `im`, about to be written with its art style, may be written with the images of
     /// its drawn `look` and the copy of its own pixels on `%_` lines ([`Self::image_data_fits`]).
     /// The look's pieces of one image, each written as the part it shows, count as one whole copy.
+    /// An image not written yet is written whatever its size, as the first copy of any image is.
     pub(super) fn styled_image_fits(&mut self, im: &ImageObject, look: &Node) -> bool {
         let doc = self.doc;
         let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;

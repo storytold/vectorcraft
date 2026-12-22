@@ -929,6 +929,9 @@ impl Writer<'_> {
         } else if brushed(orig) {
             self.brush_set.live_written += 1;
         }
+        // Its images passed the limit on image data together: none of them is left out alone.
+        let images_fit = self.images_fit;
+        self.images_fit |= matches!(orig.kind, NodeKind::Image(_));
         self.state(orig.locked, !orig.visible);
         let xy = Xy::of(orig);
         let was = self.in_look;
@@ -973,7 +976,7 @@ impl Writer<'_> {
             // The reader checks the object only when it is an image, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image_copy(orig, &self.doc.shown_image(orig, im), xy, false) {
+                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
                 self.styled_copy = was;
@@ -987,6 +990,7 @@ impl Writer<'_> {
             }
             _ => {}
         }
+        self.images_fit = images_fit;
         self.dictionary(orig);
         self.hidden -= 1;
         self.shown = shown_by;

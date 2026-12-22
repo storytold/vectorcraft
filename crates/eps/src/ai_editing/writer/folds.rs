@@ -9,8 +9,8 @@ use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeExtras, NodeId, NodeKind, PatternDef, Scaling};
 
-use super::Writer;
 use super::paints::art_within;
+use super::{MAX_NEST, Writer};
 
 /// The most objects the copies of a pattern's art in one period may hold, the art of their symbols
 /// included.
@@ -74,7 +74,8 @@ impl Fold {
         }
         let slack = SLACK.min(1e-4 * cell.width().min(cell.height()));
         let reach: Vec<Reach> = def.art.iter().map(|n| Reach::of(n)).collect();
-        let counts: Vec<usize> = def.art.iter().map(|n| objects(n, doc)).collect();
+        let mut counted = HashMap::new();
+        let counts: Vec<usize> = def.art.iter().map(|n| objects(n, doc, 0, &mut counted)).collect();
         let mut copies = vec![];
         let mut total = 0usize;
         // The canvas draws the period from the same tiles, in the same order.
@@ -152,16 +153,32 @@ fn measured(n: &Node) -> bool {
     }
 }
 
-/// The objects of `n`, its opacity masks' art and the art of its symbol instances included.
-fn objects(n: &Node, doc: &Document) -> usize {
-    let mut total = n.count_with_masks();
-    n.walk(&mut |c| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind
-            && let Some(s) = doc.symbols.iter().find(|s| &s.name == symbol)
-        {
-            total = total.saturating_add(s.art.count_with_masks());
+/// The objects of `n`, its opacity masks' art and the art of its symbol instances included, those in
+/// other symbols' art too down to [`MAX_NEST`] (deeper art isn't written). `counted` keeps the count
+/// of each symbol's art at each level.
+fn objects<'a>(n: &'a Node, doc: &'a Document, level: u32, counted: &mut HashMap<(&'a str, u32), usize>) -> usize {
+    let mut total = 0usize;
+    let mut used = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        total += 1;
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            used.push(symbol.as_str());
         }
     });
+    if level >= MAX_NEST {
+        return total;
+    }
+    for name in used {
+        let count = match counted.get(&(name, level)) {
+            Some(&count) => count,
+            None => {
+                let count = doc.symbols.iter().find(|s| s.name == name).map_or(0, |s| objects(&s.art, doc, level + 1, counted));
+                counted.insert((name, level), count);
+                count
+            }
+        };
+        total = total.saturating_add(count);
+    }
     total
 }
 

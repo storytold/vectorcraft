@@ -3622,6 +3622,70 @@ fn copies_of_images_past_the_image_data_limit_are_left_out() {
     }
 }
 
+/// Linked images count with the previews of their placed files: the copies past the limit are left
+/// out, the first copy of each file is kept.
+#[test]
+fn copies_of_linked_images_past_the_image_data_limit_are_left_out() {
+    let link = vectorcraft_doc::LinkInfo { path: "/tmp/photo.png".into(), ..Default::default() };
+    let mut doc = Document::new(200.0, 100.0);
+    for x in [10.0, 50.0, 90.0] {
+        let xf = Affine::translate((x, 10.0)) * Affine::scale(5.0);
+        let n = image_node(&mut doc, ImageBlob::png(seeded_png(1, (4, 4))), (4, 4), xf, Some(link.clone()));
+        put(&mut doc, n);
+    }
+    // Previews of 4 × 4 pixels of four bytes.
+    for (limit, written) in [(3 * 64, 3), (3 * 64 - 1, 2), (0, 1)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace\r\n").count(), written, "{limit}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), written < 3, "{limit}: {:?}", out.warnings);
+    }
+}
+
+/// The image data of a pattern definition that is given up counts no longer: images after it are
+/// written as if it had never been tried.
+#[test]
+fn a_definition_given_up_returns_its_image_data() {
+    let mut doc = overlapping_images(seeded_png(6, (7, 7)), 1);
+    let blob = doc.images.values().next().unwrap().clone();
+    for x in [10.0, 20.0, 30.0] {
+        let n = image_node(&mut doc, blob.clone(), (7, 7), Affine::translate((x, 10.0)), None);
+        put(&mut doc, n);
+    }
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(3 * 149));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(!text.contains("%AI3_BeginPattern"));
+    assert_eq!(text.matches("%AI5_BeginRaster").count(), 3);
+}
+
+/// The objects one repeat may hold are counted with the art of symbols in symbols.
+#[test]
+fn a_repeat_counts_the_art_of_nested_symbols() {
+    let mut doc = Document::new(200.0, 100.0);
+    let dots: Vec<Node> = (0..4).map(|i| square(&mut doc, Rect::new(f64::from(i), 0.0, 12.0, 4.0), Color::BLACK)).collect();
+    let art = group(&mut doc, dots, false);
+    doc.symbols.push(Symbol { name: "Dots".into(), art: Arc::new(art), dynamic: false });
+    let inner = instance(&mut doc, "Dots", Affine::IDENTITY);
+    doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(inner), dynamic: false });
+    let placed = instance(&mut doc, "Outer", Affine::IDENTITY);
+    let mut def = vectorcraft_doc::PatternDef::new("Nested", vec![Arc::new(placed)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(def);
+    filled_with(&mut doc, "Nested", Rect::new(20.0, 20.0, 60.0, 60.0));
+    let defined = |limit: usize| {
+        let was = writer::FOLD_LIMIT.with(|l| l.replace(limit));
+        let text = program(&doc);
+        writer::FOLD_LIMIT.with(|l| l.set(was));
+        text.contains("%AI3_BeginPattern: (Nested)")
+    };
+    assert!(defined(20_000));
+    // Seven objects a copy: both instances, the group and its four squares.
+    assert!(!defined(6));
+}
+
 /// A pattern definition whose copies of an image go past the limit on image data is not written with
 /// some of them missing: the fill is mid gray, with the warning.
 #[test]
