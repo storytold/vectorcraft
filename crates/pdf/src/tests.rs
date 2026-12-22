@@ -1690,3 +1690,35 @@ fn colr_glyphs_export_as_vector_art() {
     let sweep = page(true, COLR_SWEEP_CHAR, true);
     assert!(leaves(&sweep).iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "a sweep glyph is an image");
 }
+
+/// The layers of a COLR glyph drawn as art are written on an artboard away from the document's
+/// origin, for type that is moved, and for type that is turned and scaled too.
+#[test]
+fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let page = |v1: bool, turned: Affine| {
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        let fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let st = CharStyle { font_family: colr_family(v1).into(), size: 24.0, fill, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &COLOUR_CHAR.to_string(), st);
+        t.xf *= turned;
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        import_with_report(&export(&d, &o).unwrap(), &ImportOptions::default()).unwrap().document
+    };
+    let fills = |d: &Document| -> Vec<Paint> { leaves(d).iter().map(|n| n.appearance.fill_paint()).collect() };
+    let near =
+        |p: &Paint, rgb: [f32; 3]| matches!(p, Paint::Solid { color, .. } if color.to_rgb().iter().zip(rgb).all(|(a, b)| (a - b).abs() < 0.02));
+    for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+        let v0 = fills(&page(false, turned));
+        assert!(v0.iter().any(|p| near(p, [1.0, 0.0, 0.0])), "the red layer ({turned:?}): {v0:?}");
+        assert!(v0.iter().any(|p| near(p, [0.0, 0.0, 1.0])), "the foreground layer in the fill ({turned:?}): {v0:?}");
+        let v1 = fills(&page(true, turned));
+        assert!(v1.iter().any(|p| matches!(p, Paint::Gradient(_))), "the clipped layers with their gradients ({turned:?}): {v1:?}");
+    }
+}

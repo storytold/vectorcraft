@@ -80,6 +80,9 @@ impl Exporter<'_> {
         // pushed for each fill and stroke of the characters, inside its form when the fill or
         // stroke overprints.
         let text_space = xf(t.xf);
+        // The page in text space, where color glyphs' art is drawn; none when the transform
+        // flattens the type.
+        let text_page = (t.xf.determinant().abs() > 0.0).then(|| t.xf.inverse().transform_rect_bbox(page));
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
@@ -134,9 +137,11 @@ impl Exporter<'_> {
             s.push_transform(&text_space);
             for g in images.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
                 self.glyph_image(s, g);
-                // COLR glyphs: their layers, as art.
-                if let Some(art) = g.placed_colour(Affine::IDENTITY) {
-                    self.node(s, &art, page, true);
+                // COLR and SVG glyphs: their layers, as art.
+                if let Some(text_page) = text_page
+                    && let Some(art) = g.placed_colour(Affine::IDENTITY)
+                {
+                    self.node(s, &art, text_page, true);
                 }
             }
             s.pop();
