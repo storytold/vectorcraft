@@ -406,11 +406,7 @@ impl TextObject {
         match &self.kind {
             TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => {
                 let [_, b, c, ..] = self.xf.as_coeffs();
-                if b == 0.0 && c == 0.0 {
-                    path.bounds().map(|bounds| self.xf.transform_rect_bbox(bounds))
-                } else {
-                    path.transformed(self.xf).bounds()
-                }
+                if b == 0.0 && c == 0.0 { path.bounds().map(|bounds| self.xf.transform_rect_bbox(bounds)) } else { transformed_bounds(path, self.xf) }
             }
             TextKind::Point => Some(self.xf.transform_rect_bbox(self.cached_bounds.unwrap_or_else(|| self.estimate_bounds()))),
         }
@@ -851,6 +847,21 @@ fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bo
     }
     g.contour = Some(contour);
     Ok(true)
+}
+
+/// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a
+/// subpath of one anchor counts as that anchor's point.
+fn transformed_bounds(path: &PathData, xf: Affine) -> Option<Rect> {
+    let of_subpath = |sp: &craft_geom::SubPath| {
+        let segments = (0..sp.segment_count()).map(|i| {
+            let c = xf * sp.segment(i);
+            // A segment whose transformed handles lie on its anchors is a line (`SubPath::segment_is_line`).
+            let line = c.p1.distance(c.p0) <= craft_geom::EPS && c.p2.distance(c.p3) <= craft_geom::EPS;
+            craft_geom::path::segment_bounds(if line { kurbo::Line::new(c.p0, c.p3).into() } else { c.into() })
+        });
+        segments.reduce(|a, b| a.union(b)).or_else(|| sp.anchors.first().map(|a| Rect::from_points(xf * a.p, xf * a.p)))
+    };
+    path.subpaths.iter().filter_map(of_subpath).reduce(|a, b| a.union(b))
 }
 
 /// Does `xf` keep angles and scale every direction alike, without flattening? The canvas paints

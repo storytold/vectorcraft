@@ -918,7 +918,14 @@ fn transformed_type_bounds_follow_its_frame_or_path() {
     let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
     let diagonal = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 100.0)], false)]);
     let triangle = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true)]);
-    let kinds = [TextKind::OnPath { path: diagonal, start: 0.0, end: None }, TextKind::Area { frame: triangle }];
+    // A curve, and a lone anchor off to its side.
+    let (start, end) = (Point::ZERO, Point::new(100.0, 100.0));
+    let curve =
+        [craft_geom::Anchor::with_handles(start, start, Point::new(100.0, 0.0)), craft_geom::Anchor::with_handles(end, Point::new(0.0, 100.0), end)];
+    let lone = craft_geom::SubPath::new(vec![craft_geom::Anchor::corner(Point::new(100.0, 0.0))], false);
+    let curve = PathData::new(vec![craft_geom::SubPath::new(curve.to_vec(), false), lone]);
+    let on_path = |path| TextKind::OnPath { path, start: 0.0, end: None };
+    let kinds = [on_path(diagonal), on_path(curve), TextKind::Area { frame: triangle }];
     // Turned, and slanted along one axis or the other.
     let turns =
         [Affine::rotate(std::f64::consts::FRAC_PI_4), Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Affine::new([1.0, 0.5, 0.0, 1.0, 0.0, 0.0])];
