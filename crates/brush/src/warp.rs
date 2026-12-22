@@ -611,19 +611,41 @@ fn profile_sides(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
     }
 }
 
+/// The cross-track extent used by explicit profiles. Flat artwork takes its span from
+/// the widest visible stroke, including artwork inside groups.
+fn profile_height(art: &Node, bounds: Rect, profile: bool) -> f64 {
+    let height = bounds.height();
+    if !profile || height > 1e-9 {
+        return height;
+    }
+    fn painted_width(node: &Node) -> f64 {
+        if !node.visible || node.opacity <= 0.0 {
+            return 0.0;
+        }
+        let own = if node.appearance.has_drawn_fill() {
+            0.0
+        } else {
+            node.appearance
+                .painted_strokes()
+                .filter(|stroke| stroke.width.is_finite() && stroke.opacity > 0.0)
+                .map(|stroke| stroke.width)
+                .fold(0.0, f64::max)
+        };
+        match &node.kind {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.iter().map(|child| painted_width(child)).fold(own, f64::max)
+            }
+            _ => own,
+        }
+    }
+    height.max(painted_width(art))
+}
+
 /// Bend brush art with separate width factors for each side of the path.
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
-    let height = if width.profile && b.height() <= 1e-9 && !art.appearance.has_drawn_fill() {
-        art.appearance
-            .painted_strokes()
-            .filter(|stroke| stroke.width.is_finite() && stroke.opacity > 0.0)
-            .map(|stroke| stroke.width)
-            .fold(b.height(), f64::max)
-    } else {
-        b.height()
-    };
+    let height = profile_height(art, b, width.profile);
     let reach = height / 2.0 * cross;
     let f = |p: Point| {
         let s = along.at(p.x - x0);
@@ -1277,7 +1299,7 @@ fn auto_corner(
     }
     let (left, right) = width.map_or((1.0, 1.0), |w| (w.sides)(sc));
     let mean = (left + right) / 2.0;
-    let (tw, r) = (b.width() * k * mean, b.height() * k / 2.0);
+    let (tw, r) = (b.width() * k * mean, profile_height(art, *b, width.is_some_and(|w| w.profile)) * k / 2.0);
     let (x0, cy) = (b.x0, b.center().y);
     // Art point → (distance along from the left edge, offset across), in points.
     let local = move |q: Point| ((q.x - x0) * k * mean, (q.y - cy) * k);
@@ -1548,7 +1570,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             // The center of the offset side bands is the intersection of their offset lines.
             // Move the corner there so its two artwork arms meet those bands.
             let bisector = crate::track::normal(a + b);
-            let shift = side.1.height() * base_scale * (right - left) / 4.0;
+            let shift = profile_height(&side.0, side.1, profile.is_some()) * base_scale * (right - left) / 4.0;
             let corner_offset = bisector * (shift / (1.0 + a.dot(b)).max(1e-3));
             // Incoming distances point toward the corner, and outgoing distances point away.
             // Move both seams along their own run with the shifted tile.

@@ -2506,16 +2506,41 @@ fn asymmetric_art_profile_moves_both_painted_edges_of_flat_stroke_art() {
         craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
         Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
     );
-    let brush = art_brush(art, ArtScale::Stretch);
-    let path = line(0.0, 0.0, 100.0, 0.0);
-    let doc = Document::new(100.0, 100.0);
+    let grouped = Node::group(NodeId(0), vec![std::sync::Arc::new(art.clone())]);
+    for art in [art, grouped] {
+        let brush = art_brush(art, ArtScale::Stretch);
+        let path = line(0.0, 0.0, 100.0, 0.0);
+        let doc = Document::new(100.0, 100.0);
+        let mut stroke = stroke(1.0);
+        stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+        let out = stroke_pieces(&doc, &brush, &path, &stroke);
+        let [piece] = out.as_slice() else { panic!("one stroke piece") };
+        let centerline = piece.geometric_bounds().unwrap();
+        let painted = piece.children().and_then(|children| children.first()).map_or(piece, |child| child.as_ref());
+        let radius = painted.appearance.stroke().unwrap().width / 2.0;
+        assert!(near(centerline.y0 - radius, -3.0, 1e-6) && near(centerline.y1 + radius, 1.0, 1e-6), "{centerline:?} ± {radius}");
+    }
+}
+
+#[test]
+fn generated_pattern_corner_and_side_share_flat_stroke_displacement() {
+    let mut brush = auto_corner_brush(Some(CornerSource::AutoBetween), Some(CornerSource::AutoBetween));
+    let BrushKind::Pattern(pattern) = &mut brush.kind else { panic!("pattern brush") };
+    pattern.side = Node::path(
+        NodeId(0),
+        craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+    );
+    pattern.side_frame = None;
+    let mut path = line(0.0, 0.0, 50.0, 0.0);
+    path.line_to((50.0, 50.0));
     let mut stroke = stroke(1.0);
     stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
-    let out = stroke_pieces(&doc, &brush, &path, &stroke);
-    let [piece] = out.as_slice() else { panic!("one stroke piece") };
-    let centerline = piece.geometric_bounds().unwrap();
-    let radius = piece.appearance.stroke().unwrap().width / 2.0;
-    assert!(near(centerline.y0 - radius, -3.0, 1e-6) && near(centerline.y1 + radius, 1.0, 1e-6), "{centerline:?} ± {radius}");
+    let pieces = stroke_pieces(&Document::new(100.0, 100.0), &brush, &path, &stroke);
+    let [before, _, sides @ ..] = pieces.as_slice() else { panic!("generated corner and side artwork") };
+    let entry = before.path_data().unwrap().subpaths[0].anchors[0].p;
+    assert!(near(entry.y, -1.0, 1e-6), "{entry:?}");
+    assert!(sides.iter().filter_map(Node::geometric_bounds).any(|side| near(side.x1, entry.x, 1e-6) && near(side.y1, entry.y, 1e-6)));
 }
 
 /// Art Brush Options: with Width on Pressure the art goes from Width at the lightest pen pressure
