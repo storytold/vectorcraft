@@ -280,20 +280,22 @@ fn mixed_direction_text_starting_before_a_path_has_actual_text() {
     assert_eq!(p.actual.as_deref(), Some("שלו end"));
 }
 
-/// The craft-fonts face of Noto Sans Arabic; `None`, with a note, when it isn't in the build.
+/// The craft-fonts face of Noto Sans Arabic; `None` when it isn't in a build that may lack it.
 fn arabic() -> Option<String> {
     let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
     let face = vectorcraft_text::FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
     if face.is_none() {
         assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-        eprintln!("SKIPPED: the test needs Noto Sans Arabic");
     }
     face.map(|f| f.family.clone())
 }
 
 #[test]
 fn a_mark_painted_apart_from_its_letter_is_read_once() {
-    let Some(family) = arabic() else { return };
+    let Some(family) = arabic() else {
+        eprintln!("SKIPPED: a mark painted apart from its letter needs Noto Sans Arabic");
+        return;
+    };
     let st = CharStyle { font_family: family, size: 24.0, ..style() };
     let mut t = TextObject::point(Point::new(60.0, 60.0), "\u{628}", st.clone());
     t.runs.push(TextRun::new("\u{64E}", CharStyle { fill: Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), ..st }));
@@ -306,7 +308,10 @@ fn a_mark_painted_apart_from_its_letter_is_read_once() {
 #[test]
 fn bent_text_on_a_path_has_actual_text() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(family) = arabic() else { return };
+    let Some(family) = arabic() else {
+        eprintln!("SKIPPED: bent text needs Noto Sans Arabic");
+        return;
+    };
     let text = "AبB";
     let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: family, size: 24.0, ..style() });
     let mut arc = kurbo::BezPath::new();
