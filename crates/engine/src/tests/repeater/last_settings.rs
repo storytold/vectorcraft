@@ -353,6 +353,27 @@ fn make_starts_from_given_data_and_refuses_a_bad_packet() {
     assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(10.0)));
 }
 
+/// A saved step with a null `data` makes the Repeater from the defaults. A live call with one is
+/// refused without an undo step.
+#[test]
+fn make_treats_null_data_as_omitted_in_a_saved_step() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (boundary, square) = shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    select(&mut s, &[boundary, square]);
+
+    let params = json!({"data": null});
+    let steps = undo_steps(&s);
+    let err = s.execute("object.repeater.make", &params).unwrap_err().to_string();
+    assert!(err.contains("copied Repeater geometry"), "{err}");
+    assert_eq!(undo_steps(&s), steps);
+
+    s.replay("object.repeater.make", &params).unwrap();
+    assert_ne!(info(&mut s)["spaceX"], json!(7.0));
+}
+
 /// When the last Repeater has the Template geometry, a make whose shapes match none of the
 /// template's areas uses the Grid geometry with the other settings and records those as `data`.
 /// Explicit Template geometry and the same settings given as `data` are refused.

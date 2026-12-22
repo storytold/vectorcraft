@@ -1052,7 +1052,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let source_bounds = vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let from_defaults = start.is_none();
-    let preferred = start.is_some() && p.get("data").is_none();
+    let preferred = start.is_some() && given(p, "data").is_none();
     let mut grid = start.unwrap_or_else(|| RepeaterGrid::for_source(source_bounds));
     // When the settings come from the preference and none of the shapes matches an area of their
     // template, the make uses the Grid geometry with the other settings.

@@ -11011,7 +11011,7 @@ the presets go back to what they were before the batch.
 `object.repeater.make` takes a geometry packet as `data`. Given `data` always supplies the starting settings, even
 with `repeaterLastSettings` off, in a saved step or in a call from a running filter plug-in. Without `data`, saved
 steps and calls from a running filter plug-in use defaults. For other calls the preference chooses between the
-last settings and the defaults. Call options apply over any starting settings.
+last settings and the defaults. Call options apply over any starting settings. A saved step reads a null `data` as omitted.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000

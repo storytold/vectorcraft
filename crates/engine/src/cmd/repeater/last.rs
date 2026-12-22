@@ -7,7 +7,7 @@ use serde_json::Value;
 use vectorcraft_doc::repeater::RepeaterGrid;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
-use super::super::{Result, Session};
+use super::super::{Result, Session, given};
 use super::stores::{copied, geometry_packet, packet_geometry};
 
 /// The Repeater made, changed or released last ([`crate::Prefs::repeater_last_settings`]).
@@ -131,7 +131,7 @@ pub(crate) fn refresh(s: &mut Session) {
 /// unavailable. When the preference supplies settings, the journal records them as `data`.
 /// Saved steps and makes called by a running filter plug-in use defaults without `data`.
 pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
-    if let Some(packet) = p.get("data") {
+    if let Some(packet) = given(p, "data") {
         let geometry = copied(packet_geometry(packet, command)?);
         if !geometry.backdrop.valid() {
             return Err(super::bad(command, "invalid Repeater backdrop values"));
