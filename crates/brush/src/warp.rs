@@ -52,7 +52,13 @@ struct Warp<'a> {
     /// The bounds of the object an opacity mask is on, for the mask's art, whose objects that can't
     /// bend are kept ([`keeps_kind`]). `None` outside masks.
     masks: Option<Rect>,
+    /// The bounds that the owners of the art's masks had before their strokes were outlined, when
+    /// they were ([`outline_profile_art`]).
+    owners: Option<&'a MaskOwners>,
 }
+
+/// The bounds of the object that an opacity mask is on, by where the art of the mask is.
+type MaskOwners = std::collections::HashMap<*const Node, Rect>;
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
 /// through the bend to within [`fit_tol`] of `doc_tol`, the flattening tolerance in document
@@ -102,7 +108,8 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         _ => return None,
     }
     map_mask(&mut out, warp.scope, |art, scope| {
-        let masks = Some(n.geometric_bounds().unwrap_or_default());
+        let source = warp.owners.zip(n.extras().mask.as_deref()).and_then(|(owners, m)| owners.get(&Arc::as_ptr(&m.art)).copied());
+        let masks = Some(source.or_else(|| n.geometric_bounds()).unwrap_or_default());
         warp_node(art, f, Warp { scope, masks, ..warp })
     });
     Some(out)
@@ -635,6 +642,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             source_origin: t.source_origin,
             scope: MaskScope::default(),
             masks: None,
+            owners: None,
         },
     )
 }
@@ -745,9 +753,18 @@ fn needs_stroke_line(row: &StrokeLayer) -> bool {
 
 /// Prepare supported source stroke rows before warping. Keep the source node's compositing
 /// properties on the wrapper; the children paint in the original appearance order. Other strokes
-/// scale by `fallback` at the box of their object, and `outer` and `masked` are the scope and the
-/// masked object's bounds, as in [`widen_strokes`].
-fn outline_profile_art(node: &Node, fallback: &dyn Fn(Rect) -> f64, cache: &ProfileOutlines, outer: MaskScope, masked: Option<Rect>) -> Node {
+/// scale by `fallback` at the box of their object, those of clipping paths among them, which keep
+/// their shape. The bounds of `node` and of what it holds, where they have masks that move, are added
+/// to `owners`: the outlines change them. `outer` and `masked` are the scope and the masked object's
+/// bounds, as in [`widen_strokes`].
+fn outline_profile_art(
+    node: &Node,
+    fallback: &dyn Fn(Rect) -> f64,
+    cache: &ProfileOutlines,
+    owners: &mut MaskOwners,
+    outer: MaskScope,
+    masked: Option<Rect>,
+) -> Node {
     let widened = || widen_strokes(node, fallback, outer, masked);
     // Splitting an appearance into child paths can change object effects and knockout coverage.
     if !node.appearance.effects.is_empty() || node.knockout != vectorcraft_doc::Knockout::Neutral || node.knockout_shape {
@@ -756,21 +773,24 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(Rect) -> f64, cache: &Prof
     let scope = outer.at(node);
     let factor = || placed_box(node).or(masked).map_or(1.0, fallback);
     let mut out = node.clone();
-    let outline_mask = |out: &mut Node| {
-        map_mask(out, scope, |art, scope| {
-            let masked = Some(node.geometric_bounds().unwrap_or_default());
-            Some(outline_profile_art(art, fallback, cache, scope, masked))
-        });
+    let outline_mask = |out: &mut Node, owners: &mut MaskOwners| {
+        let bounds = node.geometric_bounds().unwrap_or_default();
+        map_mask(out, scope, |art, scope| Some(outline_profile_art(art, fallback, cache, owners, scope, Some(bounds))));
+        if let Some(m) = out.extras().mask.as_deref().filter(|m| scope.moves(m)) {
+            owners.insert(Arc::as_ptr(&m.art), bounds);
+        }
     };
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut out.kind {
         let clipped = *clip;
         for child in children.iter_mut() {
-            if !clipped || !child.is_clipping_path() {
-                *child = Arc::new(outline_profile_art(child, fallback, cache, scope, masked));
-            }
+            *child = Arc::new(if clipped && child.is_clipping_path() {
+                widen_strokes(child, fallback, scope, masked)
+            } else {
+                outline_profile_art(child, fallback, cache, owners, scope, masked)
+            });
         }
         out.appearance.scale_strokes(factor());
-        outline_mask(&mut out);
+        outline_mask(&mut out, owners);
         return out;
     }
 
@@ -840,7 +860,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(Rect) -> f64, cache: &Prof
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = NodeKind::Group { children, clip: false };
-    outline_mask(&mut out);
+    outline_mask(&mut out, owners);
     out
 }
 
@@ -874,8 +894,9 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     }
     let factor = |r: Rect| width.mean(along.at(r.center().x - x0));
     let scope = MaskScope::default();
+    let mut owners = MaskOwners::default();
     let art = match width.outlines {
-        Some(cache) => outline_profile_art(art, &factor, cache, scope, None),
+        Some(cache) => outline_profile_art(art, &factor, cache, &mut owners, scope, None),
         None => widen_strokes(art, &factor, scope, None),
     };
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
@@ -902,6 +923,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             source_origin: t.source_origin,
             scope,
             masks: None,
+            owners: Some(&owners),
         },
     )
 }
@@ -1588,7 +1610,8 @@ fn auto_corner(
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let scope = MaskScope::default();
-    let outlined = width.and_then(|w| w.outlines).map(|cache| outline_profile_art(art, &|_| mean, cache, scope, None));
+    let mut owners = MaskOwners::default();
+    let outlined = width.and_then(|w| w.outlines).map(|cache| outline_profile_art(art, &|_| mean, cache, &mut owners, scope, None));
     let corner_art = outlined.as_ref().unwrap_or(art);
     let stroke_scale = if outlined.is_some() { k } else { k * mean };
     // The diagonal moves each transverse slice by a different amount. Track the width breaks
@@ -1638,6 +1661,7 @@ fn auto_corner(
                 source_origin: t.source_origin,
                 scope,
                 masks: None,
+                owners: Some(&owners),
             },
         )
     };
@@ -2227,6 +2251,7 @@ mod tests {
                     source_origin: Vec2::ZERO,
                     scope: MaskScope::default(),
                     masks: None,
+                    owners: None,
                 },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
@@ -2366,6 +2391,7 @@ mod tests {
                 source_origin: Vec2::ZERO,
                 scope: MaskScope::default(),
                 masks: None,
+                owners: None,
             };
             let out = warp_node(&n, f, warp).expect("the art is drawn");
             (*out.extras().mask.as_deref().expect("the mask is kept").art).clone()
@@ -2467,6 +2493,42 @@ mod tests {
         }
     }
 
+    /// An even width profile outlines the art's strokes, which moves the center of art with uneven
+    /// ones. A symbol instance in its mask still goes where an even pen puts it, and a clipping path
+    /// and its mask take the widths that the pen gives them.
+    #[test]
+    fn a_width_profile_places_the_art_of_masks_as_the_pen_does() {
+        let ink = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let path = |id: u64, r: Rect, width: f64| {
+            let look = Appearance::basic(vectorcraft_color::Paint::None, ink.clone(), width);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(r), look)
+        };
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let left = path(1, Rect::new(0.0, -20.0, 10.0, 20.0), 2.0);
+        let right = path(2, Rect::new(30.0, -20.0, 40.0, 20.0), 20.0);
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+        let mask = |art: Node| Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let uneven = Node::group(NodeId(4), vec![Arc::new(left), Arc::new(right.clone())]).with_mask(mask(symbol));
+        let mut clip = path(5, b, 4.0).with_mask(mask(path(6, b, 6.0)));
+        clip.set_clipping_path(true);
+        let clipped = Node::new(NodeId(7), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(right)], clip: true });
+
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let t = tracks(&round, 0.05).remove(0);
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        let outlines = ProfileOutlines::default();
+        let widened = |art: &Node, outlines| bend_widened(&t, art, b, along, 2.0, &pen(&|_| (0.5, 0.5), outlines)).expect("the art is drawn");
+        let placed = |n: Node| match n.extras().mask.as_deref().expect("the mask is kept").art.kind {
+            NodeKind::SymbolInstance { xf, .. } => xf,
+            _ => panic!("the mask keeps its symbol instance"),
+        };
+        let profiled = widened(&uneven, Some(&outlines));
+        assert!(profiled.children().expect("a group").iter().all(|c| c.children().is_some()), "the profile outlines the strokes");
+        assert_eq!(placed(profiled), placed(widened(&uneven, None)), "the instance goes with the art as it was");
+        let clip = |n: Node| n.children().expect("a group")[0].clone();
+        assert_eq!(clip(widened(&clipped, Some(&outlines))), clip(widened(&clipped, None)), "the clipping path and its mask");
+    }
+
     /// An image in a mask's art can't bend. On a straight run it takes the art's transform, and on a
     /// bent or widened one it is placed as the run runs at its center, a linked mask's and a design
     /// copy's in a graph alike. An image in the art itself is still left out.
@@ -2506,11 +2568,8 @@ mod tests {
                 let art = art(linked, grouped);
                 let outlines = ProfileOutlines::default();
                 let widened = |outlines| bend_widened(&t, &art, b, along, 2.0, &pen(&|_| (0.5, 0.5), outlines));
-                let runs = [
-                    ("placed", 2.0, bend(&t, &art, b, along, 2.0)),
-                    ("widened", 1.0, widened(None)),
-                    ("profiled", 1.0, widened(Some(&outlines))),
-                ];
+                let runs =
+                    [("placed", 2.0, bend(&t, &art, b, along, 2.0)), ("widened", 1.0, widened(None)), ("profiled", 1.0, widened(Some(&outlines)))];
                 for (how, across, out) in runs {
                     let what = format!("{name} run, {how}, linked: {linked}, grouped: {grouped}");
                     let out = out.expect("the art is drawn");
