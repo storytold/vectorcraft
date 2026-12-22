@@ -112,23 +112,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A right-click sets the stroke when its press and its release both land on the same chip. The swatch's context
     // request counts any secondary release over it, wherever the press began, so the strip tracks the press itself.
     let press_id = ui.scope_id().with((ID, "secondary-press"));
-    let laid_out: Vec<(Rect, String)> = hits.iter().zip(&keys).filter_map(|(r, k)| r.map(|r| (r, k.clone()))).collect();
     // A container's measuring run shows the strip in an invisible sizing pass with the same id and input before the
     // frame's real run; it leaves the remembered press alone, so the real run's release still finds it.
     if !ui.is_sizing_pass() {
         let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<String>>(press_id)).flatten();
-        for event in ui.input(|i| i.events.clone()) {
-            if let Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } = event {
-                // A chip under another layer (a popup, a floating panel) does not take the event.
-                let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
-                let key = if on_layer { laid_out.iter().find(|(r, _)| r.contains(pos)).map(|(_, k)| k.clone()) } else { None };
-                if pressed {
-                    pressed_on = key;
-                } else if let Some(k) = pressed_on.take()
-                    && key.as_ref() == Some(&k)
-                {
-                    picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
-                }
+        let secondary_events: Vec<_> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } => Some((*pos, *pressed)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (pos, pressed) in secondary_events {
+            // A chip under another layer (a popup, a floating panel) does not take the event.
+            let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+            let key = if on_layer { hits.iter().zip(&keys).find_map(|(rect, key)| rect.filter(|r| r.contains(pos)).map(|_| key)) } else { None };
+            if pressed {
+                pressed_on = key.cloned();
+            } else if let Some(k) = pressed_on.take()
+                && key == Some(&k)
+            {
+                picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
             }
         }
         ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));

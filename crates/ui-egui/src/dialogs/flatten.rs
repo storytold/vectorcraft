@@ -59,6 +59,8 @@ pub(crate) struct Open {
     /// The drawing the dialog opened on and its revert count then.
     source: Option<(u64, u64)>,
     preview: LivePreview,
+    /// The UI language and saved options last supplied to this dialog's preset list.
+    listed_presets: Option<(crate::i18n::Lang, Vec<FlattenerPreset>)>,
 }
 
 impl Open {
@@ -269,7 +271,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let source = app.session.active().map(|doc| (doc.uid, doc.reverts));
     let id = open_held_with(app, dialog, ok, held).ok_or("no window")?;
-    app.flatten_dialog.open = Some(Open { id, source, preview: LivePreview::default() });
+    app.flatten_dialog.open = Some(Open { id, source, preview: LivePreview::default(), listed_presets: None });
     Ok(json!({ "dialog": KEY }))
 }
 
@@ -302,8 +304,8 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 
 /// Gives the dialog `id` the session's flattener presets.
 fn list_presets(app: &VectorcraftApp, host: &mut craft::ui::dialog::DialogHost, id: DialogId) {
-    let (rows, values, built_in) = preset_rows(app);
     if let Some(d) = host.get_mut_by_id::<HostedParamDialog>(id) {
+        let (rows, values, built_in) = preset_rows(app);
         d.set_presets(rows, values, built_in);
     }
 }
@@ -331,16 +333,24 @@ fn create(app: &mut VectorcraftApp, ctx: &egui::Context, id: DialogId, params: V
 /// Once per frame: lists the presets, runs the live preview for the dialog's values and saves the
 /// presets the user created.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(id) = app.flatten_dialog.open.as_ref().map(|o| o.id) else { return };
+    let Some(open) = app.flatten_dialog.open.as_ref() else { return };
+    let id = open.id;
     let Some(dialogs) = app.dialogs() else { return };
+    let language = crate::i18n::current();
+    let refresh = open.listed_presets.as_ref().is_none_or(|(lang, saved)| *lang != language || saved != &app.session.prefs.flattener_presets);
     let params = option_params(&[], "");
     let seen = dialogs.with(|host| {
-        list_presets(app, host, id);
+        if refresh {
+            list_presets(app, host, id);
+        }
         host.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), d.fields().clone(), d.take_preset_events()))
     });
     let Some((previewing, fields, events)) = seen else { return };
     let options = command_params(&params, &fields, &app.session.prefs.flattener_presets);
     if let Some(mut open) = app.flatten_dialog.open.take() {
+        if refresh {
+            open.listed_presets = Some((language, app.session.prefs.flattener_presets.clone()));
+        }
         // In another drawing the preview waits; the switch rolled the shown one back.
         if !open.owns_preview(app) {
             open.preview = LivePreview::default();
