@@ -5296,8 +5296,13 @@ fn a_clipping_path_in_text_that_was_never_updated_clips_its_group() {
 fn text_that_was_never_updated_can_clip_its_group() {
     let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
     let slot = format!("0 0.5 0 0 0 Xy\n{}", slot_object(4));
-    for block in [slot.clone(), never_updated(&slot)] {
-        let r = read_ok(&layer(&format!("q\n{square}{block}Q\n")));
+    let inner = "%_/ArtDictionary :\n%_(Inner) /String (AIArtName) ,\n%_;\n";
+    let dictionary = on_hidden_lines(&format!(
+        "/ArtDictionary :\n(Heading) /String (AIArtName) ,\n/XMLUID : (heading) ; (AI10_ArtUID) ,\n12.5 /Real (AI11TextWrapOffset) ,\n\
+         /Mask :\n1 /Bool (Linked) ,\n0 /Bool (Disabled) ,\nX=\n{square}X+\n (Art) ,\n1 /Bool (Clipping) ,\n0 /Bool (Inverted) ,\n; (AI9_Mask) ,\n;\n"
+    ));
+    for block in [slot.clone() + inner, never_updated(&(slot + inner))] {
+        let r = read_ok(&layer(&format!("q\n{square}{block}{dictionary}Q\n")));
         let a = art(&r.doc);
         let [group] = a.as_slice() else { panic!("{a:#?}") };
         let children = group.children().unwrap();
@@ -5305,6 +5310,10 @@ fn text_that_was_never_updated_can_clip_its_group() {
         assert_eq!(r.type_clips.get(&group.id), Some(&last.id), "{block}");
         assert_eq!(slot_of(last.name.as_deref()), Some(Some(4)));
         assert_eq!(last.opacity, 0.5);
+        assert_eq!(r.slot_names.get(&last.id).map(String::as_str), Some("Heading"));
+        assert_eq!(r.xml_ids.get("heading"), Some(&Some(last.id)));
+        assert!(last.extras().mask.is_some());
+        assert_eq!(wrap_of(last), Some(vectorcraft_doc::TextWrap { offset: 12.5, invert: false }));
     }
 }
 
@@ -7625,6 +7634,7 @@ fn data_without_its_end_holding_a_string_ends_at_the_sections_end() {
         "%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n%,u@!!/MSk8\n%_(]<[%\n%AI11_EndTextDocument\n",
         "%AI11_BeginTextDocument\r\n/AI11TextDocument : /ASCII85Decode ,\r\n%_(]<[%\r\n%AI11_EndTextDocument\r\n",
         "%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,%AI11_EndTextDocument\n%_(]<[%\n%AI11_EndTextDocument\n",
+        "%AI11_BeginTextDocument\n/ArtLegacyText : /Data ,\n%,u@!!/MSk8\n%_(]<[%\n%AI11_EndTextDocument\n",
     ] {
         let s = read_ok(&format!("{document}{art_layer}"));
         assert_eq!(art(&s.doc).len(), 1, "{document}");

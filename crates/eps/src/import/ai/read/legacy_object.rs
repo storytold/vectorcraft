@@ -138,6 +138,33 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// A clipping text paints nothing, so its own transparency stays. Keep the other state of
+    /// the object that the group stood for, with its name separate from the slot's story.
+    pub(super) fn legacy_clipping_slot(&mut self, group: &Node, mut slot: Node) -> Node {
+        slot.visible &= group.visible;
+        slot.locked |= group.locked;
+        if self.hidden_ids.remove(&group.id) {
+            self.hidden_ids.insert(slot.id);
+        }
+        if let Some(name) = &group.name {
+            self.slot_names.insert(slot.id, name.clone());
+        }
+        if let Some(mask) = &group.extras().mask {
+            slot.extras_mut().mask = Some(mask.clone());
+        }
+        if let Some(wrap) = group.extras().wrap {
+            slot.extras_mut().wrap = Some(wrap);
+        }
+        self.legacy_slot_ids.insert(group.id, slot.id);
+        // The group's unread mark, if any, is last in reading order.
+        if let Some((id, _)) = self.unread.last_mut()
+            && *id == group.id
+        {
+            *id = slot.id;
+        }
+        slot
+    }
+
     /// What isn't read in `children` is their group's, `group`, as it is in a group of the file: the
     /// marks of unread objects are kept in reading order, those of `children` last.
     fn mark_whole(&mut self, children: &[Node], group: NodeId) {

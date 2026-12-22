@@ -762,6 +762,8 @@ struct Reader<'a> {
     type_clips: HashMap<NodeId, NodeId>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
+    /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
+    legacy_slot_ids: HashMap<NodeId, NodeId>,
     /// [`Structure::xml_ids`].
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
@@ -1012,6 +1014,7 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             legacy_slot_groups: HashSet::new(),
+            legacy_slot_ids: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
             story_slots: HashMap::new(),

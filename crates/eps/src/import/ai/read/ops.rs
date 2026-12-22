@@ -2018,7 +2018,9 @@ fn data_end(rest: &[u8], section: Option<(&str, &str)>) -> Option<usize> {
 
 impl<'s> Dictionaries<'s> {
     /// Take `tok`, the token `lex` just gave, and skip the ASCII85 data that follows it, up to where
-    /// [`data_end`] stops for `section`, so the scan still finds that section's markers.
+    /// [`data_end`] stops for `section`, so the scan still finds that section's markers. Data of text
+    /// that was never updated with no end of its own stops as [`legacy_data_end`] says, or at the
+    /// section's marker when that comes first.
     pub(super) fn pass(&mut self, tok: &super::Tok<'s>, lex: &mut super::Lexer<'s>, section: Option<(&str, &str)>) {
         let end = section.map(|(_, end)| end);
         let follows = self.data_follows(tok);

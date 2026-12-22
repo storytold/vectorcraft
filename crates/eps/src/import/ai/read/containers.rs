@@ -152,9 +152,6 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
-        // A clipping group (`q` … `Q`) with no clipping path whose last object is type: that type is
-        // its clipping path, as Illustrator writes a clipping mask of type made from the text
-        // document (`/AI11Text`), which has no `W`. The slot is filled later ([`clip_by_type`]).
         // A legacy text slot used as the clipping text must be a direct child.
         if matches!(kind, Kind::Clip)
             && clips.is_empty()
@@ -165,14 +162,11 @@ impl<'a> Reader<'a> {
             && slot_of(slot.name.as_deref()).is_some()
             && !super::is_look_slot(slot.name.as_deref())
         {
-            let mut slot = slot.as_ref().clone();
-            slot.visible &= last.visible;
-            slot.locked |= last.locked;
-            if self.hidden_ids.remove(&last.id) {
-                self.hidden_ids.insert(slot.id);
-            }
-            *last = slot;
+            *last = self.legacy_clipping_slot(last, slot.as_ref().clone());
         }
+        // A clipping group (`q` … `Q`) with no clipping path whose last object is type: that type is
+        // its clipping path: a clipping mask of type made from the text document (`/AI11Text`)
+        // has no `W`. The slot is filled later ([`clip_by_type`]).
         let type_clip = match kids.last() {
             Some(last) if matches!(kind, Kind::Clip) && clips.is_empty() && !super::is_look_slot(last.name.as_deref()) => {
                 slot_of(last.name.as_deref()).map(|_| last.id)

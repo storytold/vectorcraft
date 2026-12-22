@@ -1665,6 +1665,13 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        if !self.legacy_slot_ids.is_empty() {
+            for id in self.xml_ids.values_mut().flatten() {
+                if let Some(slot) = self.legacy_slot_ids.get(id) {
+                    *id = *slot;
+                }
+            }
+        }
         Ok(Structure {
             doc,
             to_doc,
