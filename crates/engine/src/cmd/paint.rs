@@ -1305,6 +1305,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let span = spans_targets(p, paint.as_ref().unwrap_or(&Paint::None)).map_err(|e| bad(cmd, e))?;
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object during replay, as `given_nodes` reads it.
+    let recorded_rows = recorded.as_ref().map(|ids| super::typepath::row_items(s, p, ids, fill, cmd)).transpose()?;
     if recorded.is_some() && super::edit::typing_in_progress(s) {
         s.set_tool_option("commitTyping", &Value::Bool(true));
         super::edit::settle_interaction(s)?;
@@ -1402,7 +1403,10 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         None => vec![],
     };
     if !type_paths.is_empty() {
-        let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
+        let rows = match recorded_rows {
+            Some(rows) => rows,
+            None => super::typepath::row_items(s, p, &type_paths, fill, cmd)?,
+        };
         let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
         super::typepath::note_frame_edit(s, p, row, Some(!fill));
         if p.get("item").is_none() && p.get("aligned") == Some(&Value::Bool(true)) {
