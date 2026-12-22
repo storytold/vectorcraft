@@ -61,6 +61,10 @@ fn families(list: &Value) -> Vec<(String, String)> {
 #[test]
 fn matching_font_stars_share_favorites_and_filter_the_results() {
     let mut app = app();
+    let live =
+        app.session.execute("text.create", &json!({"x": 20, "y": 40, "text": "Live type", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[live]);
+    assert!(super::live_text_selected(&app), "the star could otherwise apply a font to selected type");
     app.ui.retype.searched = true;
     app.ui.retype.fonts = vec![
         Found { family: "Inter".into(), style: "Regular".into(), matched: 4 },
@@ -86,6 +90,7 @@ fn matching_font_stars_share_favorites_and_filter_the_results() {
     assert!(center(&nodes, "Inter Regular").is_some());
     assert!(center(&nodes, "Source Sans 3 Regular").is_some());
     assert_eq!(app.ui.retype.fonts.len(), 2, "filtering keeps the result list");
+    assert_eq!(app.session.active().unwrap().doc, before, "favorite changes do not modify the selected type");
 }
 
 #[test]
