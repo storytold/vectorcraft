@@ -4,7 +4,7 @@ use super::document::TEXT_SLOT;
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PIXELS, MAX_PLACED_ELSEWHERE,
-    MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail,
+    MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
 };
 use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
@@ -814,18 +814,18 @@ impl<'a> Reader<'a> {
         self.add_raster(ImageBlob::new("image/png", png), alpha, m, (w, h), Some(paint))
     }
 
-    /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
-    /// solid color.
+    /// The color that colorizes an image mask: the fill color, or the document's black
+    /// ([`UNSET_BLACK`]) when the fill isn't a solid color.
     fn mask_paint(&self) -> Paint {
         match &self.gs.fill {
             p @ Paint::Solid { .. } => p.clone(),
-            _ => Paint::solid(vectorcraft_color::Color::BLACK),
+            _ => Paint::solid(UNSET_BLACK),
         }
     }
 
     /// `N` after an image mask's `%AI5_EndRaster`: Illustrator didn't colorize it (it writes `F`
     /// when it does), and the page paints it black, whatever fill an earlier object left in
-    /// effect. It stays an image mask, colorized black.
+    /// effect. It stays an image mask, colorized in the document's black ([`UNSET_BLACK`]).
     pub(super) fn uncolorized_mask(&mut self) {
         self.mask_tail = false;
         if !self.image_tail {
@@ -835,7 +835,7 @@ impl<'a> Reader<'a> {
             && matches!(n.kind, NodeKind::Image(_))
             && n.extras().colorize.is_some()
         {
-            n.extras_mut().colorize = Some(Box::new(Paint::solid(vectorcraft_color::Color::BLACK)));
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(UNSET_BLACK)));
             n.extras_mut().colorize_overprint = false;
         }
     }

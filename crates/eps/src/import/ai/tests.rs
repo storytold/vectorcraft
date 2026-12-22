@@ -6,7 +6,7 @@ use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::WARP_NET;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, Unit};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
 
 use super::*;
 
@@ -3690,8 +3690,8 @@ fn an_image_mask_ending_with_n_is_black() {
     let text = String::from_utf8(masked_gray(fill, 1, 1, 4, b"60")).unwrap();
     let text = text.replacen("%AI5_EndRaster\r\nF\r\n", "%AI5_EndRaster\r\nN\r\n", 1);
     let r = read(text.as_bytes()).unwrap();
-    let Some(Paint::Solid { color, swatch: None, .. }) = image_colorize(&r.doc) else { panic!("{:?}", image_colorize(&r.doc)) };
-    assert_eq!(color.to_rgba8(1.0), Color::BLACK.to_rgba8(1.0));
+    // The colors read are CMYK, so the document is, and its black is black ink.
+    assert_eq!(image_colorize(&r.doc), Some(black_ink()));
     let a = art(&r.doc);
     let Some(NodeKind::Image(im)) = a.iter().map(|n| &n.kind).find(|k| matches!(k, NodeKind::Image(_))) else { panic!() };
     assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "an image a fill color can colorize");
@@ -3703,11 +3703,129 @@ fn an_image_mask_ending_with_n_is_black() {
     };
     let colorize = linked("F");
     assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Ink"), "F: {colorize:?}");
-    let colorize = linked("N");
-    assert!(
-        matches!(&colorize, Some(Paint::Solid { swatch: None, color, .. }) if color.to_rgba8(1.0) == Color::BLACK.to_rgba8(1.0)),
-        "N: {colorize:?}"
-    );
+    assert_eq!(linked("N"), Some(black_ink()));
+}
+
+/// Black ink alone, the black of a CMYK document.
+fn black_ink() -> Paint {
+    Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))
+}
+
+/// `data` with `defs` before its first layer.
+fn before_layers(data: Vec<u8>, defs: &str) -> Vec<u8> {
+    String::from_utf8(data).unwrap().replacen("%AI5_BeginLayer", &format!("{defs}%AI5_BeginLayer"), 1).into_bytes()
+}
+
+/// `data` with its first image mask left uncolorized (`N` in place of `F`).
+fn uncolorized(data: Vec<u8>) -> Vec<u8> {
+    String::from_utf8(data).unwrap().replacen("%AI5_EndRaster\r\nF\r\n", "%AI5_EndRaster\r\nN\r\n", 1).into_bytes()
+}
+
+/// An image mask the data gives no color for is black in the document's color mode: black ink alone
+/// in CMYK, RGB black in RGB. The header gives the mode, whatever colors the art has, and the
+/// colors do without one.
+#[test]
+fn an_image_mask_without_a_color_takes_the_black_of_the_color_mode() {
+    let rgb_black = Paint::solid(Color::BLACK);
+    let (yellow, red) = ("0 0 1 0 k\n", RED);
+    for (header, fill, want) in [
+        ("%AI9_ColorModel: 2\n", "", black_ink()),
+        ("%AI9_ColorModel: 2\n", red, black_ink()),
+        ("%AI9_ColorModel: 1\n", "", rgb_black.clone()),
+        ("%AI9_ColorModel: 1\n", yellow, rgb_black.clone()),
+        ("", yellow, black_ink()),
+        ("", red, rgb_black.clone()),
+    ] {
+        let doc = read(&before_layers(uncolorized(masked_gray(fill, 1, 1, 4, b"60")), header)).unwrap().doc;
+        let got = image_colorize(&doc).unwrap();
+        // The text of the paint tells 0 from -0.
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{header:?} {fill:?}");
+    }
+    // Colorized (`F`) before anything set a fill, after a path a gradient fills (which leaves the
+    // fill unset), and with a pattern as the fill.
+    let gradient = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let sky = format!("Bb\n1 (Sky) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    for (defs, fill) in [("", ""), (gradient, sky.as_str()), (DOTS, dots)] {
+        let doc = read(&before_layers(masked_gray(fill, 1, 1, 4, b"60"), &format!("%AI9_ColorModel: 2\n{defs}"))).unwrap().doc;
+        assert_eq!(image_colorize(&doc), Some(black_ink()), "{fill:?}");
+    }
+}
+
+/// An RGB black the data gives stays RGB in a CMYK document, however its zeros are written.
+#[test]
+fn an_rgb_black_the_data_gives_stays_rgb_in_a_cmyk_document() {
+    for black in ["0 0 0 1 0 0 0 Xa\n", "0 0 0 1 -0 -0 -0 Xa\n", "0 0 0 1 -0.0 -0.0 -0.0 Xa\n"] {
+        let doc = read(&before_layers(masked_gray(black, 1, 1, 4, b"60"), "%AI9_ColorModel: 2\n")).unwrap().doc;
+        assert_eq!(doc.color_mode, ColorMode::Cmyk);
+        assert_eq!(image_colorize(&doc), Some(Paint::solid(Color::BLACK)), "{black:?}");
+    }
+    // Nor does the swatch of a custom color the header gives change.
+    let body = format!("%AI9_ColorModel: 2\n{}", layer(""));
+    let doc = read(stream_with_header("%%RGBCustomColor: -0 -0 -0 (Night)\n", &body).as_bytes()).unwrap().doc;
+    assert_eq!(doc.color_mode, ColorMode::Cmyk);
+    assert_eq!(doc.swatch("Night").and_then(|s| s.paint.color()), Some(Color::BLACK));
+}
+
+/// A CMYK document whose only paint is an uncolorized image mask exports to PDF without a warning
+/// about RGB colors.
+#[test]
+fn an_uncolorized_image_mask_of_a_cmyk_document_exports_without_rgb_colors() {
+    let doc = read(&before_layers(uncolorized(masked_gray("", 1, 1, 4, b"60")), "%AI9_ColorModel: 2\n")).unwrap().doc;
+    let report = vectorcraft_pdf::export_with_report(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("this CMYK document")), "{:?}", report.warnings);
+}
+
+/// Paths painted before any color operator are black in the document's color mode too: in the
+/// layers, and in the art of patterns, symbols and brushes, whether the layers are read or only the
+/// definitions are.
+#[test]
+fn paths_painted_before_any_color_take_the_black_of_the_color_mode() {
+    let square = rect_path(1.0, 1.0, 4.0, 4.0);
+    // The pattern's tile box, unpainted, then the square.
+    let tile = format!("0 8 m\n8 8 L\n8 0 L\n0 0 L\n0 8 L\nn\n{square}f\n").replace('\n', "\n%_");
+    let pattern = format!("%AI3_BeginPattern: (Plain)\n(Plain) 0 0 8 8\n%_0 A\n%_0 Xw\n%_{tile}\nE\n%AI3_EndPattern\n");
+    let paint = "(Plain) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{paint}(Plain)\nPc\nPB\n%AI5_EndPalette\n");
+    let styles = styles_and_list(&[fill_style("Tiled", paint)], &["Tiled"]);
+    let symbols = symbols(&symbol("Mark", &format!("{square}f\n"), 5));
+    let brush = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{square}f\n%AI8_EndBrushPattern\n{}", plugin_object(SCATTER, "Spray", SPRAY));
+    let defs = format!("{pattern}{palette}{styles}{brush}{symbols}");
+    let paths = format!("{square}f\n2 w\n{square}S\n");
+    for (model, want) in [(2, black_ink()), (1, Paint::solid(Color::BLACK))] {
+        let want = format!("{want:?}");
+        let check = |what: &str, art: &[&Node]| {
+            let paints: Vec<String> = art
+                .iter()
+                .flat_map(|n| vectorcraft_doc::swatches::node_paints(n))
+                .filter(|p| matches!(p, Paint::Solid { .. }))
+                .map(|p| format!("{p:?}"))
+                .collect();
+            assert!(!paints.is_empty() && paints.iter().all(|p| *p == want), "{what} in color model {model}: {paints:?}");
+        };
+        let tiles = |what: &str, patterns: &[PatternDef]| {
+            let plain = patterns.iter().find(|p| p.name == "Plain").unwrap_or_else(|| panic!("{what}: {patterns:?}"));
+            check(what, &plain.art.iter().map(|n| &**n).collect::<Vec<_>>());
+        };
+        let header = format!("%AI9_ColorModel: {model}\n");
+        let doc = read_ok(&format!("{header}{defs}{}", layer(&paths))).doc;
+        let drawn = art(&doc);
+        assert_eq!(drawn.len(), 2);
+        check("the layer", &drawn.iter().map(|n| &**n).collect::<Vec<_>>());
+        tiles("the pattern", &doc.patterns);
+        check("the symbol", &[&*doc.symbols[0].art]);
+        let brushes = vectorcraft_brush::library(&doc);
+        check("the brush", &brushes.iter().find(|b| b.name == "Spray").unwrap().art());
+        // A library, whose layers aren't read.
+        let data = stream(&format!("{header}{defs}"));
+        let names = &mut Names::default();
+        let library = super::brushes(data.as_bytes(), &[], names).unwrap();
+        check("the library's brush", &library.brushes[0].art());
+        let library = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), names).unwrap();
+        check("the library's symbol", &[&*library.symbols[0].0.art]);
+        tiles("the palette's pattern", &super::palette(data.as_bytes(), &[], names).unwrap().patterns);
+        tiles("the graphic styles' pattern", &super::graphic_styles(data.as_bytes(), false, &[], None, true, names).patterns);
+    }
 }
 
 /// ImageMask 1 on a 1-bit gray image: the image is colorized with the fill color, so its black
@@ -3738,12 +3856,11 @@ fn image_masks_are_colorized_with_the_fill() {
         "{:?}",
         a[0].extras().colorize
     );
-    // A fill that isn't a solid color (here a pattern) colorizes it black.
+    // A fill that isn't a solid color (here a pattern) colorizes it black: black ink, as the
+    // pattern's CMYK color makes the document CMYK.
     let patterned = String::from_utf8(masked_gray("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n", 1, 1, 4, b"60")).unwrap();
     let doc = read(patterned.replacen("%AI5_BeginLayer", &format!("{DOTS}%AI5_BeginLayer"), 1).as_bytes()).unwrap().doc;
-    let a = art(&doc);
-    let Some(Paint::Solid { color, swatch: None, .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
-    assert_eq!(color.to_rgba8(1.0), Color::BLACK.to_rgba8(1.0));
+    assert_eq!(image_colorize(&doc), Some(black_ink()));
     // An 8-bit gray image with ImageMask 1 opens as before, with no color.
     let doc = read(&masked_gray("0 1 0 0 k\n", 8, 1, 2, b"00ff")).unwrap().doc;
     assert!(art(&doc)[0].extras().colorize.is_none());
@@ -10064,6 +10181,34 @@ fn a_warp_envelope_opens_live() {
         assert_eq!(fill(&content[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
+}
+
+/// The contents of a live envelope painted before any color operator, and the drawn art kept to
+/// check the envelope with, are both in the document's black. So are the contents of an envelope
+/// that waits for its type.
+#[test]
+fn an_envelope_painted_before_any_color_takes_the_black_of_the_color_mode() {
+    let want = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    let (content, drawn) = (envelope_content().replacen(RED, "", 1), drawn_content(&want).replacen(RED, "", 1));
+    let shaped = |content: &str| {
+        let body = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), content, 1, &drawn);
+        read_ok(&format!("%AI9_ColorModel: 2\n{}", layer(&body)))
+    };
+    let fills = |n: &Node| {
+        let mut fills = Vec::new();
+        n.walk(&mut |n| fills.extend(vectorcraft_doc::swatches::node_paints(n).filter(|p| matches!(p, Paint::Solid { .. })).cloned()));
+        fills
+    };
+    let r = shaped(&content);
+    let a = art(&r.doc);
+    let (inner, ..) = live_envelope(&a[0]);
+    assert_eq!(fill(&inner[0]), black_ink());
+    let [(_, drawn)] = r.envelopes_drawn.as_slice() else { panic!("{:?}", r.envelopes_drawn) };
+    assert_eq!(fills(drawn), [black_ink()]);
+    let r = shaped(&format!("{content}/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n"));
+    let [waiting] = r.warped_type.envelopes.as_slice() else { panic!("{:?}", r.warped_type) };
+    let inner: Vec<Paint> = waiting.inner.iter().flat_map(fills).collect();
+    assert_eq!(inner, [black_ink()]);
 }
 
 /// Every warp style number reads as its style, in Effect › Warp's order.

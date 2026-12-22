@@ -2,7 +2,7 @@ use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Unit, V, obj,
@@ -356,6 +356,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     // The palette, the gradients and the patterns it names come before the art, so an error in the
     // art leaves them read.
     let _ = r.run();
+    r.settle_definitions(&mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     let mut known = patterns.to_vec();
     known.extend(defined.iter().cloned());
@@ -417,6 +418,8 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
     let (mut lib, unread) = r.brush_library()?;
+    r.count_brush_art_colors(&lib);
+    r.settle_definitions(&mut lib);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
         for a in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -522,6 +525,7 @@ pub fn graphic_styles(
             }
         }
     }
+    r.settle_definitions(&mut []);
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), page);
     let mut pending = Vec::new();
     for paint in styles.iter_mut().flat_map(|style| style.appearance.items.iter_mut().map(|item| item.paint_mut())) {
@@ -647,6 +651,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
             link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
         }
     }
+    r.settle_definitions(&mut []);
     let mut shown = Document::new(1.0, 1.0);
     shown.symbols = std::mem::take(&mut r.doc.symbols);
     let mut images = std::collections::BTreeMap::new();
@@ -1438,6 +1443,33 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
+    /// The color mode of the document: the one the header gives (`%AI9_ColorModel`), or else the
+    /// one most of the colors read so far are in, RGB when neither has more.
+    pub(super) fn color_mode(&self) -> ColorMode {
+        if self.color_model.unwrap_or(self.cmyk_colors > self.rgb_colors) { ColorMode::Cmyk } else { ColorMode::Rgb }
+    }
+
+    /// [`settle_black`] in the symbols and patterns read and in the art of the brushes `lib`, for a
+    /// file whose layers aren't read.
+    fn settle_definitions(&mut self, lib: &mut [vectorcraft_brush::Brush]) {
+        let black = default_black(self.color_mode());
+        self.doc.map_paints(&mut |p| settle_black(p, black));
+        for n in lib.iter_mut().flat_map(|b| b.art_mut()) {
+            vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
+        }
+    }
+
+    /// The art read that isn't in the document: the art of the brushes `lib`, the looks of warped
+    /// type, the parts of the envelopes that wait for their type and the drawn art of the live ones.
+    fn art_apart<'s>(&'s mut self, lib: Option<&'s mut Vec<vectorcraft_brush::Brush>>) -> impl Iterator<Item = &'s mut Node> {
+        lib.into_iter()
+            .flatten()
+            .flat_map(|b| b.art_mut())
+            .chain(self.warped_type.iter_mut().map(|w| &mut w.look))
+            .chain(self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)))
+            .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, String> {
         if self.graph.is_some() {
             self.graph_plain();
@@ -1547,8 +1579,8 @@ impl<'a> Reader<'a> {
         if let Some((lib, _)) = &brushes {
             self.count_brush_art_colors(lib);
         }
-        if self.color_model.unwrap_or(self.cmyk_colors > self.rgb_colors) {
-            doc.color_mode = ColorMode::Cmyk;
+        doc.color_mode = self.color_mode();
+        if doc.color_mode == ColorMode::Cmyk {
             let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
             (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
         }
@@ -1614,17 +1646,14 @@ impl<'a> Reader<'a> {
                 true
             };
             doc.map_solid_paints(&mut follow);
-            for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
-                vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
+            for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
+                vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
             }
-            for w in &mut self.warped_type {
-                vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
-            }
-            for e in &mut self.typed_envelopes {
-                for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
-                    vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
-                }
-            }
+        }
+        let black = default_black(doc.color_mode);
+        doc.map_paints(&mut |p| settle_black(p, black));
+        for n in self.art_apart(brushes.as_mut().map(|(lib, _)| lib)) {
+            vectorcraft_doc::swatches::map_node_paints(n, &mut |p| settle_black(p, black));
         }
         let mut warnings = self.warnings;
         if let Some((lib, unread)) = brushes {

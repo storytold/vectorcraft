@@ -849,6 +849,8 @@ pub(super) struct Texts {
     /// The paints characters take in place of their colours, by the name of the art style that
     /// gives each ([`Self::with_paints`]).
     paints: HashMap<String, Paint>,
+    /// The colour of a fill whose paint is missing or can't be read ([`Self::with_default_black`]).
+    default_black: Color,
     /// The document's Kinsoku sets (key 4 of its resources), in order, each by its name (key 0):
     /// Hard or Soft, `None` for any other set.
     kinsoku_sets: Vec<Option<Kinsoku>>,
@@ -926,6 +928,13 @@ impl Texts {
     ///   fill would get there.
     pub(super) fn with_paints(self, paints: HashMap<String, Paint>) -> Texts {
         Texts { paints, ..self }
+    }
+
+    /// The text document with `default_black`, the black of the document it is read into, as the
+    /// colour of characters whose fill is on but has no paint that can be read. It is RGB black
+    /// until this sets it.
+    pub(super) fn with_default_black(self, default_black: Color) -> Texts {
+        Texts { default_black, ..self }
     }
 
     /// The text document with the widths `page` (the file's page, [`vectorcraft_pdf::PageWidths`])
@@ -1040,6 +1049,7 @@ impl Texts {
             para_style_names,
             frames: doc.take("0")?.take("8")?.take("0")?.into_list(),
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets,
             mojikumi_sets,
             scripts,
@@ -1347,7 +1357,7 @@ impl Texts {
             rotation: num("10").filter(|v| v.is_finite()).map_or(0.0, |v| v % 360.0),
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
-            fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
+            fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(self.default_black)) } else { None },
             stroke: if matches!(pick("57"), Some(Val::Bool(true))) { pick("54").and_then(paint) } else { None },
             fill_paint: styled("53"),
             stroke_paint: styled("54"),
@@ -2727,6 +2737,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -2755,6 +2766,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -2782,6 +2794,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -2804,6 +2817,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -2875,6 +2889,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![Some(Mojikumi::YakumonoHankaku), Some(Mojikumi::GyomatsuYakumonoHankaku), Some(Mojikumi::YakumonoZenkaku), None],
             scripts: Scripts::default(),
@@ -2934,6 +2949,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![Some(Kinsoku::Hard), Some(Kinsoku::Soft), None],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -2996,6 +3012,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3050,6 +3067,7 @@ mod tests {
             para_style_names: paragraph_style_names(&para_sheets),
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3127,6 +3145,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3203,6 +3222,7 @@ mod tests {
             para_style_names: vec![],
             frames: cases.iter().map(|c| frame(c)).collect(),
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3225,6 +3245,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3253,6 +3274,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3316,6 +3338,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3357,6 +3380,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3437,6 +3461,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3476,6 +3501,19 @@ mod tests {
         for to_text in [Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]), Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])] {
             assert_eq!(char_style(&texts.style(Some(&run)), 1.0, to_text).fill, black_paint.clone(), "{to_text:?}");
         }
+    }
+
+    /// A run whose fill is on without a paint that can be read is filled with the document's black.
+    /// A paint that is read keeps its colour, and a fill that is off stays off.
+    #[test]
+    fn a_fill_without_a_paint_takes_the_documents_black() {
+        let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        let texts = patterned_texts().with_default_black(ink);
+        let fill = |run: &str| texts.style(Some(&read(run.as_bytes()).unwrap())).fill;
+        assert_eq!(fill("/0 1"), Some(ink));
+        assert_eq!(fill("/6 << /53 << /0 << /0 9 /1 [ 1.0 ] >> >> >>"), Some(ink));
+        assert_eq!(fill("/6 << /53 << /0 << /0 1 /1 [ 1.0 0.0 0.0 0.0 ] >> >> >>"), Some(Color::BLACK));
+        assert_eq!(fill("/6 << /56 false >>"), None);
     }
 
     /// A run whose art style paints with a colour linked to a swatch takes that paint, the swatch
@@ -3543,6 +3581,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3614,6 +3653,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -3672,6 +3712,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
@@ -4315,6 +4356,7 @@ mod tests {
                 para_style_names: vec![],
                 frames: vec![read(doc.as_bytes()).unwrap()],
                 paints: HashMap::new(),
+                default_black: Color::BLACK,
                 kinsoku_sets: vec![],
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
@@ -4526,6 +4568,7 @@ mod tests {
                 para_style_names: vec![],
                 frames: vec![read(format!("/0 << /0 [ {point} ] /2 << /0 0 >> >>").as_bytes()).unwrap()],
                 paints: HashMap::new(),
+                default_black: Color::BLACK,
                 kinsoku_sets: vec![],
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
@@ -4985,6 +5028,7 @@ mod tests {
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
             paints: HashMap::new(),
+            default_black: Color::BLACK,
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
             scripts: Scripts::default(),

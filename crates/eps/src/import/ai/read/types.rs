@@ -1,6 +1,8 @@
 use super::{
-    Affine, BlendMode, Dash, FillRule, HAIRLINE, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox, Paint, Rect, V,
+    Affine, BlendMode, ColorMode, Dash, FillRule, HAIRLINE, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox, Paint, Rect,
+    V,
 };
+use vectorcraft_color::Color;
 
 /// Deepest nesting of layers, groups and dictionaries.
 pub(super) const MAX_DEPTH: usize = 256;
@@ -63,6 +65,31 @@ pub(super) const MAX_TAG_TEXT: usize = 64 * 1024;
 /// The object tag that holds the object's URL (version 7 specification §7).
 pub(super) const URL_TAG: &str = "AdobeURL";
 
+/// The black of a paint the data gives no color for: a fill or stroke no color operator set, or an
+/// image mask its `N` leaves uncolorized. Whether it is RGB or CMYK black depends on the document's
+/// color mode, which can take every color of the data to tell ([`Reader::color_mode`]), so
+/// [`settle_black`] replaces it once that is known. It is RGB black written with negative zeros: it
+/// equals and draws as [`Color::BLACK`], and no color the data gives is kept so (`paint::unit`).
+///
+/// [`Reader::color_mode`]: super::Reader::color_mode
+pub(super) const UNSET_BLACK: Color = Color::Rgb { r: -0.0, g: -0.0, b: -0.0 };
+
+/// The black a document of color mode `mode` paints with when nothing gives a color: black ink
+/// alone in CMYK, RGB black in RGB.
+pub(crate) fn default_black(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
+        ColorMode::Rgb => Color::BLACK,
+    }
+}
+
+/// `black` in place of `paint` when that is [`UNSET_BLACK`]; `None` for every other paint, an RGB
+/// black the data gives included.
+pub(super) fn settle_black(paint: &Paint, black: Color) -> Option<Paint> {
+    let Paint::Solid { color: Color::Rgb { r, g, b }, swatch: None, .. } = paint else { return None };
+    [r, g, b].iter().all(|v| **v == 0.0 && v.is_sign_negative()).then(|| Paint::solid(black))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     pub(crate) fill: Paint,
@@ -100,7 +127,7 @@ impl GState {
 
 impl Default for GState {
     fn default() -> Self {
-        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let black = Paint::solid(UNSET_BLACK);
         Self {
             fill: black.clone(),
             stroke: black,
