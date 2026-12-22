@@ -678,6 +678,7 @@ fn non_bitmap_paste_order() -> Vec<&'static str> {
 mod deferred_tests {
     use craft::platform::clipboard::{ClipboardBackend, ClipboardImage, MemoryClipboard, TryLaterRead};
     use std::path::PathBuf;
+    use vectorcraft_color::cms;
     use vectorcraft_engine::Session;
 
     use super::{

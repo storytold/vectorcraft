@@ -906,7 +906,13 @@ impl Cms {
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Color {
         let color = Color::cmyk(values[0], values[1], values[2], values[3]);
         let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
-        if source.same_source_profile(self, ProfileKind::Cmyk) {
+        let matches_destination = match &self.cmyk {
+            CmykSpace::Icc(_) => source.same_source_profile(self, ProfileKind::Cmyk),
+            CmykSpace::Device | CmykSpace::Generic(_) => {
+                builtin_icc_bytes(&self.settings.cmyk).is_ok_and(|destination| profile.matches_source_bytes(&destination))
+            }
+        };
+        if matches_destination {
             return color;
         }
         source.convert_into(self, &color, self.settings.intent)
