@@ -1264,6 +1264,36 @@ fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     (b.x0, b.y0)
 }
 
+#[test]
+fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let reference = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let target = square(&mut s, 300.0, 300.0);
+    let select = |s: &mut Session, id: NodeId| s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    select(&mut s, reference);
+    assert_eq!(s.execute("select.markSizeReference", &json!({})).unwrap(), json!({ "width": 60.0, "height": 50.0 }));
+    select(&mut s, target);
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    let resize = |s: &mut Session| {
+        gesture(s, v, &[(Down, 350.0, 325.0), (Drag, 366.0, 325.0), (Drag, 362.0, 325.0), (Up, 362.0, 325.0)]);
+        let width = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().width();
+        s.execute("edit.undo", &json!({})).unwrap();
+        width
+    };
+    assert_eq!(resize(&mut s), 62.0);
+    set_pref(&mut s, "snapToSizeReference", json!(true));
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    assert_eq!(resize(&mut s), 60.0);
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(resize(&mut s), 62.0);
+    set_pref(&mut s, "allowSnapping", json!(true));
+    s.execute("select.clearSizeReference", &json!({})).unwrap();
+    assert_eq!(resize(&mut s), 62.0);
+}
+
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
 /// Smart Guides off, the point a selection is dragged by lands on an anchor within 2 px.
 #[test]

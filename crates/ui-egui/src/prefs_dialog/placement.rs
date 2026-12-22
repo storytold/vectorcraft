@@ -122,6 +122,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectionTolerance",
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
+                    "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
                     "scissorsCutWidthProfile",
@@ -224,6 +225,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Snapping",
                 &[
                     "allowSnapping",
+                    "snapToSizeReference",
                     "snapToLastLocation",
                     "snappingTolerance",
                     "snapTangent",
