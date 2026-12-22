@@ -7332,6 +7332,10 @@ Group. Construction mode ends when the group was in it.
 outside the bounds the group's original shapes had before the move, in the move's undo step. A shape whose bounds still
 overlap them only moves. The Selection tool sends it at the end of a move in Construction mode.
 
+A paint command on a face of a Shaper Group, such as `paint.setFill {color, ids}`, changes the whole visible face. A
+merged face takes its opacity and blend mode from the same original shape as the face its merge started in, which can be
+the shape of an earlier merge, also after an original shape has moved.
+
 ## Intertwine
 
 `object.intertwine.arrange {id?, at?|area?, order?, member?}` changes the order the objects of an Intertwine group are
@@ -10888,6 +10892,11 @@ With `strokesToOutlines` off, compositing ignores an outline failure when the ob
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
 reported. The rule is the same when only an object inside a group is selected.
+Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
+repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
+and repeats make too many objects". The Repeats that `textToOutlines` replaces with placed copies have their own limit
+of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
+expansion limit".
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -19519,7 +19528,11 @@ In every thread, a paragraph that continues from one frame into the next has its
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
 and it has no bullet or number. In a frame that is no longer threaded (after `text.thread.releaseSelection` or
 `text.thread.remove`), in a copy of a frame and in point type converted from one, the first paragraph has its first-line
-indent and bullet or number again.
+indent and bullet or number again. When every frame of a thread is copied or cut together, a paste command links the
+pasted frames to each other in the same order, one thread for each place they are pasted, and a continued paragraph
+stays continued. Frames copied without the rest of their thread paste unlinked, with the text they hold. The
+`application/x-craft-objects-v1` clipboard format holds a thread that has a gradient fitted to its type as separate
+frames, so a paste that reads only that format leaves them unlinked.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.thread.add","params":{"from":42,"at":[300,120]}}}
@@ -22509,7 +22522,13 @@ and with Distort Appearance the strokes of paths (as their filled outlines) and 
 Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
-group and the outlined strokes; a clipping path whose only stroke has a brush stays one path with that stroke.
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
@@ -22749,7 +22768,18 @@ the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
 same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
 so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
-{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine. Release
+{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine.
+When a command adds, removes or restacks keys of a blend with an edited or replaced spine, the other keys keep their
+points on the spine. A removed key leaves its point there. A key added above or below all the others goes on from the
+end of an open spine with a straight segment. When the spine runs on past the last key there, the added key gets a
+point on that part, unless the end is less than twice as far from it as that part is. On a closed spine the added key
+gets a point on the part between the last key and the first. A key added between two keys gets a point on the part of
+the spine between them. An object that takes the place of a key takes the key's point. A path from Replace Spine gets
+points for its keys when they change, unless two or more are left and the keys are spread evenly along it both before and
+after. When a blend of two or more keys gets them, a closed path opens at its first point, so a key added above or below
+the others then goes on from its end. With Align to Path, a key takes its direction from the spine between it and its
+neighbors in the stack, relative to the key nearest the start of the spine, so a key at a corner can turn when its
+neighbors change. These are VectorCraft's own rules. Release
 (`object.blend.release`) leaves the spine of a blend that has one as a path that paints nothing (`spines` in the result):
 
 ```json

@@ -73,10 +73,10 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
 /// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
 /// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
-/// budget runs out or refuses art.
-pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
-    if *left == 0 || !masks_change(n) {
-        return;
+/// budget refuses art. → `false` then: some of the masks still hold objects this leaves as they are.
+pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) -> bool {
+    if !masks_change(n) {
+        return true;
     }
     let symbols = doc.symbol_boxes();
     let nodes = SymbolNodes::with_left(*left);
@@ -84,6 +84,7 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64) {
     let drawn = |n: &Node| drawn_instance(&symbols, n);
     masks_as_art(doc, n, &drawn, &nodes, 0);
     *left -= available - nodes.left();
+    !nodes.spent()
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep.
@@ -114,7 +115,7 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
 /// an instance leave its art as the canvas draws it. `nodes` limits replacements, and `shown` names
 /// the enclosing symbols.
 fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String], depth: usize) {
-    if nodes.left() == 0 || !n.visible || depth >= vectorcraft_doc::depth::MAX_DEPTH {
+    if nodes.spent() || !n.visible || depth >= vectorcraft_doc::depth::MAX_DEPTH {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {

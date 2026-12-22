@@ -375,7 +375,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A linked opacity mask bends with the object it masks; an unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
         let hooks = w.hooks.mask_art();
-        m.art = Arc::new(map_node(&m.art, &Warper { hooks, ..*w })?);
+        // A disabled mask keeps its art, which does not show, without generating more of it.
+        let hidden = w.hidden || (m.disabled && hooks.visible_appearance_only);
+        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, ..*w })?);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -390,10 +392,17 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             // mask, mapped above, bends as other art does.
             let typed = Warper { hooks: Hooks { appearance: w.hooks.type_appearance, ..w.hooks }, ..*w };
             let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
+            // The contours of a compound clipping path stay paths: baking the compound path applied
+            // their effects, and those on their own fills and strokes do not reshape the region.
+            let contours = Warper { hooks: Hooks { appearance: None, ..w.hooks }, ..*w };
+            let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
+            // In a clipping path, a clip group gives only its first member's region.
+            let region_only = w.hooks.visible_appearance_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
-                let hidden = w.hidden || (index >= geometry_children && (w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
+                let hidden =
+                    w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.member(index == 0 && clips);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
