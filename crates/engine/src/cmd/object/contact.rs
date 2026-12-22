@@ -137,6 +137,13 @@ impl Outline {
         let symbols = doc.symbol_boxes();
         let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
+        // In a blend's key, `n` counts where the blend draws it.
+        let placed = Some(vectorcraft_doc::hit::drawn_transform(doc, n.id)).filter(|m| *m != Affine::IDENTITY).map(|m| {
+            let mut placed = n.clone();
+            placed.transform(m, false);
+            placed
+        });
+        let n = placed.as_ref().unwrap_or(n);
         drawn.drawn(n, 0);
         let mut limited = drawn.limited || drawn.left.is_none() || symbols.bounds_work_limit_hit();
         let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited));
@@ -169,9 +176,9 @@ impl Outline {
         Some(Self { lo, hi, near_edge, far_edge, near, far, limited: false })
     }
 
-    /// The order of two outlines along the axis by where they start.
-    pub(super) fn order(&self, other: &Self) -> std::cmp::Ordering {
-        self.near_edge.total_cmp(&other.near_edge)
+    /// Where the outline starts along the axis.
+    pub(super) fn start(&self) -> f64 {
+        self.near_edge
     }
 
     /// How far `next` moves along the axis until its near side touches the far side of this

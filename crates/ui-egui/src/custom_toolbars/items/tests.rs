@@ -125,6 +125,47 @@ fn a_button_shows_its_commands_icon() {
     assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");
 }
 
+#[test]
+fn the_recent_files_button_shows_home_and_keeps_the_document_open() {
+    let mut panel = shown(&["file.recentFiles"], draw);
+    let recent = std::env::temp_dir().join("vectorcraft-toolbar-recent").join("Drawing.svg").to_string_lossy().into_owned();
+    let uid = {
+        let mut app = panel.app();
+        app.ui.recent_files = vec![recent.clone()];
+        assert_eq!(app.run("file.recentFiles", json!({})).unwrap(), json!([recent]));
+        assert!(!menus::home_showing(&app));
+        app.session.active().unwrap().uid
+    };
+
+    panel.click("Recent Files");
+    let app = panel.app();
+    assert!(menus::home_showing(&app));
+    assert_eq!(app.session.active().unwrap().uid, uid);
+}
+
+/// Saved selection slots share one icon, so each button paints its slot number under it, on a line
+/// of its own, and a click on one recalls that slot's selection.
+#[test]
+fn a_numbered_commands_button_shows_its_slot_number() {
+    let mut panel = shown(&["select.recall1", "select.recall2", "object.group"], draw_two);
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.app().run("select.save", json!({"name": "Both"})).unwrap();
+    let first = panel.app().session.active().unwrap().selection.objects.first().copied().unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.app().run("select.add", json!({"ids": [first.0]})).unwrap();
+    panel.app().run("select.save", json!({"name": "One"})).unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.painted("1").len(), 1, "Saved Selection 1 shows its number");
+    assert_eq!(panel.painted("2").len(), 1, "Saved Selection 2 shows its number");
+    let (one, two) = (panel.painted("1")[0], panel.painted("2")[0]);
+    assert!(two.top() >= one.bottom(), "each slot takes a line of its own in a rail of two columns");
+    assert!(panel.rect("Group").top() >= two.bottom(), "an icon after a slot does not share its line");
+    panel.click_at(two.center());
+    let picked = panel.app().session.active().unwrap().selection.objects.to_vec();
+    assert_eq!(picked, [first], "the second slot's button recalls the second saved selection");
+}
+
 /// In a rail of two columns two icons that follow each other share a line; in one column each has
 /// its own.
 #[test]
@@ -227,7 +268,7 @@ fn unbuilt() -> MenuBarItems {
 /// The buttons of the [`unbuilt`] items, the second with an icon.
 fn draw_unbuilt(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     for (item, icon) in unbuilt().items.iter().zip([None, Some("lock")]) {
-        let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon };
+        let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon, slot: None };
         crate::custom_toolbars::command_button(app, ui, "Mine", &look, (0, 1), false);
     }
 }
@@ -422,9 +463,25 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
 }
 
+/// Every saved-selection slot a toolbar can hold shows the Saved Selection family's icon, from the
+/// command icon set; the bare prefix, slot 0, a slot past the last, a slot with a leading 0 and
+/// other suffixes show none.
+#[test]
+fn a_numbered_command_shows_its_familys_icon() {
+    for id in ["select.recall1", "select.recall25"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-recall-selection"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id} does not register the command icon set");
+    }
+    for id in ["select.recall", "select.recall0", "select.recall26", "select.recall01", "select.recallAll", "select.recall1x"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!super::super::icons::uses_command_icon(id), "{id}");
+    }
+}
+
 /// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
 /// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
-/// table.
+/// table. Each numbered family's icon is a drawing of the set that no button in the table shows.
 #[test]
 fn the_icons_are_the_apps() {
     crate::icons::register();
@@ -439,6 +496,11 @@ fn the_icons_are_the_apps() {
         assert!(seen.insert(*name), "{name} is used twice");
         assert_eq!(icon(id, ToolIcons::Current), Some(*name));
     }
+    for (prefix, _, name) in super::super::icons::SLOT_ICONS {
+        let svg = lazy(name).unwrap_or_else(|| panic!("{prefix}: {name} is not in the command icon set"));
+        assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{prefix}: {name} does not draw");
+        assert!(seen.insert(*name), "{name} is used twice");
+    }
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
@@ -448,4 +510,25 @@ fn the_icons_are_the_apps() {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
     }
+}
+
+#[test]
+fn recent_file_slots_show_their_numbers_in_one_column() {
+    let panel = shown(&["file.openRecent1", "file.openRecent30"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "30"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for id in ["file.openRecent1", "file.openRecent9", "file.openRecent30"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-open-recent"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id}");
+    }
+    assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
+    assert!(!super::super::icons::uses_command_icon("app.home"));
 }

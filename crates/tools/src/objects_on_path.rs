@@ -688,21 +688,20 @@ impl MemberWidget {
     /// its order along the path that is neither hidden nor locked: only when the selection is one
     /// editable Objects on Path group on a path with length, and no anchors are Direct-Selected.
     pub fn all(doc: &Document, selection: &Selection, zoom: f64) -> Vec<Self> {
-        one_group(doc, selection, zoom).map(|g| Self::in_group(doc, selection, &g)).unwrap_or_default()
+        one_group(doc, selection, zoom).map(|g| Self::in_group(doc, selection, &g).collect()).unwrap_or_default()
     }
 
     /// The widgets of the group `g`, the selection.
-    fn in_group(doc: &Document, selection: &Selection, g: &Group) -> Vec<Self> {
+    fn in_group<'a>(doc: &'a Document, selection: &'a Selection, g: &'a Group<'_>) -> impl Iterator<Item = Self> + 'a {
         let (group, rec) = (g.id, g.rec);
-        let at = g.measured.stops(rec.members.len(), rec.spacing, rec.start);
+        let at = g.measured.iter_stops(rec.members.len(), rec.spacing, rec.start);
         let editable = doc.editable();
         rec.members
             .iter()
             .zip(at)
             .enumerate()
-            .filter(|(_, (m, (p, _)))| p.x.is_finite() && p.y.is_finite() && editable(m.id))
-            .map(|(index, (m, (at, _)))| Self { group, member: m.id, index, at, chosen: selection.on_path_member == Some(m.id) })
-            .collect()
+            .filter(move |(_, (m, (p, _)))| p.x.is_finite() && p.y.is_finite() && editable(m.id))
+            .map(move |(index, (m, (at, _)))| Self { group, member: m.id, index, at, chosen: selection.on_path_member == Some(m.id) })
     }
 
     /// The widget of the group `g` of `cx` nearest `p`, when `p` is within reach of it; of widgets
@@ -752,7 +751,7 @@ impl Widgets {
     pub fn of(doc: &Document, selection: &Selection, zoom: f64) -> Self {
         let Some(g) = one_group(doc, selection, zoom) else { return Self::default() };
         Self {
-            members: MemberWidget::in_group(doc, selection, &g),
+            members: MemberWidget::in_group(doc, selection, &g).collect(),
             rotate_all: RotateAllWidget::in_group(doc, &g, zoom),
             space: SpaceWidget::in_group(doc, &g, zoom),
             move_all: MoveAllWidget::in_group(doc, &g, zoom),

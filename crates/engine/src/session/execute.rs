@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -310,7 +311,12 @@ impl Session {
         let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
         let picked = if !renumbered.is_empty() {
             if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                it.mesh_picks_before_drop[slot].get_or_insert_with(|| (it.doc.clone(), picked.clone()));
+                let saved = &mut it.mesh_picks_before_drop[slot];
+                if saved.as_ref().and_then(|saved| saved.cleared.as_ref()).is_some_and(|cleared| !Arc::ptr_eq(cleared, &picked)) {
+                    *saved = Some(MeshPickSnapshot { doc: doc.clone(), picks: picked.clone(), cleared: None });
+                } else {
+                    saved.get_or_insert_with(|| MeshPickSnapshot { doc: it.doc.clone(), picks: picked.clone(), cleared: None });
+                }
             }
             Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
         } else if failed {
@@ -496,7 +502,8 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && (params.get("ids").is_some() || params.get("points").is_some_and(|v| !v.is_null())))
+        let enabled = if (id == "edit.clear"
+            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
             || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
@@ -681,9 +688,8 @@ impl Session {
     }
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
-    /// preview, or its step in a batch) unless its params give `key` (a null gives nothing, and a
-    /// noted `defaultsOnly` replaces the params' own): a value it resolved from the preferences or
-    /// the clock.
+    /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
+    /// noted `defaultsOnly`, `editing`, and `commands` replace the params' own values.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -858,7 +864,8 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
-            // So does a noted `editing`: the frame Select All selected in the text being edited.
+            // So do a noted `editing` (the text frame Select All selected) and `commands`
+            // (the steps a batch preview or shape trail ran, with their resolved params).
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -871,7 +878,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
