@@ -582,15 +582,16 @@ names, as in `{"500":"Medium","700":"Bold","900":"Black"}`.
 Use `features.intermediateMasters` to assign additional compatible drawings
 at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
 sets C as the 650-weight drawing for A. A also needs a heavy master at
-900. All drawings for A require matching converted TrueType points.
+900. TTF, WOFF and WOFF2 require matching converted TrueType points in
+all drawings for A. Variable OTF requires matching cubic commands.
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
 -12 degrees. The slant axis requires the Regular or Bold style. Italic and
 Bold Italic styles cannot use it. Both axes can accompany variable weight.
 They adjust the interpolated weight outlines. Kerning adjustments keep their
-font-unit values across all axis positions. Export these fonts as TTF, WOFF
-or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
+font-unit values across all axis positions. Export these fonts as TTF, OTF,
+WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
 To package a family in one file, open the drawings of two to four styles, save
@@ -755,8 +756,13 @@ and no custom metrics in the family, each of those drawings exports its own
 combined fill instead of its drawn contours.
 Initial metrics for a glyph in such a family measure the contours export uses
 once those metrics are saved. Unpaired glyphs stay
-fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
-ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
+CFF2 cubic outlines and requires matching cubic commands in its weight masters.
+Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
+font units and reports detected changes in fill or winding. Rounding can
+change small gaps and overlaps. Ligature carets follow changes in advance
+across the weight and width axes.
+All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
 to the solid colors from the layer rules and the stop colors of `C@gradient` sources.
@@ -1589,12 +1595,16 @@ HSB uses degrees for hue and percentages for saturation and brightness derived f
 and Web Safe RGB snaps each one to the nearest multiple of 0x33, as `swatch.edit` with `mode: "web"` does. Their visible
 Hex Color field shows and takes the display sRGB of the color. Setting a valid `hex` dialog field applies that
 display-sRGB input once on the next draw, which removes the key.
-Artboard Options also refuses to save a draft after its opening color context changes.
+When the opening color context changes, Artboard Options refreshes the background swatches. Reopen the dialog to
+edit Background Color or save the draft.
+Raster export options that offer an output color model use that model for the background swatch and its Color Picker.
 `ui.colorPanel` selects the panel mode. A rejected conversion leaves
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
+In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
+Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
@@ -1934,6 +1944,8 @@ is held during the drag; while Space is held, the origin moves with the pointer,
 Shift puts the end on the corner of the square on the pointer's side, and Alt puts the start at the point opposite the
 second end across the origin, so with Shift and Alt together the start is opposite the square's corner. The tool's
 `lengthX`, `lengthY` and `reference` options are for the click dialog only.
+
+The Arc Segment Tool Options preview updates when the current fill, stroke, or document color mode changes.
 
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
 and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the drag's
@@ -4034,7 +4046,7 @@ left out.
 
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
-undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects` and `typeAreas` in
+undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
 `object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
@@ -7013,6 +7025,7 @@ Any other id is an error naming that value, and the key is left unchanged.
 A null `id` is an error too.
 A click with the Selection tool on a selected top-level object, while two or more objects are selected or ruler guides are selected with it, runs `select.key {id}`, and a click on the key object again runs `select.key {}`.
 On a single selected object with no ruler guide selected, or on a group selected with only its own members, `select.key` sets no key.
+The Selection tool also sets or clears the key object with Alt-click. Holding Alt during a move drag copies the selection. The drag can start on unselected artwork and select it before copying. An Alt-drag that starts a resize transforms the original artwork and reflows eligible area type without scaling its text.
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
 Aligning to the artboard moves the selected guides to its edges or center too.
 Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
@@ -11695,8 +11708,10 @@ saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option
 or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay the same when you move the dimension,
 edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
-CMYK values. A changed color is converted through the active color settings, including an extension color changed
-while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
+CMYK values. The Properties panel draws the selected dimension's swatches from valid saved CMYK inks and uses the
+active CMYK conversion when a saved ink is invalid. The Dimension picker's swatches preview the ink the chosen RGB values
+apply. The active color settings convert changed colors, including an extension color changed while its lines are
+hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
 the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
 from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
 An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
@@ -12134,6 +12149,22 @@ the key, or a group in its place when they look different (the fill and the dash
 run that takes its own paint with `splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no
 steps between the pieces. `object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are VectorCraft's own rules.
+
+`object.transform`, `object.move`, `object.nudge`, `object.setBounds`, `object.scale`, `object.rotate`,
+`object.reflect`, `object.shear` and `object.distort` take `drawn` too, for whole objects. With it the matrix, the
+offset, the origin, the corners, the bounds and the bounding box's angle are those of what the canvas shows, for a key,
+an object inside a key, and any mix of them with other objects, in one undo step. Without it they are in stored
+coordinates. The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
+`drawn`. A key moved off the line the spine ends with lands where it is sent, and the blend then aligns it to the
+spine again, which follows its keys. For a recorded matrix, `object.transformAgain` reuses the recorded `drawn`
+option unless the caller overrides it.
+`object.distort` does not replace that transform. The selection's
+bounding box and its handles, the fields of Transform, Properties and the Control bar, the sizes in `info.readout` and
+`addon.units.selectionSize`, an enclosing marquee, the Enclosing Lasso and the edges that Smart Guides and Snap to Grid
+line up all go by the art where the canvas shows it. The tools, the panels, the transform dialogs and the arrow keys
+send `drawn` when a blend draws a selected object away from where it is stored. The `selectionBounds` of
+`inspect_document` and Transform Each take a key, or an object inside one, at its stored place.
+These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
@@ -15375,6 +15406,9 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
+Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
+choices carry forward unless the new document starts with a customized Default Graphic Style.
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -15547,14 +15581,15 @@ The shipped Film & Video profile starts its documents with View › Show Transpa
 The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
 setting applies to its documents.
 
-A profile also sets the default fill and stroke of its documents (VectorCraft's own rule). When the profile's Default
-Graphic Style differs from the shipped one (white fill, 1 pt black stroke, with the shipped colors converted to the
-document's color mode), `file.new` resets new art to that style's fills, strokes and effects, at full opacity and not
-linked to the style, and `paint.default` (Default Fill and Stroke) gives the defaults and the selected art the same
-look; type still gets a black fill and no stroke. With the shipped style, `file.new` leaves the fill and stroke as they
-were. For example, to start with no fill and a 0.25 pt red stroke: edit the profile with `file.newProfiles.edit`, draw a
-path with that fill and stroke, select it, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the
-path and save.
+A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
+strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
+sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
+every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
+for new type.
+With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
+color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
+with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 
 A built-in preset names its category's profile in `file.newPresets` (`profile`). Saved and Recent presets keep the
 profile of the preset they were made from. `file.new {profile: "Print"}` picks a profile for any settings, and
@@ -15588,7 +15623,8 @@ with the defaults.
   attributes, with the profile's colors converted to the document's color mode and the swatches, patterns, symbols and
   brushes they paint with added. A composite font of the profile that those attributes name replaces the document's
   composite font of that name, as `type.compositeFonts.import` does. A category without a file gives the shipped
-  defaults. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
+  defaults. A profile with the shipped Default Graphic Style, including an older copy, uses the destination
+  document's native white fill and 1 pt black stroke. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
   [Normal Character Style] take the new definitions and keep their overrides. New art then starts as `paint.default`
@@ -18887,7 +18923,8 @@ square to the page. `object.rotateBoundingBox {angle}` turns the selection's box
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with
 different angles get one shared angle, and the objects inside them keep their angle relative to them. A path of a
 compound path selected on its own turns or squares only its own box. A box already at the angle adds no undo step.
-`object.resetBoundingBox` squares the box again without moving the art. It also squares every
+The angles are those of the canvas: a key that a blend turns, and an object inside it, gets the box angle that the
+canvas shows at the angle asked for. `object.resetBoundingBox` squares the box again without moving the art. It also squares every
 object inside the selected ones: the children of groups, compound paths, clip groups, blends, envelopes, repeats and
 intertwines, and the art of linked opacity masks (an unlinked mask's art keeps its angle). Ungroup, Release Clipping
 Mask, Release Compound Path, Blend Expand, Release Envelope, Release Repeat, Release Intertwine and Release Opacity Mask
@@ -20732,10 +20769,13 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 ## Retype panel
 
-`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text. It compares each selected path
+`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches. When two versions of a font are loaded,
+compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
+matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
+When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
@@ -20743,11 +20783,11 @@ name. `count` is a whole number from 1 to 96 (default 10); any other value is an
 font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
 `truncated` is true when shapes past the limits of `type.retype` were left out. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
-listed. The command does not change the document and records no undo step. With no path or compound path selected it
-is an error. `type.retypeFonts` also compares the installed fonts that are not
+listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
+is an error. For outlines, `type.retypeFonts` also compares the installed fonts that are not
 loaded yet, as described under Retype installed fonts, and reads every installed file within those limits, so one
 search can read up to 2 GiB; the fonts that match are loaded and ranked with the others while the list holds fewer
-than 96 fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
+than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 
@@ -23079,8 +23119,8 @@ lands where it was drawn.
   `center` or `right` and moves the object so its longest line stays where it is: a single line doesn't move at all.
 - `addon.cleanup.resetTextTransform {scale?, ids?}` takes the rotation, shear and reflection off point type, keeping its
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
-- `addon.cleanup.replaceFonts {font?}` sets every character of the document's type whose font family isn't available
-  in `font` (by default the default type font, Source Sans 3), in that family's style closest to the one it had. The
+- `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
+  from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
   type in the art of the document's symbols and pattern swatches and in opacity masks is replaced too, including
   hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
   includes any font folder problems.

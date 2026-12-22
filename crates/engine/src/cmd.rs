@@ -27,6 +27,7 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
@@ -1026,7 +1027,7 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, put_unrecorded, settle_interaction, typing_in_progress};
+pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};

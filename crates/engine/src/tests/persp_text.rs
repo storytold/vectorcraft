@@ -96,7 +96,7 @@ fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
     let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
     assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
     assert!(
-        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
         "the caret is drawn where the projected text is edited"
     );
 
@@ -189,7 +189,37 @@ fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
     let (a, b) = caret(1);
     assert_ne!((a, b), caret(2), "the interior caret is distinct from the end of the marked text");
     assert_eq!(s.tool_ime_caret(v), Some((a, b)));
-    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if *p == a && *q == b)));
+    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if *p == a && *q == b)));
+}
+
+#[test]
+fn projected_point_type_skips_a_direction_tick_without_its_caret() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, _) = persp_session();
+    let text = "abc שלום";
+    let at = text.find('ש').unwrap();
+    let id = s.execute("text.create", &json!({"x": 430, "y": 400, "text": text, "size": 48})).unwrap()["id"].as_u64().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": at, "caret": at}));
+    let marks = |s: &mut Session| s.overlays(v).into_iter().filter(|mark| matches!(mark, Overlay::TextCaret { .. })).count();
+    assert_eq!(marks(&mut s), 3, "both caret strokes and the direction tick are visible");
+
+    let text = node(&s, NodeId(id));
+    let NodeKind::Text(t) = &text.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (top, bottom) = vectorcraft_text::caret_position(&layout, at);
+    let horizon = Homography([[40.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, -1.0, (t.xf * bottom).y]]);
+    assert!(horizon.apply(t.xf * top).is_some() && horizon.apply(t.xf * bottom).is_none());
+    let doc = &mut s.doc_mut().unwrap().doc;
+    let mut extras = std::sync::Arc::make_mut(doc).node_mut(NodeId(id)).unwrap().extras_mut();
+    extras.perspective.as_deref_mut().unwrap().projection = Some(horizon.to_array());
+    drop(extras);
+    assert!(s.tool_ime_caret(v).is_none());
+    assert_eq!(marks(&mut s), 0, "the tick does not appear by itself");
 }
 
 #[test]
@@ -231,7 +261,7 @@ fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
     set_projection(&mut s, h);
     s.set_tool_option("select", &json!({"start": end, "end": end}));
     assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
-    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { color: [0, 0, 0], .. })));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { .. })));
     s.set_tool_option("select", &json!({"start": 0, "end": end}));
     assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
     s.tool_preedit("AB", Some(0..2), v).unwrap();
