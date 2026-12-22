@@ -1574,16 +1574,17 @@ fn rejected_pattern_style_conversions_are_reported_alongside_valid_styles() {
     let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
     assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
     assert!(result.warning.is_none());
-    // A simple pattern fill can fail before its resolver runs, in either paint order.
+    // A simple pattern fill can fail before its resolver runs, in either paint order. A pattern
+    // stroke is resolved too, so a stroke in a pattern the file doesn't define is reported.
     let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
     let unread = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n";
     for (paints, xd, accepted, warned) in [
         (pattern.to_string(), "0 1 Xd", true, false),
         (format!("{pattern}{unread}"), "1 1 Xd", false, true),
         (format!("{unread}{pattern}"), "1 1 Xd", false, true),
-        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, false),
+        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, true),
         (pattern.to_string(), "", false, true),
-        (format!("{pattern}{unread}"), "1 0 Xd", false, false),
+        (format!("{pattern}{unread}"), "1 0 Xd", false, true),
     ] {
         let simple = format!("/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 O\n{paints}{xd}\n/Paint ;\n/Def ;\n");
         let setup = format!("{DOTS}{}", styles_and_list(&[simple, fill_style("Solid", "0 g\n")], &["Simple", "Solid"]));
