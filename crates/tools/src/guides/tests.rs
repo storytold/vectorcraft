@@ -2670,8 +2670,8 @@ fn turned_objects() -> (Vec<(&'static str, Document)>, [Point; 4]) {
 }
 
 /// The corners of a turned image, placed file, text object and symbol instance are points a drawn
-/// point lands on ("corner") and lines up with, and so are the middles of their sides ("midpoint").
-/// The rest of a side does not pull. A box turned a quarter has its corners on the lines of its
+/// point lands on ("corner") and lines up with. It lands on the middles of their sides too
+/// ("midpoint"). The rest of a side does not pull. A box turned a quarter has its corners on the lines of its
 /// bounds, so it gives none of its own.
 #[test]
 fn drawn_points_land_on_the_corners_and_side_middles_of_turned_objects() {
@@ -2736,6 +2736,33 @@ fn box_corners_outside_the_bounds_of_round_art_are_targets() {
     let (q, ov) = snap_reference_point(&cx(&d, &s, &p), at);
     assert!(q.distance(corner) < 1e-9, "{q:?}");
     assert_eq!(labels(&ov), ["corner"]);
+}
+
+/// The corners of turned type in perspective are those of its own box, drawn through the
+/// perspective.
+#[test]
+fn drawn_points_land_on_the_corners_of_turned_type_in_perspective() {
+    let (objects, [_, _, c, _]) = turned_objects();
+    let (_, mut d) = objects.into_iter().find(|(name, _)| *name == "type").unwrap();
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut perspective = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    perspective.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0005, 0.0, 1.0]);
+    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(perspective));
+    let drawn = Point::new(c.x / (1.0 + 0.0005 * c.x), c.y / (1.0 + 0.0005 * c.x));
+    let (q, ov) = Targets::for_drawing(&d, &[], None, None).snap_point(drawn + Vec2::new(1.0, 1.0), 4.0);
+    assert!(q.distance(drawn) < 1e-9, "{q:?} vs {drawn:?}");
+    assert_eq!(labels(&ov), ["corner"]);
+}
+
+/// A side of no length has no middle.
+#[test]
+fn a_segment_without_a_length_has_no_midpoint() {
+    let (at, p) = (Point::new(300.0, 300.0), Point::new(301.0, 301.0));
+    for (end, lands) in [(at, p), (Point::new(302.0, 300.0), Point::new(301.0, 300.0))] {
+        let mut t = Targets::default();
+        t.sides.push((Rect::from_points(at, end), PathSeg::Line(Line::new(at, end))));
+        assert_eq!(t.snap_point(p, 4.0).0, lands, "to {end:?}");
+    }
 }
 
 /// The corners of turned point type are those of its own box.

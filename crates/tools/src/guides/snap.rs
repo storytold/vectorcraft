@@ -903,8 +903,8 @@ impl DrawSnap {
         }
     }
 
-    /// Whether `q`, where a point at `p` snapped to, is the nearest Smart Guides point (an anchor or
-    /// a center) or the nearest crossing of the targets within the snapping tolerance of `p`.
+    /// Whether `q`, where a point at `p` snapped to, is the nearest Smart Guides point (an anchor, a
+    /// box corner or a center) or the nearest crossing of the targets within the snapping tolerance of `p`.
     pub(crate) fn snapped_to_point(&self, cx: &ToolContext, p: Point, q: Point) -> bool {
         let Some((t, tol)) = self.targets.as_ref().and_then(|(_, snap)| snap.shown(cx)) else { return false };
         if !cx.smart_guides {

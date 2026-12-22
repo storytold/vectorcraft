@@ -15197,9 +15197,9 @@ anchors, the shape tools' start and dragged corner or radius (`rectangle`,
 Three-Point Arc tool's ends and third point, the Type tool's click and frame, and a new artboard's corners. The Pencil ignores Smart Guides and Snap to Point and
 shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Pixel still moves
 their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor or centre,
-or on a corner of a turned image, placed file, text object or symbol instance ("anchor", "center", "corner"), else on
-the point halfway along a path segment or along a side of such a turned box ("midpoint"), else anywhere on a path
-("path"), else lines up with the anchors, edges and centres of the art and the artboards (a
+or on a corner of a turned image, placed file, text object or symbol instance ("anchor", "center", "corner"), else
+where paths cross ("intersect") or a drawn segment touches one ("tangent", "perpendicular"), else on the point halfway
+along a path segment or along a side of such a turned box ("midpoint"), else anywhere on a path ("path"), else lines up with the anchors, edges and centres of the art and the artboards (a
 line from the target and "align"); the Pen's lands on the path being drawn too, so a click on its first anchor closes
 it exactly. With `mods.shift` the point keeps to its 45° step from the anchor before it (from `constrainAngle`; a box
 dragged keeps its corner on a diagonal) and slides along that way into line with the nearest target. A `move` event

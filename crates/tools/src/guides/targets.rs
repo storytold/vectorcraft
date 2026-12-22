@@ -327,7 +327,7 @@ fn halfway(seg: &PathSeg) -> Option<Point> {
     // A curve can run along a straight line and still double back on it, so only a line's middle is
     // that of its ends.
     if let PathSeg::Line(l) = seg {
-        return Some(l.p0.midpoint(l.p1)).filter(|q| q.is_finite());
+        return Some(l.p0.midpoint(l.p1)).filter(|q| l.p0 != l.p1 && q.is_finite());
     }
     let len = seg.arclen(1e-6);
     (len.is_finite() && len > 0.0).then(|| seg.eval(seg.inv_arclen(len / 2.0, 1e-6))).filter(|q| q.is_finite())
@@ -340,12 +340,17 @@ fn box_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
     let corners = match &n.kind {
         NodeKind::Image(_) => n.image_corners()?,
         NodeKind::PlacedDocument(p) => p.corners(),
-        NodeKind::Text(t) if n.projection().is_none() => {
+        NodeKind::Text(t) => {
             let r = match &t.kind {
                 TextKind::Point => t.local_bounds(),
                 TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.bounds()?,
             };
-            [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|c| t.xf * Point::from(c))
+            let flat = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|c| t.xf * Point::from(c));
+            // A corner sent to infinity leaves the box flat, as in [`Node::drawn_corners`].
+            match n.projection().map(|h| flat.map(|c| h.apply(c))) {
+                Some([Some(a), Some(b), Some(c), Some(d)]) => [a, b, c, d],
+                _ => flat,
+            }
         }
         _ => n.drawn_corners(symbols)?,
     };
@@ -1322,9 +1327,9 @@ impl Targets {
         t.index()
     }
 
-    /// Snap a single point: onto the nearest anchor, box corner or centre, else onto the middle of a
-    /// segment, else onto the nearest segment, else into line with targets. Returns the snapped point
-    /// and guide overlays.
+    /// Snap a single point: onto the nearest anchor, box corner or centre, else onto a crossing, else
+    /// onto the middle of a segment, else onto the nearest segment, else into line with targets.
+    /// Returns the snapped point and guide overlays.
     pub fn snap_point(&self, p: Point, tol: f64) -> (Point, Vec<Overlay>) {
         self.snap_from(p, None, tol)
     }
@@ -1673,34 +1678,30 @@ impl Targets {
     /// segment, so the point stays on it, until its bounds line up with the other art or are spaced
     /// evenly with it ([`Self::snap_rects_along`]), else until they line up with a ruler guide of
     /// `rulers` ([`Self::snap_moved_along_to_rulers`]). A slide goes at most twice `tol` and not
-    /// past the segment's ends. Returns where the point goes and the guides.
+    /// past the segment's ends. With nothing in line to slide to, the point lands on the segment's
+    /// middle when that is in reach. Returns where the point goes and the guides.
     pub(crate) fn snap_held_onto_path(&self, p: Point, r: Rect, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
-        if self.segments.is_empty() {
-            return None;
-        }
-        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
-            return Some((q, self.label(q, "intersect").into_iter().collect()));
-        }
-        let (seg, q) = self.nearest_segment(p, tol)?;
-        let on_path = |q: Point| self.label(q, Kind::Edge.label());
-        let Some(l) = straight(seg) else { return Some((q, on_path(q).into_iter().collect())) };
-        let len = (l.p1 - l.p0).hypot();
-        if !len.is_finite() || len <= 1e-9 {
-            return Some((q, on_path(q).into_iter().collect()));
-        }
+        let straight_at = self.nearest_segment(p, tol).and_then(|(seg, q)| {
+            let l = straight(seg)?;
+            let len = (l.p1 - l.p0).hypot();
+            (len.is_finite() && len > 1e-9).then_some((l, len, q))
+        });
+        let Some((l, len, q)) = straight_at.filter(|_| self.crossing_with(p, tol, rulers.unwrap_or(self)).is_none()) else {
+            return self.snap_onto_path(p, tol, rulers);
+        };
         let u = (l.p1 - l.p0) / len;
         let moved = r + (q - p);
         // How far the point may slide each way: twice `tol`, and not past the segment's ends.
         let at = (q - l.p0).dot(u);
         let within = ((-at).max(-2.0 * tol), (len - at).min(2.0 * tol));
-        let (s, mut ov) = Some(self.slide_rects_along(&[moved], u, tol, within))
+        let slide = Some(self.slide_rects_along(&[moved], u, tol, within))
             .filter(|(.., hit)| *hit)
-            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, moved, u, tol, within)).filter(|(.., hit)| *hit))
-            .map_or((Vec2::ZERO, vec![]), |(s, ov, _)| (s, ov));
+            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, moved, u, tol, within)).filter(|(.., hit)| *hit));
+        let Some((s, mut ov, _)) = slide else { return self.snap_onto_path(p, tol, rulers) };
         let q = q + s;
         // The point's label is "path", the label a ruler guide's slide puts there too.
         ov.retain(|o| !matches!(o, Overlay::Label { .. }));
-        ov.extend(on_path(q));
+        ov.extend(self.label(q, Kind::Edge.label()));
         Some((q, ov))
     }
 

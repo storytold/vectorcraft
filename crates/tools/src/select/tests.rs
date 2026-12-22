@@ -869,6 +869,29 @@ fn a_move_held_by_an_edge_on_a_straight_path_still_lines_its_bounds_up_along_it(
     assert_eq!(label.as_deref(), Some("path"));
 }
 
+/// A selection held by its edge lands that point on the middle of a curve, and on the middle of a
+/// straight segment when its bounds have nothing in line to slide to.
+#[test]
+fn a_move_held_by_an_edge_lands_it_on_the_middle_of_a_segment() {
+    let mut straight = craft_geom::BezPath::new();
+    straight.move_to((280.0, 420.0));
+    straight.line_to((400.0, 380.0));
+    let mut curved = craft_geom::BezPath::new();
+    curved.move_to((280.0, 420.0));
+    curved.curve_to((320.0, 360.0), (360.0, 360.0), (400.0, 420.0));
+    for (name, mut path, middle) in [("straight", straight, Point::new(340.0, 400.0)), ("curved", curved, Point::new(340.0, 375.0))] {
+        path.line_to((480.0, 250.0));
+        let (mut d, id) = doc_with_rect();
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::from_bezpath(&path);
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let bottom = Point::new(150.0, 200.0);
+        let (edge, label) = pressed_and_dragged(&d, id, (150.0, 200.0), bottom, (middle.x + 1.0, middle.y + 1.5), false);
+        assert!(edge.distance(middle) < 1e-4, "{name}: the edge lands at {edge:?}");
+        assert_eq!(label.as_deref(), Some("midpoint"), "{name}");
+    }
+}
+
 /// #8568: near the end of a steep straight path, the bounds of a selection held by its edge line
 /// up by the shortest slide that keeps the held point on the path, not by a shorter one that
 /// would take it past the path's end.
