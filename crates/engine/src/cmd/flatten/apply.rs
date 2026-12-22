@@ -3048,10 +3048,29 @@ pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[
     (roots, groups)
 }
 
+/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
+/// as the source image of an Image Trace object.
+fn is_live_group(n: &Node) -> bool {
+    let x = n.extras();
+    n.is_compound_shape()
+        || x.trace.is_some()
+        || crate::cmd::buildcmds::is_trace_group(n)
+        || x.shaper.is_some()
+        || x.graph.is_some()
+        || x.dimension.is_some()
+        || x.flare.is_some()
+        || x.objects_on_path.is_some()
+        || x.generated.is_some()
+        || x.live_paint_gaps.is_some()
+        || x.clip_pieces
+        || vectorcraft_tools::builder::is_live_paint(n)
+}
+
 /// Take the hidden objects and the paths made into guides, which would leave no flat art, out of
 /// `layer`, a layer or group of `d`, and out of its visible sublayers and groups → them, those of a
-/// sublayer or group in a copy of it. What clips them comes first: the unpainted outline of the
-/// clipping path of a clipping layer or clip group. Clipping paths and ruler guides stay.
+/// sublayer or group in a copy of it. Live objects ([`is_live_group`]) keep all their parts. What
+/// clips the objects taken comes first: the unpainted outline of the clipping path of a clipping
+/// layer or clip group. Clipping paths and ruler guides stay.
 fn take_unflattened(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
     let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
     let (mut kept, mut unflattened) = (vec![], vec![]);
@@ -3060,7 +3079,7 @@ fn take_unflattened(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
             unflattened.push(c);
             continue;
         }
-        if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !c.is_compound_shape())) {
+        if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c))) {
             let inner = Arc::make_mut(&mut c);
             let members = take_unflattened(d, inner);
             if !members.is_empty() {

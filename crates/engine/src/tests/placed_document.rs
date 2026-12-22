@@ -5521,6 +5521,38 @@ fn flattening_a_clipping_layer_keeps_its_hidden_objects_and_guides() {
     }
 }
 
+/// An Image Trace object in a flattened clipping layer is flattened whole: its hidden source image
+/// is not kept as a hidden object of the layer.
+#[test]
+fn flattening_a_clipping_layer_flattens_an_image_trace_object_whole() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+    d.images.insert("pic".into(), flatten_image(255));
+    let mut source = flatten_image_node(d.alloc_id(), rect);
+    source.visible = false;
+    let source_id = source.id;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(rect), look(BLUE));
+    let mut trace = Node::group(d.alloc_id(), vec![Arc::new(source), Arc::new(art)]);
+    trace.name = Some("Image Trace".into());
+    trace.extras_mut().trace = Some(Box::new(json!({"preset": "Default", "params": {}})));
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(trace)];
+    l.set_clips(true);
+
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(source_id).is_none(), "the source image goes with its Image Trace object");
+    vectorcraft_testkit::invariants::check_document(d).unwrap();
+}
+
 /// Flatten Transparency ends the typing in progress before it plans, as an edit does, so the typing
 /// is its own undo step when nothing is flattened too.
 #[test]

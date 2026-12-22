@@ -10846,8 +10846,9 @@ as it is, except when it paints a fill, stroke or type frame with transparency a
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its hidden objects and paths made into guides stay, those in its sublayers and groups too: they move
 to a clip group with an unpainted copy of the path and the layer's effects, above the flat art, so a hidden object
-that is shown again covers that art. Ruler guides stay in the layer. A locked object in the layer, or a sublayer that is
-a template or prints differently from the layer, leaves the clipping path as it is.
+that is shown again covers that art. Hidden parts of a live object, such as the source image of an Image Trace object,
+are not kept. Ruler guides stay in the layer. A locked object in the layer, or a sublayer that is a template or prints
+differently from the layer, leaves the clipping path as it is.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
