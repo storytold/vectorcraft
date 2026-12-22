@@ -66,7 +66,9 @@ fn a_symbol_whose_root_is_hidden_is_written_shown() {
         for x in [60, 140] {
             let (got, want) = (readback.over_white(x, 60), canvas.over_white(x, 60));
             assert!(want[1] < 128, "the canvas draws the instance at {x}: {want:?}");
-            assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 2), "{x}: {got:?} vs {want:?}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.abs_diff(*b) <= 2, "{x}: {got:?} vs {want:?}");
+            }
         }
     }
 }
