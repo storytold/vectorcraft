@@ -342,8 +342,8 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
-    let rects = app.ui.transform_panel.gesture_boards.clone();
-    if let Some(p) = artboard_props(app, index, refi, xywh, link, &rects) {
+    let rects = &app.ui.transform_panel.gesture_boards;
+    if let Some(p) = artboard_props(app, index, refi, xywh, link, rects) {
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
