@@ -348,7 +348,20 @@ fn swatch_view_for_document(
     let libraries = listed
         .iter()
         .map(|(_, name, swatches)| {
-            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba_in(&s.paint.color()?, profiles)))).collect();
+            let cells = swatches
+                .iter()
+                .filter_map(|s| {
+                    let color = s.paint.color()?;
+                    let chip = profiles.map_or_else(
+                        || srgba(&color),
+                        |profile| {
+                            let [r, g, b] = profile.display_rgb(&color);
+                            Srgba::rgb(r, g, b)
+                        },
+                    );
+                    Some((Label::from(s.name.clone()), chip))
+                })
+                .collect();
             PickerLibrary::new(name.clone(), cells)
         })
         .collect();
