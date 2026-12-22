@@ -4358,6 +4358,21 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
 }
 
+/// Text of an older format version that was never updated opens as type from the art that stands
+/// for it, with the paths beside it, and each text object has its own story.
+#[test]
+fn text_that_was_never_updated_opens_as_type() {
+    // GUARDS: the layers opened with neither the type nor the square, and no note.
+    let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Mid\r", 0, (8191.5, 8191.5), (0.0, 0.0), 0.0)]);
+    let object = |art: &str| format!("/ArtLegacyText :\n1 /Version ,\n/Data ,\n%,u@!!/MSk8~>\nX=\n{art}X+\n /AI11TextFrameGroup ,\n;\n");
+    let body = object(&format!("0 A\nu\n{}{}\nU\n", text_object(1), square(50, 50))) + &object(&text_object(0));
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &body), &doc))).unwrap();
+    assert_eq!(kinds(&d.layers[0]), ["group", "text"], "{notes:?}");
+    let group = &d.layers[0].children().unwrap()[0];
+    assert_eq!(kinds(group), ["text", "path"], "{notes:?}");
+    assert_eq!((text_of(group)[0].plain_text(), text_of(&d.layers[0])[0].plain_text()), ("Mid".into(), "Hi there".into()));
+}
+
 #[test]
 fn type_comes_from_a_text_document_whose_end_is_split_across_two_lines() {
     // GUARDS: the end of the text document's data was looked for on one line, so a document whose

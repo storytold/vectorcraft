@@ -120,6 +120,8 @@ private editing data. VectorCraft:
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
   editing data of a `.ai`, EPS or PDF; other art opens in a group. Art in the mask that sets no paint of its
   own paints with the paint before the mask's dictionary, as the writer leaves out paint that doesn't change.
+  Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
+  as type; with no such art it is left out with a note.
   Type from the text document keeps auto leading as auto, each line taking the paragraph's share
   (Auto Leading) of the largest type on it ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)),
   and the paragraph's hyphenation options and tab stops. Stroked type keeps its stroke's cap, join and miter limit. Type filled or

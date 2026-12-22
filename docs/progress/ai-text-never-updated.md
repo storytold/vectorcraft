@@ -1,0 +1,1 @@
+Opening a `.ai` or EPS file through its layers keeps text of an older format version that was never updated: the art the file holds for it takes its place, with its text objects as type, instead of being dropped without a note. Such text with no art in the file, and shown art in a part of the layers that VectorCraft doesn't know, is left out with a note (#13744).

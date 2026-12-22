@@ -1,0 +1,187 @@
+//! Text of an older format version that was never updated (`/ArtLegacyText`): a dictionary with the
+//! old text in `/Data` and, between `X=` and `X+`, the art that stands for it, its text objects
+//! (`/AI11Text`) included. The art takes the object's place; `/Data` isn't read.
+
+use super::document::slot_of;
+use super::types::{Frame, Kind, MAX_NODES};
+use super::{Arc, BlendMode, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
+
+/// The dictionary's type.
+pub(super) const LEGACY_TEXT: &str = "ArtLegacyText";
+
+/// The note for such text whose dictionary holds no art.
+pub(crate) const LEGACY_TEXT_LEFT_OUT: &str = "text of an older format version that the file keeps no art for was left out";
+
+/// What such text is, in the list of what was left out of art that doesn't show.
+const LEGACY_TEXT_KIND: &str = "text of an older format version";
+
+/// Is `f` such text's dictionary, or its art?
+pub(super) fn is_legacy_text(f: &Frame) -> bool {
+    match &f.kind {
+        Kind::LegacyText => true,
+        Kind::Obj(o) => o.ty == LEGACY_TEXT,
+        _ => false,
+    }
+}
+
+/// Where the ASCII85 data in comment lines after `/Data ,` stops: just past its `~>`, on one line or
+/// split across two. Data with no `~>` stops where its comment lines do, or at the `%_` line with the
+/// dictionary's art, its end or another `/Data`. The encoder wraps data at a fixed width, so only
+/// the last data line can be short enough to read as one of those, with `%~` starting the next line.
+pub(super) fn legacy_data_end(rest: &[u8]) -> usize {
+    let mut at = 0;
+    for line in rest.split(|b| matches!(b, b'\r' | b'\n')) {
+        // The first line is what is left of the key's line.
+        if at > 0 && !line.is_empty() {
+            let after = rest.get(at + line.len()..).unwrap_or_default().trim_ascii_start();
+            let art =
+                line.strip_prefix(b"%_").is_some_and(|tokens| matches!(tokens.trim_ascii(), b"X=" | b";" | b"/Data ,")) && !after.starts_with(b"%~");
+            if art || !line.starts_with(b"%") {
+                return at;
+            }
+        }
+        // The `~>` may be split: `~` ends this line and the next starts with `%>`.
+        let window = rest.get(at..(at + line.len() + 4).min(rest.len())).unwrap_or_default();
+        if let Some(stop) = crate::import::lex::ascii85_end(window).filter(|e| e.start < line.len()) {
+            return at + stop.end;
+        }
+        at += line.len() + 1;
+    }
+    rest.len()
+}
+
+impl Reader<'_> {
+    /// `X=` in the dictionary: its art starts, read until its `X+` ([`Self::end_legacy_text`]). It goes
+    /// on from the paint and the transparency before the dictionary, as the writer leaves out what
+    /// doesn't change.
+    pub(super) fn open_legacy_text(&mut self, hidden: bool) -> Result<(), String> {
+        self.end_path_quietly();
+        if let Some(f) = self.frames.last() {
+            let (before, gs) = (&f.gs, &mut self.gs);
+            gs.take_paint(before);
+            (gs.opacity, gs.blend, gs.isolate) = (before.opacity, before.blend, before.isolate);
+            (gs.knockout, gs.knockout_shape) = (before.knockout, before.knockout_shape);
+            // The frame says whether the object shows ([`Self::shown`]).
+            gs.hidden = before.hidden;
+            (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
+        }
+        self.open(Kind::LegacyText, hidden)?;
+        self.gs.hidden = false;
+        Ok(())
+    }
+
+    /// `X+`: the art ends, and stays with its dictionary until that closes. What follows on the
+    /// lines the dictionary is on goes on from the art's paint; art on `%_` lines leaves the paint of
+    /// the plain lines after it alone.
+    pub(super) fn end_legacy_text(&mut self) -> Result<(), String> {
+        self.multi_mask_container_ends()?;
+        self.end_path_quietly();
+        let f = self.close("X+", |k| matches!(k, Kind::LegacyText))?;
+        let container = self.frames.len().checked_sub(2).and_then(|i| self.frames.get(i));
+        let goes_on = container.is_some_and(|c| c.hidden == f.hidden);
+        let (gs, unread) = (std::mem::take(&mut self.gs), (self.pending_unread_fill, self.pending_unread_stroke));
+        let Some(dict) = self.frames.last_mut() else { return Err("art ends outside its dictionary".into()) };
+        if goes_on {
+            dict.gs.take_paint(&gs);
+            (dict.pending_unread_fill, dict.pending_unread_stroke) = unread;
+        }
+        let at = dict.children.len();
+        dict.clips.extend(f.clips.into_iter().map(|c| at + c));
+        dict.children.extend(f.children);
+        Ok(())
+    }
+
+    /// The dictionary closed: its art `children`, with the clipping paths at `clips` among them, takes
+    /// its place, hidden and locked as the object is. One group, text object or compound path with no
+    /// transparency of its own is the object itself; other art, and none, goes into a group, so that
+    /// the name, the opacity mask and the transparency written after the dictionary are those of the
+    /// whole and not of what is before it. Clipping paths stay where they clip what is around the
+    /// object.
+    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
+        let hidden = self.obj_hidden;
+        if !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id)) {
+            self.legacy_text_left_out(hidden);
+        }
+        // A text object is an empty group until its type is put in it.
+        let itself = matches!(children.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. }) && !has_own_state(n));
+        let mut art = children;
+        if !itself && clips.is_empty() {
+            self.nodes += 1;
+            if self.nodes > MAX_NODES {
+                return Err(format!("it has more than {MAX_NODES} objects"));
+            }
+            let id = self.doc.alloc_id();
+            self.mark_whole(&art, id);
+            let group = Node::new(id, NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false });
+            if hidden {
+                self.hidden_ids.insert(id);
+            }
+            art = vec![group];
+        }
+        for n in &mut art {
+            n.visible &= !self.gs.hidden;
+            n.locked |= self.gs.locked;
+        }
+        let Some(parent) = self.frames.last_mut() else { return Err("it has art outside its layers".into()) };
+        let at = parent.children.len();
+        self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
+        parent.clips.extend(clips.into_iter().map(|c| at + c));
+        parent.children.append(&mut art);
+        // What follows is this object's, not that of the last one in it.
+        self.after_object = true;
+        self.mesh_ended = false;
+        self.layer_state = None;
+        (self.mesh_undo, self.container_undo) = (None, None);
+        Ok(())
+    }
+
+    /// What isn't read in `children` is their group's, `group`, as it is in a group of the file: the
+    /// marks of unread objects are kept in reading order, those of `children` last.
+    fn mark_whole(&mut self, children: &[Node], group: NodeId) {
+        if self.unread.is_empty() {
+            return;
+        }
+        let ids: HashSet<NodeId> = children.iter().map(|n| n.id).collect();
+        let mut kinds: Vec<String> = Vec::new();
+        while let Some((_, unread)) = self.unread.pop_if(|(id, _)| ids.contains(id)) {
+            for kind in unread {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+        }
+        if !kinds.is_empty() {
+            self.unread.push((group, kinds));
+        }
+    }
+
+    /// Note such text with no art to show for it. In art that is used only when it is whole (a
+    /// symbol's, a pattern's, an opacity mask's) it is unread; elsewhere the other art stays.
+    fn legacy_text_left_out(&mut self, hidden: bool) {
+        if self.symbol.is_some() {
+            self.left_out_of_symbol();
+        } else if self.pattern.is_some() || self.in_mask() || hidden || self.gs.hidden || !self.shown() {
+            self.unreadable(LEGACY_TEXT_KIND, hidden);
+        } else {
+            self.warn(LEGACY_TEXT_LEFT_OUT);
+        }
+    }
+
+    /// The index of the frame of the object being read that is directly in the innermost layer; art
+    /// that stands for such text is where the text is.
+    pub(super) fn top_object(&self) -> Option<usize> {
+        let layer = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Layer(_)))?;
+        self.frames.iter().enumerate().skip(layer + 1).find(|(_, f)| !is_legacy_text(f)).map(|(i, _)| i)
+    }
+}
+
+/// Is `n` art: anything but a group holding none? A text object's slot is an empty group.
+pub(super) fn holds_art(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. }) || slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_art(c))
+}
+
+/// Does `n` have transparency, an explicit knockout setting or an opacity mask that the state
+/// written after the dictionary would replace?
+fn has_own_state(n: &Node) -> bool {
+    n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape || n.extras().mask.is_some()
+}

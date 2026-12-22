@@ -89,6 +89,10 @@
 //! - Type in the legacy format (version 7 specification §15): `type To` … `TO`, read by
 //!   [`legacy_text`].
 //!
+//! - Text of an older format version that was never updated: `/ArtLegacyText :`, the old text in
+//!   `/Data`, and `X=`, the art that stands for it with its text objects, `X+`, `;`. The art takes
+//!   the object's place, read by [`legacy_object`].
+//!
 //! - Graphs (version 7 specification §17): `%_Gs`, the graph's data and settings on `%_` lines,
 //!   its drawn art as ordinary groups, paths and type (each object followed by `%_… Go`), `%_GS`.
 //!   The drawn art is read as it is. Its group keeps the data and settings when they read whole
@@ -153,6 +157,7 @@ mod containers;
 mod directives;
 mod document;
 mod graph;
+mod legacy_object;
 mod masks;
 mod on_path;
 mod ops;
@@ -167,6 +172,8 @@ pub use document::{
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
+#[cfg(test)]
+pub(crate) use legacy_object::LEGACY_TEXT_LEFT_OUT;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]

@@ -2277,6 +2277,7 @@ fn clipping_paths_grouped_in_a_compound_path_are_its_subpaths() {
         // Groups in a group, and one path straight in the compound path, before the art.
         format!("0 Ae\nq\n*u\n0 Ae\nu\n0 Ae\nu\n{}{}U\n0 Ae\nu\n{}U\nU\n*U\n{RED}{square}f\nQ\n", clip(&a), clip(&b), clip(&c)),
         format!("0 Ae\nq\n*u\n0 Ae\nu\n{}{}U\n{}*U\n{RED}{square}f\nQ\n", clip(&a), clip(&b), clip(&c)),
+        format!("0 Ae\nq\n*u\n{}{}*U\n{RED}{square}f\nQ\n", never_updated(&format!("u\n{}{}U\n", clip(&a), clip(&b))), clip(&c)),
     ];
     for body in &bodies {
         let doc = read_ok(&layer(body)).doc;
@@ -5131,6 +5132,228 @@ fn text_objects_are_slots_named_after_their_story() {
         }
     });
     assert!(slots.len() == 1 && slots.iter().all(|n| super::is_look_slot(n.as_deref())), "{slots:?}");
+}
+
+/// Text of an older format version that was never updated, `art` standing for it.
+fn never_updated(art: &str) -> String {
+    format!("/ArtLegacyText :\n1 /Version ,\n/Data ,\n%,u@!!/MSk8\n%_(]<[%\n%;;;~>\nX=\n{art}X+\n /AI11TextFrameGroup ,\n;\n")
+}
+
+/// `art` on `%_` lines.
+fn on_hidden_lines(art: &str) -> String {
+    art.lines().map(|l| format!("%_{l}\n")).collect()
+}
+
+/// A text object of story `story`.
+fn slot_object(story: u32) -> String {
+    format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n;\n")
+}
+
+/// The stories of the text objects in `nodes`, in reading order, those in groups included.
+fn stories_in(nodes: &[Arc<Node>]) -> Vec<Option<u32>> {
+    nodes
+        .iter()
+        .flat_map(|n| match slot_of(n.name.as_deref()) {
+            Some(story) => vec![story],
+            None => n.children().map(|c| stories_in(c)).unwrap_or_default(),
+        })
+        .collect()
+}
+
+const BLUE: &str = "1 1 0 0 0 0 1 Xa\n";
+
+/// The art that stands for text that was never updated takes its place, its text objects as slots
+/// for their stories, wherever the object is.
+#[test]
+fn the_art_of_text_that_was_never_updated_comes_in() {
+    // GUARDS: the art was dropped with its dictionary, with no note.
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let group = never_updated(&format!("0 A\nu\n{}{square}{}U\n", slot_object(3), slot_object(5)));
+    let r = read_ok(&layer(&group));
+    let a = art(&r.doc);
+    let [whole] = a.as_slice() else { panic!("{a:#?}") };
+    let children = whole.children().unwrap();
+    assert_eq!(stories_in(children), [Some(3), Some(5)]);
+    assert_eq!((children.len(), fill(&children[1]).color()), (3, Some(Color::rgb(1.0, 0.0, 0.0))), "{children:#?}");
+    assert!(r.warnings.is_empty() && r.unread.is_empty(), "{:?}", r.warnings);
+    // A lone object is itself, in no group; the next object's comes after it.
+    let r = read_ok(&layer(&(never_updated(&slot_object(1)) + &never_updated(&slot_object(0)))));
+    let a = art(&r.doc);
+    let stories: Vec<_> = a.iter().map(|n| slot_of(n.name.as_deref())).collect();
+    assert_eq!(stories, [Some(Some(1)), Some(Some(0))]);
+    // In a group.
+    let r = read_ok(&layer(&format!("u\n{square}{}U\n", never_updated(&slot_object(2)))));
+    let a = art(&r.doc);
+    assert_eq!((a.len(), a[0].children().map(Vec::len), stories_in(&a)), (1, Some(2), vec![Some(2)]));
+}
+
+#[test]
+fn text_that_was_never_updated_keeps_its_visibility_and_lock() {
+    let square = |x: f64| format!("{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    // `0 Xw` and `0 A` in the block are its art's; the object is hidden and locked.
+    let body = format!("1 Xw\n1 A\n{}0 Xw\n0 A\n{}", never_updated(&format!("0 Xw\n0 A\n{}", square(0.0))), square(20.0));
+    let a = art(&read_ok(&layer(&body)).doc);
+    let states: Vec<_> = a.iter().map(|n| (n.visible, n.locked)).collect();
+    assert_eq!(states, [(false, true), (true, false)]);
+    // What can't be read in one that doesn't show leaves the rest as it is.
+    let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n{}", never_updated("0 Xw\n1 2 frobnicate\n"), square(20.0))));
+    let shown = art(&r.doc).iter().filter(|n| n.visible).count();
+    assert!(r.hidden_unread.contains("`frobnicate`") && shown == 1, "{:?}", r.hidden_unread);
+}
+
+#[test]
+fn text_that_was_never_updated_in_an_opacity_mask_reads() {
+    let mask = |art: &str| {
+        format!(
+            "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n0 /Bool (Disabled) ,\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n0 /Bool (Inverted) ,\n; (AI9_Mask) ,\n;\n"
+        )
+    };
+    let owner = format!("{RED}{}f\n", rect_path(0.0, 0.0, 50.0, 50.0));
+    let art_of_mask = format!("u\n{}{}f\nU\n", never_updated(&format!("{}f\n", rect_path(0.0, 0.0, 10.0, 10.0))), rect_path(20.0, 0.0, 30.0, 10.0));
+    let r = read_ok(&layer(&format!("{owner}{}", on_hidden_lines(&mask(&art_of_mask)))));
+    let a = art(&r.doc);
+    let m = a[0].extras().mask.as_ref().expect("the mask reads");
+    assert_eq!(m.art.geometric_bounds(), Some(Rect::new(0.0, 90.0, 30.0, 100.0)), "both squares: {:#?}", m.art);
+}
+
+/// The paint before the object goes on in its art, and its art's paint after it, unless the object is
+/// on `%_` lines and what follows isn't.
+#[test]
+fn paint_goes_on_through_the_art_of_text_that_was_never_updated() {
+    let square = |x: f64| format!("{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let (red, blue) = (Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0)));
+    let object = never_updated(&format!("{}{BLUE}{}", square(20.0), square(40.0)));
+    let a = art(&read_ok(&layer(&format!("{RED}{}{object}{}", square(0.0), square(60.0)))).doc);
+    let [before, whole, after] = a.as_slice() else { panic!("{a:#?}") };
+    let inside: Vec<_> = whole.children().unwrap().iter().map(|n| fill(n).color()).collect();
+    assert_eq!((fill(before).color(), inside, fill(after).color()), (red, vec![red, blue], blue));
+    let hidden = on_hidden_lines(&object);
+    let a = art(&read_ok(&layer(&format!("{RED}{}{hidden}{}", square(0.0), square(60.0)))).doc);
+    assert_eq!(a.last().map(|n| fill(n).color()), Some(red), "{a:#?}");
+}
+
+/// The name and the opacity mask written after the object are those of all its art.
+#[test]
+fn what_follows_text_that_was_never_updated_applies_to_all_its_art() {
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let dictionary = on_hidden_lines(&format!(
+        "/ArtDictionary :\n(Heading) /String (AIArtName) ,\n/Mask :\n1 /Bool (Linked) ,\n0 /Bool (Disabled) ,\nX=\n{}X+\n (Art) ,\n1 /Bool (Clipping) ,\n0 /Bool (Inverted) ,\n; (AI9_Mask) ,\n;\n",
+        square(0.0)
+    ));
+    // Two objects; and one whose own transparency the object's would replace.
+    for (block, children) in [(square(0.0) + &square(20.0), 2), (format!("0 0.5 0 0 0 Xy\n{}", square(0.0)), 1)] {
+        let a = art(&read_ok(&layer(&(never_updated(&block) + &dictionary))).doc);
+        let [whole] = a.as_slice() else { panic!("{block}: {a:#?}") };
+        assert_eq!(whole.name.as_deref(), Some("Heading"), "{block}");
+        assert!(whole.extras().mask.is_some() && whole.opacity == 1.0, "{block}");
+        assert_eq!(whole.children().map(Vec::len), Some(children), "{block}");
+    }
+    // The transparency after it is its own, of a lone path in it too.
+    let a = art(&read_ok(&layer(&format!("{}0 0.5 0 0 0 Xy\n6 () XW\n", never_updated(&square(0.0))))).doc);
+    assert_eq!(a.iter().map(|n| (n.opacity, n.children().map(Vec::len))).collect::<Vec<_>>(), [(0.5, Some(1))], "{a:#?}");
+    // With no `Xy` after the dictionary, the group takes the current transparency.
+    let state = "0 0.5 0 0 0 Xy\n";
+    let end = "0 0 Xd\n6 () XW\n";
+    let lone = format!("0 1 0 0 0 Xy\nu\n{}{state}U\n", square(0.0));
+    let two = square(0.0) + &square(20.0);
+    for (block, ordinary, child_opacities) in [(lone.clone(), lone, vec![1.0]), (two.clone(), format!("u\n{two}U\n"), vec![0.5, 0.5])] {
+        let a = art(&read_ok(&layer(&format!("{state}{}{end}", never_updated(&block)))).doc);
+        let b = art(&read_ok(&layer(&format!("{state}{ordinary}{end}"))).doc);
+        let ([whole], [group]) = (a.as_slice(), b.as_slice()) else { panic!("{a:#?}\n{b:#?}") };
+        assert_eq!(whole.opacity, group.opacity, "{block}");
+        assert_eq!(group.opacity, 0.5, "{ordinary}");
+        let opacities = |n: &Node| n.children().unwrap().iter().map(|c| c.opacity).collect::<Vec<_>>();
+        assert_eq!(opacities(whole), opacities(group), "{block}");
+        assert_eq!(opacities(group), child_opacities, "{ordinary}");
+    }
+    // A group's explicit knockout setting stays its own.
+    let lone = format!("u\n{}U\n0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n", square(0.0));
+    let a = art(&read_ok(&layer(&format!("{}0 1 0 1 0 Xy\n0 0 Xd\n6 () XW\n", never_updated(&lone)))).doc);
+    let [whole] = a.as_slice() else { panic!("{a:#?}") };
+    let [inner] = whole.children().unwrap().as_slice() else { panic!("{whole:#?}") };
+    assert!(matches!(inner.kind, NodeKind::Group { .. }));
+    assert_eq!((whole.knockout, inner.knockout), (Knockout::On, Knockout::Off));
+    // With no art, they aren't those of the object before it.
+    let a = art(&read_ok(&layer(&format!("{}{}{dictionary}", square(0.0), never_updated("")))).doc);
+    let path = a.iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap();
+    assert!(path.name.is_none() && path.extras().mask.is_none(), "{a:#?}");
+}
+
+/// A clipping path in the object clips the rest of the clipping group the object is in.
+#[test]
+fn a_clipping_path_in_text_that_was_never_updated_clips_its_group() {
+    let clipper = format!("{}h W n\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    for block in [clipper.clone(), format!("u\n{clipper}U\n")] {
+        let a = art(&read_ok(&layer(&format!("q\n{}{RED}{}f\nQ\n", never_updated(&block), rect_path(0.0, 0.0, 10.0, 10.0)))).doc);
+        let [group] = a.as_slice() else { panic!("{block}: {a:#?}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{block}: {group:#?}") };
+        assert_eq!(children.len(), 2, "{children:#?}");
+        assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{children:#?}");
+    }
+}
+
+/// A text object's painted frame keeps its paint there, as it does outside such text.
+#[test]
+fn the_painted_frame_of_a_text_object_in_text_that_was_never_updated_keeps_its_paint() {
+    let a = art(&read_ok(&layer(&never_updated(&framed_text(0, 0.0, RED, "f")))).doc);
+    let frames = frame_paints(&a);
+    let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+    assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+}
+
+/// Such text with no art to show for it is left out with a note, and the other art stays.
+#[test]
+fn text_that_was_never_updated_with_no_art_is_noted() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    for object in ["/ArtLegacyText :\n1 /Version ,\n;\n".to_string(), never_updated(""), never_updated("u\nU\n")] {
+        let r = read_ok(&layer(&format!("{object}{square}")));
+        assert_eq!(r.warnings, [read::LEGACY_TEXT_LEFT_OUT], "{object}");
+        assert!(art(&r.doc).iter().any(|n| matches!(n.kind, NodeKind::Path { .. })), "{object}");
+        // One that doesn't show is with what is left out of art that doesn't.
+        let r = read_ok(&layer(&format!("1 Xw\n{object}0 Xw\n{square}")));
+        assert!(r.warnings.is_empty() && r.hidden_unread.contains("text of an older format version"), "{object}: {:?}", r.warnings);
+    }
+}
+
+/// The old text's data with no `~>` hides neither the art after it nor what follows the object, on
+/// plain and on `%_` lines, with other data that has an end later.
+#[test]
+fn old_text_data_without_its_end_does_not_hide_the_art() {
+    let object = |story: u32| format!("/ArtLegacyText :\n/Data ,\n%,u@!!/MSk8\n%_(]<[%\nX=\n{}X+\n;\n", slot_object(story));
+    let hidden = "%_/ArtLegacyText :\n%_/Data ,\n%,u@!!/MSk8\n%_(]<[%\n%_X=\n".to_string() + &on_hidden_lines(&slot_object(1)) + "%_X+\n%_;\n";
+    let a = art(&read_ok(&layer(&(object(0) + &hidden + &never_updated(&slot_object(2))))).doc);
+    assert_eq!(stories_in(&a), [Some(0), Some(1), Some(2)], "{a:#?}");
+    // A last line that reads as the end of the dictionary is data when the `~>` comes next.
+    let split = format!("/ArtLegacyText :\n/Data ,\n%,u@!!/MSk8\n%_;\n%~>\nX=\n{}X+\n;\n", slot_object(4));
+    assert_eq!(stories_in(&art(&read_ok(&layer(&split)).doc)), [Some(4)]);
+}
+
+/// What can't be read in the art marks the whole object, which the page's art can replace, as in a
+/// group, and not the objects round it.
+#[test]
+fn an_unread_object_marks_the_whole_of_text_that_was_never_updated() {
+    let pattern = |x: f64| format!("(Jive) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    for block in [format!("{}u\n{}U\n", square(20.0), pattern(0.0)), pattern(0.0) + &pattern(20.0)] {
+        let r = read(stream(&layer(&format!("{}{}", square(40.0), never_updated(&block)))).as_bytes()).unwrap();
+        assert_unread(&r, "pattern fills");
+        let a = art(&r.doc);
+        assert_eq!(a.iter().map(|n| n.children().map(Vec::len)).collect::<Vec<_>>(), [None, Some(2)], "{a:#?}");
+        assert_eq!(a[1].id, r.unread[0].0, "{block}");
+    }
+}
+
+/// Art in a dictionary of a type the reader doesn't know is left out with a note where it shows.
+#[test]
+fn art_in_an_unknown_dictionary_is_noted() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let r = read_ok(&layer(&format!("/ArtFrob :\nX=\n{square}X+\n;\n")));
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("`ArtFrob`"), "{:?}", r.warnings);
+    for quiet in [format!("1 Xw\n/ArtFrob :\nX=\n{square}X+\n;\n"), "/ArtFrob :\n1 /Version ,\n;\n".into()] {
+        let r = read_ok(&layer(&quiet));
+        assert!(r.warnings.is_empty(), "{quiet}: {:?}", r.warnings);
+    }
 }
 
 /// A file in the legacy format (version 7) whose layer holds `art`, crop marks 0 0 200 100.
@@ -11464,6 +11687,14 @@ fn winding_declared_compound_members_keep_the_final_gradient() {
     assert_eq!(children.len(), 2);
     assert!(matches!(fill(&a[0]), Paint::Gradient(g) if g.gradient.stops.len() == 2));
     assert!(children.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    // The member group can be the art of text that was never updated.
+    let members = body.strip_prefix("*u\n").unwrap().strip_suffix("*U\n").unwrap();
+    let r = read_ok(&format!("{defs}{}", layer(&format!("*u\n{}*U\n", never_updated(members)))));
+    let a = art(&r.doc);
+    let [compound] = a.as_slice() else { panic!("{a:#?}") };
+    let NodeKind::Compound { children, .. } = &compound.kind else { panic!("{compound:#?}") };
+    assert_eq!(children.len(), 2);
+    assert!(matches!(fill(compound), Paint::Gradient(g) if g.gradient.stops.len() == 2));
     // Without winding declarations this is still an independently painted appearance group.
     let r = read_ok(&format!("{defs}{}", layer(&body.replace("1 D\n", "").replace("0 D\n", ""))));
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Group { .. }));

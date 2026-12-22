@@ -189,6 +189,8 @@ pub(super) enum Kind {
     Compound,
     Clip,
     Mask,
+    /// The art that stands for text that was never updated ([`super::legacy_object`]).
+    LegacyText,
     Obj(Box<Obj>),
 }
 

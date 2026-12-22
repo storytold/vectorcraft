@@ -1,5 +1,6 @@
 use super::containers::close;
 use super::document::slot_of;
+use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, URL_TAG, line_width};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -59,7 +60,9 @@ impl<'a> Reader<'a> {
             // of it may start with `%_` and read as hidden tokens: a `(` there would open
             // a string that swallows the rest of the layer.
             let key = o.entries.last().and_then(|(k, _)| k.as_deref());
-            if ascii85_follows(&o.ty, key) {
+            if o.ty == LEGACY_TEXT && ascii85_follows(&o.ty, key) {
+                self.lex.seek(self.lex.offset() + legacy_data_end(self.lex.rest()));
+            } else if ascii85_follows(&o.ty, key) {
                 // The end may be split across two lines: skip past its first copy, as it is written.
                 let rest = self.lex.rest();
                 let end = crate::import::lex::ascii85_end(rest).and_then(|e| rest.get(e)).unwrap_or(&b"~>"[..]);
@@ -73,7 +76,8 @@ impl<'a> Reader<'a> {
 
     /// `X=` in a `/Mask` dictionary: the opacity mask's art starts, read until its `X+`
     /// ([`Self::end_mask`]). In an envelope's dictionary, its `AIDeformArtKey` block starts
-    /// ([`Reader::envelope_blocks`]).
+    /// ([`Reader::envelope_blocks`]). In the dictionary of text that was never updated, the art that
+    /// stands for it starts ([`Self::open_legacy_text`]).
     fn open_mask_object(&mut self, hidden: bool) -> Result<(), String> {
         if let Some(Frame { kind: Kind::Obj(o), .. }) = self.frames.last()
             && o.ty == "ArtDictionary"
@@ -84,6 +88,9 @@ impl<'a> Reader<'a> {
                 self.envelope_blocks.push(self.frames.len());
             }
             return Ok(());
+        }
+        if matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(o), .. }) if o.ty == LEGACY_TEXT) {
+            return self.open_legacy_text(hidden);
         }
         if !matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(o), .. }) if o.ty == "Mask") {
             // `X=` also introduces a text object's frame, whose shape `text_frames` reads.
@@ -104,7 +111,8 @@ impl<'a> Reader<'a> {
 
     /// `X+`: a dictionary's art block ends. The block of a dictionary whose `X=` opened no frame (an
     /// envelope's, in an opacity mask's art too) ends with the dictionary still innermost; an opacity
-    /// mask's ends its art ([`Self::end_mask`]).
+    /// mask's ends its art ([`Self::end_mask`]), and so does that of text that was never updated
+    /// ([`Self::end_legacy_text`]).
     fn end_block(&mut self) -> Result<(), String> {
         if matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             if self.envelope_blocks.last() == Some(&self.frames.len()) {
@@ -113,10 +121,11 @@ impl<'a> Reader<'a> {
             self.end_text_frame();
             return Ok(());
         }
-        if self.frames.iter().any(|f| matches!(f.kind, Kind::Mask)) {
-            return self.end_mask();
+        match self.frames.iter().rev().find(|f| matches!(f.kind, Kind::Mask | Kind::LegacyText)).map(|f| &f.kind) {
+            Some(Kind::LegacyText) => self.end_legacy_text(),
+            Some(_) => self.end_mask(),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// `LB`: a graph started in this layer that hasn't ended doesn't go on past it; the layer ends.
@@ -363,9 +372,7 @@ impl<'a> Reader<'a> {
                 // permits `u` groups of compound members.
                 // Their explicit winding declarations describe subpaths, not separate paints;
                 // modern streams can also end these groups with `9 () XW`.
-                let n = self.frames.len();
-                if n >= 2
-                    && self.frames.get(n - 2).is_some_and(|f| matches!(f.kind, Kind::Compound))
+                if self.frames.iter().rev().skip(1).find(|f| !is_legacy_text(f)).is_some_and(|f| matches!(f.kind, Kind::Compound))
                     && let Some(f) = self.frames.last_mut().filter(|f| matches!(f.kind, Kind::Group))
                 {
                     f.compound_members = true;
@@ -1943,9 +1950,12 @@ fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
 
 /// Whether ASCII85 data in comment lines, up to its `~>`, follows the entry keyed `key` of a
 /// dictionary of type `ty`: the `/ASCII85Decode` of a `/Binary` dictionary or a text document, or a
-/// non-native art object's (`/ForeignObject`'s) `/Data`.
+/// non-native art object's (`/ForeignObject`'s) or never updated text's ([`LEGACY_TEXT`]) `/Data`.
 pub(super) fn ascii85_follows(ty: &str, key: Option<&str>) -> bool {
-    matches!((ty, key), ("Binary" | "AI11TextDocument" | "AI11UndoFreeTextDocument", Some("ASCII85Decode")) | ("ForeignObject", Some("Data")))
+    matches!(
+        (ty, key),
+        ("Binary" | "AI11TextDocument" | "AI11UndoFreeTextDocument", Some("ASCII85Decode")) | ("ForeignObject" | LEGACY_TEXT, Some("Data"))
+    )
 }
 
 /// The dictionaries (`/Type :` … `;`) a scan of tokens passes that the reader doesn't read, kept to
@@ -1999,7 +2009,14 @@ impl<'s> Dictionaries<'s> {
     /// [`data_end`] stops for `section`, so the scan still finds that section's markers.
     pub(super) fn pass(&mut self, tok: &super::Tok<'s>, lex: &mut super::Lexer<'s>, section: Option<(&str, &str)>) {
         let end = section.map(|(_, end)| end);
-        if self.data_follows(tok) && !self.no_end.iter().any(|e| e.as_deref() == end) {
+        let follows = self.data_follows(tok);
+        if follows && self.types.last().is_some_and(|ty| *ty == LEGACY_TEXT.as_bytes()) {
+            // The section's marker comes first where the data has no end of its own.
+            let rest = lex.rest();
+            let stop = legacy_data_end(rest);
+            let stop = rest.get(..stop).and_then(|data| data_end(data, section)).unwrap_or(stop);
+            lex.seek(lex.offset() + stop);
+        } else if follows && !self.no_end.iter().any(|e| e.as_deref() == end) {
             match data_end(lex.rest(), section) {
                 Some(stop) => lex.seek(lex.offset() + stop),
                 None => self.no_end.push(end.map(str::to_owned)),

@@ -1,6 +1,7 @@
 use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
+use super::legacy_object::LEGACY_TEXT;
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PIXELS, MAX_PLACED_ELSEWHERE,
@@ -89,11 +90,15 @@ impl<'a> Reader<'a> {
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
     /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
-    /// object's dictionary (an envelope's type).
+    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
+    /// updated, which takes the text's place.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
         let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
         let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
-        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && !around.iter().any(|f| matches!(f.kind, Kind::Obj(_)));
+        // A dictionary's art is one frame in it.
+        let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
+        let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
         own.then_some((text, art))
     }
 
