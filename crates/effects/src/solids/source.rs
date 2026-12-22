@@ -12,7 +12,7 @@ use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, profile, region, reshape_members, solid_paints};
-use crate::{GeomContext, is_geometry};
+use crate::{GeomContext, is_geometry, is_pathfinder};
 
 /// The deepest nesting of symbol instances, blends and clipping groups resolved for one 3D effect.
 const MAX_DEPTH: usize = 64;
@@ -74,7 +74,9 @@ pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> R
 
 /// [`resolve`] for the 3D effect that builds from `n`: `every_fill` for Rotate, which turns every
 /// fill, so each fill a clipping path cuts keeps its own place among the strokes. Otherwise the
-/// effect builds from the top fill, and the fills cut go together in the top fill's place.
+/// effect builds from the top fill, and the fills cut go together in the top fill's place. The
+/// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
+/// keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(Cow::Borrowed(n));
@@ -85,7 +87,21 @@ pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, 
     WORK.with(|w| w.set(r.work));
     let mut out = n.clone();
     out.kind = NodeKind::Group { children: children?, clip: false };
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
+            e.visible = false;
+        }
+    }
     Ok(Cow::Owned(out))
+}
+
+/// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
+/// effects of a symbol instance, which that group holds hidden.
+pub(crate) fn without_instance_pathfinder(n: &Node, mut art: Node) -> Node {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    }
+    art
 }
 
 #[cfg(test)]

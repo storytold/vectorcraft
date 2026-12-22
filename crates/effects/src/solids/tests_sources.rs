@@ -251,6 +251,42 @@ fn a_symbol_instances_solid_is_its_symbols_art_where_the_instance_places_it() {
     assert!(solid_art_in(Some(&looped), &n).is_none());
 }
 
+/// A visible Pathfinder effect on an instance, before or after its 3D effect, leaves the instance's
+/// 3D art as it is without the Pathfinder effect: the art holds no Pathfinder effect that would
+/// combine its faces, the instance's other effects stay, and a rendered image is not refused for it.
+/// The art is the same as that of the group Break Link makes, and the 3D effect keeps its index.
+#[test]
+fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art() {
+    let d = document();
+    let xf = Affine::translate((300.0, 0.0));
+    let of = |effects: &[(&str, Value)]| effects.iter().fold(instance(30, "Box", xf), |n, (id, p)| with(n, id, p.clone()));
+    let add = || ("pathfinder.add", json!({}));
+    let shadow = || ("stylize.dropShadow", json!({}));
+    for id in TYPES {
+        let effect = || (id, json!({}));
+        let alone = of(&[effect(), shadow()]);
+        let plain = art(&d, &alone, id).unwrap();
+        assert_eq!(plain.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{id}");
+        for (index, effects) in [(1, [add(), effect(), shadow()]), (0, [effect(), add(), shadow()])] {
+            let n = of(&effects);
+            let mine = art(&d, &n, id).unwrap();
+            assert!(!crate::has_pathfinder(&mine), "{id} at {index}");
+            assert!(mine == plain, "{id} at {index} draws as without the Pathfinder effect");
+            assert_eq!(graphic_frame_at(Some(&d), &n, None, index), graphic_frame_at(Some(&d), &alone, None, 0), "{id} at {index}");
+
+            let placed = d.place_symbol_art("Box", &d.symbols[0].art, xf).unwrap();
+            let mut unlinked = Node::group(NodeId(30), vec![Arc::new(placed)]);
+            unlinked.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(&n);
+            assert!(art(&d, &unlinked, id).unwrap() == mine, "{id} at {index} draws as its unlinked art");
+        }
+    }
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = || (id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&of(&[rendered(), add()])), warning(&of(&[rendered()])), "{id}");
+    }
+}
+
 #[test]
 fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let d = document();
