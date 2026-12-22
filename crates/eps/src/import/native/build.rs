@@ -816,9 +816,7 @@ pub(super) fn build_weighing(
             notes.push(ai::LINKED_PREVIEWS.to_string());
         }
     }
-    if came_in_plain(&doc, &type_left_plain, &filled, &retyped_ids) {
-        notes.push(ai::TYPE_STYLE_UNREAD.to_string());
-    }
+    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -849,18 +847,22 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
-/// Does `doc` hold type of `left`, which lost the drawing of its art style, with none of the type its
-/// look showed beside it? `filled` has what each text slot of the layers became, and `retyped` the
-/// type a live envelope holds in place of a text object.
-fn came_in_plain(
+/// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
+/// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
+/// for it. `filled` has what each text slot of the layers became, and `retyped` the type a live
+/// envelope holds in place of a text object.
+fn plain_type_note(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
     filled: &std::collections::HashMap<NodeId, Filled>,
     retyped: &std::collections::HashMap<NodeId, NodeId>,
-) -> bool {
+) -> Option<String> {
     let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
     let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
-    left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(came_in))
+    // Anything left of the type beside a copy draws there, as other art in the look does: warped type
+    // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
+    let drawn = |slot: &NodeId| came_in(slot) || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
