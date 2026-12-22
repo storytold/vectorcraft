@@ -2645,7 +2645,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
 /// Saved null target keys count as omitted when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
-    let recorded = super::typepath::recorded_targets(s, p, C)?.is_some();
+    let recorded_ids = super::typepath::recorded_targets(s, p, C)?;
+    let recorded = recorded_ids.is_some();
     if recorded && s.doc()?.doc.mask_edit.is_some() {
         return Err(bad(C, "a recorded frame edit cannot run while editing an opacity mask"));
     }
@@ -2689,7 +2690,11 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
                 row[key] = value.clone();
             }
         }
-        if recorded && super::edit::typing_in_progress(s) {
+        if let Some(ids) = &recorded_ids
+            && super::edit::typing_in_progress(s)
+        {
+            // A missing row is refused before the typing session ends.
+            super::typepath::rows(s, ids, index, C)?;
             s.set_tool_option("commitTyping", &Value::Bool(true));
             super::edit::settle_interaction(s)?;
         }
