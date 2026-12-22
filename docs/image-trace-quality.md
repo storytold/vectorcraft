@@ -1514,7 +1514,7 @@ The remaining spur/extra-junction target is not met by this graph-only change.
 
 ## Current implementation and performance (2026-12-22)
 
-The quality measurements below describe their dated VectorCraft implementation
+The quality measurements above describe their dated VectorCraft implementation
 and inputs. VectorCraft currently builds `vectorcraft-trace` under `crates/trace`;
 the separate Craft Libs `craft-trace` crate has received recent logo contour,
 palette, smoothing and centerline performance work. Examples include merged
