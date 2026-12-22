@@ -118,7 +118,8 @@ pub struct FontDb {
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
-    /// faces (see [`FontDb::versions`]); a rescan forgets them.
+    /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
+    /// it; a rescan forgets them.
     #[cfg(not(target_arch = "wasm32"))]
     version_scanned: RwLock<std::collections::HashSet<String>>,
     /// [`FontDb::family_list`] with the catalog's family list it was built from, built on demand

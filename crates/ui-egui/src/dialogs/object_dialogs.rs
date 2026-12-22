@@ -38,6 +38,8 @@ pub(crate) struct ObjectDialogs {
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
     pub dimension: Option<dimension::Pick>,
+    /// The pending color pick for Live Paint's Properties controls.
+    pub(super) live_paint_color: Option<option_form::ToolColorPick>,
     /// The Artboard Properties section's pending Guide Label color pick.
     pub artboard_guide_label: Option<super::artboard_guide_label::Pick>,
 }

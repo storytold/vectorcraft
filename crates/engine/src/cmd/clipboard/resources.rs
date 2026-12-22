@@ -1420,6 +1420,16 @@ impl Clipboard {
         // Those the document can use, as its type draws in them.
         let usable = CompositeFont::usable(&src.composite_fonts);
         let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
+        let mut frames = std::collections::HashSet::new();
+        if !src.text_threads.is_empty() {
+            for node in &nodes {
+                node.walk(&mut |node| {
+                    if matches!(node.kind, NodeKind::Text(_)) {
+                        frames.insert(node.id);
+                    }
+                });
+            }
+        }
         Self {
             composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
@@ -1439,6 +1449,7 @@ impl Clipboard {
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
         }
