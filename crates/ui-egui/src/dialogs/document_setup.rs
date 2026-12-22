@@ -31,7 +31,6 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::text::{HexField, LinkMode, LinkedFields, LinkedLayout};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_doc::setup::{GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED, bleed_in_range, language_quotes};
 use vectorcraft_doc::{CanvasKind, ColorMode, DocSetup, GridSize, Quotes, Unit};
 use vectorcraft_engine::cmd::colormgmt::doc_profiles;
@@ -584,10 +583,9 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
-    for (key, label, kind, working) in
-        [("rgbProfile", tl!("RGB:"), ProfileKind::Rgb, WORKING_RGB), ("cmykProfile", tl!("CMYK:"), ProfileKind::Cmyk, WORKING_CMYK)]
-    {
-        rows.push(choice(key, label, crate::panels::separations::profile_entries(kind, Some(working))));
+    let profiles = crate::panels::separations::rgb_cmyk_profile_entries([Some(WORKING_RGB), Some(WORKING_CMYK)]);
+    for ((key, label), entries) in [("rgbProfile", tl!("RGB:")), ("cmykProfile", tl!("CMYK:"))].into_iter().zip(profiles) {
+        rows.push(choice(key, label, entries));
     }
     rows
 }
