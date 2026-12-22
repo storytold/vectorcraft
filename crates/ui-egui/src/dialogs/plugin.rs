@@ -1271,6 +1271,12 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if let Some(link) = help {
             form::open_help(app, &link);
         }
+        let refresh_presets = !events.is_empty();
+        for event in events {
+            if let Err(error) = open.presets.edit(&mut app.ui.plugin_presets, event, &values) {
+                app.status(error);
+            }
+        }
         // A command's dialog closes once its command is gone, or once another document is the
         // active one, whose edit in progress it leaves alone.
         if open.kind.gone() || open.kind.elsewhere(app) {
@@ -1278,12 +1284,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             open.kind.roll_back(app);
             return;
         }
-        if !events.is_empty() {
-            for event in events {
-                if let Err(error) = open.presets.edit(&mut app.ui.plugin_presets, event, &values) {
-                    app.status(error);
-                }
-            }
+        if refresh_presets {
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     open.presets.show(&app.ui.plugin_presets, &params, dialog);
