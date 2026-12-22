@@ -346,16 +346,16 @@ fn on_canvas(m: &[f64; 6], s: &[f64; 8]) -> [f64; 8] {
     out
 }
 
-/// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move), or
-/// `None` for a matrix that mirrors, has no size, isn't finite or can't be turned back.
+/// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move, with
+/// the mirror of one that mirrors), or `None` for a matrix that has no size, isn't finite or can't be
+/// turned back.
 fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let [a, b, c, d, ..] = *m;
-    let det = a * d - b * c;
-    let scale = det.abs().sqrt();
+    let scale = (a * d - b * c).abs().sqrt();
     let turn = Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0]);
     // The norm says how far the type reaches off its path ([`Story::region`]).
     let usable = turn.spectral_norm().is_finite() && turn.inverse().is_finite();
-    (scale.is_finite() && scale > 1e-6 && det > 0.0 && usable).then_some((scale, turn))
+    (scale.is_finite() && scale > 1e-6 && usable).then_some((scale, turn))
 }
 
 /// How far from a turn and one scale the matrix of a path frame may be, as a share of that scale,
@@ -366,16 +366,19 @@ const EVEN_PATH_TYPE: f64 = 1e-3;
 /// The scale of the frame `kind` and the transform its text object takes round it
 /// ([`Story::node`]; `threaded`: a frame past the first of threaded type), or `None` when no text
 /// object is made from it: a point frame of threaded type, or a frame matrix [`turn_of`] refuses.
-/// The glyphs on a path follow its tangent and grow by one scale, so type on a path takes no
+/// Rainbow type's glyphs on a path follow its tangent and grow by one scale, so it takes no
 /// transform from a matrix that only turns and scales it (within [`EVEN_PATH_TYPE`]). A matrix that
-/// also stretches or slants the type is its transform, with the path in the type's own space.
+/// also stretches, slants or mirrors the type, or turns type of another effect, is its transform,
+/// with the path in the type's own space.
 fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
     match kind {
         FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
         FrameKind::Area(_, _, m) => turn_of(m),
-        FrameKind::OnPath { matrix, .. } => turn_of(matrix).map(|(scale, turn)| {
+        FrameKind::OnPath { matrix, options, .. } => turn_of(matrix).map(|(scale, turn)| {
             let [a, b, c, d, ..] = turn.as_coeffs();
-            let even = (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
+            // Only Rainbow lays its glyphs out the same however the path is turned: the other
+            // effects keep an axis of the type's own space, and Gravity its path's box.
+            let even = options.effect == PathEffect::Rainbow && (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
             (scale, if even { Affine::IDENTITY } else { turn })
         }),
     }
@@ -525,6 +528,10 @@ struct Para {
     /// After First, Before Last, Hyphen Limit, Hyphenation Zone (pt) and Hyphenate Capitalized
     /// Words. A value that can't be read, or is out of its range, keeps the default.
     hyphenation: HyphenationOptions,
+    /// Keys 17, 18 and 19, in the order of Paragraph panel menu › Justification…: Word Spacing,
+    /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
+    /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
+    spacing: [Option<[f64; 3]>; 3],
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
     /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
     /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
@@ -1231,6 +1238,12 @@ impl Texts {
             space_after: num("5"),
             hyphenate: !matches!(pick("9"), Some(Val::Bool(false))),
             auto_leading: pick("7").and_then(Val::num).filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0),
+            // The length first: a run that leaves the key out inherits its style's list, so a long
+            // one isn't walked again for every run.
+            spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
+                Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
             hyphenation: {
                 let d = HyphenationOptions::default();
                 let count = |k: &str, lo: f64, hi: f64, or: u32| {
@@ -2132,8 +2145,8 @@ impl Story {
     }
 
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
-    /// document), or `None` for type that is mirrored, has no size, or a frame past the first of
-    /// threaded type (the first frame holds the whole story).
+    /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
+    /// refuses. The first frame of threaded type holds the whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
         self.made_node(id, frame, template, to_doc, false)
     }
@@ -2174,7 +2187,7 @@ impl Story {
             FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
             FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
-                // Stretched type keeps its path in the type's own space, where the brackets are
+                // Stretched or mirrored type keeps its path in the type's own space, where the brackets are
                 // measured and the glyphs are laid out.
                 let to_own = turn.inverse() * to_doc;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
@@ -2215,7 +2228,7 @@ impl Story {
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
         // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, so it can be inverted; a pattern that still doesn't map to finite
+        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
         // numbers keeps its colour, see `char_style`).
         let to_text = xf.inverse();
         let chars: Vec<char> = text.chars().collect();
@@ -2497,10 +2510,21 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         // (" 120.5 mm " reads "mm 120.5"); without the key, from its first strong letter.
         direction: p.rtl.then_some(ParaDirection::RightToLeft),
         style_name: p.style_name.clone(),
-        justification: JustificationOptions {
+        justification: {
+            let d = JustificationOptions::default();
             // Rounded, so the file's 1.2 is the default 120% exactly.
-            auto_leading: p.auto_leading.map_or(JustificationOptions::default().auto_leading, |a| (a * 1e6).round() / 1e4),
-            ..JustificationOptions::default()
+            let pct = |share: f64| (share * 1e6).round() / 1e4;
+            let [word, letter, glyph] = p.spacing;
+            let mut j = JustificationOptions {
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                ..d
+            };
+            // Out of range or out of order, as `text.setFormat` would refuse them.
+            j.keep_in_range();
+            j
         },
         kinsoku: p.kinsoku.unwrap_or_default(),
         kinsoku_type: p.kinsoku_type.unwrap_or_default(),
@@ -4754,16 +4778,75 @@ mod tests {
     }
 
     #[test]
-    fn a_scaled_area_frame_scales_its_type_and_a_mirrored_one_isnt_made() {
+    fn a_scaled_area_frame_scales_its_type() {
         // GUARDS: area type's frame matrix was left out: a frame scaled up came in at its unscaled
-        // size, and a mirrored one unmirrored.
+        // size.
         let plain = area_type("").unwrap();
         let double = area_type("/2 [ 2 0 0 2 0 0 ]").unwrap();
         assert_eq!(double.runs[0].style.size, plain.runs[0].style.size * 2.0);
         let ((w, h), (dw, dh)) = (own_frame_size(&plain), own_frame_size(&double));
         assert!((dw - 2.0 * w).abs() < 1e-6 && (dh - 2.0 * h).abs() < 1e-6, "{dw} by {dh}");
-        // Mirrored type isn't made from the text document, as point type isn't.
-        assert!(area_type("/2 [ -1 0 0 1 0 0 ]").is_none());
+    }
+
+    /// Every point of the outlines of the glyphs of `t`, as `carry` takes them from its layout's
+    /// space.
+    fn drawn_points(t: &TextObject, carry: Affine) -> Vec<Point> {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let ends = |e: &PathEl| match *e {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+            PathEl::QuadTo(a, p) => vec![a, p],
+            PathEl::CurveTo(a, b, p) => vec![a, b, p],
+            PathEl::ClosePath => vec![],
+        };
+        laid.glyphs.iter().flat_map(|g| (carry * g.outline.clone()).elements().iter().flat_map(ends).collect::<Vec<_>>()).collect()
+    }
+
+    /// How far apart, at most, the glyphs' points of `got` are from those of `want` carried by
+    /// `carry` (both made from the same story).
+    fn carried_off(want: &TextObject, got: &TextObject, carry: Affine) -> f64 {
+        let (want, got) = (drawn_points(want, carry * want.xf), drawn_points(got, got.xf));
+        assert!(!want.is_empty() && got.len() == want.len(), "{} points, not {}", got.len(), want.len());
+        let apart: Vec<f64> = got.iter().zip(&want).map(|(g, w)| g.distance(*w)).collect();
+        assert!(apart.iter().all(|d| d.is_finite()), "{apart:?}");
+        apart.into_iter().fold(0.0, f64::max)
+    }
+
+    /// The text object point type "type" with the frame matrix `m` comes in as, or `None`.
+    fn point_type(m: [f64; 6]) -> Option<TextObject> {
+        let mut s = story("type", &[0.0], &Para::default());
+        s.frames = vec![FrameKind::Point(m)];
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        match s.node(NodeId(1), 0, (CANVAS_CENTRE, -CANVAS_CENTRE), to_doc)?.kind {
+            NodeKind::Text(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn mirrored_type_draws_as_its_frames_matrix_carries_it() {
+        // GUARDS: a frame matrix that mirrors made no type, which lost point type, area type and type
+        // on a path where the file has no page to draw it.
+        let matrix = |m: [f64; 4]| format!("/2 [ {} {} {} {} 0 0 ]", m[0], m[1], m[2], m[3]);
+        // Mirrored across, down and about a slanted line, and mirrored with a stretch.
+        for m in [[-1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, -1.0], [0.6, 0.8, 0.8, -0.6], [-2.0, 0.0, 0.0, 1.0]] {
+            let [a, b, c, d] = m;
+            let carry = Affine::new([a, b, c, d, 0.0, 0.0]);
+            let on_path = |options: &str| (arched_type(options), arched_type(&format!("{} {options}", matrix(m))));
+            let kinds = [
+                ("point type", (point_type(NO_MATRIX), point_type([a, b, c, d, 0.0, 0.0]))),
+                ("area type", (area_type(""), area_type(&matrix(m)))),
+                // Spaced round its curve, flipped, and upright on its path's steps.
+                ("on a path", on_path("/11 << /0 false /4 30 >>")),
+                ("flipped on a path", on_path("/11 << /0 true /4 30 >>")),
+                ("stair step", on_path("/11 << /1 3 >>")),
+            ];
+            for (kind, (plain, mirrored)) in kinds {
+                let (plain, mirrored) = (plain.unwrap(), mirrored.unwrap_or_else(|| panic!("{kind} {m:?}: no type")));
+                assert!(mirrored.xf.determinant() < 0.0, "{kind} {m:?}: {:?}", mirrored.xf);
+                let off = carried_off(&plain, &mirrored, carry);
+                assert!(off < 0.05, "{kind} {m:?}: {off} points off");
+            }
+        }
     }
 
     #[test]
@@ -4828,16 +4911,41 @@ mod tests {
     }
 
     #[test]
+    fn turned_type_on_a_path_lays_out_against_its_turned_frame() {
+        // GUARDS: type on a path turned evenly took no transform whatever its effect, so Skew, 3D
+        // Ribbon, Stair Step and Gravity kept the page's upright (or the box of the turned path)
+        // where the file keeps the turned frame's.
+        let turns = [[0.0, 2.0, -2.0, 0.0], [1.2, 1.6, -1.6, 1.2]];
+        let effects = [
+            ("skew", "/11 << /1 1 >>", PathEffect::Skew),
+            ("3D ribbon", "/11 << /1 2 >>", PathEffect::Ribbon3d),
+            ("stair step", "/11 << /1 3 >>", PathEffect::StairStep),
+            ("gravity", "/11 << /1 4 >>", PathEffect::Gravity),
+        ];
+        for (effect, options, kept) in effects {
+            let plain = arched_type(options).unwrap();
+            for [a, b, c, d] in turns {
+                let turned = arched_type(&format!("/2 [ {a} {b} {c} {d} 0 0 ] {options}")).unwrap();
+                assert_eq!(turned.path_effect, kept, "{effect}");
+                let off = carried_off(&plain, &turned, Affine::new([a, b, c, d, 0.0, 0.0]));
+                assert!(off < 0.05, "{effect} {:?}: {off} points off", [a, b, c, d]);
+            }
+        }
+    }
+
+    #[test]
     fn nearly_even_type_on_a_path_takes_no_transform() {
         // GUARDS: a horizontal scale of 0.99999 made no type on a path.
         for even in ["/2 [ 0.99999 0 0 1 0 0 ]", "/2 [ 2 0 0 2 0 0 ]", "/2 [ 0 2 -2 0 0 0 ]"] {
             assert_eq!(arched_type(even).unwrap().xf, Affine::IDENTITY, "{even}");
         }
         assert_ne!(arched_type("/2 [ 1.01 0 0 1 0 0 ]").unwrap().xf, Affine::IDENTITY, "a stretch that shows is kept");
-        // Mirrored type makes none, nor does a matrix that flattens it, one whose stretch is past
-        // what a number holds, or one too close to flat to be turned back.
+        // Mirrored, it takes the mirror.
+        assert_eq!(arched_type("/2 [ 0 1 1 0 0 0 ]").unwrap().xf, Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]));
+        // A matrix that flattens the type makes none, nor does one whose stretch is past what a
+        // number holds, or one too close to flat to be turned back.
         let close_to_flat = "/2 [ 97.6 27.4 458.71999999999997 128.78 0 0 ]";
-        for none in ["/2 [ -1 0 0 1 0 0 ]", "/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
+        for none in ["/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
             assert!(arched_type(none).is_none(), "{none}");
         }
     }

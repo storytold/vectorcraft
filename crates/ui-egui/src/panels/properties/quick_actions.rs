@@ -85,11 +85,13 @@ pub(crate) fn kind(app: &VectorcraftApp) -> Option<&'static str> {
 
 /// The selection's Quick Actions in the order the panel shows them.
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Vec<Shown> {
-    let defaults = super::default_actions(app);
-    let arranged = kind(app).and_then(|kind| app.ui.quick_actions.get(kind));
-    let Some(arranged) = arranged else {
-        return defaults.iter().filter(|(_, on)| *on).map(|(action, _)| default_shown(action)).collect();
+    let kind = kind(app);
+    let defaults = if kind.is_some_and(|kind| app.ui.quick_actions.contains_key(kind)) {
+        super::default_actions(app)
+    } else {
+        return super::prioritized_actions(app).iter().filter(|(_, on)| *on).map(|(action, _)| default_shown(action)).collect();
     };
+    let Some(arranged) = kind.and_then(|kind| app.ui.quick_actions.get(kind)) else { return vec![] };
     let lang = crate::i18n::current();
     let trace = trace_button_run(app).map(|run| run.key());
     let mut seen = HashSet::new();
@@ -570,23 +572,49 @@ fn probe_acting<'a>(app: &mut VectorcraftApp, ids: HashSet<&'a str>) -> HashSet<
     acting
 }
 
+fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str> {
+    if let Some(icon) = crate::custom_toolbars::items::icon(id, tools) {
+        return Some(icon);
+    }
+    let icon = match id {
+        "object.clippingMask.make" | "object.maskImage" => "dc-clipping-mask",
+        "object.isolate" => "frame",
+        "object.expandShape" => "dc-expand-shape",
+        "livePaint.merge" => "dc-live-paint-merge",
+        "ui.blendOptions" => "dc-blend",
+        "object.repeat.options" => "dc-repeater",
+        "ui.recolorDialog" => "dc-recolor-artwork",
+        "ui.retype" => "text-cursor-input",
+        "ui.findAndReplace" => "search",
+        "type.createOutlines" => "dc-outline-stroke",
+        crate::panels::concept_vector::OPEN => "dc-concept-to-vector",
+        crate::addons::image::REMOVE_BACKGROUND => "dc-remove-background",
+        _ => return None,
+    };
+    Some(icon)
+}
+
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
 /// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
 /// held when Unite was clicked, and `None` for any other button or no click.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) -> Option<bool> {
+pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool, tools: crate::icons::ToolIcons) -> Option<bool> {
     let mut response = None;
     let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
     // on the button opens it while the command is off.
     let row = Row::new()
         .show(ui, |ui, _| {
+            let button =
+                if action.id == UNITE { Button::new(action.label.clone()) } else { Button::command(action.run.clone()).label(action.label.clone()) };
+            let button = match action_icon(&action.id, tools) {
+                Some(icon) => button.icon(IconId::new(icon)),
+                None => button,
+            };
+            let out = button.enabled(action.enabled).show(ui);
             if action.id == UNITE {
-                let out = Button::new(action.label.clone()).enabled(action.enabled).show(ui);
                 unite = out.clicked().then_some(out.mods.alt);
-                response = Some(out.response);
-            } else {
-                response = Some(Button::command(action.run.clone()).label(action.label.clone()).enabled(action.enabled).show(ui).response);
             }
+            response = Some(out.response);
         })
         .output;
     if craft::ui::runtime::measure::active(ui.ctx()) {
@@ -753,7 +781,7 @@ fn selected_kind(app: &VectorcraftApp) -> Result<&'static str, String> {
 
 /// The default Quick Actions of every kind, in order, as a kind's list starts when the user first changes it.
 fn default_ids(app: &mut VectorcraftApp) -> Vec<String> {
-    super::default_actions(app).into_iter().map(|(action, _)| action.command.to_string()).collect()
+    super::prioritized_actions(app).into_iter().map(|(action, _)| action.command.to_string()).collect()
 }
 
 /// The list `kind` keeps: the user's, or the default one when the user has not changed it.

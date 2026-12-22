@@ -344,7 +344,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
-        "scissors" => &[("Click", true), (" a path to split it there  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)],
+        "scissors" => &[
+            ("Click", true),
+            (" a path to split it there  |  ", false),
+            ("Alt+Click", true),
+            (" a path to add an anchor point  |  ", false),
+            ("Shift+Alt+Click", true),
+            (" to also cut the width profile", false),
+        ],
         "knife" => &[
             ("Drag", true),
             (" across shapes to cut them  |  ", false),

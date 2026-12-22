@@ -39,6 +39,27 @@ fn unchanged_quick_actions_share_the_list_until_art_changes() {
     assert!(!std::sync::Arc::ptr_eq(&first, &changed));
 }
 
+/// Fonts loaded or scanned while the selection stays keep the list for a path and for type, and listing it again
+/// gives the same actions. A composite font lent to this thread changes the layout inputs here and on no other thread.
+#[test]
+fn a_font_change_keeps_the_quick_actions_list() {
+    let mut app = new_app();
+    let path = rect(&mut app, 20.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    for (kind, id) in [("path", path), ("type", text)] {
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let first = super::super::shown_quick_actions(&mut app);
+        assert!(!first.is_empty(), "{kind}: the selection offers Quick Actions");
+        let font = vectorcraft_doc::CompositeFont::new("Quick Actions Composite", "Source Sans 3", "Regular");
+        let inputs = vectorcraft_text::layout_inputs();
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&font));
+        assert_ne!(vectorcraft_text::layout_inputs(), inputs, "{kind}: the lent font changes the layout inputs");
+        let kept = super::super::shown_quick_actions(&mut app);
+        assert!(std::sync::Arc::ptr_eq(&first, &kept), "{kind}: the list is kept when the fonts change");
+        assert_eq!(shown(&mut app), kept.to_vec(), "{kind}: listing again gives the same actions");
+    }
+}
+
 /// Places a PDF of two rectangles and returns the folder that keeps the link available.
 fn place_pdf(app: &mut VectorcraftApp) -> crate::tests_folder::Folder {
     let mut source = new_app();
