@@ -407,9 +407,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
-        } else if !mods.cmd
-            && !mods.alt
-            && !mods.shift
+        } else if mods.is_none()
             && let Some(delta) = keyboard_grid_delta(app, direction)
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
