@@ -696,6 +696,7 @@ impl Exporter<'_> {
 
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
+    #[inline(never)]
     pub(super) fn contour_image(
         &mut self,
         s: &mut Surface,

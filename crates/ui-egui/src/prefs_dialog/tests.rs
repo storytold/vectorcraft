@@ -2582,6 +2582,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("selectSameTintPercent", "General", "Selection & Anchor Display"),
     ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
     ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("preferSnapTargetsOverGrid", "Smart Guides", "Guides & Grid"),
     ("linuxDisplayServer", "Performance", "User Interface"),
     ("monitorProfileDisplay", "Performance", "User Interface"),
     ("smoothBitmaps", "File Handling", "User Interface"),
@@ -2875,6 +2876,36 @@ fn named(tree: &egui::accesskit::TreeUpdate, name: &str, role: egui::accesskit::
 fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::accesskit::Action) {
     use egui::accesskit::{ActionRequest, TreeId};
     app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
+}
+
+#[test]
+fn preferences_opens_at_its_compact_size_with_visible_footer() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let tree = settled_tree(&mut a);
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Preferences"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("Preferences dialog bounds");
+    assert!((780.0..=840.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+    assert!((580.0..=640.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+    for label in ["Previous", "Next", "Apply", "Cancel", "OK"] {
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Preferences footer button");
+        assert!(button.x1 > button.x0 && button.y1 > button.y0, "{label}: {button:?}");
+        assert!(
+            button.x0 >= bounds.x0 && button.y0 >= bounds.y0 && button.x1 <= bounds.x1 && button.y1 <= bounds.y1,
+            "{label}: {button:?} in {bounds:?}"
+        );
+    }
 }
 
 #[test]

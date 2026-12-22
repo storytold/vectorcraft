@@ -150,7 +150,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
                 p["end"] = json!(a.max(b));
-                let before = app.session.active().map_or(0, |st| story_start(&st.doc, text));
+                let before = app.session.active().map_or(0, |st| story_start(crate::panels::character::command_text_doc(st), text));
                 case_selection = Some((text, a.min(b), before));
             }
             Ok(_) => {}

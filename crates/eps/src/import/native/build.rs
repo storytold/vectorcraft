@@ -2,7 +2,9 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
-use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all, spelling};
+use super::plan::{
+    FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
+};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -1743,11 +1745,24 @@ fn slot_content(
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
     instances.check_hidden(infos, &made, pages[1])?;
-    if let Some(own) = own.filter(|_| readable_all(infos, &made)) {
+    let all = readable_all(infos, &made);
+    if let Some(own) = own.filter(|_| all || only_empty_points_missing(infos, stories, &made)) {
         let own = own()?;
-        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
-        settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-        return Ok((content, true, flowed));
+        if all {
+            let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
+            settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+            return Ok((content, true, flowed));
+        }
+        // A blank point can take otherwise unclaimed page type. Only leave it empty
+        // when the made type accounts for the page both in spelling and in position.
+        if !own.is_empty() && infos.len().saturating_mul(own.len()) <= MAX_PAIRS && same_page_characters(infos, &made, &own) {
+            let mut checks = Vec::new();
+            let (mut content, flowed) = made_only(infos, stories, made.clone(), [&own, pages[1]], &mut checks);
+            if checks.is_empty() {
+                settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+                return Ok((content, true, flowed));
+            }
+        }
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within

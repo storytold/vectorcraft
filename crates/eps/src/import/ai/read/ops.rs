@@ -303,6 +303,10 @@ impl<'a> Reader<'a> {
             "Mb" | "Mv" | "Md" | "ME" | "MB" | "Mi" => self.multi_mask_op(w)?,
             // A text object's frame or path.
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" if self.in_text_path() => self.text_path(Some(w)),
+            "N" if self.mask_tail => {
+                self.uncolorized_mask();
+                self.paint(w, hidden, false)?
+            }
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -628,6 +632,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.image_tail = false;
+        self.mask_tail = false;
         // An object's tags (`XT`, and a graph's `Go`) and samples of the pen (`Xt`, `XD`) follow it
         // one after another, and an image's tags follow the `XH` that ends its data.
         if matches!(w, "Xy" | "Xd" | "XW" | "BB" | "LB" | "XT" | "XH" | "Go" | "Xt" | "XD") {
@@ -1435,6 +1440,13 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             return None;
         }
     }
+    // A pattern placed as the drawn look has it, else as the style places it.
+    let place_pattern = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| match placed
+        .get(&format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name)))
+    {
+        Some(p) => Some(p.clone()),
+        None => style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space),
+    };
     let mut items = vec![];
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
@@ -1457,19 +1469,8 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 };
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
-            StyleItem::Pattern { name, matrix, controls } => match placed.get(&format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name))) {
-                Some(p) => AppearanceItem::Fill(FillLayer::new(p.clone())),
-                None => AppearanceItem::Fill(FillLayer::new(style_pattern(
-                    name,
-                    *matrix,
-                    controls,
-                    paints.patterns,
-                    paints.v7_patterns,
-                    paints.names,
-                    paints.space,
-                )?)),
-            },
-            StyleItem::Stroke { brush, .. } => {
+            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place_pattern(name, *matrix, controls)?)),
+            StyleItem::Stroke { brush, pattern, .. } => {
                 // A brushed stroke draws as its look only with the brush the Brushes panel keeps
                 // under its name, at the object's settings, on a path, a compound path or type (an
                 // image draws no stroke). An Art brush is read on a path or a compound path with
@@ -1488,7 +1489,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                         return None;
                     }
                 }
-                stroke_layer(item, paints.arrowheads)?
+                let mut layer = stroke_layer(item, paints.arrowheads)?;
+                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
+                    s.paint = place_pattern(name, *matrix, controls)?;
+                }
+                layer
             }
         };
         if let Some(look) = st.looks.get(n) {
@@ -1744,7 +1749,13 @@ pub(super) fn appearance_from_art_style(
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             // A graphic style's brush isn't checked against the file's brushes: it is left out.
             StyleItem::Stroke { brush: Some(_), .. } => return None,
-            StyleItem::Stroke { .. } => stroke_layer(item, arrowheads)?,
+            StyleItem::Stroke { pattern: stroke_pattern, .. } => {
+                let mut layer = stroke_layer(item, arrowheads)?;
+                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, stroke_pattern) {
+                    s.paint = pattern(name, *matrix, controls)?;
+                }
+                layer
+            }
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
@@ -1864,7 +1875,7 @@ pub(crate) fn parsed_moves_with(parsed: &ParsedStyle, object: &Node) -> bool {
 /// whose arrowhead symbol has no head there or whose head's weight would be under the least one
 /// draws at ([`StrokeLayer::arrow_weight`]), so the head would draw larger than in the file.
 fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>) -> Option<AppearanceItem> {
-    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush, arrows } = item else {
+    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush, arrows, .. } = item else {
         return None;
     };
     let mut layer = StrokeLayer::new(paint.clone(), line_width(*width));
