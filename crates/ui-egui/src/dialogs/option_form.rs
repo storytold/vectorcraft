@@ -5,6 +5,7 @@
 
 use std::ops::RangeInclusive;
 
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Sampler as _, Show as _, ShowContainer as _};
@@ -16,7 +17,7 @@ use craft::ui::patterns::form_dialogs::{FormDialog, HostRequests};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
-use craft::ui::runtime::requests::ColorRequest;
+use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
 use craft::ui::text::NumberField;
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
@@ -60,6 +61,7 @@ static SPECS: [&OptionSpec; 5] =
 pub(super) struct Rows<'a> {
     values: &'a mut Map<String, Value>,
     lengths: LengthUnits,
+    inline_number: Option<&'a mut InlineNumber<'a>>,
     /// The Select Custom Color… request this pass filed.
     request: Option<ColorRequest>,
 }
@@ -142,8 +144,13 @@ impl Rows<'_> {
     pub(super) fn number(&mut self, ui: &mut Ui, key: &str, label: &str, range: RangeInclusive<f64>, unit: UnitKind, enabled: bool) {
         let current = self.float(key, *range.start());
         let symbol = Env::of(ui).units().symbol(unit);
-        let shown = NumberField::new(word(label), Bind::given(Some(current))).range(range).unit_kind(unit).unit(symbol).enabled(enabled).show(ui);
-        if let Some(Some(number)) = shown.edit.events.landed().copied() {
+        let field = NumberField::new(word(label), Bind::given(Some(current))).range(range).unit_kind(unit).unit(symbol).enabled(enabled);
+        let number = if let Some(show) = &mut self.inline_number {
+            show(ui, field, current, enabled)
+        } else {
+            field.show(ui).edit.events.landed().copied().flatten()
+        };
+        if let Some(number) = number {
             self.set(key, json!(number));
         }
     }
@@ -222,9 +229,85 @@ pub(super) fn open(app: &mut VectorcraftApp, spec: &'static OptionSpec, values: 
 /// Opens the dialog `spec` describes on the options `tool` keeps for the spec's keys.
 pub(super) fn open_tool(app: &mut VectorcraftApp, spec: &'static OptionSpec, tool: &str) -> Result<Value, String> {
     let options = app.session.tool_options_of(tool);
-    let values = spec.keys.iter().filter_map(|key| Some((key.to_string(), options.get(*key)?.clone()))).collect();
-    open(app, spec, values, Value::Null).ok_or("no window")?;
+    open(app, spec, tool_values(spec, &options), Value::Null).ok_or("no window")?;
     Ok(json!({ "dialog": spec.key }))
+}
+
+fn tool_values(spec: &OptionSpec, options: &Value) -> Map<String, Value> {
+    spec.keys.iter().filter_map(|key| Some((key.to_string(), options.get(*key)?.clone()))).collect()
+}
+
+/// The Properties picker and the tool state it was opened on.
+pub(super) struct ToolColorPick {
+    id: DialogId,
+    document: (u64, u64),
+    tool: &'static str,
+    before: Value,
+}
+
+type InlineNumber<'a> = dyn FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64> + 'a;
+
+pub(crate) fn live_paint_properties(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    tool: &'static str,
+    show_number: &mut impl FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64>,
+) {
+    let spec = match tool {
+        "livePaintBucket" => &live_paint_bucket::SPEC,
+        "livePaintSelection" => &live_paint_selection::SPEC,
+        _ => return,
+    };
+    let options = app.session.tool_options_of(tool);
+    let mut values = tool_values(spec, &options);
+    let mut rows =
+        Rows { values: &mut values, lengths: crate::canvas::rulers::general_lengths(app), inline_number: Some(show_number), request: None };
+    (spec.body)(ui, &mut rows);
+    let request = rows.request;
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    values.retain(|key, value| options.get(key) != Some(value));
+    if !values.is_empty()
+        && let Err(error) = accept(app, spec, &values, &Value::Null)
+    {
+        app.status(error);
+    }
+    if let Some(mut request) = request
+        && let Some(doc) = app.session.active()
+        && let Some(dialogs) = app.dialogs()
+    {
+        let document = (doc.uid, doc.reverts);
+        let before = app.session.tool_options_of(tool)["color"].clone();
+        request.key = "livePaintToolColor".into();
+        let picker = ColorPickerDialog::from_request(request).swatch_view(super::color_picker::swatch_view(app));
+        let id = dialogs.with(|host| host.open(picker));
+        app.object_dialogs.live_paint_color = Some(ToolColorPick { id, document, tool, before });
+    }
+}
+
+fn settle_tool_color(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs) {
+    let Some(pick) = &app.object_dialogs.live_paint_color else { return };
+    let Some(answer) = dialogs.with(|host| host.take_by_id::<ColorPickerDialog>(pick.id)) else { return };
+    let Some(pick) = app.object_dialogs.live_paint_color.take() else { return };
+    let Some(answer) = answer.ok() else { return };
+    let options = app.session.tool_options_of(pick.tool);
+    if !app.session.active().is_some_and(|doc| (doc.uid, doc.reverts) == pick.document)
+        || app.session.tool_id() != pick.tool
+        || options["color"] != pick.before
+        || pick.tool == "livePaintBucket" && !options["highlight"].as_bool().unwrap_or(false)
+    {
+        return;
+    }
+    let mut values = Map::new();
+    layer_color::apply_answers(
+        &mut values,
+        "color",
+        &[HostAnswer::Color { key: craft::color_ui::ui::ColorChoice::CUSTOM_KEY.into(), color: answer.picked.color }],
+    );
+    if let Err(error) = set_tool_options(app, pick.tool, &values) {
+        app.status(error);
+    }
 }
 
 /// Sets `tool`'s options to `values`; the tool refuses a value it cannot take and sets none.
@@ -280,7 +363,7 @@ impl StackDialog for OptionForm {
             for key in spec.colors {
                 layer_color::apply_answers(values, key, &answers);
             }
-            let mut rows = Rows { values: &mut *values, lengths, request: None };
+            let mut rows = Rows { values: &mut *values, lengths, inline_number: None, request: None };
             FieldGroup::new(word(&title)).show(ui, |ui, _| (spec.body)(ui, &mut rows));
             if let Some(request) = rows.request.take() {
                 form.requests().request_color(request);
@@ -374,6 +457,7 @@ impl StackDialog for OptionForm {
 /// with the reason. Releases what a dialog closed without OK held. Once per frame, after the shell pass.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(dialogs) = app.dialogs() else { return };
+    settle_tool_color(app, &dialogs);
     let filed = dialogs.with(|host| {
         let form = host.get_mut::<OptionForm>()?;
         Some((form.spec, form.extra.clone(), form.held.take()?))
@@ -412,6 +496,41 @@ pub(super) mod tests {
     use vectorcraft_engine::Session;
 
     use super::*;
+
+    #[test]
+    fn properties_commits_live_paint_options_to_the_active_tool() {
+        let mut app = app();
+        app.select_tool("livePaintBucket");
+        let mut panel = Panel::new(app, crate::panels::properties::show);
+        assert!(panel.shows("Paint Fills") && panel.shows("Tool Options…"));
+        let options = |panel: &Panel, tool| panel.app().session.tool_options_of(tool);
+        assert_eq!(options(&panel, "livePaintBucket")["paintFills"], json!(true));
+        panel.click("Paint Fills");
+        assert_eq!(options(&panel, "livePaintBucket")["paintFills"], json!(false));
+        panel.app().select_tool("livePaintSelection");
+        panel.frame();
+        assert!(panel.shows("Select Fills") && !panel.shows("Paint Fills"));
+        let before = options(&panel, "livePaintSelection")["selectFills"].as_bool().unwrap();
+        panel.click("Select Fills");
+        assert_eq!(options(&panel, "livePaintSelection")["selectFills"], json!(!before));
+        assert_eq!(options(&panel, "livePaintBucket")["paintFills"], json!(false));
+    }
+
+    #[test]
+    fn live_paint_width_is_committed_before_the_canvas_handles_a_press() {
+        for tool in ["livePaintBucket", "livePaintSelection"] {
+            let mut app = app();
+            app.select_tool(tool);
+            let before = app.session.tool_options_of(tool)["width"].clone();
+            let mut panel = Panel::new(app, crate::panels::properties::show);
+            panel.focus("Width");
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("5");
+            assert_eq!(panel.app().session.tool_options_of(tool)["width"], before);
+            crate::panels::properties::commit_tool_draft(&mut panel.app());
+            assert_eq!(panel.app().session.tool_options_of(tool)["width"].as_f64(), Some(5.0));
+        }
+    }
 
     /// An app with a window context for the dialog host and a blank document.
     pub(in crate::dialogs) fn app() -> VectorcraftApp {

@@ -53,8 +53,8 @@ pub struct Done {
     pub ms: f64,
     /// [`vectorcraft_render::FrameStats::moved`] of the frame.
     pub moved: usize,
-    /// The frame holds pixels copied from the worker's last frame ([`crate::canvas::render_job`]),
-    /// and `ms` is the time of the copy and of the parts rendered.
+    /// The frame holds pixels copied from the worker's last frame, or drawn from a drag's layers
+    /// ([`crate::canvas::render_job`]), and `ms` is the time of the copy and of the parts rendered.
     pub reused: bool,
     /// The frame drew art in a way that depends on its size
     /// ([`vectorcraft_render::FrameStats::view_sized`]): a part of it drawn on its own may differ.
