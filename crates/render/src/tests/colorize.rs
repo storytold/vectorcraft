@@ -1673,6 +1673,146 @@ fn solo_plate_pattern_tiles_replay_nested_blended_marks() {
     }
 }
 
+/// A CMYK page of cyan art, and the pattern "Marked", whose tile (`tile`: width, height) holds only
+/// the mark of an image without pixels, half a point inside the tile's edges.
+fn cyan_page_with_marked_pattern((width, height): (f64, f64), tile: (u32, u32)) -> Document {
+    let mut doc = Document::new_with_mode(width, height, vectorcraft_doc::ColorMode::Cmyk);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, width, height)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+    let mark = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "unavailable-tile-image".into(),
+            width: tile.0 - 1,
+            height: tile.1 - 1,
+            xf: Affine::translate((0.5, 0.5)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let mut pattern = vectorcraft_doc::pattern::PatternDef::new("Marked", vec![Arc::new(mark)]);
+    pattern.tile = Rect::new(0.0, 0.0, f64::from(tile.0), f64::from(tile.1));
+    doc.patterns.push(pattern);
+    doc
+}
+
+/// A fill or stroke with a blend mode of its own draws the marks in its pattern in that mode, as a
+/// group does: they keep their color over the ink below, and art above still covers them.
+#[test]
+fn solo_plate_marks_in_a_blended_pattern_paint_keep_their_color() {
+    use vectorcraft_color::BlendMode as Blend;
+    use vectorcraft_doc::pattern::pattern_paint;
+    let page = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let fill = |blend, overprint| {
+        let mut appearance = Appearance::basic(pattern_paint("Marked"), Paint::None, 0.0);
+        let layer = appearance.fill_mut().unwrap();
+        (layer.blend, layer.overprint) = (blend, overprint);
+        (shapes::rectangle(page), appearance)
+    };
+    let stroke = |blend| {
+        let mut appearance = Appearance::basic(Paint::None, pattern_paint("Marked"), 20.0);
+        appearance.stroke_mut().unwrap().blend = blend;
+        (shapes::line((0.0, 10.0).into(), (40.0, 10.0).into()), appearance)
+    };
+    let mut reshaped = fill(Blend::Multiply, false);
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 0}), visible: true };
+    reshaped.1.effects.push(effect);
+    let objects = [
+        ("Multiply fill", fill(Blend::Multiply, false)),
+        ("Overlay fill", fill(Blend::Overlay, false)),
+        ("Hard Light fill", fill(Blend::HardLight, false)),
+        ("overprinting fill", fill(Blend::Normal, true)),
+        ("Multiply fill with an effect", reshaped),
+        ("Multiply stroke", stroke(Blend::Multiply)),
+    ];
+    for (name, (path, appearance)) in objects {
+        let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
+        let layer = Some(doc.layers[0].id);
+        let object = Node::path(doc.alloc_id(), path, appearance);
+        doc.insert(layer, 1, object).unwrap();
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let cover = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(23.0, 0.0, 33.0, 10.0)), Appearance::basic(cyan, Paint::None, 0.0));
+        doc.insert(layer, 2, cover).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, mark_undecoded_images: true, ..separations(&["Cyan"]) };
+        let mut renderer = Renderer::new();
+        let first = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        let [r, g, b, _] = first.pixel(12, 0);
+        assert!(r.max(g).max(b) < 30, "{name}: the mark remains black: {r}, {g}, {b}");
+        let [r, g, b, _] = first.pixel(10, 4);
+        assert!(g > r + 20 && b > r + 20, "{name}: the ink inside the mark still shows Cyan: {r}, {g}, {b}");
+        assert_eq!(first.pixel(28, 0), first.pixel(28, 5), "{name}: art above covers the mark without an untinted line");
+        let again = renderer.render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        assert_eq!(again.pixels, first.pixels, "{name}: kept tiles draw the same marks");
+    }
+}
+
+/// The gray that stands for a missing pattern, or for one nested too deep to draw, is a mark too,
+/// also in the fill of an area type frame in the pattern's tile.
+#[test]
+fn solo_plate_pattern_placeholders_in_a_blended_fill_keep_their_color() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let square = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for name in ["Missing", "Nested 0", "Framed"] {
+        let mut doc = cyan_page_with_marked_pattern((40.0, 20.0), (20, 20));
+        // Each pattern's tile is filled with the next pattern, and the last with white.
+        for depth in 0..=crate::pattern::MAX_TILE_DEPTH {
+            let last = depth == crate::pattern::MAX_TILE_DEPTH;
+            let paint = if last { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)) } else { pattern_paint(&format!("Nested {}", depth + 1)) };
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(square), Appearance::basic(paint, Paint::None, 0.0));
+            let mut pattern = PatternDef::new(&format!("Nested {depth}"), vec![Arc::new(art)]);
+            pattern.tile = square;
+            doc.patterns.push(pattern);
+        }
+        // The tile of "Framed" holds area type without characters.
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(square) };
+        text.type_path_paint = Some(Box::new(Appearance::basic(pattern_paint("Missing"), Paint::None, 0.0)));
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut framed = PatternDef::new("Framed", vec![Arc::new(text)]);
+        framed.tile = square;
+        doc.patterns.push(framed);
+        let mut appearance = Appearance::basic(pattern_paint(name), Paint::None, 0.0);
+        appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        let object = Node::path(doc.alloc_id(), shapes::rectangle(square), appearance);
+        doc.insert(Some(doc.layers[0].id), 1, object).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, ..separations(&["Cyan"]) };
+        let shown = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        let [r, g, b, _] = shown.pixel(10, 10);
+        assert!(r.max(g).max(b) < 30, "{name}: the placeholder remains black over the ink: {r}, {g}, {b}");
+        let [r, g, b, _] = shown.pixel(30, 10);
+        assert!(g > r + 20 && b > r + 20, "{name}: the ink beside it still shows Cyan: {r}, {g}, {b}");
+    }
+}
+
+/// Overprinting characters, and the type's own fills, draw the marks in their pattern in their
+/// blend mode too.
+#[test]
+fn solo_plate_marks_in_a_types_blended_pattern_keep_their_color() {
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let characters = CharStyle { size: 100.0, fill: Paint::None, stroke: Paint::None, ..Default::default() };
+    let filled = CharStyle { fill: pattern_paint("Marked"), overprint_fill: true, ..characters.clone() };
+    let stroked = CharStyle { stroke: pattern_paint("Marked"), stroke_width: 8.0, overprint_stroke: true, ..characters.clone() };
+    let mut own = vectorcraft_doc::FillLayer::new(pattern_paint("Marked"));
+    own.blend = vectorcraft_color::BlendMode::Multiply;
+    let types = [("character fill", filled, None), ("character stroke", stroked, None), ("type's own fill", characters, Some(own))];
+    for (name, style, own) in types {
+        let mut doc = cyan_page_with_marked_pattern((100.0, 100.0), (10, 10));
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 85.0), "H", style))));
+        text.appearance.items.extend(own.map(vectorcraft_doc::AppearanceItem::Fill));
+        doc.insert(Some(doc.layers[0].id), 1, text).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, mark_undecoded_images: true, ..separations(&["Cyan"]) };
+        let shown = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let black = |p: &[u8; 4]| p[0].max(p[1]).max(p[2]) < 30;
+        assert!(shown.pixels.as_chunks::<4>().0.iter().any(black), "{name}: the marks remain black over the ink");
+        let [r, g, b, _] = shown.pixel(2, 2);
+        assert!(g > r + 20 && b > r + 20, "{name}: the ink beside the type still shows Cyan: {r}, {g}, {b}");
+    }
+}
+
 fn assert_unavailable_pattern_color(cyclic: bool) {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     let mut doc = Document::new(40.0, 20.0);

@@ -157,10 +157,12 @@ impl Renderer {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
+                    let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                    let f = &*frame;
+                    let layered = fl.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                        ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
@@ -338,10 +340,12 @@ impl Renderer {
         // each folding it into its paint.
         let folded = if pieces.heads.is_empty() { 1.0 } else { std::mem::replace(&mut self.alpha, 1.0) };
         let opacity = st.opacity * folded;
-        let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
+        let (frame, blend) = f.paint_blend(&st.paint, st.blend);
+        let f = &*frame;
+        let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
         if layered {
             ctx.set_transform(Affine::IDENTITY);
-            ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
+            ctx.push_layer(None, Some(blend_mode(blend)), Some(opacity), None, None);
         }
         ctx.set_transform(f.view * xf);
         let closed = effects::stroke::is_closed(bp);
