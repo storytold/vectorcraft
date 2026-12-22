@@ -808,6 +808,177 @@ fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
     }
 }
 
+/// A clip group with the id `id` whose clipping path is a group of `members` that clips to where
+/// they overlap.
+fn clipped_by_overlap(id: u64, members: Vec<crate::Node>) -> crate::Node {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let mut mask = Node::group(NodeId(id + 1), members.into_iter().map(Arc::new).collect());
+    mask.extras_mut().clip_intersect = true;
+    let art = clip_member(id + 2, Rect::new(0.0, 0.0, 200.0, 200.0));
+    Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+}
+
+fn clip_member(id: u64, r: Rect) -> crate::Node {
+    crate::Node::path(crate::NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default())
+}
+
+/// The outline text wraps around for `n` has the box `r`, within the tolerance of a boolean.
+#[track_caller]
+fn assert_wraps_by(n: &crate::Node, r: Rect, case: &str) {
+    let b = wrap_outline(n).bounds().unwrap_or_else(|| panic!("{case}: no outline"));
+    let off = (b.x0 - r.x0).abs().max((b.y0 - r.y0).abs()).max((b.x1 - r.x1).abs()).max((b.y1 - r.y1).abs());
+    assert!(off < 1e-3, "{case}: {b:?}, not {r:?}");
+}
+
+/// Text wraps around a clip group whose clipping path clips to where its members overlap by that
+/// overlap, as one member of the wrap shape. The clip group can be nested in a group or be the
+/// clipping path of another clip group.
+#[test]
+fn a_clip_group_that_clips_by_overlap_wraps_by_the_overlap() {
+    use crate::{Document, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let clip = || clipped_by_overlap(110, vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))]);
+    let art = Arc::new(clip_member(120, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    let nested = Node::new(NodeId(121), NodeKind::Group { children: vec![Arc::new(clip()), art], clip: true });
+    let grouped = Node::group(NodeId(121), vec![Arc::new(clip())]);
+    for (case, mut source) in [("clip group", clip()), ("nested", nested), ("grouped", grouped)] {
+        assert_wraps_by(&source, Rect::new(70.0, 45.0, 80.0, 60.0), case);
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+        assert_eq!((t.wrap.len(), t.wrap[0].path.subpaths.len(), t.wrap[0].member_ends.len()), (1, 1, 0), "{case}");
+        // The anchors of the outline, its subpath, a possible member boundary and the shape.
+        assert_eq!(wrap_copy_units(&d), t.wrap[0].path.anchor_count() + 3, "{case}");
+    }
+}
+
+/// Members that share no area, or one that clips nothing, hide the art of the clip group, which then
+/// keeps no text away. A single visible member clips by its whole shape.
+#[test]
+fn a_clip_group_whose_members_share_no_area_wraps_no_text() {
+    use crate::{Document, Node, NodeKind};
+
+    let left = || clip_member(101, Rect::new(60.0, 40.0, 70.0, 60.0));
+    let right = || clip_member(102, Rect::new(80.0, 40.0, 90.0, 60.0));
+    let touching = clip_member(102, Rect::new(70.0, 40.0, 90.0, 60.0));
+    let mut guide = left();
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    // The boxes share an area, the shapes do not: two triangles on either side of a diagonal gap.
+    let triangle = |id: u64, points: [(f64, f64); 3]| {
+        let anchors = points.map(|p| craft_geom::Anchor::corner(Point::from(p)));
+        crate::Node::path(
+            crate::NodeId(id),
+            PathData::new(vec![craft_geom::SubPath::new(anchors.to_vec(), true)]),
+            crate::Appearance::default(),
+        )
+    };
+    let below = triangle(101, [(60.0, 40.0), (60.0, 60.0), (80.0, 60.0)]);
+    let above = triangle(102, [(65.0, 40.0), (85.0, 40.0), (85.0, 60.0)]);
+    let cases = [
+        ("apart", vec![left(), right()]),
+        ("touching", vec![left(), touching]),
+        ("a guide", vec![left(), guide]),
+        ("triangles", vec![below, above]),
+    ];
+    for (case, members) in cases {
+        let mut source = clipped_by_overlap(110, members);
+        assert!(wrap_outline(&source).is_empty(), "{case}");
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert!(resolve_wrap(None, &mut d).is_empty(), "{case}");
+        assert_eq!(wrap_copy_units(&d), 0, "{case}");
+    }
+    let mut hidden = right();
+    hidden.visible = false;
+    assert_wraps_by(&clipped_by_overlap(110, vec![left(), hidden.clone()]), Rect::new(60.0, 40.0, 70.0, 60.0), "one visible member");
+    assert!(wrap_outline(&clipped_by_overlap(110, vec![hidden])).is_empty(), "no visible member");
+}
+
+/// The objects of a member that is a group count together, and a compound path counts by its fill
+/// rule: a hole in it stays out of the overlap.
+#[test]
+fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let pair = Node::group(
+        NodeId(101),
+        vec![Arc::new(clip_member(102, Rect::new(0.0, 0.0, 10.0, 10.0))), Arc::new(clip_member(103, Rect::new(30.0, 0.0, 40.0, 10.0)))],
+    );
+    let clip = clipped_by_overlap(110, vec![pair, clip_member(104, Rect::new(5.0, 0.0, 35.0, 10.0))]);
+    assert_wraps_by(&clip, Rect::new(5.0, 0.0, 35.0, 10.0), "a group");
+    assert_eq!(wrap_outline(&clip).subpaths.len(), 2);
+
+    let ring = [Rect::new(0.0, 0.0, 40.0, 40.0), Rect::new(10.0, 10.0, 30.0, 30.0)];
+    let contours: Vec<_> = ring.iter().zip(101..).map(|(r, id)| Arc::new(clip_member(id, *r))).collect();
+    let compound = |rule| Node::new(NodeId(100), NodeKind::Compound { children: contours.clone(), rule });
+    // The band of the ring at the left of the hole.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(5.0, 12.0, 28.0, 28.0))]);
+    assert_wraps_by(&clip, Rect::new(5.0, 12.0, 10.0, 28.0), "a hole");
+    // Contours that run the same way leave no hole under the non-zero rule, in a single member too.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
+    assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
+    assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
+}
+
+/// Members with more anchors than the limit are not intersected: text wraps around the box that their
+/// boxes share.
+#[test]
+fn members_past_the_anchor_limit_wrap_by_the_box_they_share() {
+    // A row of unit squares, one every two units, and a rectangle over the left part of it.
+    let row = |squares: usize| {
+        let subpaths = (0..squares).flat_map(|i| {
+            let x = 2.0 * i as f64;
+            craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 1.0)).subpaths
+        });
+        let row = crate::Node::path(crate::NodeId(101), PathData::new(subpaths.collect()), crate::Appearance::default());
+        clipped_by_overlap(110, vec![row, clip_member(102, Rect::new(0.0, 0.0, 10.0, 1.0))])
+    };
+    // The rectangle has four of the anchors.
+    let most = (wrap::MAX_OVERLAP_ANCHORS - 4) / 4;
+    assert_eq!(wrap_outline(&row(most)).subpaths.len(), 5);
+    let past = wrap_outline(&row(most + 1));
+    assert_eq!(past.subpaths, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 1.0)).subpaths);
+}
+
+/// The overlap is measured once for the passes that count, outline and count again, and again when a
+/// member of the clipping path changes.
+#[test]
+fn an_unchanged_overlap_is_measured_once() {
+    use std::sync::Arc;
+
+    let clip =
+        clipped_by_overlap(110, vec![clip_member(101, Rect::new(0.0, 0.0, 20.0, 20.0)), clip_member(102, Rect::new(10.0, 0.0, 30.0, 20.0))]);
+    let measured = || wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    let start = measured();
+    let copy = clip.clone();
+    for n in [&clip, &copy, &clip] {
+        assert_wraps_by(n, Rect::new(10.0, 0.0, 20.0, 20.0), "unchanged");
+    }
+    assert_eq!(measured() - start, 1);
+    drop(copy);
+    let mut moved = clip;
+    let mask = Arc::make_mut(&mut moved.children_mut().unwrap()[0]);
+    let member = Arc::make_mut(&mut mask.children_mut().unwrap()[1]);
+    member.transform(Affine::translate((5.0, 0.0)), false);
+    assert_wraps_by(&moved, Rect::new(15.0, 0.0, 20.0, 20.0), "moved");
+    assert_eq!(measured() - start, 2);
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};
