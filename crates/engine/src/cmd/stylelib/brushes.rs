@@ -10,7 +10,7 @@ use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{art_brushes, unlink_paint};
 use vectorcraft_doc::swatches::{graph_paints, map_node_paints, node_paints, walk_with_masks};
-use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
 use crate::cmd::brushsym::referenced_brush_names;
 use crate::cmd::unique_name;
@@ -38,9 +38,30 @@ fn standalone(b: &Brush) -> Option<Brush> {
             unlink_paint(&mut plain);
             (plain != *p).then_some(plain)
         });
+        unlink_recipe_paints(art);
         drop_style_links(art);
     }
     Some(b)
+}
+
+/// The looks a Shaper group's recipe gives its faces and strokes.
+fn recipe_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
+    n.extras().shaper.iter().flat_map(|spec| spec.looks())
+}
+
+/// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
+fn unlink_recipe_paints(n: &mut Node) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(mask) = e.mask.as_deref_mut() {
+            unlink_recipe_paints(Arc::make_mut(&mut mask.art));
+        }
+        if let Some(spec) = e.shaper.as_deref_mut() {
+            spec.looks_mut().flat_map(|look| look.items.iter_mut()).for_each(|item| unlink_paint(item.paint_mut()));
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        unlink_recipe_paints(Arc::make_mut(c));
+    }
 }
 
 /// Is `art` made only of vector objects that name no pattern, brush or symbol?
@@ -50,7 +71,14 @@ fn stands_alone(art: &Node) -> bool {
         alone &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
             && !n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some()))
             && !node_paints(n).chain(graph_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }))
-            && vectorcraft_render::effects::appearance_graphic_symbols(&n.appearance).is_empty();
+            && vectorcraft_render::effects::appearance_graphic_symbols(&n.appearance).is_empty()
+            && recipe_looks(n).all(|look| {
+                !look
+                    .items
+                    .iter()
+                    .any(|it| matches!(it.paint(), Paint::Pattern { .. }) || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some()))
+                    && vectorcraft_render::effects::appearance_graphic_symbols(look).is_empty()
+            });
     });
     alone
 }
@@ -133,7 +161,7 @@ pub(super) struct Brushes {
     /// The brush names the library's styles use, in their strokes or pattern tiles.
     lib_used: HashSet<String>,
     /// Brush names referenced by document strokes, including in type paths, opacity masks,
-    /// symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
+    /// Shaper edits, symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
     doc_used: HashSet<String>,
 }
 

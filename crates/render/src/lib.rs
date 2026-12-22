@@ -211,6 +211,8 @@ pub struct Renderer {
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
     char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
+    /// Expanded strokes of kept live-effect geometry, with a weak reference to the exact path.
+    effect_strokes: FrameCache<frame::EffectStrokeKey, (std::sync::Weak<BezPath>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
@@ -289,7 +291,10 @@ pub struct Renderer {
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`
     /// while that is unchanged; the frame's end lets go of the rest.
     measured: PtrMap<usize, MeasuredArt>,
-    /// The bytes of the art in `measured` ([`lru::node_bytes`]), within `measured_budget`
+    /// Exact per-fill geometry made to measure a path, kept only until drawing it or the end of
+    /// the measurement pass. The size is charged to the same temporary art budget.
+    measured_fx_geom: PtrMap<usize, (fx::FxGeom, usize)>,
+    /// The bytes of the art in `measured` and `measured_fx_geom`, within `measured_budget`
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
@@ -348,6 +353,9 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the draws of the raster being made asked of the symbol and band allowances
+    /// ([`fx::WorkAsked`]).
+    work_asked: fx::WorkAsked,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
     /// The current band draws into a nested Rasterize image on its fixed grid.
@@ -434,6 +442,8 @@ pub struct Renderer {
     /// image by image ([`FrameStats::stacks_deferred`]) and made in the frames after.
     stack_work: u64,
     stack_budget: u64,
+    /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
+    stack_spent: u64,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,

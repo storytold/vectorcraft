@@ -121,11 +121,11 @@ struct Run<'a> {
     written_files: &'a std::cell::RefCell<HashSet<FileIdentity>>,
 }
 
-/// The files the steps of a batch run wrote, grouped by [`written_key`], each with the path it was
-/// written at, the source whose pass wrote it and whether a save step that Override Save points into
-/// the destination folder wrote it.
+/// The files a batch run wrote with its steps and its Folder destination, grouped by [`written_key`],
+/// each with the path it was written at, the source whose pass wrote it and, when a Save or Save As
+/// step or the Folder destination wrote it, the document saved ([`crate::DocState::uid`]).
 #[cfg(not(target_arch = "wasm32"))]
-type Written = std::collections::HashMap<String, Vec<(std::path::PathBuf, String, bool)>>;
+type Written = std::collections::HashMap<String, Vec<(std::path::PathBuf, String, Option<u64>)>>;
 
 /// The group a file is kept under in [`Written`]: the file with links followed when it exists, else
 /// its folder with links followed (or, when the system cannot give that, as written and made
@@ -286,7 +286,7 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
-/// Export Selection, Export Font, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
+/// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
@@ -338,8 +338,19 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 fn redirects_export_file(id: &str) -> bool {
     matches!(
         id,
-        "document.export" | "document.exportSelection" | "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND
+        "document.export"
+            | "document.exportSelection"
+            | "document.exportFont"
+            | "document.exportFontFeatures"
+            | "document.exportFontCollection"
+            | crate::font_specimen::COMMAND
     )
+}
+
+/// Is `id` a font export, which refuses an open drawing's file as its destination?
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_font_file(id: &str) -> bool {
+    matches!(id, "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND)
 }
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
@@ -758,15 +769,7 @@ fn play_steps(
     let input = s.active().and_then(|st| st.path.clone().or_else(|| st.links_from.clone()));
     // The files the steps put in place, as the file writers report them, until a step completes.
     let step_writes: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> = std::rc::Rc::default();
-    let keep_writes = |written: &mut HashSet<String>| {
-        let mut written_files = run.written_files.borrow_mut();
-        for path in step_writes.borrow_mut().drain(..) {
-            if let Some(folder) = run.dest_folder.map(Path::new) {
-                written.extend(names_in_destination(&path, folder));
-            }
-            written_files.extend(file_identity(&path));
-        }
-    };
+    let keep_writes = |written: &mut HashSet<String>| keep_writes(run, step_writes.borrow_mut().drain(..), written);
     let mut point_steps = |step: Step<'_>| match step {
         Step::Prepare(s, step) => {
             if run.dest_folder.is_none() {
@@ -793,7 +796,7 @@ fn play_steps(
     let recorder = step_writes.clone();
     let record: crate::file_access::WriteRecord = std::rc::Rc::new(move |path: &Path| recorder.borrow_mut().push(path.to_path_buf()));
     let result = crate::file_access::with_write_record(record, || {
-        if run.steps.iter().any(|c| is_save(c) && redirects(run, c)) {
+        if run.destination == "folder" || run.steps.iter().any(|c| is_save(c) && redirects(run, c)) {
             play_checking_saves(s, run, &params, source, &mut point_steps)
         } else {
             s.execute_with("command.batch", &params, |s, _, p| batch_with(s, p, &mut point_steps))
@@ -841,24 +844,56 @@ fn play_steps(
     Ok(result)
 }
 
-/// Runs the `command.batch` with `params` of the pass over `source`, keeping in [`Run::written`] the
-/// files that the steps put in place, also those at a step's own path, as the file writers report
-/// each one ([`crate::file_access::with_write_record`]). A save step that Override Save points into
-/// the destination folder fails, before it writes a file, when one of its files, named as the step
-/// runs (after an artboard rename), is a file that such a save step of another source's pass wrote,
-/// or that any other step of the run wrote. A file counts while the name it was written at still
-/// opens it ([`same_file`]), also after another step wrote it again, so a name the folder opens as
-/// that file matches it. A save step may write again the files an earlier save step of its own pass
-/// wrote. `hook` gets each step as `command.batch` reports it.
+/// Counts the files at `paths` as written by the batch: their names in the destination folder in
+/// `written`, and the files themselves in [`Run::written_files`].
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_writes(run: &Run<'_>, paths: impl IntoIterator<Item = PathBuf>, written: &mut HashSet<String>) {
+    let mut written_files = run.written_files.borrow_mut();
+    for path in paths {
+        if let Some(folder) = run.dest_folder.map(Path::new) {
+            written.extend(names_in_destination(&path, folder));
+        }
+        written_files.extend(file_identity(&path));
+    }
+}
+
+/// Runs the `command.batch` with `params` of the pass over `source`, checking the saves of the steps
+/// that Override Save points into the destination folder ([`checking_saves`]). `hook` gets each step
+/// as `command.batch` reports it.
 #[cfg(not(target_arch = "wasm32"))]
 fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &str, mut hook: impl FnMut(super::batch::Step<'_>)) -> Result<Value> {
     use super::batch::{Step, batch_with};
 
-    // Whether the step that runs is a save step that Override Save points into the destination folder.
-    let save = std::rc::Rc::new(std::cell::Cell::new(false));
-    let (checked, written, pass) = (save.clone(), run.written.clone(), source.to_string());
+    let save = std::rc::Rc::new(std::cell::Cell::new(None));
+    let saving = save.clone();
+    checking_saves(run, source, save, run.override_save && run.dest_folder.is_some(), || {
+        s.execute_with("command.batch", params, |s, _, p| {
+            batch_with(s, p, |point| {
+                if let Step::Prepare(s, command) = &point {
+                    saving.set(s.active().filter(|_| is_save(command)).map(|st| st.uid));
+                }
+                hook(point);
+            })
+        })
+    })
+}
+
+/// Runs `f`, a part of the pass over `source`, keeping in [`Run::written`] the files it puts in
+/// place, also those at a step's own path, as the file writers report each one
+/// ([`crate::file_access::with_write_record`]). `save` holds the document ([`crate::DocState::uid`])
+/// that a Save or Save As step or the Folder destination is saving, none while another step runs.
+/// With `check`, such a save fails, before it writes a file, when one of its files, named as the
+/// save runs (after an artboard rename), is a file that the pass of another source wrote, that a save
+/// of another document wrote, or that any other step of the run wrote. A file counts while the name
+/// it was written at still opens it ([`same_file`]), also after another step wrote it again, so a
+/// name the folder opens as that file matches it. A save may write again the files an earlier save
+/// of its document wrote in its own pass.
+#[cfg(not(target_arch = "wasm32"))]
+fn checking_saves<T>(run: &Run<'_>, source: &str, save: std::rc::Rc<std::cell::Cell<Option<u64>>>, check: bool, f: impl FnOnce() -> T) -> T {
+    let (saving, written, pass) = (save.clone(), run.written.clone(), source.to_string());
     let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &std::path::Path| {
-        if !checked.get() {
+        let document = saving.get();
+        if !check || document.is_none() {
             return Ok(());
         }
         // A save that makes a new file replaces nothing.
@@ -866,7 +901,7 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
             return Ok(());
         }
         let written = written.borrow();
-        let earlier = |file: &(std::path::PathBuf, String, bool)| (!file.2 || file.1 != pass) && same_file(path, &file.0);
+        let earlier = |file: &(std::path::PathBuf, String, Option<u64>)| (file.2 != document || file.1 != pass) && same_file(path, &file.0);
         // The file's group first, then all files: a name outside the group (such as a hard link or
         // another Unicode form of the name) may open this file too, also when a save step of this
         // pass wrote it under this name before.
@@ -878,9 +913,9 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
         }
         Ok(())
     });
-    let (recorded, written, pass) = (save.clone(), run.written.clone(), source.to_string());
+    let (written, pass) = (run.written.clone(), source.to_string());
     let record: crate::file_access::WriteRecord = std::rc::Rc::new(move |path: &std::path::Path| {
-        let file = (path.to_path_buf(), pass.clone(), recorded.get());
+        let file = (path.to_path_buf(), pass.clone(), save.get());
         let mut written = written.borrow_mut();
         let files = written.entry(written_key(path)).or_default();
         match files.iter_mut().find(|(at, ..)| at == path) {
@@ -888,18 +923,7 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
             None => files.push(file),
         }
     });
-    crate::file_access::with_write_guard(guard, || {
-        crate::file_access::with_write_record(record, || {
-            s.execute_with("command.batch", params, |s, _, p| {
-                batch_with(s, p, |point| {
-                    if let Step::Prepare(_, command) = &point {
-                        save.set(is_save(command) && redirects(run, command));
-                    }
-                    hook(point);
-                })
-            })
-        })
-    })
+    crate::file_access::with_write_guard(guard, || crate::file_access::with_write_record(record, f))
 }
 
 /// The text naming the member at `index` of an `action.batch`'s `commands`, counted from 1, with
@@ -941,7 +965,7 @@ fn process_one_file(
     let mut pass = || -> Result<Value> {
         let batch = play_steps(s, run, places, path, &stem, &ext, written)?;
         // Folder sources open a file per pass: close after Save and Close / Folder.
-        finish_destination(s, run, &stem, &ext, path, true)?;
+        finish_destination(s, run, &stem, &ext, path, true, written)?;
         Ok(batch)
     };
     let batch = match guard {
@@ -984,17 +1008,22 @@ fn process_one_dataset(
     s.execute("dataset.select", &json!({"name": name}))?;
     let batch = play_steps(s, run, places, key, stem, "vectorcraft", written)?;
     // Data sets share one open document: write each row out but leave it open for the next.
-    finish_destination(s, run, stem, "vectorcraft", "", false)?;
+    finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
     Ok(json!({"dataset": name, "result": batch}))
 }
 
+/// Writes the pass over `source` to the batch's destination: a file source, given by its path, is
+/// closed after it (`close`), and a data set, given by its key ([`capture_keys`]), leaves the
+/// document open. The Folder destination's save or export fails instead of replacing a file that a
+/// step, or the pass of another source, wrote ([`checking_saves`]), and its files count as written
+/// for the passes after it ([`keep_writes`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn finish_destination(s: &mut Session, run: &Run<'_>, stem: &str, ext: &str, source_path: &str, close: bool) -> Result<()> {
+fn finish_destination(s: &mut Session, run: &Run<'_>, stem: &str, ext: &str, source: &str, close: bool, written: &mut HashSet<String>) -> Result<()> {
     match run.destination {
         "none" => Ok(()),
         "saveAndClose" => {
-            if !source_path.is_empty() {
-                s.execute("document.save", &json!({"path": source_path}))?;
+            if close {
+                s.execute("document.save", &json!({"path": source}))?;
             } else {
                 s.execute("document.save", &json!({}))?;
             }
@@ -1009,7 +1038,16 @@ fn finish_destination(s: &mut Session, run: &Run<'_>, stem: &str, ext: &str, sou
             let out = output_path(folder, stem, out_ext).ok_or_else(|| bad("action.batch", "unsafe destination file name"))?;
             let out = out.to_string_lossy().into_owned();
             // When `close` is false (data sets), write a copy so the template keeps its path.
-            write_result(s, &out, out_ext, !close)?;
+            let writes: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>> = std::rc::Rc::default();
+            let recorder = writes.clone();
+            let record: crate::file_access::WriteRecord = std::rc::Rc::new(move |path: &Path| recorder.borrow_mut().push(path.to_path_buf()));
+            let document = std::rc::Rc::new(std::cell::Cell::new(Some(s.doc()?.uid)));
+            let result = crate::file_access::with_write_record(record, || {
+                checking_saves(run, source, document, true, || write_result(s, &out, out_ext, !close))
+            });
+            // A save that failed may have written files before it stopped.
+            keep_writes(run, writes.take(), written);
+            result?;
             if close {
                 s.execute("file.close", &json!({}))?;
             }
@@ -1712,12 +1750,11 @@ fn rewrite_paths<'a>(
         let reserved: Vec<_> = destination_output(run, doc, saved, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<_> =
-            if matches!(step["command"].as_str(), Some("document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND)) {
-                sources.filter_map(|source| open_font_source(source, folder)).collect()
-            } else {
-                Vec::new()
-            };
+        let open: Vec<_> = if step["command"].as_str().is_some_and(exports_font_file) {
+            sources.filter_map(|source| open_font_source(source, folder)).collect()
+        } else {
+            Vec::new()
+        };
         // Skip an existing file Batch may write in the destination folder that an earlier
         // step wrote, also through a link or under another spelling of its name.
         let leads_to_written = |path: &Path| {
@@ -1777,6 +1814,7 @@ fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<S
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
         "document.exportFontFeatures" => Some("fea".into()),
+        "document.exportFontCollection" => format.filter(|f| matches!(*f, "ttc" | "otc")).map(str::to_owned),
         // A web font package is one ZIP archive.
         "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
@@ -2007,6 +2045,80 @@ mod tests {
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.svg"))), "{result}");
         assert!(dest.join("Alpha-2.svg").is_file());
+    }
+
+    /// A session whose active drawing has data sets `Alpha` and `Beta` and the Regular face of the
+    /// `Proof` family, beside a second open drawing with its Bold face.
+    fn font_family_with_data_sets() -> Session {
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        for style in ["regular", "bold"] {
+            if style != "regular" {
+                s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+            }
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+            s.execute("document.setFontSettings", &json!({"family": "Proof", "sequence": "A", "features": {"style": style}})).unwrap();
+        }
+        assert!(s.set_active(0));
+        s
+    }
+
+    /// Override Export points a font collection step at the destination folder, so each data set
+    /// writes its own collection instead of replacing the recorded file.
+    #[test]
+    fn batch_redirects_font_collection_exports_for_each_data_set() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection");
+        let elsewhere = vectorcraft_testkit::TempDir::new("batch-font-collection-recorded");
+        let recorded = elsewhere.join("Recorded.ttc");
+        let mut s = font_family_with_data_sets();
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        for (index, name) in ["Alpha", "Beta"].into_iter().enumerate() {
+            let results = &result["processed"][index]["result"]["results"];
+            assert_eq!(results[0]["path"], json!((dest.join(format!("{name}.ttc")))), "{name} collection: {result}");
+            assert_eq!(results[1]["path"], json!((dest.join(format!("{name}-2.ttc")))), "{name} second collection: {result}");
+            assert!(dest.join(format!("{name}.ttc")).is_file(), "{name}.ttc written");
+        }
+        assert!(!recorded.exists(), "the recorded collection path is not written");
+    }
+
+    /// A redirected font collection is numbered past the file of an open drawing in the
+    /// destination folder, which the collection refuses as its destination.
+    #[test]
+    fn batch_numbers_font_collection_exports_past_an_open_drawings_file() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection-open-drawing");
+        let mut s = font_family_with_data_sets();
+        s.docs[1].path = Some(dest.join("Alpha.otc").to_string_lossy().into_owned());
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFontCollection", "params": {"format": "otc"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.otc"))), "{result}");
+        assert!(dest.join("Alpha-2.otc").is_file());
     }
 
     /// A Save As step that moves the document elsewhere does not free its input file's name.
@@ -4168,6 +4280,154 @@ mod tests {
         }
     }
 
+    /// Plays `commands` on the data set `Alpha` with the Folder destination → the batch's reply.
+    fn alpha_into(dest: &std::path::Path, override_save: bool, commands: Value) -> Value {
+        with_data_sets(&["Alpha"])
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName", "stopOnError": false,
+                    "destination": "folder", "destinationFolder": dest.to_string_lossy(),
+                    "overrideSave": override_save, "commands": commands
+                }),
+            )
+            .unwrap()
+    }
+
+    /// The number of objects on the first layer of the document in the file at `path`.
+    fn saved_objects(path: &std::path::Path) -> usize {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        s.doc().unwrap().doc.layers[0].children().map_or(0, |children| children.len())
+    }
+
+    #[test]
+    fn batch_folder_save_keeps_a_copy_a_step_saved_at_its_own_path() {
+        let dest = tmp("folder-save-over-copy");
+        let own = dest.join("Alpha.vectorcraft");
+        let r = alpha_into(
+            &dest,
+            true,
+            json!([
+                {"command": "file.saveCopy", "params": {"path": own.to_string_lossy()}},
+                {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}
+            ]),
+        );
+        assert_eq!(saved_objects(&own), 0, "the copy saved before the rectangle is kept: {r}");
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace Alpha.vectorcraft, which an earlier step of this batch wrote"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha.vectorcraft"]);
+    }
+
+    /// The Folder destination exports a source in a format that Save does not write; the export keeps a
+    /// file that a step wrote too.
+    #[test]
+    fn batch_folder_export_keeps_a_file_a_step_wrote_at_its_own_path() {
+        let (src, dest) = (tmp("folder-export-over-step-src"), tmp("folder-export-over-step"));
+        let export = |path: &std::path::Path, scale: f64| json!({"path": path.to_string_lossy(), "format": "png", "scale": scale});
+        with_data_sets(&[]).execute("document.export", &export(&src.join("a.png"), 1.0)).unwrap();
+        let options = json!({"destination": "folder", "overrideExport": false, "stopOnError": false});
+        let r = batch_into(&src, &dest, options, json!([{"command": "document.export", "params": export(&dest.join("a.png"), 2.0)}]));
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace a.png, which an earlier step of this batch wrote"), "{error}");
+        assert_eq!(file_names(&dest), ["a.png"]);
+    }
+
+    /// The Folder destination writes the document again to the file that a save step of the same pass
+    /// saved it to, with the changes made since.
+    #[test]
+    fn batch_folder_save_writes_again_the_file_a_save_step_saved_the_document_to() {
+        for override_save in [true, false] {
+            let dest = tmp(&format!("folder-save-after-save-{override_save}"));
+            let own = dest.join("Alpha.vectorcraft");
+            let r = alpha_into(
+                &dest,
+                override_save,
+                json!([
+                    {"command": "file.saveAs", "params": {"path": own.to_string_lossy()}},
+                    {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}
+                ]),
+            );
+            assert_eq!(r["failed"], 0, "{r}");
+            assert_eq!(saved_objects(&own), 1, "{r}");
+            assert_eq!(file_names(&dest), ["Alpha.vectorcraft"]);
+        }
+    }
+
+    /// A save step on another document, which the action opened, wrote the file that the destination
+    /// save, or a later save step on the data set's document, would write.
+    #[test]
+    fn batch_saves_keep_a_file_a_step_saved_another_document_to() {
+        for (n, last) in [None, Some(json!({"command": "file.saveAs", "params": {}}))].into_iter().enumerate() {
+            let dest = tmp(&format!("save-over-another-document-{n}"));
+            let own = dest.join("Alpha.vectorcraft");
+            let mut commands = vec![
+                json!({"command": "file.new", "params": {"width": 20, "height": 20}}),
+                json!({"command": "shape.rectangle", "params": {"x": 2, "y": 2, "width": 5, "height": 5}}),
+                json!({"command": "document.save", "params": {"path": own.to_string_lossy()}}),
+                json!({"command": "document.activate", "params": {"index": 0}}),
+            ];
+            commands.extend(last);
+            let r = alpha_into(&dest, true, json!(commands));
+            assert_eq!(saved_objects(&own), 1, "the other document's file is kept: {r}");
+            assert_eq!(r["failed"], 1, "{r}");
+            let error = r["processed"][0]["error"].as_str().unwrap_or_default();
+            assert!(error.contains("the save would replace Alpha.vectorcraft, which an earlier step of this batch wrote"), "{error}");
+        }
+    }
+
+    /// The Folder destination's files count as written: when an artboard renamed by a step gives a
+    /// later file's artboard file the name of an earlier file's save, the later save fails.
+    #[test]
+    fn batch_folder_save_keeps_the_file_it_wrote_for_an_earlier_source() {
+        let (src, dest) = (tmp("folder-save-over-earlier-src"), tmp("folder-save-over-earlier"));
+        for name in ["Alpha-Notes", "Alpha"] {
+            let path = src.join(format!("{name}.vectorcraft"));
+            with_data_sets(&[]).execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+        }
+        let copies = tmp("folder-save-over-earlier-steps");
+        let r = batch_into(
+            &src,
+            &dest,
+            json!({"destination": "folder", "overrideSave": false, "stopOnError": false}),
+            json!([
+                {"command": "artboard.rename", "params": {"index": 0, "name": "Notes"}},
+                {"command": "document.save", "params": {"path": copies.join("step.vectorcraft").to_string_lossy(), "separateArtboards": true}}
+            ]),
+        );
+        assert_eq!(r["failed"], 1, "{r}");
+        let error = r["processed"][1]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("the save would replace Alpha-Notes.vectorcraft"), "{error}");
+        assert_eq!(file_names(&dest), ["Alpha-Notes-Notes.vectorcraft", "Alpha-Notes.vectorcraft"], "{r}");
+    }
+
+    /// A data set whose name gives the file of an earlier data set's destination save, as an artboard
+    /// has been renamed since the names were picked, takes the next suffix.
+    #[test]
+    fn batch_data_set_named_like_an_earlier_folder_save_takes_the_next_name() {
+        let (own, dest) = (tmp("folder-save-earlier-set-own"), tmp("folder-save-earlier-set"));
+        let mut s = with_data_sets(&["Alpha-Notes", "Alpha"]);
+        s.execute("document.save", &json!({"path": own.join("doc.vectorcraft").to_string_lossy(), "separateArtboards": true})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName",
+                    "destination": "folder", "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "artboard.rename", "params": {"index": 0, "name": "Notes"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(
+            file_names(&dest),
+            ["Alpha-2-Notes.vectorcraft", "Alpha-2.vectorcraft", "Alpha-Notes-Notes.vectorcraft", "Alpha-Notes.vectorcraft"],
+            "{r}"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_hard_link_is_one_file_while_another_handle_denies_reading_it() {
@@ -4369,6 +4629,7 @@ mod tests {
         for (id, format, ext) in [(crate::font_specimen::COMMAND, None, "pdf"), ("document.exportFontFeatures", None, "fea")]
             .into_iter()
             .chain(["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"].map(|ext| ("document.exportFont", Some(ext), ext)))
+            .chain(["ttc", "otc"].map(|ext| ("document.exportFontCollection", Some(ext), ext)))
         {
             let recorded = format!("original/Recorded.{ext}");
             let mut params = json!({"path": recorded, "family": "Proof"});
@@ -4814,6 +5075,81 @@ mod tests {
         let export = |index: usize| result["processed"][index]["result"]["results"][1]["path"].clone();
         assert_eq!(export(0), json!((dest.join("Alpha.pdf"))), "{result}");
         assert_eq!(export(1), json!((dest.join("Beta-2.pdf"))), "the second data set keeps the file the first pass wrote: {result}");
+    }
+
+    /// In a pass with a redirected save step, whose checks keep their own write record, a file a later
+    /// step writes at a path of its own still counts as written: the redirected export after it takes
+    /// the next number.
+    #[test]
+    fn batch_redirected_export_after_a_redirected_save_keeps_a_file_written_at_its_own_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-save-then-own-path");
+        let own = dest.join("Alpha.pdf");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"format": "svg"}},
+                        {"command": "document.exportPdf", "params": {"path": own}},
+                        {"command": "document.export", "params": {"format": "pdf"}}
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        let results = &result["processed"][0]["result"]["results"];
+        assert_eq!(results[0]["path"], json!((dest.join("Alpha.svg"))), "{result}");
+        assert_eq!(results[2]["path"], json!((dest.join("Alpha-2.pdf"))), "the export keeps the PDF the earlier step wrote: {result}");
+        assert_eq!(file_names(&dest), ["Alpha-2.pdf", "Alpha.pdf", "Alpha.svg"], "{result}");
+    }
+
+    /// A step that fails after it wrote one of its files keeps that file counted as written: a later
+    /// data set whose redirected export would write it takes the next number.
+    #[test]
+    fn batch_keeps_the_files_a_failed_step_wrote_before_it_stopped() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-failed-step-writes");
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        // The copy's artboard file is refused once as it is written, after the copy itself is in
+        // place; later writes of it are allowed.
+        let (copy, artboard) = (dest.join("Beta.ai"), dest.join("Beta-A.ai"));
+        let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+        let once = refused.clone();
+        let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &Path| {
+            if once.get() || path.file_name() != artboard.file_name() || !copy.is_file() {
+                return Ok(());
+            }
+            once.set(true);
+            Err("refused".to_string())
+        });
+        let result = crate::file_access::with_write_guard(guard, || {
+            s.execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "stopOnError": false,
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "ai"}},
+                        {"command": "file.saveCopy", "params": {"path": (dest.join("Beta.ai")), "separateArtboards": true}}
+                    ],
+                }),
+            )
+            .unwrap()
+        });
+        assert!(refused.get(), "{result}");
+        assert_eq!(result["failed"], 1, "{result}");
+        let error = result["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("action step 2 (`file.saveCopy`) failed:"), "{result}");
+        let export = &result["processed"][1]["result"]["results"][0];
+        assert_eq!(export["path"], json!((dest.join("Beta-2.ai"))), "the export keeps the file the failed step wrote: {result}");
     }
 
     #[test]
@@ -5463,6 +5799,8 @@ mod tests {
         for (id, step) in [
             (crate::font_specimen::COMMAND, json!({"path": "/x/example.pdf"})),
             ("document.exportFont", json!({"path": "/x/example.woff2", "format": "woff2"})),
+            ("document.exportFontFeatures", json!({"path": "/x/example.fea"})),
+            ("document.exportFontCollection", json!({"path": "/x/example.ttc", "format": "ttc"})),
         ] {
             let mut params = json!({
                 "source": "datasets", "destination": "folder", "destinationFolder": "/out", "overrideExport": false,
@@ -5802,6 +6140,11 @@ mod tests {
             ),
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "}), "Specify a nonempty path."),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": ""}), "Specify a nonempty path."),
+            ("document.exportFontCollection", json!({}), "Specify a font collection format."),
+            ("document.exportFontCollection", json!({"format": "ttf"}), "Choose TTC or OTC for a font collection."),
+            ("document.exportFontCollection", json!({"format": "ttc", "acknowledgeLoss": "true"}), "acknowledgeLoss must be a boolean."),
+            ("document.exportFontCollection", json!({"format": "otc", "documents": [0, 0]}), "List each drawing once."),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "}), "Specify a nonempty path."),
         ] {
             let mut batch = Session::new();
             let result = batch.execute(
@@ -5828,6 +6171,7 @@ mod tests {
         for (command, params) in [
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "})),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": " "})),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "})),
         ] {
             let step = json!({"command": command, "params": params});
             let batch = |extra: Value| {

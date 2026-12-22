@@ -7,6 +7,7 @@ use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, DOC_KEY};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::shaper::EdgeEdit;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, OpacityMask, PatternDef, StrokeLayer};
 
 use crate::*;
@@ -295,6 +296,41 @@ fn a_numbered_brush_skips_a_missing_name_used_by_text_on_a_path() {
     assert!(brush(&target, "Nib 2").is_none());
 }
 
+/// The missing brush a Shaper group's edit names for an edge that no visible piece shows keeps its
+/// name, so the edge isn't drawn with the brush that came in when it reappears.
+#[test]
+fn a_library_brush_does_not_take_a_name_a_hidden_shaper_edge_misses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let square = NodeId(run(&mut target, "shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut target, "shape.rectangle", json!({"x": 70, "y": 20, "width": 100, "height": 100}));
+    let mut look = (*doc(&target).node(square).unwrap().appearance).clone();
+    look.items.iter_mut().for_each(|it| {
+        if let AppearanceItem::Stroke(stroke) = it {
+            stroke.brush = Some("Nib".into());
+        }
+    });
+    assert!(look.stroke().is_some_and(|stroke| stroke.brush.is_some()));
+    let group = NodeId(run(&mut target, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap());
+    let n = std::sync::Arc::make_mut(&mut target.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    n.extras_mut().shaper.as_mut().unwrap().edges.push(EdgeEdit {
+        source: 0,
+        sides: [vec![], vec![]],
+        anchor: craft_geom::Point::new(0.5, 0.5),
+        erase: false,
+        paint: Some(look),
+    });
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib").is_none(), "the hidden edge's missing brush stays missing");
+}
+
 /// A brush the document already has is used as it is, whatever its name there, and a style that
 /// uses it is the library's style.
 #[test]
@@ -344,6 +380,32 @@ fn a_library_brushs_art_stands_alone() {
     assert_eq!(r["existing"], json!(["Slabbed"]), "the document's brush is the library's");
     assert_eq!(undo_len(&s), undo);
     assert_eq!(brush(&s, "Slab"), Some(own), "the document's own brush keeps its links");
+}
+
+/// The swatch colors a Shaper group's recipe gives its faces are unlinked in a library's brush art too.
+#[test]
+fn a_library_brushs_shaper_recipe_stands_alone() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Tone", "color": "#cc3300", "global": true}));
+    for x in [20, 70] {
+        run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 100, "height": 100}));
+    }
+    let group = run(&mut s, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap();
+    run(&mut s, "shaper.select", json!({"point": [95, 70]}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Tone"}));
+    let recipe_swatches = |art: &vectorcraft_doc::Node| {
+        let spec = art.extras().shaper.as_deref().unwrap();
+        let looks = spec.faces.iter().filter_map(|f| f.paint.as_ref()).chain(spec.edges.iter().filter_map(|e| e.paint.as_ref()));
+        looks.flat_map(|look| look.items.iter()).filter(|item| matches!(item.paint(), Paint::Solid { swatch: Some(_), .. })).count()
+    };
+    run(&mut s, "brush.new", json!({"type": "art", "name": "Cut", "ids": [group]}));
+    assert!(recipe_swatches(brush(&s, "Cut").unwrap().art()[0]) > 0, "the face takes the swatch");
+    brushed_style(&mut s, "Cut Out", "Cut");
+    let data = saved(&mut s, &["Cut Out"]);
+    let library = loaded(&mut s, &data);
+    let (_, lib) = cmd::stylelib::library(&s, &library).unwrap();
+    let held = Brush::from_json(lib.brushes[0].clone()).unwrap();
+    assert_eq!(recipe_swatches(held.art()[0]), 0);
 }
 
 #[test]

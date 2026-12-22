@@ -964,7 +964,7 @@ impl GestureTool {
     /// Pixel (for drawing) and Snap to Grid turn off (`PointSnap::new`). Its ends snap: the press,
     /// and the release unless Shift keeps it on a 45° step.
     fn knife_snaps(&self, cx: &ToolContext) -> bool {
-        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.snap_to_grid
+        self.id == "knife" && self.straight && cx.smart_guides && !cx.snaps_to_pixel(crate::PixelOp::Drawing) && !cx.grid_overrides_snap_targets()
     }
 
     /// Do the ends of the Pencil's straight line snap? Only to the grid or to pixels, with View →
@@ -1047,10 +1047,11 @@ impl GestureTool {
         let Some(last) = self.poses.last_mut() else { return };
         let had_bearing = last.and_then(super::pen_bearing).is_some();
         *last = pose;
+        let previous_bearing = self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten();
         // The bearing is that of the last sample the pen leaned at, as `push` keeps it.
         self.bearing = match pose.and_then(super::pen_bearing) {
             Some(b) => Some(b),
-            None if had_bearing => self.poses.iter().rev().find_map(|q| q.and_then(super::pen_bearing)),
+            None if had_bearing => previous_bearing,
             None => self.bearing,
         };
         if let Some(b) = self.bearings.last_mut() {
@@ -1058,7 +1059,7 @@ impl GestureTool {
         }
         // The bearings carry forward, so the last sample gives the first bearing only when the one
         // before it has none.
-        if self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten().is_none() {
+        if previous_bearing.is_none() {
             self.first_bearing = self.bearing;
         }
     }
@@ -1461,7 +1462,7 @@ impl GestureTool {
     /// pressed fully all along), else `[x, y, pressure]` when a pen pressed less than fully
     /// anywhere (a mouse always presses fully), else `[x, y]`.
     fn stroke_json(&self) -> Value {
-        self.samples_json(&self.points.iter().copied().enumerate().collect::<Vec<_>>())
+        self.samples_json(self.points.iter().copied().enumerate())
     }
 
     /// The Pencil's or the Paintbrush's points as [`Self::stroke_json`] writes them, both ends
@@ -1481,12 +1482,12 @@ impl GestureTool {
         // The point it is joined at has the pen's reading of the press.
         let before = usize::from(joined.is_some());
         let settled = settle_ends(&pts, Settle::new(self.fidelity, cx.tol(1.0)));
-        self.samples_json(&settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)).collect::<Vec<_>>())
+        self.samples_json(settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)))
     }
 
     /// `samples`, each the index of a stroke sample and where it goes, in the form
     /// [`Self::stroke_json`] describes.
-    fn samples_json(&self, samples: &[(usize, Point)]) -> Value {
+    fn samples_json(&self, samples: impl Iterator<Item = (usize, Point)>) -> Value {
         let n = self.points.len();
         let pressed = self.pressures.len() == n && self.pressures.iter().any(|p| *p < 1.0);
         let poses = || self.poses.iter().flatten();
@@ -1494,7 +1495,7 @@ impl GestureTool {
         let posed = wheeled || (self.poses.len() == n && poses().any(|q| q.tilt.is_some() || q.rotation.is_some()));
         let round = |v: f32, k: f64| (f64::from(v) * k).round() / k;
         if posed {
-            let points = samples.iter().map(|&(i, p)| {
+            let points = samples.map(|(i, p)| {
                 let q = self.poses.get(i).copied().flatten().unwrap_or_default();
                 let (tilt, rotation) = (q.tilt.map(|t| t.map(|v| round(v, 100.0))), q.rotation.map(|r| round(r, 100.0)));
                 let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| round(*f, 1000.0));
@@ -1507,9 +1508,9 @@ impl GestureTool {
             Value::Array(points.collect())
         } else if pressed {
             let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| round(*f, 1000.0));
-            Value::Array(samples.iter().map(|&(i, p)| json!([p.x, p.y, pressure(i)])).collect())
+            Value::Array(samples.map(|(i, p)| json!([p.x, p.y, pressure(i)])).collect())
         } else {
-            Value::Array(samples.iter().map(|(_, p)| json!([p.x, p.y])).collect())
+            Value::Array(samples.map(|(_, p)| json!([p.x, p.y])).collect())
         }
     }
 
@@ -1768,7 +1769,7 @@ impl GestureTool {
                         && cx.paintbrush_click_dot
                         && let [first] = pts.as_slice()
                     {
-                        let points = self.samples_json(&[(0, *first)]);
+                        let points = self.samples_json(std::iter::once((0, *first)));
                         return vec![Action::Exec(
                             "path.freehand".into(),
                             json!({"points": points, "style": "brush", "dot": true, "fill": self.fill, "keepSelected": self.keep_selected}),

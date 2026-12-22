@@ -55,11 +55,18 @@ pub(super) fn named_instances(
         }
         let Some(style) = name(f, &[inst.subfamily_name_id()]) else { continue };
         let ns = norm(&style);
+        let at_default = coords.iter().zip(&defaults).all(|(c, d)| (c - d).abs() < 1e-3);
+        if at_default {
+            // A default instance's own PostScript names are the face's, whatever its style is
+            // called; `FontFace::postscript_names` gives them too.
+            keys.postscript
+                .extend(inst.postscript_name_id().map(|id| all_names(f, id)).unwrap_or_default().iter().map(|n| norm(n)).filter(|k| !k.is_empty()));
+        }
         if ns.is_empty() || taken.contains(&ns) {
             continue;
         }
         // The default instance is the face itself.
-        if coords.iter().zip(&defaults).all(|(c, d)| (c - d).abs() < 1e-3) {
+        if at_default {
             keys.styles.push(ns.clone());
             keys.postscript.push(norm(&format!("{prefix}{style}")));
             taken.push(ns);

@@ -31,7 +31,9 @@ use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use craft_geom::{Point, Rect, Vec2};
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
+use vectorcraft_tools::drawn::selection_on_canvas;
 
 use super::first_selected;
 use crate::VectorcraftApp;
@@ -247,7 +249,8 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
     }
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
-    let NodeKind::SymbolInstance { symbol, xf } = &st.doc.node(*id)?.kind else { return None };
+    let shown = drawn_object(&st.doc, *id)?;
+    let NodeKind::SymbolInstance { symbol, xf } = &shown.kind else { return None };
     let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
     let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
     Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
@@ -264,8 +267,22 @@ const PATTERN_MODES: [(&str, &str); 3] =
 /// Only (the pattern tiles alone) or Transform Both. Until one is chosen (`default`, or any other
 /// value) neither is passed: patterns follow General › Transform Pattern Tiles. → the command's result.
 fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-    let params = with_pattern_switches(app, params);
+    let params = panel_params(app, params);
     app.run(cmd, params)
+}
+
+/// `params` of a transform of the selection by the box the canvas and the panels show, with `drawn` set when a blend
+/// draws a selected object away from where it is stored. A preview runs on the document and the selection its
+/// interaction began with, so those decide.
+pub(crate) fn on_canvas(app: &VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
+    let Some(st) = app.session.active() else { return params };
+    let (doc, selection) = st.interaction.as_ref().map_or((&st.doc, &st.selection), |it| (&it.doc, &it.selection));
+    selection_on_canvas(doc, selection, params)
+}
+
+/// `params` for a transform command run from the Transform panel: [`with_pattern_switches`] and [`on_canvas`].
+pub(crate) fn panel_params(app: &VectorcraftApp, params: serde_json::Value) -> serde_json::Value {
+    on_canvas(app, with_pattern_switches(app, params))
 }
 
 /// [`try_transform`] for a value of a field's gesture in its phase `live`: each value previews the transform from where
@@ -273,7 +290,7 @@ fn try_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value)
 /// again with its Enter's modifiers (Alt: to a copy), and a relative transform (a shear, a pattern-only move) applies
 /// once. An error shows in the status bar.
 fn live_transform(app: &mut VectorcraftApp, cmd: &str, params: serde_json::Value, live: Live) {
-    let params = with_pattern_switches(app, params);
+    let params = panel_params(app, params);
     let label = vectorcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label);
     super::live_run(app, label, cmd, params, live);
 }
@@ -813,10 +830,21 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
             }
         });
     }
-    guide_rotate_field(app, ui);
+    guide_rotate_field(app, ui, false);
+    guide_rotate_field(app, ui, true);
 }
 
-/// The selected ruler guides' Rotate field. It shows 0°. A new value turns the selected guides by that angle about the
+/// The line's orientation, counter-clockwise from horizontal. A vertical unoriented line is 90°.
+fn selected_guide_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let [id] = st.selection.guides.as_slice() else { return None };
+    let guide = st.doc.ruler_guide(*id)?;
+    let angle = (guide.slant().unwrap_or(if guide.vertical { 90.0 } else { 0.0 }) + 90.0).rem_euclid(180.0) - 90.0;
+    Some(if angle == -90.0 { 90.0 } else { angle })
+}
+
+/// The selected ruler guides' Rotate field shows 0°; Angle shows a single guide's current orientation and sets it.
+/// Either turns the selected guides by the appropriate increment about the
 /// center of their lines together, as `object.rotate` does, in one undo step: each stays a ruler guide, at its new
 /// angle, running edge to edge. The field drops an unfinished value when its document, content
 /// restore counters or selected guide ids change. Only the last committed value in each input frame applies, with
@@ -825,19 +853,24 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
 /// engine interaction running.
 /// With Transform Pattern Only chosen in the panel menu the field is off, as guides have no pattern tiles and the
 /// guides themselves stay.
-fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     let objects = with_pattern_switches(app, json!({}))["objects"] != false;
+    let label = if absolute { "Angle" } else { "Rotate" };
+    let value = if absolute { selected_guide_angle(app) } else { Some(0.0) };
     let target = app.session.active().map(|st| {
         let mut guides = st.selection.guides.clone();
         guides.sort_unstable();
         ((st.uid, st.reverts, st.history_restores, st.rollbacks), guides)
     });
-    let out = Field::new(tl!("Rotate"))
-        .sizing(Sizing::Content)
-        .side(SideLabel::new().tooltip(tl!("Rotate")).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
-        .enabled(objects)
+    let field = Field::new(tl!(label)).sizing(Sizing::Content).enabled(objects && value.is_some());
+    let field = if absolute {
+        field
+    } else {
+        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+    };
+    let out = field
         .show(ui, |ui, _| {
-            NumberField::new(tl!("Rotate"), Bind::given(Some(0.0)))
+            NumberField::new(tl!(label), Bind::given(value))
                 .unit("°")
                 .commit_decimals(2)
                 .range(-360.0..=f64::INFINITY)
@@ -855,7 +888,16 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
-    if let Some(a) = committed.flatten().map(craft_geom::normalize_deg)
+    let turn = committed.flatten().and_then(|a| {
+        if absolute {
+            let current = selected_guide_angle(app)?;
+            let delta = (a - current + 90.0).rem_euclid(180.0) - 90.0;
+            Some(if delta.abs() <= 1e-9 { 0.0 } else { delta })
+        } else {
+            Some(craft_geom::normalize_deg(a))
+        }
+    });
+    if let Some(a) = turn
         && a != 0.0
     {
         if app.session.in_interaction() {
@@ -866,16 +908,36 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. Lucide's flip icons are
-/// named for their mirror line: `flip-vertical-2` draws a vertical line (the left-right flip),
-/// `flip-horizontal-2` a horizontal one (top-bottom). The flips mirror along the selection's
-/// bounding box, which turns with rotated objects ([`vectorcraft_doc::Document::bbox_angle`]), so
-/// when the box is nearer a quarter turn than upright, Flip Horizontal mirrors top to bottom on the
-/// page and the two buttons swap icons.
+/// The icon of a button that mirrors left to right on the page. Lucide's flip icons are named for
+/// their mirror line, so this is `flip-vertical-2`, which draws a vertical line.
+pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
+
+/// The icon of a button that mirrors top to bottom on the page: `flip-horizontal-2`, which draws a
+/// horizontal mirror line.
+pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
+
+/// Whether axes turned by `degrees` lie nearer a quarter turn than upright, so that each one runs
+/// nearer the other page axis.
+pub(crate) fn nearer_quarter_turn(degrees: f64) -> bool {
+    let angle = degrees.to_radians();
+    angle.sin().abs() > angle.cos().abs()
+}
+
+/// The icons of a horizontal and a vertical flip, in that order, made along axes turned by `degrees`.
+/// Upright, the horizontal flip mirrors left to right ([`FLIP_LEFT_RIGHT_ICON`]); when the axes are
+/// nearer a quarter turn than upright ([`nearer_quarter_turn`]), it mirrors top to bottom on the page
+/// and the two icons swap.
+pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
+    if nearer_quarter_turn(degrees) { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
+}
+
+/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. The flips mirror
+/// along the selection's bounding box, which turns with rotated objects
+/// ([`vectorcraft_doc::Document::bbox_angle`]), so the icons follow the box's angle
+/// ([`turned_flip_icons`]).
 pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
-    let angle = app.selection_box().map_or(0.0, |b| b.angle.to_radians());
-    let (left_right, top_bottom) = (IconId::new("flip-vertical-2"), IconId::new("flip-horizontal-2"));
-    if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
+    let angle = app.selection_box().map_or(0.0, |b| b.angle);
+    turned_flip_icons(angle).map(IconId::new)
 }
 
 /// Whether the panel shows the object controls, whose options have two display sizes.
@@ -940,12 +1002,21 @@ fn option_check(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key:
 /// or a compound path). `None` with nothing selected.
 fn pixel_aligned_state(app: &VectorcraftApp) -> Option<PixelAligned> {
     let st = app.session.active()?;
-    let nodes: Vec<&Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
-    let first = nodes.first()?.extras().pixel_aligned;
-    let value = nodes.iter().all(|n| n.extras().pixel_aligned == first).then_some(first);
+    let mut nodes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id));
+    let first = nodes.next()?;
+    let first_value = first.extras().pixel_aligned;
     let in_compound = |n: &Node| st.doc.parent_of(n.id).and_then(|p| st.doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    let alignable = nodes.iter().all(|n| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n));
-    Some((value, alignable))
+    let is_alignable = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n);
+    let mut same = true;
+    let mut alignable = is_alignable(first);
+    for node in nodes {
+        same = same && node.extras().pixel_aligned == first_value;
+        alignable = alignable && is_alignable(node);
+        if !same && !alignable {
+            break;
+        }
+    }
+    Some((same.then_some(first_value), alignable))
 }
 
 /// [`pixel_aligned_state`], measured once per (document uid, revision)

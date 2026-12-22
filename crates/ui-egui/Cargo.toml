@@ -56,7 +56,8 @@ vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-tools = { workspace = true }
 # `craft-objects`: the system clipboard reads and writes the other Craft apps' copies (sysclip.rs).
-vectorcraft-engine = { workspace = true, features = ["craft-objects"] }
+# `material-archives`: the Materials panel reads and writes texture-set ZIPs, including in the browser.
+vectorcraft-engine = { workspace = true, features = ["craft-objects", "material-archives"] }
 vectorcraft-svg = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-three-d = { workspace = true }

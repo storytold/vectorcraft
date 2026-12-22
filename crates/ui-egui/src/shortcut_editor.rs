@@ -745,17 +745,25 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
         || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
 }
 
-/// Commands whose params are all optional that do nothing, or fail, when a key press runs them
-/// with none, and that no item of the menu bar runs: Transparency and Opacity Mask Options need
-/// a value to set, Align and Distribute a direction, Delete Swatch and Move Swatch a swatch name,
-/// and the library, data set, text style and SVG filter loaders a file, which their menu items ask
-/// for. The commands after them have no menu path: the setters of panels and dialogs (Fill, Stroke
-/// Options, Character, Set Bounds), the exports and saves that give the file back without a `path`
-/// (Save Document gives the file back when the document has no file yet; File › Save takes a key
-/// instead), the undo group's begin and end, and the commands that need a point, a value or a name
-/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick Pen). New
-/// Symbol is left out because the Symbols panel runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 77] = [
+/// Commands with only optional params that do nothing, fail, or have only an unwanted effect when
+/// a key press runs them with none, and that no item of the menu bar runs: Transparency and
+/// Opacity Mask Options need a value to set, Align and Distribute a direction, Delete Swatch and
+/// Move Swatch a swatch name, and the library, data set, text style and SVG filter loaders a file,
+/// which their menu items ask for. The four library saves (Save Swatch Library…, Save Graphic Style Library…, Save Brush
+/// Library… and Save Symbol Library…) write nothing without a `path` or `user`, and their panels'
+/// menu items open the save dialog through a UI command instead; Export for Screens run with no
+/// params writes no file and replaces the document's remembered export settings with empty ones.
+/// File › Export › Export for Screens… opens its dialog. The commands after them have no menu
+/// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Set New
+/// Art Appearance), the exports and saves that give the file back without a `path` (Save Document
+/// gives the file back when the document has no file yet; File › Save takes a key instead; Save
+/// Color Table does the same, as does Save Metadata Template without a `path` or `name`), the
+/// undo group's begin and end, and the commands that need a point, a value or a name
+/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick
+/// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, and Apply
+/// Repeater Geometry, which fails without a `name` or `data`). New Symbol is left out because the
+/// Symbols panel runs it through the Symbol Options dialog.
+const NEEDS_A_PARAM: [&str; 87] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -776,9 +784,15 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "paraStyle.load",
     "textStyle.loadAll",
     "svgFilter.import",
+    "swatch.library.save",
+    "graphicStyle.saveLibrary",
+    "brush.saveLibrary",
+    "symbol.saveLibrary",
+    "document.exportForScreens",
     "addon.pathtools.setAnchor",
     "addon.shapes.configure",
     "appearance.addEffect",
+    "appearance.setNewArt",
     "artboard.align",
     "artboard.distribute",
     "assets.export",
@@ -793,12 +807,14 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "document.exportDxf",
     "document.exportEps",
     "document.exportForWeb",
+    "document.exportForWeb.saveColorTable",
     "document.exportPdf",
     "document.save",
     "document.setup",
     "edit.undoGroup.begin",
     "edit.undoGroup.end",
     "eyedropper.setOptions",
+    "file.info.saveTemplate",
     "file.package",
     "library.createGroup",
     "links.placementOptions",
@@ -809,6 +825,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "object.intertwine.arrange",
     "object.objectsOnPath.options",
     "object.puppetWarp.pins",
+    "object.repeater.geometry.apply",
     "object.setBounds",
     "object.setLiveShape",
     "object.setOverprint",
@@ -821,6 +838,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "path.quickPen",
     "perspective.grid.define",
     "perspective.grid.set",
+    "perspective.plane.infer",
     "perspective.plane.move",
     "print.setup",
     "select.color",
@@ -1196,7 +1214,8 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
 /// The file `format` writes for the set `name` of `keymap`: the sheet on `page`, the text in the
 /// words of `ui`.
 fn export_text_file(format: TextFormat, keymap: &Keymap, name: &str, page: PageSize, host: &Arc<Host>) -> Result<Vec<u8>, String> {
-    let title = format!("{} · {name}", tl!("Keyboard Shortcuts"));
+    let set = if PRESETS.contains(&name) { crate::i18n::t(name) } else { name };
+    let title = format!("{} · {set}", tl!("Keyboard Shortcuts"));
     match format {
         TextFormat::Text => Ok(summary::text_for(keymap, host, &title).into_bytes()),
         TextFormat::Sheet => crate::shortcut_sheet::sheet_pdf(&title, &export_sections(keymap), page),
@@ -1293,7 +1312,10 @@ fn options() -> Options {
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
             Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
         ];
+        // Keep room for the set actions and the three editable binding rows when the dialog first opens.
+        o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
+        o.builtin_set_labels = PRESETS.iter().map(|name| ((*name).to_owned(), crate::i18n::t(name).to_owned())).collect();
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
         o.export_formats = TextFormat::ALL.map(TextFormat::format).to_vec();
@@ -1391,7 +1413,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             });
         }
         Some(Outcome::Export { name, json, .. }) => {
-            let written = crate::io::save::write_named(app, None, &format!("{name}.json"), json.into_bytes(), |_, path| Ok(json!({ "path": path })));
+            let filename = crate::io::dated_settings_filename(&name, "json");
+            let written = crate::io::save::write_named(app, None, &filename, json.into_bytes(), |_, path| Ok(json!({ "path": path })));
             report(app, written);
         }
         Some(Outcome::ExportAs { format, name, keymap, .. }) => {
@@ -1878,7 +1901,8 @@ fn export(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let sets = &app.ui.shortcut_sets;
     let json = sets.export(sets.active_name(&BUILTINS), &BUILTINS).map_err(|e| e.to_string())?;
     let filters = file_asks::filters(&[("Shortcut sets", &["json"])]);
-    crate::io::save::write_named_as(app, path, "VectorCraft Shortcuts.json", filters, json.into_bytes(), |_, path| Ok(json!({ "path": path })))
+    let filename = crate::io::dated_settings_filename("VectorCraft Shortcuts", "json");
+    crate::io::save::write_named_as(app, path, &filename, filters, json.into_bytes(), |_, path| Ok(json!({ "path": path })))
 }
 
 /// `shortcuts.exportText {path?, format?, pageSize?}`: the set in use as text, a shortcut sheet or
@@ -2743,10 +2767,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_dialog_opens_with_only_tools_and_menu_commands() {
-        use egui::accesskit::Role;
-
+    fn shortcut_dialog_frame(configure: impl FnOnce(&mut VectorcraftApp)) -> egui::FullOutput {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         let ctx = app.ui_ctx.clone().unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
@@ -2755,10 +2776,18 @@ mod tests {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
         open(&mut app);
+        configure(&mut app);
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        crate::testing::app_frame(&mut app, &ctx, raw())
+    }
+
+    #[test]
+    fn the_dialog_opens_with_only_tools_and_menu_commands() {
+        use egui::accesskit::Role;
+
+        let output = shortcut_dialog_frame(|_| {});
         let painted = crate::tests_labels::shapes_text(&output);
         assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
         assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
@@ -2770,6 +2799,60 @@ mod tests {
             .filter_map(|child| nodes.iter().find(|(id, n)| id == child && n.role() == Role::Tab).and_then(|(_, n)| n.label()))
             .collect();
         assert_eq!(labels, ["Tools", "Menu Commands"]);
+    }
+
+    #[test]
+    fn the_dialog_opens_at_a_compact_size() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|_| {}).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let bounds = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Keyboard Shortcuts"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Keyboard Shortcuts dialog bounds");
+        assert!((880.0..=920.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+        assert!((680.0..=720.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+        let import = nodes.iter().find(|(_, n)| n.label() == Some("Import…")).and_then(|(_, n)| n.bounds()).expect("Import button");
+        assert!(import.x1 > import.x0 && import.y1 > import.y0, "{import:?}");
+        assert!(import.x0 >= bounds.x0 && import.y0 >= bounds.y0 && import.x1 <= bounds.x1 && import.y1 <= bounds.y1, "{import:?} in {bounds:?}");
+    }
+
+    #[test]
+    fn the_compact_dialog_keeps_all_binding_controls_in_view() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|app| {
+            let mut overrides = Overrides::new();
+            let keys = ["Ctrl+Alt+Shift+PageUp", "Ctrl+Alt+Shift+PageDown", "Ctrl+Alt+Shift+End"].into_iter().map(str::to_owned).collect();
+            assert!(overrides.insert(stored_key("edit.duplicate"), keys));
+            app.ui.shortcut_sets.store(overrides, &BUILTINS, CUSTOM).unwrap();
+            use_active_set(app);
+            app.shortcuts_dialog.as_mut().unwrap().state.select(&command_of("edit.duplicate"));
+        })
+        .platform_output
+        .accesskit_update
+        .expect("dialog access tree")
+        .nodes;
+        let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).unwrap();
+        let controls: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let label = n.label()?;
+                (label.starts_with("Remove ") && label.ends_with(" from Duplicate")
+                    || label.starts_with("Replace ") && label.ends_with(" for Duplicate")
+                    || label.starts_with("New shortcut: ")
+                    || label == "Assign")
+                    .then(|| (label, n.bounds().unwrap()))
+            })
+            .collect();
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Replace ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Remove ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.len(), 8, "{controls:?}");
+        for (label, bounds) in controls {
+            assert!(bounds.x1 - bounds.x0 >= 16.0 && bounds.x0 >= dialog.x0 && bounds.x1 <= dialog.x1, "{label}: {bounds:?} in {dialog:?}");
+            assert!(bounds.y1 - bounds.y0 >= 16.0 && bounds.y0 >= dialog.y0 && bounds.y1 <= dialog.y1, "{label}: {bounds:?} in {dialog:?}");
+        }
     }
 
     /// The Tools tab lists the Tools panel's tools, each once, and none of the tools scoped to a workspace's dialog,
@@ -3520,5 +3603,24 @@ mod tests {
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
         assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
+    }
+
+    #[test]
+    fn builtin_shortcut_set_labels_follow_the_interface_language() {
+        let (app, _) = app();
+        let keymap = current_keymap(&app).unwrap();
+        let previous = crate::i18n::current();
+        let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+        crate::i18n::set_current(japanese);
+        let labels = options().builtin_set_labels;
+        let text = |name| String::from_utf8(export_text_file(TextFormat::Text, &keymap, name, PageSize::A4, &app.host).unwrap()).unwrap();
+        let built_in = text(PRESETS[0]);
+        let custom = text("Studio Set");
+        crate::i18n::set_current(previous);
+        assert_eq!(labels.get(PRESETS[0]).map(String::as_str), Some("VectorCraft の初期設定"));
+        assert_eq!(labels.get(PRESETS[1]).map(String::as_str), Some("クラシックの初期設定"));
+        assert_eq!(labels.len(), PRESETS.len(), "only built-in names are translated");
+        assert!(built_in.lines().next().is_some_and(|title| title.contains("VectorCraft の初期設定")));
+        assert!(custom.lines().next().is_some_and(|title| title.contains("Studio Set")));
     }
 }

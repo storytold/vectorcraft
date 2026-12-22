@@ -17,7 +17,9 @@ mod font_design;
 pub mod font_export;
 mod font_feature_io;
 mod font_formats;
+mod font_gradients;
 mod font_import;
+pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
@@ -62,7 +64,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{UiRequest, ViewInfo};
+pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -149,6 +151,8 @@ pub struct Session {
     /// While Cmd lends `tool` (a selection tool) for a drag: the tool it was lent to, which comes
     /// back as it was at the release ([`Session::pointer`]).
     pub(crate) lender: Option<Box<dyn Tool>>,
+    /// The lender available to preview cancellation while the borrowed tool deactivates.
+    pub(crate) returning_lender: Option<Box<dyn Tool>>,
     /// While tool actions that end by switching back to a tool that paints with the chosen colors
     /// are applied (the Eyedropper's sample into a stop of the Live Paint Bucket's gradient), and
     /// while a tool such a tool lent is deactivated as it goes back, that tool's id: their paint
@@ -211,6 +215,7 @@ pub struct Session {
     /// the document state, active tool and keys it was found for. None when it was last asked
     /// without Cmd.
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
+    pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
@@ -276,6 +281,11 @@ pub struct Session {
     pub(crate) pending_paint: Option<Paint>,
     /// User Defined and loaded swatch libraries (Window → Swatch Libraries); not saved.
     pub swatch_libraries: cmd::swatchlib::Libraries,
+    /// The local folder of material packages, set by the desktop app without loading their images.
+    pub material_library_dir: Option<String>,
+    /// A desktop worker may parse an ambientCG archive before its matching install command.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
@@ -559,6 +569,9 @@ pub struct Session {
     previewing: bool,
     /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
     checking_before_edit: bool,
+    /// While [`cmd::oncanvas::holding`] runs a command: the turned blend keys its edit keeps in the
+    /// placement they are drawn in.
+    held_keys: Option<vectorcraft_doc::hit::HeldKeys>,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,
@@ -614,6 +627,8 @@ pub struct Session {
     /// The last search for the files of missing fonts (`text.findFontFiles`), until another
     /// starts; dropping it stops it.
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
+    /// Open documents whose Type selection ended during font reflow before a caller could report it.
+    font_reflow_selection_lost: std::collections::HashSet<u64>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
@@ -703,11 +718,15 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
-pub use history::{History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject, default_history_budget};
+pub use history::{
+    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
+    default_history_budget,
+};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
+pub(crate) use vectorcraft_doc::canvas::coord_limit;
 #[cfg(test)]
 mod tests;

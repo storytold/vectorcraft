@@ -257,7 +257,7 @@ impl ArtboardTool {
         if cx.snap_to_grid {
             return cx.snap_grid_point(p);
         }
-        let Some(t) = &self.targets else { return p };
+        let Some(t) = self.targets.as_ref().filter(|_| cx.smart_guides) else { return p };
         let t = t.of(cx);
         let offsets: &[Vec2] = if bleed == Vec2::ZERO { &[] } else { &[bleed] };
         let (q, ov) = t.snap_point_with(p, offsets, cx.snap_tol());
@@ -277,7 +277,8 @@ impl ArtboardTool {
         if cx.snap_to_grid {
             return cx.snap_grid_point(tl + d) - tl;
         }
-        let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
+        let targets = if copy { &self.copy_targets } else { &self.targets };
+        let Some(t) = targets.as_ref().filter(|_| cx.smart_guides) else { return d };
         let t = t.of(cx);
         let moved = rect + d;
         let (adj, ov) = if cx.doc.setup.has_bleed() {
@@ -310,7 +311,8 @@ impl ArtboardTool {
             let pull = craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl;
             return d + u * cx.grid_adjustment_along(pull, u);
         }
-        let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
+        let targets = if copy { &self.copy_targets } else { &self.targets };
+        let Some(t) = targets.as_ref().filter(|_| cx.smart_guides) else { return d };
         let t = t.of(cx);
         let moved = rect + d;
         let (adj, ov) = if cx.doc.setup.has_bleed() {
@@ -502,6 +504,9 @@ impl Tool for ArtboardTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // Artboards go to the grid whenever it is on: snap targets take priority only for artwork
+        // and ruler guides.
+        let cx = &ToolContext { prefer_snap_targets_over_grid: false, ..*cx };
         let p = ev.pos;
         let m = ev.mods;
         // Set by the canvas on the second click of a double-click, and only for the release that
@@ -620,7 +625,9 @@ impl Tool for ArtboardTool {
                         let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         scale
-                    } else if let Some(t) = &self.targets {
+                    } else if cx.smart_guides
+                        && let Some(t) = &self.targets
+                    {
                         let t = t.of(cx);
                         let tol = cx.snap_tol();
                         let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);

@@ -475,6 +475,57 @@ pub fn two_axis_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`optical_size_font`].
+pub const OPTICAL_SIZE_FAMILY: &str = "Opsztest Sans";
+
+/// The bundled Source Sans 3 Regular as a variable font of family [`OPTICAL_SIZE_FAMILY`] with
+/// weight (`wght` 400–700, default 400) and optical size (`opsz` 6–144, default 12), and named
+/// instances `Regular` (`wght` 400, `opsz` 12) and `10pt Bold` (`wght` 700, `opsz` 10). `None`
+/// when it can't be built.
+pub fn optical_size_font() -> Option<Vec<u8>> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let variations =
+        (0..u32::from(font.maxp().ok()?.num_glyphs())).map(|g| GlyphVariations::new(write_fonts::types::GlyphId::new(g), vec![])).collect();
+    let gvar = Gvar::new(variations, 2).ok()?;
+    let axis = |tag: &[u8; 4], min: i32, default: i32, max: i32, name: u16| VariationAxisRecord {
+        axis_tag: Tag::new(tag),
+        min_value: Fixed::from_i32(min),
+        default_value: Fixed::from_i32(default),
+        max_value: Fixed::from_i32(max),
+        flags: 0,
+        axis_name_id: NameId::new(name),
+    };
+    let instance = |name: u16, wght: i32, opsz: i32| InstanceRecord {
+        subfamily_name_id: NameId::new(name),
+        flags: 0,
+        coordinates: vec![Fixed::from_i32(wght), Fixed::from_i32(opsz)],
+        post_script_name_id: None,
+    };
+    let axes = vec![axis(b"wght", 400, 400, 700, 256), axis(b"opsz", 6, 12, 144, 257)];
+    let fvar = Fvar::new(AxisInstanceArrays::new(axes, vec![instance(258, 400, 12), instance(259, 700, 10)]));
+    let name = name_table(&[
+        (1, OPTICAL_SIZE_FAMILY),
+        (2, "Regular"),
+        (4, "Opsztest Sans Regular"),
+        (6, "OpsztestSans-Regular"),
+        (256, "Weight"),
+        (257, "Optical size"),
+        (258, "Regular"),
+        (259, "10pt Bold"),
+    ])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_table(&fvar).ok()?.add_table(&gvar).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// A `name` table of Windows English (US) records (name id, string).
 pub fn name_table(records: &[(u16, &str)]) -> Option<Vec<u8>> {
     crate::file_font::name_table(records)
@@ -1728,6 +1779,10 @@ pub fn varied_advance_ligature_caret_font(caret: i16, delta: i16, advance_delta:
 /// The glyph whose vertical metrics [`varied_vertical_metrics_font`] varies.
 pub const VARIED_VERTICAL_GLYPH: char = 'f';
 
+/// How far up [`VerticalVariations::VvarSideBearingOutline`] moves [`VARIED_VERTICAL_GLYPH`]'s
+/// outline at 700, in font units.
+pub const VARIED_VERTICAL_OUTLINE_RISE: i16 = 60;
+
 /// Where [`varied_vertical_metrics_font`] keeps its vertical metric variations.
 #[derive(Clone, Copy, Debug)]
 pub enum VerticalVariations {
@@ -1735,6 +1790,10 @@ pub enum VerticalVariations {
     VvarOrigin,
     /// `VVAR` advance height and top side bearing deltas, without `VORG`.
     VvarSideBearing,
+    /// [`VerticalVariations::VvarSideBearing`] with a `gvar` table that moves the glyph's outline
+    /// up by [`VARIED_VERTICAL_OUTLINE_RISE`] font units and leaves its phantom points where they
+    /// are; the top side bearing delta is `origin_delta` less that rise.
+    VvarSideBearingOutline,
     /// The `gvar` deltas of the top and bottom phantom points, without `VVAR` or `VORG`.
     Gvar,
     /// No metric variations: `gvar` moves the outline of the dot of the composite glyph i up by
@@ -1747,8 +1806,9 @@ pub enum VerticalVariations {
 /// vertical metrics (`vhea` and `vmtx`): every glyph one em down the column with its vertical origin
 /// at 0.88 em at the default weight. At 700, [`VARIED_VERTICAL_GLYPH`]'s advance down the column
 /// changes by `advance_delta` font units and its vertical origin by `origin_delta`, through the
-/// tables `kind` names; its outline stays where it is ([`VerticalVariations::GvarComponent`] moves
-/// another glyph's outline instead). `None` when it can't be built.
+/// tables `kind` names; its outline stays where it is, except with
+/// [`VerticalVariations::VvarSideBearingOutline`] ([`VerticalVariations::GvarComponent`] moves another
+/// glyph's outline instead). `None` when it can't be built.
 pub fn varied_vertical_metrics_font(advance_delta: i16, origin_delta: i16, kind: VerticalVariations) -> Option<Vec<u8>> {
     use write_fonts::tables::variations::{
         DeltaSetIndexMap, ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList,
@@ -1782,61 +1842,60 @@ pub fn varied_vertical_metrics_font(advance_delta: i16, origin_delta: i16, kind:
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"vhea"), vhea);
     builder.add_raw(Tag::new(b"vmtx"), vmtx);
-    match kind {
-        VerticalVariations::VvarOrigin | VerticalVariations::VvarSideBearing => {
-            let region =
-                VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
-            // Three delta sets of one 16-bit delta: none, the advance's and the origin's.
-            let deltas = [0, advance_delta, origin_delta].into_iter().flat_map(i16::to_be_bytes).collect();
-            let data = ItemVariationData::new(3, 1, vec![0], deltas);
-            let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
-            let map = |set: u32| (0..u32::from(n)).map(|g| if g == target { set } else { 0 }).collect::<DeltaSetIndexMap>();
-            let vvar = if matches!(kind, VerticalVariations::VvarOrigin) {
-                // VORG 1.0: the default origin and no glyph that differs.
-                let mut vorg = Vec::new();
-                for x in [1, 0, 880, 0] {
-                    be16(&mut vorg, x);
-                }
-                builder.add_raw(Tag::new(b"VORG"), vorg);
-                Vvar::new(store, Some(map(1)), None, None, Some(map(2)))
-            } else {
-                Vvar::new(store, Some(map(1)), Some(map(2)), None, None)
-            };
-            builder.add_table(&vvar).ok()?;
-        }
-        VerticalVariations::Gvar | VerticalVariations::GvarComponent => {
-            let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
-            let component = matches!(kind, VerticalVariations::GvarComponent);
-            // The glyph that varies: the target, or the last component (the dot) of i.
-            let varied = if component {
-                let Glyph::Composite(i) = loca.get_glyf(GlyphId::new(u32::from(source_sans_gid('i')?)), &glyf).ok()?? else { return None };
-                u32::from(i.components().last()?.glyph.to_u16())
-            } else {
-                target
-            };
-            let mut variations = Vec::new();
-            for g in 0..u32::from(n) {
-                let deltas = if g == varied {
-                    let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
-                        Glyph::Simple(s) => s.num_points(),
-                        Glyph::Composite(c) => c.components().count(),
-                    };
-                    let (outline, phantom) = if component {
-                        (origin_delta, [(0, 0), (0, 0), (0, 0), (0, 0)])
-                    } else {
-                        // Left side bearing, advance, top (the vertical origin), bottom.
-                        (0, [(0, 0), (0, 0), (0, origin_delta), (0, origin_delta - advance_delta)])
-                    };
-                    let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, outline)).collect();
-                    d.extend(phantom.map(|(x, y)| GlyphDelta::required(x, y)));
-                    vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
-                } else {
-                    vec![]
-                };
-                variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
+    let outline_rise = if matches!(kind, VerticalVariations::VvarSideBearingOutline) { VARIED_VERTICAL_OUTLINE_RISE } else { 0 };
+    if matches!(kind, VerticalVariations::VvarOrigin | VerticalVariations::VvarSideBearing | VerticalVariations::VvarSideBearingOutline) {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // Three delta sets of one 16-bit delta: none, the advance's and the origin's (or the top
+        // side bearing's, which with the outline's rise moves the origin by `origin_delta`).
+        let deltas = [0, advance_delta, origin_delta.checked_sub(outline_rise)?].into_iter().flat_map(i16::to_be_bytes).collect();
+        let data = ItemVariationData::new(3, 1, vec![0], deltas);
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
+        let map = |set: u32| (0..u32::from(n)).map(|g| if g == target { set } else { 0 }).collect::<DeltaSetIndexMap>();
+        let vvar = if matches!(kind, VerticalVariations::VvarOrigin) {
+            // VORG 1.0: the default origin and no glyph that differs.
+            let mut vorg = Vec::new();
+            for x in [1, 0, 880, 0] {
+                be16(&mut vorg, x);
             }
-            builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
+            builder.add_raw(Tag::new(b"VORG"), vorg);
+            Vvar::new(store, Some(map(1)), None, None, Some(map(2)))
+        } else {
+            Vvar::new(store, Some(map(1)), Some(map(2)), None, None)
+        };
+        builder.add_table(&vvar).ok()?;
+    }
+    if matches!(kind, VerticalVariations::Gvar | VerticalVariations::GvarComponent | VerticalVariations::VvarSideBearingOutline) {
+        let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
+        let component = matches!(kind, VerticalVariations::GvarComponent);
+        // The glyph that varies: the target, or the last component (the dot) of i.
+        let varied = if component {
+            let Glyph::Composite(i) = loca.get_glyf(GlyphId::new(u32::from(source_sans_gid('i')?)), &glyf).ok()?? else { return None };
+            u32::from(i.components().last()?.glyph.to_u16())
+        } else {
+            target
+        };
+        let mut variations = Vec::new();
+        for g in 0..u32::from(n) {
+            let deltas = if g == varied {
+                let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
+                    Glyph::Simple(s) => s.num_points(),
+                    Glyph::Composite(c) => c.components().count(),
+                };
+                let (outline, phantom) = match kind {
+                    VerticalVariations::GvarComponent => (origin_delta, [(0, 0), (0, 0), (0, 0), (0, 0)]),
+                    VerticalVariations::VvarSideBearingOutline => (outline_rise, [(0, 0), (0, 0), (0, 0), (0, 0)]),
+                    // Left side bearing, advance, top (the vertical origin), bottom.
+                    _ => (0, [(0, 0), (0, 0), (0, origin_delta), (0, origin_delta - advance_delta)]),
+                };
+                let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, outline)).collect();
+                d.extend(phantom.map(|(x, y)| GlyphDelta::required(x, y)));
+                vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
+            } else {
+                vec![]
+            };
+            variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
         }
+        builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
     }
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
@@ -1845,6 +1904,127 @@ pub fn varied_vertical_metrics_font(advance_delta: i16, origin_delta: i16, kind:
         }
     }
     Some(builder.build())
+}
+
+/// [`varied_vertical_metrics_font`] (family [`VARIABLE_LIGATURE_CARET_FAMILY`], weight 400–700, the
+/// same `vhea` and `vmtx`) with `CFF2` outlines in place of `glyf`: [`VARIED_VERTICAL_GLYPH`] is a
+/// rectangle whose top, where its top side bearing puts its vertical origin at 0.88 em, a `blend`
+/// moves up by `top_delta` font units at 700, and every other glyph has no outline. With
+/// `vvar_advance`, a `VVAR` table changes the glyph's advance down the column by `advance_delta` at
+/// 700 and holds no top side bearing deltas. The font has no `VORG` and no `gvar`. `None` when it
+/// can't be built.
+pub fn cff2_vertical_metrics_font(advance_delta: i16, top_delta: i16, vvar_advance: bool) -> Option<Vec<u8>> {
+    use write_fonts::tables::variations::{
+        DeltaSetIndexMap, ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList,
+    };
+    use write_fonts::tables::vvar::Vvar;
+
+    let base = varied_vertical_metrics_font(0, 0, VerticalVariations::Gvar)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let n = font.maxp().ok()?.num_glyphs();
+    let target = source_sans_gid(VARIED_VERTICAL_GLYPH)?;
+    let top = 880_i16.checked_sub(font.vmtx().ok()?.side_bearing(GlyphId::new(u32::from(target)))?)?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"CFF2"), cff2_rectangle_table(n, target, top, top_delta)?);
+    if vvar_advance {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // Two delta sets of one 16-bit delta: none and the advance's.
+        let deltas = [0, advance_delta].into_iter().flat_map(i16::to_be_bytes).collect();
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(ItemVariationData::new(2, 1, vec![0], deltas))]);
+        let map = (0..n).map(|g| u32::from(g == target)).collect::<DeltaSetIndexMap>();
+        builder.add_table(&Vvar::new(store, Some(map), None, None, None)).ok()?;
+    }
+    let outlines = [Tag::new(b"glyf"), Tag::new(b"loca"), Tag::new(b"gvar")];
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) && !outlines.contains(&tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// A `CFF2` table of `glyphs` charstrings, all empty but `target`'s: a rectangle from (100, 0) to
+/// (500, `top`) whose top moves by `top_delta` font units at the axis maximum, through a `blend`
+/// with the one region (0 to 1, peak 1) of the table's item variation store. `None` when it can't
+/// be built.
+fn cff2_rectangle_table(glyphs: u16, target: u16, top: i16, top_delta: i16) -> Option<Vec<u8>> {
+    use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList};
+
+    // Charstring numbers as 16-bit integers (28), then the operator.
+    let op = |s: &mut Vec<u8>, args: &[i16], operator: &[u8]| {
+        for a in args {
+            s.push(28);
+            s.extend_from_slice(&a.to_be_bytes());
+        }
+        s.extend_from_slice(operator);
+    };
+    let mut rectangle = Vec::new();
+    op(&mut rectangle, &[100, 0], &[21]); // rmoveto
+    op(&mut rectangle, &[400], &[6]); // hlineto
+    op(&mut rectangle, &[top, top_delta, 1], &[16, 7]); // blend, vlineto
+    op(&mut rectangle, &[-400], &[6]); // hlineto, the outline closing back down the left side
+    // A CFF2 INDEX: a 32-bit count, then 4-byte offsets from 1 and the data.
+    let index = |items: &[&[u8]]| -> Option<Vec<u8>> {
+        let mut v = u32::try_from(items.len()).ok()?.to_be_bytes().to_vec();
+        if items.is_empty() {
+            return Some(v);
+        }
+        v.push(4);
+        let mut offset = 1_u32;
+        v.extend_from_slice(&offset.to_be_bytes());
+        for item in items {
+            offset += u32::try_from(item.len()).ok()?;
+            v.extend_from_slice(&offset.to_be_bytes());
+        }
+        items.iter().for_each(|item| v.extend_from_slice(item));
+        Some(v)
+    };
+    // DICT operands as 32-bit integers (29), so that offsets do not change the DICT's length.
+    let dict = |d: &mut Vec<u8>, args: &[usize], operator: &[u8]| -> Option<()> {
+        for a in args {
+            d.push(29);
+            d.extend_from_slice(&i32::try_from(*a).ok()?.to_be_bytes());
+        }
+        d.extend_from_slice(operator);
+        Some(())
+    };
+    let charstrings: Vec<&[u8]> = (0..glyphs).map(|g| if g == target { &rectangle[..] } else { &[][..] }).collect();
+    let charstrings = index(&charstrings)?;
+    let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+    let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(ItemVariationData::new(0, 0, vec![0], vec![]))]);
+    let store = write_fonts::dump_table(&store).ok()?;
+    let mut vstore = u16::try_from(store.len()).ok()?.to_be_bytes().to_vec();
+    vstore.extend_from_slice(&store);
+    let private = [139, 22]; // 0 vsindex
+    // The header (5 bytes), the top DICT (three operands of 5 bytes and four operator bytes) and the
+    // empty global subroutine INDEX (4 bytes), then the charstrings, the variation store, the font
+    // DICT INDEX and the private DICT.
+    let top_dict_length = 19;
+    let charstrings_at = 5 + top_dict_length + 4;
+    let vstore_at = charstrings_at + charstrings.len();
+    let fd_array_at = vstore_at + vstore.len();
+    let mut font_dict = Vec::new();
+    dict(&mut font_dict, &[private.len(), 0], &[18])?;
+    let private_at = fd_array_at + index(&[&font_dict])?.len();
+    font_dict.clear();
+    dict(&mut font_dict, &[private.len(), private_at], &[18])?;
+    let mut top_dict = Vec::new();
+    dict(&mut top_dict, &[charstrings_at], &[17])?;
+    dict(&mut top_dict, &[fd_array_at], &[12, 36])?;
+    dict(&mut top_dict, &[vstore_at], &[24])?;
+    if top_dict.len() != top_dict_length {
+        return None;
+    }
+    let mut table = vec![2, 0, 5];
+    table.extend_from_slice(&u16::try_from(top_dict_length).ok()?.to_be_bytes());
+    table.extend_from_slice(&top_dict);
+    table.extend_from_slice(&index(&[])?);
+    table.extend_from_slice(&charstrings);
+    table.extend_from_slice(&vstore);
+    table.extend_from_slice(&index(&[&font_dict])?);
+    table.extend_from_slice(&private);
+    Some(table)
 }
 
 /// [`ligature_caret_font`] with its one caret at x = `caret` font units and a `GPOS` `kern` single

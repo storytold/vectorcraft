@@ -256,6 +256,190 @@ fn spacing_guides_resize_snaps_the_moving_edge_to_equal_gaps() {
     assert!(ov.iter().any(magenta), "{ov:?}");
 }
 
+/// A resize between two neighbors moves only the dragged edge, so equal gaps are solved for that
+/// edge: the right edge dragged to 198 goes to 200, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_between_neighbors_solves_the_gap_for_the_moving_edge() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+}
+
+/// The right handle dragged past the left side flips the box, and its moving edge is then the
+/// left one: dragged to 99 it goes to 98, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_of_a_flipped_box_solves_the_gap_for_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 48.0, 230.0), Rect::new(150.0, 70.0, 200.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(99.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 98.0).abs() < 1e-9 && (out.x1 - 100.0).abs() < 1e-9, "{out:?}");
+}
+
+/// A spacing that would carry the dragged edge past the fixed one is passed over for the next
+/// nearest: the right edge of a 1 pt box dragged to 56 goes to 59, 5 pt from each neighbor, not
+/// back to 54.25, where the 9.75 pt gap beyond would repeat.
+#[test]
+fn spacing_guides_resize_skips_a_spacing_that_would_flip_the_box() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(64.0, 70.0, 100.0, 230.0), Rect::new(109.75, 70.0, 150.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(55.0, 100.0, 65.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(56.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 55.0).abs() < 1e-9 && (out.x1 - 59.0).abs() < 1e-9, "{out:?}");
+}
+
+/// The targets for resizing a selected rectangle over `moved` among rectangles over `others`.
+fn resize_targets(moved: Rect, others: &[Rect]) -> Targets {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let ids: Vec<_> = others
+        .iter()
+        .chain([&moved])
+        .map(|r| {
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(*r), Appearance::default_art())).unwrap();
+            id
+        })
+        .collect();
+    let s = Selection { objects: ids[others.len()..].to_vec(), ..Default::default() };
+    Targets::for_scale(&cx(&d, &s, &paint()))
+}
+
+/// A proportional drag of a side handle scales the box across too when a spacing moves the side.
+#[test]
+fn spacing_guides_keep_a_proportional_side_resize_uniform() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let t = resize_targets(r, &[Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)]);
+    let a = scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), true, false);
+    let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::Right, a, true, false, 4.0);
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!((out.width() - out.height()).abs() < 1e-9, "one scale for both axes: {out:?}");
+}
+
+/// A proportional corner has one scale: once its x is spaced, or in line with a target, a spacing
+/// along y does not pull it away again.
+#[test]
+fn spacing_guides_keep_the_first_axis_of_a_proportional_corner() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    // Equal gaps along y would put the bottom at 197.
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 47.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+    let spaced = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    let in_line = [Rect::new(200.0, 400.0, 240.0, 440.0), Rect::new(320.0, 400.0, 360.0, 440.0)];
+    for beside in [spaced, in_line] {
+        let t = resize_targets(r, &[above_and_below, beside].concat());
+        let a = scale_for_drag(r, Handle::BottomRight, Point::new(198.0, 198.0), true, false);
+        let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::BottomRight, a, true, false, 4.0);
+        let out = a.transform_rect_bbox(r);
+        assert!((out.x1 - 200.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{beside:?}: {out:?}");
+    }
+}
+
+/// The right handle of a box turned a quarter drags its bottom edge on the page: the gaps beside it
+/// that it cannot change are no snap, and the gaps above and below it are.
+#[test]
+fn spacing_guides_resize_of_a_quarter_turned_box_spaces_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    let on_page = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let bx = OrientedBox { angle: -90.0, rect: Rect::new(100.0, -200.0, 200.0, -100.0) };
+    let drag = scale_for_drag(bx.rect, Handle::Right, Point::new(198.0, -150.0), false, false);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(252.0, 70.0, 302.0, 230.0)];
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 50.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+
+    let (a, ov) = resize_targets(on_page, &beside).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    assert_eq!((a, ov.len()), (drag, 0), "{ov:?}");
+
+    let (a, ov) = resize_targets(on_page, &above_and_below).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    let out = (bx.to_doc() * a).transform_rect_bbox(bx.rect);
+    assert!((out.y0 - 100.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!(!ov.is_empty());
+}
+
+/// With strokes that scale, the edges that line up are inside the box the handle drags and the far
+/// one moves a little too. A gap repeated from two other objects lands exactly, also when it is
+/// farther than equal gaps either side that the far edge would leave again, which are no snap.
+#[test]
+fn spacing_guides_resize_of_inner_edges_marks_only_gaps_that_hold() {
+    use crate::bbox::scale_for_drag;
+    let (inner, outer) = (Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(95.0, 95.0, 205.0, 205.0));
+    let bx = OrientedBox::aligned(outer);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    // The right edge of `inner` dragged to `x`, among `beside` and the objects `beyond`.
+    let snap = |x: f64, beyond: &[Rect]| {
+        let handle = Point::new(95.0 + 110.0 * (x - 95.0) / 105.0, 150.0);
+        let drag = scale_for_drag(outer, Handle::Right, handle, false, false);
+        let t = resize_targets(inner, &[&beside[..], beyond].concat());
+        let (a, ov) = t.snap_scale_edges(&bx, Some((inner, false)), Handle::Right, drag, false, false, 4.0);
+        (a.transform_rect_bbox(inner).x1, ov)
+    };
+
+    let (x, ov) = snap(198.0, &[]);
+    assert!((x - 198.0).abs() < 1e-9 && ov.is_empty(), "{x}: {ov:?}");
+    for (from, beyond, to) in [(198.0, 350.0, 200.0), (200.9, 348.0, 202.0)] {
+        let (x, ov) = snap(from, &[Rect::new(beyond, 70.0, 400.0, 230.0)]);
+        assert!((x - to).abs() < 1e-9 && !ov.is_empty(), "as far from the next object as the one beyond it is: {x}, {ov:?}");
+    }
+}
+
 /// Preferences › Smart Guides › Display Options (#394): the colour, and Alignment Guides and
 /// Anchor/Path Labels off, change what shows and never where a point lands.
 #[test]
@@ -313,6 +497,110 @@ fn anchor_drag_targets_leave_out_what_moves() {
     assert_eq!(t.snap_point(Point::new(101.0, 99.0), 4.0).0, Point::new(100.0, 100.0), "in line with its neighbours, not on itself");
 }
 
+/// Art in a turned blend key gives its targets where the blend draws it, and none where it is
+/// stored: its anchors, edges, segments and bounds, and the box a moved object beside it in the
+/// key spaces itself evenly with.
+#[test]
+fn art_in_a_turned_blend_key_is_a_target_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, plain) = doc_with_rect();
+    let mut bar = |r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+    let (left, right) = (bar(Rect::new(60.0, 90.0, 90.0, 110.0)), bar(Rect::new(110.0, 90.0, 140.0, 110.0)));
+    let (left_id, right_id) = (left.id, right.id);
+    let key = Node::group(d.alloc_id(), vec![Arc::new(left), Arc::new(right)]);
+    let key_id = key.id;
+    let m = add_turned_blend_key(&mut d, key);
+    let blend = d.ancestry(key_id).unwrap()[1];
+    // The right bar's lower right corner, and where the quarter turn draws it.
+    let stored = Point::new(140.0, 110.0);
+    let drawn = m * stored;
+    assert!(drawn.distance(Point::new(90.0, 140.0)) < 1e-6, "{drawn:?}");
+    let near = |a: Point, b: Point| a.distance(b) < 1e-6;
+    let gives = |t: &Targets, at: Point| {
+        t.points.iter().any(|(p, _)| near(*p, at))
+            || t.xs.iter().chain(&t.ys).any(|(_, p, _)| near(*p, at))
+            || t.segments.iter().any(|(_, s)| near(s.start(), at) || near(s.end(), at))
+    };
+    let none = Selection::default();
+    for (name, t) in [
+        ("collect", Targets::collect(&d, &[], None)),
+        ("drawing", Targets::for_drawing(&d, &[], None, None)),
+        ("handle", Targets::for_handle(&d, plain)),
+        ("anchor drag", Targets::for_anchor_drag(&d, &none)),
+    ] {
+        assert!(gives(&t, drawn), "{name}: the drawn corner");
+        assert!(!gives(&t, stored), "{name}: the stored corner");
+        let (q, _) = t.snap_point(drawn + Vec2::new(1.0, 1.5), 4.0);
+        assert!(near(q, drawn), "{name}: {q:?}");
+        assert!(t.points.iter().any(|(p, k)| *k == Kind::Center && near(*p, Point::new(100.0, 125.0))), "{name}: the drawn center");
+    }
+    let around = |p: Point| Rect::from_center_size(p, (8.0, 8.0));
+    for root in [blend, key_id, right_id] {
+        let t = Targets::near(&d, &[root], around(drawn), true, false, false);
+        assert!(t.points.iter().any(|(p, _)| near(*p, drawn)), "{root:?}: the drawn corner");
+        let sides: Vec<_> = t.segments.iter().flat_map(|(_, s)| [(s.start(), s.end()), (s.end(), s.start())]).collect();
+        for to in [Point::new(110.0, 140.0), Point::new(90.0, 110.0)] {
+            assert!(sides.iter().any(|(a, b)| near(*a, drawn) && near(*b, to)), "{root:?}: the drawn side to {to:?}");
+        }
+        assert!(!gives(&Targets::near(&d, &[root], around(stored), true, false, false), stored), "{root:?}");
+    }
+    let boxes = object_boxes(&d, &[left_id], false);
+    let has = |r: Rect| boxes.iter().any(|b| near(b.origin(), r.origin()) && near(Point::new(b.x1, b.y1), Point::new(r.x1, r.y1)));
+    assert!(has(Rect::new(90.0, 110.0, 110.0, 140.0)), "{boxes:?}");
+    assert!(!has(Rect::new(110.0, 90.0, 140.0, 110.0)), "{boxes:?}");
+}
+
+/// A blend that holds none of the moved objects gives its spacing box with its keys where it draws
+/// them, on its layer, in a group, and in a group whose guide object is left out.
+#[test]
+fn spacing_boxes_measure_a_turned_blend_key_where_it_is_drawn() {
+    let (mut d, plain) = doc_with_rect();
+    let key = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 90.0, 140.0, 110.0)), Default::default());
+    let key_id = key.id;
+    add_turned_blend_key(&mut d, key);
+    let blend = d.ancestry(key_id).unwrap()[1];
+    // From the first key's left and top to the turned key's right and bottom. The key is stored out
+    // to x 140 and down to y 110.
+    let drawn = Rect::new(-210.0, -110.0, 110.0, 140.0);
+    let check = |d: &Document, skip_guides: bool, at: &str| {
+        let boxes = object_boxes(d, &[plain], skip_guides);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let same = |b: &Rect| near(b.x0, drawn.x0) && near(b.y0, drawn.y0) && near(b.x1, drawn.x1) && near(b.y1, drawn.y1);
+        assert!(matches!(&boxes[..], [b] if same(b)), "{at}: {boxes:?}");
+    };
+    check(&d, false, "on the layer");
+    let guide = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let (guide, blend) = (d.remove(guide).unwrap(), d.remove(blend).unwrap());
+    let (group, l) = (Node::group(d.alloc_id(), vec![guide, blend]), d.layers[0].id);
+    d.insert(Some(l), 0, group).unwrap();
+    check(&d, false, "in a group");
+    check(&d, true, "in a group without its guide");
+}
+
+/// An edge in a clip group that is a turned blend key gives its angle where it is drawn, cut to the
+/// mask as drawn.
+#[test]
+fn angle_guides_clip_edges_in_a_turned_blend_key_to_its_drawn_mask() {
+    let mut d = Document::new(500.0, 500.0);
+    let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(80.0, 90.0, 120.0, 110.0)), Default::default());
+    let mut edge = BezPath::new();
+    edge.move_to((60.0, 95.0));
+    edge.line_to((140.0, 105.0));
+    let edge = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&edge), Default::default());
+    let mut key = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(edge)]);
+    if let NodeKind::Group { clip, .. } = &mut key.kind {
+        *clip = true;
+    }
+    let m = add_turned_blend_key(&mut d, key);
+    let (a, b) = (m * Point::new(80.0, 97.5), m * Point::new(120.0, 102.5));
+    let (s, p) = (Selection::default(), paint());
+    for t in [Targets::for_angle_guides(&cx(&d, &s, &p), &[]), Targets::for_drawing(&d, &[], None, None)] {
+        let slanted: Vec<Line> =
+            t.angle_segments.iter().map(|(l, _)| *l).filter(|l| (l.p1.x - l.p0.x).abs() > 1e-3 && (l.p1.y - l.p0.y).abs() > 1e-3).collect();
+        assert!(matches!(slanted.as_slice(), [l] if l.p0.distance(a) < 1e-6 && l.p1.distance(b) < 1e-6), "{slanted:?}, want {a:?} {b:?}");
+    }
+}
+
 /// A Shaper Group's original shapes, which are not shown, are no targets: not their
 /// anchors, edges or segments, not their bounds as an object a moved face spaces itself evenly
 /// with, and not the anchors a transform tool's reference point snaps to on the selected group.
@@ -334,8 +622,8 @@ fn shaper_sources_are_no_targets() {
     assert!(!gives_corner(&Targets::for_handle(&d, face)));
     assert!(!object_boxes(&d, &[face], false).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
     let near = Rect::new(146.0, 296.0, 154.0, 304.0);
-    assert!(!gives_corner(&Targets::points_near(&d, &[g], near)));
-    assert!(gives_corner(&Targets::points_near(&d, &[b], near)));
+    assert!(!gives_corner(&Targets::near(&d, &[g], near, true, false, false)));
+    assert!(gives_corner(&Targets::near(&d, &[b], near, true, false, false)));
 }
 
 /// Art inside a hidden group or layer is no target, even while its own visibility is on: not
@@ -348,6 +636,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
+    let square_id = square.id;
     let mut inner = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     inner.visible = false;
     let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
@@ -362,7 +651,10 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     assert!(!gives(&Targets::collect(&d, &[], None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None), corner));
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), corner));
-    assert!(!gives(&Targets::points_near(&d, &[g], Rect::new(296.0, 296.0, 304.0, 304.0)), corner));
+    // From the shown group around it, and from the square itself, still selected.
+    for root in [g, square_id] {
+        assert!(!gives(&Targets::near(&d, &[root], Rect::new(296.0, 296.0, 304.0, 304.0), true, false, false), corner));
+    }
     // The shown rectangle on the same layer still is one, until the layer is hidden.
     let shown = Point::new(100.0, 100.0);
     assert!(gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), shown));
@@ -886,6 +1178,24 @@ fn changing_grid_force_invalidates_a_stationary_hover() {
     assert!(!snap.is_current(&near, &[]), "the cached hover must be refreshed without pointer movement");
     assert!(super::SnapSettings::of(&forced) != super::SnapSettings::of(&near));
     assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
+}
+
+#[test]
+fn nearby_snap_targets_can_take_precedence_over_grid() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let grid = ToolContext { snap_to_grid: true, smart_guides: false, ..cx(&doc, &selection, &paint) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let guides = ToolContext { smart_guides: true, ..preferred };
+    let near_anchor = Point::new(201.0, 199.0);
+    let at_anchor = Point::new(200.0, 200.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&grid, near_anchor, &[], None), Point::new(210.0, 210.0));
+    assert!(!snap.is_current(&preferred, &[]), "the preference invalidates cached targets");
+    assert_eq!(snap.hover(&preferred, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&guides, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&preferred, Point::new(222.0, 222.0), &[], None), Point::new(210.0, 210.0));
 }
 
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
@@ -1469,6 +1779,31 @@ fn angle_guides_include_the_stationary_original_only_while_copying() {
     let disabled = ToolContext { alignment_guides: false, ..context };
     assert!(edges.overlays(&disabled, turn, true).is_none());
     assert!(RotationEdges::begin(&disabled).is_none());
+}
+
+/// While a key that its blend turns is rotated, the angle guides match its edge as drawn: an edge
+/// stored at (80, 90)–(120, 110) is drawn at a right angle to that.
+#[test]
+fn rotation_angle_guides_match_the_drawn_edge_of_a_turned_blend_key() {
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut path = BezPath::new();
+        path.move_to(a);
+        path.line_to(b);
+        path
+    };
+    for (fixed, matches) in [(line((320.0, 300.0), (300.0, 340.0)), true), (line((300.0, 300.0), (340.0, 320.0)), false)] {
+        let mut doc = Document::new(500.0, 500.0);
+        angle_guide_path(&mut doc, &fixed, false);
+        let key = doc.alloc_id();
+        let edge = craft_geom::PathData::from_bezpath(&line((80.0, 90.0), (120.0, 110.0)));
+        add_turned_blend_key(&mut doc, Node::path(key, edge, vectorcraft_doc::Appearance::default_art()));
+        let mut selection = Selection::default();
+        selection.objects.push(key);
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut edges = RotationEdges::begin(&context).unwrap();
+        assert_eq!(edges.overlays(&context, Affine::IDENTITY, false).is_some(), matches, "{fixed:?}");
+    }
 }
 
 #[test]

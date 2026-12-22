@@ -55,6 +55,9 @@ pub struct Hooks<'a> {
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
     /// separate art, before an envelope maps it (`None` when it has no such clip).
     pub separate_clip: Outliner<'a>,
+    /// Mark the groups that hold the copies of distorted Repeaters
+    /// ([`crate::NodeExtras::repeater_copies`]).
+    pub mark_repeater_copies: bool,
 }
 
 impl Hooks<'_> {
@@ -95,7 +98,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
-const MAX_HOOK_DEPTH: u32 = 16;
+pub const MAX_HOOK_DEPTH: u32 = 16;
 
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
@@ -640,12 +643,21 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     }
     match &n.kind {
         NodeKind::Blend { children, spec } => {
-            if let Some(charge) = hooks.reserve
-                && !charge(blend_cost(children, spec))
-            {
-                return vec![];
+            let mut counted = None;
+            if let Some(charge) = hooks.reserve {
+                // Counting can turn the keys' strokes, so reserve the keys in both budgets before it.
+                let keys_cost = blend_cost(children, &[]);
+                if !charge(keys_cost) || !PlacementBudget::reserve(keys_cost) {
+                    return vec![];
+                }
+                let blend = crate::blend::CountedBlend::new(children, spec);
+                if !charge(blend_cost(children, &blend.steps).saturating_sub(keys_cost)) {
+                    return vec![];
+                }
+                counted = Some(blend);
             }
-            crate::blend::blend_expand_with(children, spec, PlacementBudget::active().then_some(PlacementBudget::reserve)).unwrap_or_default()
+            let placing = PlacementBudget::active().then_some(PlacementBudget::reserve as fn(usize) -> bool);
+            crate::blend::blend_expand_with(children, spec, counted, placing).unwrap_or_default()
         }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => {
@@ -670,6 +682,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 && let [group] = art.as_mut_slice()
             {
                 group.id = n.id;
+                if hooks.mark_repeater_copies {
+                    group.extras_mut().repeater_copies = true;
+                }
             }
             art
         }
@@ -685,25 +700,31 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     }
 }
 
-/// Reserve all key copies and bound the size of each interpolated step before preparing the pairs.
-fn blend_cost(keys: &[Arc<Node>], spec: &crate::BlendSpec) -> usize {
+/// Reserve all key copies and bound the size of each interpolated step, `steps` of them between
+/// each pair of keys, before making any.
+fn blend_cost(keys: &[Arc<Node>], steps: &[usize]) -> usize {
     let keys_cost = keys.iter().map(|k| k.count_with_masks()).sum::<usize>();
     keys.windows(2)
-        .zip(crate::blend::blend_steps(keys, spec))
-        .filter(|(_, steps)| *steps != 0)
+        .zip(steps)
+        .filter(|(_, steps)| **steps != 0)
         .fold(keys_cost, |total, (pair, steps)| total.saturating_add(steps.saturating_mul(blend_step_cost(&pair[0], &pair[1]))))
 }
 
+/// Bound the objects held by one step using the same member pairs as interpolation.
 fn blend_step_cost(a: &Node, b: &Node) -> usize {
+    if let Some(pairs) = crate::blend::member_pairs_of(a, b) {
+        return pairs.into_iter().fold(1usize, |total, (a, b)| {
+            let cost = match (a, b) {
+                (Some(x), Some(y)) => blend_step_cost(x, y),
+                // An unmatched member interpolates against its collapsed copy, so it can expand as a
+                // pair of itself does (a compound split into one member per contour).
+                (Some(n), None) | (None, Some(n)) => blend_step_cost(n, n).max(n.count_with_masks()),
+                (None, None) => 0,
+            };
+            total.saturating_add(cost)
+        });
+    }
     match (&a.kind, &b.kind) {
-        // Paired groups may retain members from both keys.
-        (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
-            let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
-            // An unmatched member interpolates against its collapsed copy, so it can expand as a
-            // pair of itself does (a compound split into one member per contour).
-            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| blend_step_cost(n, n).max(n.count_with_masks())).sum::<usize>();
-            1 + paired + rest
-        }
         // Compound interpolation can split the contours into individual members.
         (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
             let contours = |nodes: &[Arc<Node>]| nodes.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
@@ -893,6 +914,15 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How often [`Generating::charge`] has refused objects on this thread.
+    static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often live evaluation on this thread has left art out because it would make more objects
+/// than its budget takes. A caller compares the count before and after an evaluation to learn
+/// whether the art is complete.
+pub fn generation_refusals() -> u64 {
+    GENERATION_REFUSALS.get()
 }
 
 std::thread_local! {
@@ -982,20 +1012,21 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        if !PlacementBudget::reserve(n) {
-            return false;
-        }
-        match GENERATED_LEFT.get() {
-            None => true,
-            Some(left) => {
-                GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                if n > left {
-                    PlacementBudget::refuse();
-                    return false;
+        let fits = PlacementBudget::reserve(n)
+            && match GENERATED_LEFT.get() {
+                None => true,
+                Some(left) => {
+                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+                    if n > left {
+                        PlacementBudget::refuse();
+                    }
+                    n <= left
                 }
-                true
-            }
+            };
+        if !fits {
+            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
+        fits
     }
 }
 
@@ -1319,16 +1350,20 @@ mod tests {
         let blend = NodeKind::Blend { children: vec![key.clone(), key], spec: Box::new(spec) };
         for kind in [repeat, blend] {
             let node = Node::new(NodeId(3), kind);
-            let charged = std::cell::Cell::new(0);
-            let references = Arc::strong_count(&mask_art);
-            let reserve = |nodes| {
-                assert_eq!(Arc::strong_count(&mask_art), references, "reserve before copying the keys or source");
-                charged.set(charged.get() + nodes);
-                nodes == 0
-            };
-            assert!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }).is_empty());
             let generated = expand_live(&node).iter().map(Node::count_with_masks).sum::<usize>();
-            assert!(generated > 0 && generated <= charged.get());
+            let references = Arc::strong_count(&mask_art);
+            // Room for one node fewer than it generates is refused, and so is no room at all.
+            for room in [generated - 1, 0] {
+                let charged = std::cell::Cell::new(0);
+                let reserve = |nodes| {
+                    assert!(charged.get() <= room, "stop after the first refusal");
+                    assert_eq!(Arc::strong_count(&mask_art), references, "reserve before copying the keys or source");
+                    charged.set(charged.get() + nodes);
+                    charged.get() <= room
+                };
+                assert!(expand_live_hooks(&node, Hooks { reserve: Some(&reserve), ..Default::default() }).is_empty());
+                assert!(charged.get() > room);
+            }
         }
     }
 }

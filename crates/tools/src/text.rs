@@ -56,7 +56,7 @@ use missing::PendingEdit;
 #[cfg(test)]
 use plain::char_range_to_bytes;
 use plain::common_affixes;
-pub use plain::step_key;
+pub use plain::{step_key, surrounding_byte_ranges};
 pub use ports::{PORT_RISE_PX, PORTS_MAX, Port, PortMarks, PortState, port_centre, port_states, ported, ports_shown, push_port, thread_ports};
 pub(crate) use ports::{port_at, port_near};
 use side::PathSide;
@@ -902,8 +902,14 @@ impl TypeTool {
             }
             "batch.rollBack" => {
                 if let Some(s) = self.batches.pop()
-                    && s.editing == self.editing
+                    && s.editing.is_some()
                 {
+                    // A step moved the edit to another frame (Change Case selects characters that
+                    // flowed into the next frame): the rollback puts the document back, and the edit
+                    // goes back to the frame it was in.
+                    if let Some(id) = s.editing.filter(|id| self.editing != Some(*id)) {
+                        self.start_editing(id, s.caret);
+                    }
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
                     (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
                 }

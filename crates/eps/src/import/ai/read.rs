@@ -572,6 +572,9 @@ struct Reader<'a> {
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`) came since: its name and opacity mask still follow.
     image_tail: bool,
+    /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
+    /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
+    mask_tail: bool,
     nodes: usize,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
@@ -726,6 +729,11 @@ struct Reader<'a> {
     obj_hidden: bool,
     /// The names of text objects, by their slot's id.
     slot_names: HashMap<NodeId, String>,
+    /// The painted frame just read, of the text object whose dictionary is open, and whether its art
+    /// sets a transparency of its own.
+    painted_frame: Option<(Node, bool)>,
+    /// [`Self::painted_frame`] of each text object, by its slot's id.
+    painted_frames: HashMap<NodeId, (Node, bool)>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
@@ -903,6 +911,7 @@ impl<'a> Reader<'a> {
             foreign_data: None,
             after_object: false,
             image_tail: false,
+            mask_tail: false,
             nodes: 0,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
@@ -973,6 +982,8 @@ impl<'a> Reader<'a> {
             done: false,
             obj_hidden: false,
             slot_names: HashMap::new(),
+            painted_frame: None,
+            painted_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),

@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -472,8 +472,41 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::styles_unread;
+    use super::{Brushes, matches_plain_style, matching_pattern, styles_unread};
+    use craft_geom::{Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StyleLibrary, TextObject};
     use vectorcraft_eps::STYLES_UNREAD;
+
+    #[test]
+    fn library_patterns_match_measured_type_but_not_other_text() {
+        let text = |id, content, measured| {
+            let mut t = TextObject::point(Point::ZERO, content, CharStyle::default());
+            if measured {
+                t.cached_bounds = Some(Rect::new(0.0, 0.0, 20.0, 10.0));
+            }
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let pattern = PatternDef::new("Letters", vec![text(10, "Hi", false)]);
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { name: "Measured".into(), art: vec![text(20, "Hi", true)], ..pattern.clone() });
+        let style = |name| {
+            let mut appearance = Appearance::default();
+            appearance.set_fill(vectorcraft_doc::pattern::pattern_paint(name));
+            GraphicStyle::new("Letters", appearance)
+        };
+        let wanted = style("Letters");
+        let have = style("Measured");
+        let mut lib = StyleLibrary { patterns: vec![pattern], ..Default::default() };
+        let brushes = Brushes::new(&d, &lib);
+        assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Measured"));
+        assert!(matches_plain_style(&d, &lib, &brushes, &have, &wanted));
+
+        lib.patterns[0].art = vec![text(30, "Bye", false)];
+        let brushes = Brushes::new(&d, &lib);
+        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none());
+        assert!(!matches_plain_style(&d, &lib, &brushes, &have, &wanted));
+    }
 
     #[test]
     fn only_the_files_own_unread_style_note_refuses_its_library() {

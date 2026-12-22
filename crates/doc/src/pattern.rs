@@ -11,6 +11,7 @@
 //! **Repeats.** A [`RepeatSpec`] holds source art and a radial / grid / mirror arrangement; the
 //! instances are the source under [`repeat_transforms`] (evaluated on demand like blends).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -593,8 +594,8 @@ pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
 }
 
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
-/// everything inside it, and the art stays where it is. A generated art object keeps the move, so
-/// its art drawn again has its tiles moved too.
+/// everything inside it, the art of a linked opacity mask included, and the art stays where it is.
+/// A generated art object keeps the move, so its art drawn again has its tiles moved too.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     transform_pattern_paints(n, m);
     if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
@@ -602,6 +603,11 @@ pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     }
     for c in n.children_mut().into_iter().flatten() {
         transform_patterns_only(Arc::make_mut(c), m);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && mask.linked
+    {
+        transform_patterns_only(Arc::make_mut(&mut mask.art), m);
     }
 }
 
@@ -990,8 +996,7 @@ impl Placing {
     /// turns them with the guide.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        // A tone turn in stretched grid axes stretches the copy unevenly.
-        let even = !tone_turns(grid) || grid.backdrop.tone_aspect == 1.0;
+        let even = !tone_shears(grid);
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
             return if tone_turns(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
@@ -1181,6 +1186,12 @@ fn finite_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> 
 fn tone_turns(grid: &RepeaterGrid) -> bool {
     let backdrop = &grid.backdrop;
     backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 && backdrop.sample.is_some()
+}
+
+/// Whether a Repeater's backdrop can shear its copies: a tone turn in stretched grid axes stretches
+/// the copy unevenly.
+fn tone_shears(grid: &RepeaterGrid) -> bool {
+    tone_turns(grid) && grid.backdrop.tone_aspect != 1.0
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.
@@ -1618,6 +1629,30 @@ impl RepeatSpec {
         }
     }
 
+    /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
+    /// visible paint.
+    fn samples_colors(&self) -> bool {
+        use crate::repeater::BackdropMode;
+        matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
+            || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    }
+
+    /// Whether the copies can be scaled unevenly or sheared.
+    pub fn shears_copies(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(g) if tone_shears(g))
+    }
+
+    /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
+    /// that a copy samples.
+    pub fn repeated_as_painted(&self) -> Cow<'_, [Arc<Node>]> {
+        let mut art = Cow::Borrowed(self.repeated());
+        if self.samples_colors() {
+            let black = Paint::solid(Color::BLACK);
+            art.to_mut().iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
+        }
+        art
+    }
+
     /// The source selected by a placement, or the complete source when it carries no selection.
     pub(crate) fn instance_art(&self, source: Option<usize>) -> &[Arc<Node>] {
         match source {
@@ -1771,24 +1806,32 @@ impl RepeatSpec {
 
     /// Whether the source, boundary, and options produce finite copy transforms within the work limit.
     pub fn repeater_fit_valid(&self) -> bool {
-        self.repeater_fit_valid_in(None)
+        self.repeater_fit_count(None).is_some()
     }
 
     /// The same check with the actual art of symbols available for Template placement.
     pub fn repeater_fit_valid_with_doc(&self, doc: &Document) -> bool {
-        self.repeater_fit_valid_in(Some(&doc.symbol_boxes()))
+        self.repeater_fit_count_with_doc(doc).is_some()
     }
 
-    fn repeater_fit_valid_in(&self, symbols: Option<&SymbolBoxes<'_>>) -> bool {
-        let RepeatKind::Repeater(grid) = &self.kind else { return true };
+    /// The copy count retained by a valid Repeater layout, up to the layout's copy limit.
+    pub fn repeater_fit_count_with_doc(&self, doc: &Document) -> Option<usize> {
+        self.repeater_fit_count(Some(&doc.symbol_boxes()))
+    }
+
+    fn repeater_fit_count(&self, symbols: Option<&SymbolBoxes<'_>>) -> Option<usize> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return Some(0) };
         let count = NestedCount::new(None).with_template_symbols(symbols);
         if let Some(sources) = self.template_sources(&count) {
-            return !sources.interrupted && self.template_placements(grid, &sources, None).is_some();
+            if sources.interrupted {
+                return None;
+            }
+            return self.template_placements(grid, &sources, None).map(|copies| copies.len());
         }
         let (bounds, _) = self.budget_source_bounds(&count);
-        let Some(source) = self.source_in_frame(grid, bounds, &count).ok().flatten() else { return false };
-        let Some((path, rule)) = self.layout_outline(grid) else { return false };
-        crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).is_some()
+        let source = self.source_in_frame(grid, bounds, &count).ok().flatten()?;
+        let (path, rule) = self.layout_outline(grid)?;
+        crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).map(|copies| copies.len())
     }
 
     /// Lay out a Template from its measured named sources. `None` when the layout is refused.

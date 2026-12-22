@@ -12,6 +12,7 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod font_menu;
 mod stop_popover;
 mod tool_rail;
 mod typing_focus;
@@ -56,7 +57,7 @@ impl Harness {
 
     /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
-        let out = crate::testing::sound_app_frame(&mut self.app, &self.ctx, input);
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         let update = out.platform_output.accesskit_update;
         self.focus = update.as_ref().map(|update| update.focus);
         self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
@@ -128,7 +129,7 @@ impl Harness {
         self.ctx.data_mut(|d| d.insert_temp(flag, true));
         self.time += 0.05;
         let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
-        let out = crate::testing::sound_app_frame(&mut self.app, &self.ctx, input);
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         let passes = out.platform_output.num_completed_passes;
         let update = out.platform_output.accesskit_update;
         self.focus = update.as_ref().map(|update| update.focus);
@@ -255,6 +256,7 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let properties = h.tab("properties").expect("the main column's tabs are drawn");
     let swatches = h.icon("swatches").expect("the icon column is drawn");
     assert!(swatches.right() <= properties.left(), "the icon column is inside the main column");
+    assert!(h.icon("attributes").is_some_and(|rect| rect.is_positive()), "Attributes is visible in the default icon column");
     // The canvas takes the rest and gets the pointer: the Rectangle tool draws on it.
     let canvas = h.canvas();
     assert!(canvas.right() <= swatches.left() + 1.0 && canvas.width() > 800.0);
@@ -854,7 +856,7 @@ fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
 fn a_panel_that_opens_floating_leaves_the_docked_tabs_as_they_were() {
     let mut h = Harness::new();
     assert_eq!(front_of_group(&h.layout(), "properties").as_deref(), Some("properties"));
-    for panel in ["openType", "docInfo", "attributes", "imageTrace"] {
+    for panel in ["openType", "docInfo", "imageTrace"] {
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         h.frame(vec![]);
         let layout = h.layout();
@@ -2161,7 +2163,7 @@ fn the_docked_tools_card_keeps_its_rounded_top_corners() {
             let mut shapes = Vec::new();
             for frame in 0..4 {
                 let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
-                shapes = crate::testing::sound_app_frame(&mut app, &ctx, input).shapes;
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
             }
             let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
             let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
@@ -2394,6 +2396,25 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
     }
+}
+
+#[test]
+fn the_window_menu_opens_attributes_in_its_default_icon_group() {
+    let mut h = Harness::new();
+    h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("attributes"), "the command activates the requested tab");
+    h.frames(2);
+    let layout = h.layout();
+    assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
+    assert!(floating_window(&layout, "attributes").is_none());
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"));
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.open_panel.is_none(), "the same Window menu command still closes the flyout");
 }
 
 /// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
@@ -2687,6 +2708,10 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
             let body = rect.height() - sizes.strip;
             assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
         }
+        if group.panels.iter().any(|panel| panel == "glyphs") {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= GLYPHS_MIN_HEIGHT - 0.5, "the Glyphs group keeps {body} pt below its tabs");
+        }
     }
     // A panel outside the list groups still fits a shorter cell.
     let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
@@ -2694,6 +2719,16 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+#[test]
+fn the_glyphs_flyout_has_room_for_the_grid() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 10, "y": 40, "text": "A", "font": "Source Sans 3"})).unwrap();
+    h.app.ui.open_panel = Some("glyphs".into());
+    h.frames(8);
+    let grid = h.named("Glyphs", egui::accesskit::Role::ListBox).expect("the glyph grid is shown");
+    assert!(grid.height() >= 32.0, "the glyph grid has at least a row of space: {grid:?}");
 }
 
 thread_local! {

@@ -578,9 +578,12 @@ fn cmd_alt_l_opens_new_layer_options() {
     assert_eq!(layers(&app), 1, "nothing is added before OK");
     answer(&mut app, &ctx, false);
     assert_eq!(layers(&app), 1, "Cancel adds none");
+    // The dialog showed in the frame of its key: the next frame draws the window without it.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+Alt+L");
     answer(&mut app, &ctx, true);
     assert_eq!(layers(&app), 2, "OK adds the layer");
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+L");
     assert!(open(&app).is_empty(), "Cmd+L opens no dialog");
     assert_eq!(layers(&app), 3, "and adds a layer");
@@ -868,6 +871,27 @@ fn the_footer_counts_the_layers() {
     panel.app().session.execute("layer.new", &json!({})).unwrap();
     panel.frame();
     assert!(panel.shows("2 Layers") && !panel.shows("1 Layer"));
+}
+
+#[test]
+fn footer_disables_unavailable_actions_and_enables_valid_targets() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Locate Object"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+    assert!(!panel.enabled("Delete Selection"));
+
+    panel.app().session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Locate Object"));
+    assert!(panel.enabled("Make/Release Clipping Mask"));
+
+    panel.app().session.execute("layer.new", &json!({})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Selection"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
 }
 
 /// Names object `id` `name`, so its target circle is "Target {name}".
@@ -1521,6 +1545,34 @@ fn row_menu_locate_object_finds_the_canvas_selection() {
     assert_eq!(rows_of(&panel.app()), vec![b], "the selected object's row, not the guide's");
 }
 
+/// From the top-layer row menu, Locate Object scrolls the selected artwork's offscreen row into view.
+#[test]
+fn layer_row_menu_locate_object_scrolls_to_the_selected_artwork() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, layer, [bottom, _]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, bottom, "Located artwork");
+    for i in 0..30 {
+        app.run("shape.rectangle", json!({"x": i * 3, "y": 80, "width": 10, "height": 10})).unwrap();
+    }
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [bottom.0]})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    panel.exact_window(egui::vec2(360.0, 240.0));
+    panel.frame();
+    assert!(!panel.shows("Located artwork") || !panel.in_view("Located artwork"), "the selected object's row starts offscreen");
+    row_menu_on(&mut panel, "Art");
+    assert!(panel.menu_item_enabled("Locate Object"));
+    panel.click_menu_item("Locate Object");
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert_eq!(rows_of(&panel.app()), vec![bottom]);
+    assert!(panel.in_view("Located artwork"), "Locate Object scrolls the selected artwork into view");
+}
+
 /// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
 /// Asset Export panel with it selected. Picking it again adds no asset and no undo step and still shows it. An empty
 /// layer's entries are off; a layer holding only a path made into a guide has art to collect.
@@ -1951,6 +2003,20 @@ fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
             assert_ne!(x, y, "all four actual cell looks differ");
         }
     }
+}
+
+/// A blend shows the appearance mark once it has a stroke of its own, as a group does.
+#[test]
+fn a_blend_with_its_own_stroke_shows_the_appearance_mark() {
+    let (mut app, _, [a, b]) = two_rects();
+    let made = app.session.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(made["id"].as_u64().unwrap());
+    // A new blend has Knockout Group on, which shows the mark by itself.
+    app.session.execute("transparency.set", &json!({"ids": [blend.0], "knockout": "neutral"})).unwrap();
+    let styled = |app: &VectorcraftApp| super::rows::has_styled_target(app.session.active().unwrap().doc.node(blend).unwrap());
+    assert!(!styled(&app), "the blend has no appearance of its own");
+    app.session.execute("appearance.addStroke", &json!({"ids": [blend.0]})).unwrap();
+    assert!(styled(&app));
 }
 
 /// Hover and accessibility explain the mark without replacing the contextual row name; the same

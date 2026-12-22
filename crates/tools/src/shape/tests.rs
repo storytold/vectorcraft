@@ -1519,6 +1519,27 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 }
 
+/// The common tangent of a circle and an ellipse that a blend draws turned touches the ellipse where
+/// it is drawn, whichever of the two the line starts on.
+#[test]
+fn a_line_takes_the_tangent_of_a_turned_blend_key_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = doc_with_paths(vec![circle(Point::new(300.0, 100.0), 40.0)]);
+    // Stored 80 wide and 40 high about (100, 100), drawn 40 wide and 80 high.
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(60.0, 80.0, 140.0, 120.0));
+    let key = Node::path(d.alloc_id(), ellipse, Appearance::default_art());
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (on_ellipse, on_circle) = (Point::new(100.0, 60.0), Point::new(300.0, 60.0));
+    // 30° round from the top of each.
+    let (from_ellipse, from_circle) = (Point::new(110.0, 100.0 - 20.0 * 3f64.sqrt()), Point::new(280.0, 100.0 - 20.0 * 3f64.sqrt()));
+    for (press, start, end) in [(from_ellipse, on_ellipse, on_circle), (from_circle, on_circle, on_ellipse)] {
+        let ((a, b), _) = line_drag(&c, press, Point::new(200.0, 50.0), end + Vec2::new(0.4, 0.4), Mods::default());
+        assert!((a - start).hypot() < 0.05 && (b - end).hypot() < 0.05, "{a:?} {b:?}, want {start:?} {end:?}");
+    }
+}
+
 /// No tangent snap when the second path bends inward somewhere (a crescent), or when the press
 /// snapped to an anchor of other art lying beside the first circle: the start stays where the
 /// press put it.
@@ -1610,7 +1631,7 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
     // A whole live ellipse's pie widgets sit 12 px right of (300, 150).
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert_eq!(t.cursor(&c, Point::new(312.0, 150.0), Mods::default()), Cursor::ArrowHollow);
@@ -1727,7 +1748,7 @@ fn hidden_shape_widgets_do_not_answer_a_shape_tool() {
     let xf = Affine::translate((100.0, 100.0));
     let p = paint();
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1783,7 +1804,7 @@ fn a_tool_switch_cancels_a_widget_drag() {
     };
     let xf = Affine::translate((100.0, 100.0));
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1899,7 +1920,7 @@ fn a_double_click_on_a_corner_widget_shows_the_transform_panel() {
     let mut t = ShapeTool::new("rectangle");
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y)).is_empty());
     // A live ellipse's pie widget, 12 px right of (300, 150), is not a corner widget.
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert!(double_click(&mut t, &c, Point::new(312.0, 150.0)).iter().all(Vec::is_empty));
@@ -2011,6 +2032,32 @@ fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
         let shown =
             t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
         assert_eq!(shown, ticks, "{ticks_on}");
+    }
+}
+
+/// #13044: with Smart Guides › Level Guides While Rotating on, a shape tool's turn from a corner of
+/// the selection's box that comes near putting a side of the selected triangle level takes that
+/// turn and shows a line through the side; off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(28f64.to_radians()) * (outside - centre).hypot();
+    let level = -(30f64.atan2(100.0).to_degrees());
+    for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+        let c = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, lines, "{on}");
     }
 }
 

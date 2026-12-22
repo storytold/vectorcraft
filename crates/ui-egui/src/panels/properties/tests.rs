@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -150,6 +186,28 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 /// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
+#[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
 #[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
@@ -828,6 +886,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
 }
 
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
+}
+
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100, "artboards": count})).unwrap();
@@ -1367,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1598,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
@@ -2564,6 +2652,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     panel.app().run("guide.select", json!({"indexes": [v], "toggle": true})).unwrap();
     panel.frame();
     assert!(!panel.shows("Guides") && panel.shows("Width"));
+}
+
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
 }
 
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),

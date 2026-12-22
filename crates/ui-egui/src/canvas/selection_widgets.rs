@@ -158,16 +158,10 @@ impl Layout {
     ) -> Self {
         let mut l = Layout::default();
         let at = |p: Point| view.to_screen(p);
-        // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
-        let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
-        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
-        let centre_reach = (cx.point_tol() * cx.zoom) as f32;
-        let centres: Vec<(Pos2, f32)> = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach)).collect();
-        let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
-
         if show.nine
             && let Some(e) = cx.doc.edited_nine_slice()
         {
+            let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);
             for (_, a, b) in e.lines() {
                 let ends = [at(a), at(b)];
                 if ends.iter().all(|p| p.is_finite()) {
@@ -186,6 +180,11 @@ impl Layout {
             l.item(Widget::Shaper, HitShape::circle(c, shaperwidget::RADIUS_PX + 1.0), arrow, 0);
         }
         if show.selecting && cx.show_bbox {
+            // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
+            let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
+            let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
+            let centre_reach = (cx.point_tol() * cx.zoom) as f32;
+            let centres: Vec<(Pos2, f32)> = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach)).collect();
             l.repeat_widgets(cx, view, &boxes, &centres, repeater_drag, radial_drag);
             if show.trace && !cx.outline {
                 l.trace_divider(cx, view, boxes.iter().copied().chain(centres).collect());
@@ -211,16 +210,16 @@ impl Layout {
                 let line = HitShape::polyline_within(ends.to_vec(), false, mirror::REACH);
                 self.item(Widget::Mirror, HitShape::excluding(line, boxes.to_vec()), tool_cursor(vectorcraft_tools::Cursor::Move), 0);
                 for (end, doc_end) in ends.iter().zip(axis.ends) {
-                    if let Some(c) = mirror::cursor(cx, doc_end) {
+                    if let Some(c) = axis.cursor_at(cx, doc_end) {
                         self.item(Widget::Mirror, HitShape::circle(*end, mirror::END_REACH), tool_cursor(c), 1);
                     }
                 }
                 self.item(Widget::Mirror, HitShape::circle(centre, mirror::REACH), tool_cursor(vectorcraft_tools::Cursor::Move), 1);
             }
         }
-        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
+        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom) {
             let half = f64::from(repeat_grid::SLIDER_HALF) / cx.zoom;
-            for (part, p) in g.parts() {
+            for (part, p) in g.parts_iter() {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -230,7 +229,7 @@ impl Layout {
                     [at(p - along), at(p + along)]
                 });
                 self.grid.push(GridMark { at: c, bar });
-                if let Some(cursor) = repeat_grid::cursor(cx, p) {
+                if let Some(cursor) = g.cursor_at(cx, p) {
                     let disc = HitShape::circle(c, repeat_grid::REACH as f32);
                     self.item(Widget::Grid, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }
@@ -252,14 +251,14 @@ impl Layout {
                 }
             }
         }
-        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom)
+        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom)
             .map(|h| h.with_center(radial_drag.map_or(cx.radial_repeat_center, repeat_radial::RadialDrag::center_handle)))
         {
             let centre = at(h.center);
             let r = (h.radius * cx.zoom) as f32;
             let circle = (centre.is_finite() && r.is_finite() && r > 0.5 && r < 20_000.0).then_some((centre, r));
             let mut mark = RadialMark { circle, handles: vec![] };
-            for (part, p) in if radial_drag.is_some() { h.held_parts() } else { h.parts() } {
+            for (part, p) in h.parts_iter(radial_drag.is_some()) {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -276,7 +275,7 @@ impl Layout {
                     // center point, as the tool's hit test does.
                     let holes = boxes.iter().chain(centres).copied().collect();
                     (HitShape::excluding(disc, holes), repeat_radial::part_cursor(cx, &h, part))
-                } else if let Some(cursor) = repeat_radial::cursor(cx, p) {
+                } else if let Some(cursor) = h.cursor_at(cx, p) {
                     (HitShape::excluding(disc, boxes.to_vec()), cursor)
                 } else {
                     continue;

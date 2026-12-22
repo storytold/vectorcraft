@@ -227,6 +227,28 @@ pub struct DimensionOptions {
     pub text_offset: f64,
 }
 
+/// The Dimension Tool Options that can be stored with a document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionMeasurement {
+    pub units: LengthUnit,
+    pub precision: usize,
+    pub scale: String,
+}
+
+impl DimensionMeasurement {
+    pub fn from_options(options: &DimensionOptions) -> Self {
+        Self { units: options.units, precision: options.precision, scale: options.scale.clone() }
+    }
+
+    /// Keep using application defaults if a file has invalid measurement settings.
+    pub fn apply_to(&self, options: &mut DimensionOptions) {
+        let candidate = DimensionOptions { units: self.units, precision: self.precision, scale: self.scale.clone(), ..options.clone() };
+        if candidate.validate().is_ok() {
+            *options = candidate;
+        }
+    }
+}
+
 impl Default for DimensionOptions {
     fn default() -> Self {
         // The document's own type defaults: a font every build has, black, in points.
@@ -569,13 +591,13 @@ fn path_points(path: &PathData, handles: bool) -> impl Iterator<Item = PathPoint
 fn spanning(points: impl Iterator<Item = PathPoint> + Clone) -> Option<[PathPoint; 3]> {
     let first = points.clone().next()?;
     let o = first.3;
-    let second = points.clone().max_by(|x, y| x.3.distance(o).total_cmp(&y.3.distance(o)))?;
+    let (second, _) = points.clone().map(|p| (p, p.3.distance(o))).max_by(|a, b| a.1.total_cmp(&b.1))?;
     let u = second.3 - o;
     let span = u.hypot();
     if !span.is_finite() || span <= 1e-6 {
         return None;
     }
-    let third = points.max_by(|x, y| u.cross(x.3 - o).abs().total_cmp(&u.cross(y.3 - o).abs()))?;
+    let (third, _) = points.map(|p| (p, u.cross(p.3 - o).abs())).max_by(|a, b| a.1.total_cmp(&b.1))?;
     Some([first, second, third])
 }
 
@@ -745,6 +767,29 @@ pub struct Dimension {
     /// it into a new placement unless the measured art moved too.
     #[serde(skip)]
     pub moved: Option<Vec2>,
+    /// In a CMYK document, the saved separations of the line, extension and label option colors.
+    /// Redraws reuse them while the option colors stay the same. Profile conversions update them.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub inks: DimensionInks,
+}
+
+/// An option color of a dimension and the CMYK color it was converted to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionInk {
+    pub option: [u8; 3],
+    pub color: vectorcraft_color::Color,
+}
+
+/// The CMYK colors of a dimension's line, extension lines and label ([`Dimension::inks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DimensionInks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<DimensionInk>,
 }
 
 impl Dimension {

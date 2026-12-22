@@ -87,8 +87,11 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
-                *on = closed_where_ends_meet(path.clone());
-                *region = path.bounds().map(|r| r.inflate(size * 1.5, size * 1.5));
+                // Stretched or mirrored type on a path keeps its path in its own space, and stands
+                // off it by as much as the stretch takes it.
+                *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                let reach = size * 1.5 * text.xf.spectral_norm();
+                *region = path.bounds().map(|r| r.inflate(reach, reach));
             }
             TextKind::Point => {}
         }
@@ -96,7 +99,7 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
 }
 
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
-/// document can't make it (no story, a frame of a kind it doesn't read, mirrored type, no text).
+/// document can't make it (no story, a frame of a kind it doesn't read, type with no size, no text).
 pub(super) fn make_slots(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
@@ -181,6 +184,43 @@ fn placed(info: &SlotInfo, story: &Story, mut node: Node, template: (f64, f64), 
 pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     let counted = |i: &SlotInfo| i.shown && i.look.is_none();
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
+}
+
+/// Can the original type account for the visible text except for plain empty point
+/// insertions? Never let an empty insertion on its own qualify a file, nor guess about
+/// a missing story, a path or the type of an appearance.
+pub(super) fn only_empty_points_missing(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<Made>]) -> bool {
+    if infos.len() != stories.len() || infos.len() != made.len() {
+        return false;
+    }
+    let (mut words, mut empty) = (false, false);
+    for ((info, story), item) in infos.iter().zip(stories).zip(made) {
+        if info.look.is_some() {
+            return false;
+        }
+        if item.is_some() {
+            words |= info.shown;
+        } else if info.shown && info.art_path.is_none() && story.as_ref().is_some_and(|s| s.plain_blank_point(info.frame)) {
+            empty = true;
+        } else {
+            return false;
+        }
+    }
+    words && empty
+}
+
+/// Reading several objects as one is fine, but a missing sign, a decimal point or
+/// a second copy is not. The usual word check ignores those distinctions.
+pub(super) fn same_page_characters(infos: &[SlotInfo], made: &[Option<Made>], shown: &[Vec<Arc<Node>>]) -> bool {
+    fn characters(n: &Node) -> impl Iterator<Item = char> + '_ {
+        let runs = match &n.kind {
+            NodeKind::Text(t) => t.runs.as_slice(),
+            _ => &[],
+        };
+        runs.iter().flat_map(|r| r.text.chars())
+    }
+    let native = infos.iter().zip(made).filter(|(i, _)| i.shown).filter_map(|(_, m)| m.as_ref()).flat_map(|(n, _)| characters(n));
+    native.eq(shown.iter().flatten().flat_map(|n| characters(n)))
 }
 
 /// Actual flowed glyph regions of visible threaded paths, by their story and frame.
@@ -517,7 +557,7 @@ fn drop_look_slots(infos: &[SlotInfo], content: &mut [Content]) {
 
 /// The letters and digits of `s`, in any script, in lower case: what is compared of the page's type
 /// and made type (the page may spell a mark another way).
-fn spelling(s: &str) -> String {
+pub(super) fn spelling(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
@@ -4486,5 +4526,30 @@ mod tests {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
         assert!(near(drawn.x0, want.x0) && near(drawn.y0, want.y0) && near(drawn.x1, want.x1) && near(drawn.y1, want.y1), "{drawn:?} {want:?}");
         assert_eq!(region, Some(want));
+    }
+
+    /// The object's own path carries stretched type on a path where the path is on the page: it is
+    /// kept in the type's own space, and the region reaches as far off it as the stretched type.
+    #[test]
+    fn an_object_s_path_carries_stretched_type_where_the_path_is() {
+        // GUARDS: the path replaced the type's own as it is on the page, and the type's stretch then
+        // stretched it a second time.
+        let mut node = text(1, "Stretched");
+        let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
+        let size = t.runs[0].style.size;
+        t.xf = Affine::new([0.5, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        let line =
+            |x0: f64, x1: f64| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x0, 20.0), Point::new(x1, 60.0)], false));
+        t.kind = TextKind::OnPath { path: line(0.0, 10.0), start: 0.0, end: None };
+        let on_page = line(50.0, 150.0);
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let mut region = None;
+        frame_text_from_art(&info, &mut node, &mut region);
+        let NodeKind::Text(t) = &node.kind else { panic!("type") };
+        let (drawn, want) = (t.bounds().unwrap(), on_page.bounds().unwrap());
+        let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|v| v.abs() < 1e-6);
+        assert!(near(drawn, want), "{drawn:?} {want:?}");
+        let reach = size * 1.5 * 2.0;
+        assert!(near(region.unwrap(), want.inflate(reach, reach)), "{region:?}");
     }
 }

@@ -507,10 +507,12 @@ fn selected(app: &VectorcraftApp) -> Vec<String> {
     st.doc.graphic_styles.iter().filter(|g| app.ui.graphic_styles_panel.selection.contains(&g.name)).map(|g| g.name.clone()).collect()
 }
 
-/// Select `names` in the panel; the last is the lead.
+/// Select `names` in the panel; the last is the lead, which the symbolism tools take
+/// ([`follow_symbolism_style`]).
 fn select(app: &mut VectorcraftApp, names: Vec<String>) {
     let lead = names.last().cloned();
-    app.ui.graphic_styles_panel.selection = Selection::new(names, lead.clone(), lead);
+    let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, Selection::new(names, lead.clone(), lead));
+    follow_symbolism_style(app, &before);
 }
 
 /// The styles a command on `key` acts on: the selection when `key` is one of them, else `key` alone.
@@ -549,7 +551,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
         return;
     };
-    let sel = selected(app);
+    let has_selected_style = doc.graphic_styles.iter().any(|g| app.ui.graphic_styles_panel.selection.contains(&g.name));
     // The panel's state is out of the app while the browser writes it and the thumbnails read the app.
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -573,7 +575,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
             .pressed(library_panel::any_open::<GraphicStyleLibraries>(&app.ui)),
         FooterAction::new(svg("link-2-off"), tl!("Break Link to Graphic Style")).enabled(linked),
         FooterAction::new(svg("trash-2"), tl!("Delete Graphic Style (Alt-click: without asking)"))
-            .enabled(!sel.is_empty())
+            .enabled(has_selected_style)
             .takes_drops_disabled(true)
             .accepts_drops(ours),
         // A style dropped here is duplicated with or without art selected.
@@ -630,14 +632,23 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     if let Some(out) = footer {
         on_footer(app, &out);
     }
-    // The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected; Shift and
-    // Cmd/Ctrl selections apply nothing, so they are followed here and not through `Select`.
+    follow_symbolism_style(app, &before);
+}
+
+/// The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected, and no style once
+/// the panel has none selected. Shift and Cmd/Ctrl selections apply nothing, so they are followed here and not
+/// through `Select`.
+fn follow_symbolism_style(app: &mut VectorcraftApp, before: &Selection<StyleKey>) {
     let now = &app.ui.graphic_styles_panel.selection;
-    if *now != before
-        && let Some(lead) = now.lead.clone().filter(|l| now.contains(l))
-    {
-        run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": lead}}));
+    if now == before {
+        return;
     }
+    let style = match now.lead.clone().filter(|l| now.contains(l)) {
+        Some(lead) => json!(lead),
+        None if selected(app).is_empty() => Value::Null,
+        None => return,
+    };
+    run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style}}));
 }
 
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
@@ -941,8 +952,8 @@ fn override_ref(app: &VectorcraftApp) -> CommandRef {
 }
 
 /// Save Graphic Style Library… of the styles selected in the panel.
-fn save_library(app: &VectorcraftApp) -> CommandRef {
-    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": selected(app) }))
+fn save_library(names: &[String]) -> CommandRef {
+    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": names }))
 }
 
 /// The panel menu's rows, in production's order.
@@ -969,7 +980,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("options"),
         PanelRow::Submenu(tl!("Open Graphic Style Library").into(), libraries),
-        PanelRow::Command(save_library(app)),
+        PanelRow::Command(save_library(&selected(app))),
     ]);
     rows
 }
@@ -992,7 +1003,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("new", selection_len(app) > 0),
         ("duplicate", one),
         ("merge", sel.len() > 1),
-        ("delete", !doomed(&sel).is_empty()),
+        ("delete", sel.iter().any(|name| name != DEFAULT_GRAPHIC_STYLE)),
         ("selectUnused", app.session.active().is_some()),
         ("options", one && sel[0] != DEFAULT_GRAPHIC_STYLE),
     ];
@@ -1003,7 +1014,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(id("text")), CommandState::new().checked(preview == Preview::Text));
     states.set(CommandRef::new("graphicStyle.breakLink"), CommandState::new().enabled(app.session.selection_graphic_style().is_some()));
     states.set(override_ref(app), CommandState::new().checked(app.session.prefs.override_char_color));
-    states.set(save_library(app), CommandState::new().enabled(app.session.active().is_some()));
+    states.set(save_library(&sel), CommandState::new().enabled(app.session.active().is_some()));
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
@@ -1203,7 +1214,7 @@ impl LibraryKind for GraphicStyleLibraries {
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
         MenuItem::command(CommandRef::new("window.graphicStyleLibrary.other")).show(ui);
-        MenuItem::command(save_library(app)).show(ui);
+        MenuItem::command(save_library(&selected(app))).show(ui);
     }
 }
 
@@ -1977,6 +1988,48 @@ mod tests {
         select(&mut app, n[..3].to_vec());
         assert_eq!(linked(&app).as_ref(), Some(&n[0]));
         assert_eq!(selected(&app), n[..3]);
+    }
+
+    /// The Symbol Styler takes the lead style the panel selects, keeps it while other styles stay selected
+    /// without a lead, and has no style once the panel selects none.
+    #[test]
+    fn the_symbol_styler_follows_the_panel_selection_and_clears_with_it() {
+        let mut app = app();
+        let n = names(&app);
+        let style = |app: &VectorcraftApp| app.session.tool_options_of("symbolStyler")["style"].clone();
+        let follow = |app: &mut VectorcraftApp, next: Selection<StyleKey>| {
+            let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, next);
+            follow_symbolism_style(app, &before);
+        };
+        follow(&mut app, Selection::new(vec![n[1].clone()], Some(n[1].clone()), Some(n[1].clone())));
+        assert_eq!(style(&app), json!(n[1]));
+        follow(&mut app, Selection::new(vec![n[1].clone(), n[2].clone()], None, None));
+        assert_eq!(style(&app), json!(n[1]), "a selection without a lead keeps the style");
+        follow(&mut app, Selection::new(Vec::<String>::new(), None, None));
+        assert_eq!(style(&app), Value::Null, "no style selected, no style");
+        // The panel menu's commands change the selection outside the panel's own list.
+        duplicate(&mut app, &n[1..2]);
+        assert_eq!(selected(&app), [format!("{} copy", n[1])]);
+        assert_eq!(style(&app), json!(format!("{} copy", n[1])), "the highlighted copy");
+    }
+
+    /// At start the panel has no style selected, so the style the last session saved is not restored: the Symbol
+    /// Styler and the Symbol Sprayer start with none. The brush they share is.
+    #[test]
+    fn a_restart_leaves_the_symbolism_tools_without_a_style() {
+        let mut last = app();
+        let style = names(&last)[1].clone();
+        last.run("tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style, "diameter": 120}})).unwrap();
+        crate::prefs_dialog::snapshot(&mut last);
+        let mut next = app();
+        next.ui.engine_prefs = last.ui.engine_prefs.clone();
+        crate::prefs_dialog::restore(&mut next);
+        assert!(selected(&next).is_empty(), "the panel starts with nothing selected");
+        for tool in ["symbolStyler", "symbolSprayer"] {
+            let options = next.session.tool_options_of(tool);
+            assert_eq!(options["style"], Value::Null, "{tool}");
+            assert_eq!(options["diameter"].as_f64(), Some(120.0), "{tool}");
+        }
     }
 
     /// The context menu's rows run their commands; Duplicate acts on the whole selection.

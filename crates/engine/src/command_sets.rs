@@ -59,10 +59,11 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol; the source box inferred by Free Distort; and the flag that keeps a screen
-/// export from writing a second time); an action leaves them out
+/// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
+/// selected for Change Case; the open drawings a font collection export lists by index; and the flag
+/// that keeps a screen export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 45] = [
+const REPLAY_ONLY: [(&str, &str); 47] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -107,6 +108,8 @@ const REPLAY_ONLY: [(&str, &str); 45] = [
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
+    ("type.changeCase", "selectedText"),
+    ("document.exportFontCollection", "documents"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 
@@ -124,6 +127,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
                 return;
             }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
+                m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
+            }
             if id == "select.all"
                 && let Some(editing) = m.get_mut("editing")
                 && !editing.is_null()
@@ -151,8 +157,8 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 
 /// Queries that apply the edit the active tool is computing before they run, as edits do
 /// ([`Session::finish_tool_edit`]): a batch runs edits, Find Objects with `select`, Select All
-/// Instances and Lock Guides change the selection, and the proof views, the preferences and added
-/// fonts can give the documents new revisions (they draw again, and type lays out again).
+/// Instances and Lock Guides change the selection, and the proof views, preferences and added fonts
+/// can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
     "document.exportFontSpecimen",
@@ -196,7 +202,7 @@ pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
 /// queries that only read, and view commands, go ahead while the plug-ins load.
 pub fn waits_for_plugin_loads(id: &str) -> bool {
-    id.starts_with(vectorcraft_plugins::PREFIX) || waits_for_tool_edit(id)
+    (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a
@@ -204,7 +210,8 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
+const JOURNALED_FILE_QUERIES: &[&str] =
+    &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures", "document.exportFontCollection"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.

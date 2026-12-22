@@ -76,8 +76,8 @@ pub use dialog::ParamUi;
 pub use events::Event;
 pub use host::{INSTRUCTION_BUDGET, LogLevel, LogLine, Report, TIME_BUDGET};
 pub use manifest::{
-    Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, PanelEvent, Param,
-    ParamSpec, Runtime,
+    Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, InputScope, Kind, Manifest, MenuPlace, OutputKind,
+    PanelEvent, Param, ParamSpec, Runtime,
 };
 pub use runtime::{ABI_VERSION, HEAVY_FUEL, HEAVY_WALL_TIME_MS, LARGE_FUEL, Limits, Plugin, RunJob, Step, heavy_terms, keep_modules};
 #[doc(hidden)]

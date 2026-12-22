@@ -132,7 +132,9 @@ impl Renderer {
             match e.placed.clone() {
                 Some(placed) => {
                     let count = placed.count_with_masks() as u64;
-                    return vectorcraft_doc::charge_symbol_art(used, count, || ((placed, true), count));
+                    let placed = vectorcraft_doc::charge_symbol_art(used, count, || ((placed, true), count))?;
+                    self.note_symbols_admitted(count);
+                    return Some(placed);
                 }
                 None => keeps = false,
             }
@@ -144,6 +146,7 @@ impl Renderer {
             let count = placed.count_with_masks() as u64;
             (placed, count)
         })?;
+        self.note_symbols_admitted(most);
         let kept = keeps && self.keep_placed(key, art, &placed, Some(*map));
         Some((placed, kept))
     }
@@ -238,7 +241,7 @@ impl Renderer {
             {
                 let bp = path.to_bezpath();
                 if crate::node_checks::device_bounds(f.view.transform_rect_bbox(bp.control_box())) {
-                    self.hairline(ctx, f, &bp, [0, 0, 0, 255]);
+                    self.outline_shape(ctx, f, &bp, FillRule::NonZero);
                 }
             }
             // Live type draws its characters filled black, edged with the hairline so small type
@@ -683,7 +686,7 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st, item) {
                         self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }

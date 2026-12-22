@@ -407,25 +407,58 @@ fn read_js_package_with(
 }
 
 /// A check of a file a load has opened, given the file's real path as the system names the open
-/// file ([`opened_path`]). `Err` says why the file is refused.
+/// file ([`opened_path`]), or `None` when the system failed to name it. `Err` says why the file is
+/// refused.
 #[cfg(not(target_arch = "wasm32"))]
-pub type OpenedCheck = dyn Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync;
+pub type OpenedCheck = dyn Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync;
 
 /// The real path of the open file `f`, as the system names it: on Linux and Android through
-/// `/proc/self/fd`, on Apple platforms with `F_GETPATH`. `None` elsewhere, and when the system
-/// doesn't say.
+/// `/proc/self/fd`, on Apple platforms with `F_GETPATH`, and on Windows with
+/// `GetFinalPathNameByHandleW`, in the `\\?\` form `std::fs::canonicalize` gives. `Ok(None)` on
+/// other systems. `Err` when the system fails to name the file (also on Linux and Android without
+/// `/proc/self/fd`), or names it by a path that isn't absolute.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
+pub fn opened_path(f: &std::fs::File) -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    let absolute = |p: std::path::PathBuf| {
+        if p.is_absolute() { Ok(Some(p)) } else { Err(std::io::Error::other(format!("the system names the open file {}", p.display()))) }
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    return std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f))).ok().filter(|p| p.is_absolute());
+    return std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f))).and_then(absolute);
     #[cfg(target_vendor = "apple")]
     return rustix::fs::getpath(f)
-        .ok()
-        .map(|p| std::path::PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(p.into_bytes())));
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        .map_err(std::io::Error::from)
+        .map(|p| std::path::PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(p.into_bytes())))
+        .and_then(absolute);
+    #[cfg(windows)]
+    return winx::file::get_file_path(f).and_then(absolute);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
     {
         let _ = f;
-        None
+        Ok(None)
+    }
+}
+
+/// Runs `check` on the open file `f`, opened by `path`, as [`OpenedCheck`] says: with the file's
+/// real path, or with `None` when the system fails to name it ([`opened_path`]); not at all on a
+/// system that doesn't name open files. `Err` is the check's reason; when the system failed to
+/// name the file, the reason comes first, followed by the path and the naming error.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_opened(check: &OpenedCheck, f: &std::fs::File, path: &std::path::Path) -> std::result::Result<(), String> {
+    check_opened_result(opened_path(f), check, path)
+}
+
+/// [`check_opened`] for `named`, what [`opened_path`] gave for the open file.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_opened_result(
+    named: std::io::Result<Option<std::path::PathBuf>>,
+    check: &OpenedCheck,
+    path: &std::path::Path,
+) -> std::result::Result<(), String> {
+    match named {
+        Ok(Some(real)) => check(Some(&real)),
+        Ok(None) => Ok(()),
+        Err(e) => check(None).map_err(|why| format!("{why} ({}: {e})", path.display())),
     }
 }
 
@@ -433,9 +466,10 @@ pub fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
 /// before it is opened, and so is one over the module limit. On Unix the file is opened without
 /// waiting, so a named pipe put in its place after that check doesn't hold the load until something
 /// writes to it; what was opened is checked again and refused the same way. `opening` runs between
-/// the first check and the open. When `opened` is given and the system names the open file
-/// ([`opened_path`]), the file is read only when `opened` accepts its real path, so a link put in
-/// the file's place after its path was checked is checked where it leads.
+/// the first check and the open. When `opened` is given, the file is read only when `opened`
+/// accepts its real path ([`check_opened`]), so a link put in the file's place after its path was
+/// checked is checked where it leads; when the system fails to name the open file, `opened` is
+/// given `None`.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_module(path: &std::path::Path, limits: &Limits, opening: impl FnOnce(), opened: Option<&OpenedCheck>) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -453,10 +487,8 @@ fn read_module(path: &std::path::Path, limits: &Limits, opening: impl FnOnce(), 
     opening();
     let f = open_module(path).map_err(io)?;
     regular(f.metadata().map_err(io)?)?;
-    if let Some(check) = opened
-        && let Some(real) = opened_path(&f)
-    {
-        check(&real).map_err(Error::Io)?;
+    if let Some(check) = opened {
+        check_opened(check, &f, path).map_err(Error::Io)?;
     }
     let mut bytes = Vec::new();
     f.take(limits.max_module_bytes as u64 + 1).read_to_end(&mut bytes).map_err(io)?;
@@ -605,7 +637,7 @@ impl FolderLoad {
     pub fn list(
         dir: &std::path::Path,
         allow: impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
-        opened: impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
+        opened: impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Result<FolderLoad> {
         Self::list_found(Err(dir), allow, Some(std::sync::Arc::new(opened)), None)
     }
@@ -615,7 +647,7 @@ impl FolderLoad {
     pub fn list_file(
         file: &std::path::Path,
         allow: impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
-        opened: impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
+        opened: impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Result<FolderLoad> {
         Self::list_found(Ok((vec![file.to_path_buf()], 0)), allow, Some(std::sync::Arc::new(opened)), None)
     }
@@ -1071,18 +1103,118 @@ mod tests {
     }
 
     /// An `opened` check that accepts only real paths inside `root`.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    fn only_inside(root: &std::path::Path) -> impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    fn only_inside(root: &std::path::Path) -> impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static {
         let root = std::fs::canonicalize(root).unwrap();
-        move |real: &std::path::Path| if real.starts_with(&root) { Ok(()) } else { Err(format!("{} is outside", real.display())) }
+        move |real: Option<&std::path::Path>| match real {
+            Some(real) if real.starts_with(&root) => Ok(()),
+            Some(real) => Err(format!("{} is outside", real.display())),
+            None => Err("not named".into()),
+        }
+    }
+
+    /// Makes `link` a symbolic link to the file `target`.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    fn link_file(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link);
+    }
+
+    /// Whether a symbolic link to a file can be made in `dir`: always on Unix, and on Windows unless
+    /// the process lacks the privilege (without Developer Mode or elevation). Any other error fails
+    /// the test.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    fn links_here(dir: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = dir;
+            true
+        }
+        #[cfg(windows)]
+        {
+            // ERROR_PRIVILEGE_NOT_HELD.
+            const NO_PRIVILEGE: i32 = 1314;
+            let (target, link) = (dir.join("probe-target"), dir.join("probe-link"));
+            std::fs::write(&target, b"").unwrap();
+            let made = match link_file(&target, &link) {
+                Ok(()) => true,
+                Err(e) if e.raw_os_error() == Some(NO_PRIVILEGE) => false,
+                Err(e) => panic!("making a link: {e}"),
+            };
+            if made {
+                std::fs::remove_file(&link).unwrap();
+            } else {
+                eprintln!("skipped: this process may not make symbolic links");
+            }
+            std::fs::remove_file(&target).unwrap();
+            made
+        }
+    }
+
+    /// The system names an open file by the real path `std::fs::canonicalize` gives its path, and
+    /// [`check_opened`] gives the check that path.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+    #[test]
+    fn an_open_file_is_named_by_its_real_path() {
+        let dir = test_dir("opened-path");
+        let path = dir.join("x.wasm");
+        std::fs::write(&path, b"\0asm").unwrap();
+        let open = std::fs::File::open(&path).unwrap();
+        let named = opened_path(&open).unwrap();
+        let real = std::fs::canonicalize(&path).unwrap();
+        let given = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorded = given.clone();
+        let record = move |p: Option<&std::path::Path>| {
+            *recorded.lock().unwrap() = Some(p.map(std::path::Path::to_path_buf));
+            Ok(())
+        };
+        let checked = check_opened(&record, &open, &path);
+        drop(open);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(named, Some(real.clone()));
+        assert_eq!((checked, given.lock().unwrap().take()), (Ok(()), Some(Some(real))));
+    }
+
+    /// A failure to name the open file reaches the check as `None`, and a refusal names the path, the
+    /// reason and the error; a system that doesn't name open files skips the check.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_naming_error_is_given_to_the_opened_check() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = std::path::Path::new("x.wasm");
+        let naming_error = || Err(std::io::Error::other("name lookup failed"));
+        let refuse = |real: Option<&std::path::Path>| {
+            assert!(real.is_none());
+            Err("not named".into())
+        };
+        assert_eq!(check_opened_result(naming_error(), &refuse, path), Err("not named (x.wasm: name lookup failed)".into()));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let accept = move |real: Option<&std::path::Path>| {
+            assert!(real.is_none());
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        assert_eq!(check_opened_result(naming_error(), &accept, path), Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(check_opened_result(Ok(None), &accept, path), Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     /// A module file that a link to a file elsewhere replaces after its path was checked is checked
     /// where the link leads once it is open, and refused there; the file itself is read.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
     #[test]
     fn a_file_replaced_by_a_link_is_checked_where_the_link_leads() {
         let dir = test_dir("bound");
+        if !links_here(&dir) {
+            return std::fs::remove_dir_all(&dir).unwrap();
+        }
         let (inside, outside) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -1093,7 +1225,7 @@ mod tests {
         let read = read_module(&path, &Limits::default(), || {}, Some(&check));
         let swap = || {
             std::fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(outside.join("y.wasm"), &path).unwrap();
+            link_file(&outside.join("y.wasm"), &path).unwrap();
         };
         let swapped = read_module(&path, &Limits::default(), swap, Some(&check));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1101,12 +1233,50 @@ mod tests {
         assert!(matches!(&swapped, Err(Error::Io(e)) if e.ends_with("y.wasm is outside")), "{swapped:?}");
     }
 
+    /// A module file whose folder a junction to a folder elsewhere replaces after its path was
+    /// checked is refused at its real path. Making a junction needs no privilege.
+    #[cfg(windows)]
+    #[test]
+    fn a_module_opened_through_a_swapped_junction_is_refused() {
+        let dir = test_dir("bound-junction");
+        let (inside, outside) = (dir.join("in"), dir.join("out"));
+        let sub = inside.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let (path, target) = (sub.join("x.wasm"), outside.join("x.wasm"));
+        std::fs::write(&path, b"\0asm").unwrap();
+        std::fs::write(&target, b"\0asm").unwrap();
+        let real = std::fs::canonicalize(&target).unwrap();
+        let refuse = only_inside(&inside);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let saw = std::sync::Arc::clone(&seen);
+        let check = move |p: Option<&std::path::Path>| {
+            *saw.lock().unwrap() = p.map(std::path::Path::to_path_buf);
+            refuse(p)
+        };
+        let swap = || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(&sub).unwrap();
+            let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&sub).arg(&outside).status().unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+        let read = read_module(&path, &Limits::default(), swap, Some(&check));
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(&read, Err(Error::Io(why)) if why.ends_with("x.wasm is outside")), "{read:?}");
+        // The check was given the real path of the file the junction leads to, compared as a `Path`.
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(real.as_path()));
+    }
+
     /// A JavaScript plug-in's script that a link to a file elsewhere replaces after its path was
     /// checked is refused once it is open.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
     #[test]
     fn a_script_replaced_by_a_link_is_checked_where_the_link_leads() {
         let dir = test_dir("bound-js");
+        if !links_here(&dir) {
+            return std::fs::remove_dir_all(&dir).unwrap();
+        }
         let (inside, outside) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -1116,7 +1286,7 @@ mod tests {
         let script = inside.join("f.js");
         let swap = || {
             std::fs::remove_file(&script).unwrap();
-            std::os::unix::fs::symlink(outside.join("g.js"), &script).unwrap();
+            link_file(&outside.join("g.js"), &script).unwrap();
         };
         let read = read_js_package_with(&path, &|_| Ok(()), Some(&check), swap);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1244,12 +1414,15 @@ mod tests {
     /// A folder file that a link to a module elsewhere replaces after `allow` accepted its path is
     /// refused by `opened`, which is given the real path of the file the load opened; the module
     /// elsewhere doesn't install.
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
     #[test]
     fn a_folder_file_replaced_by_a_link_is_checked_where_the_link_leads() {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         let dir = test_dir("bound-folder");
+        if !links_here(&dir) {
+            return std::fs::remove_dir_all(&dir).unwrap();
+        }
         let (inside, outside) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -1261,7 +1434,7 @@ mod tests {
         let _hook = Hooked::set(move |p| {
             if p == swapped {
                 std::fs::remove_file(p).unwrap();
-                std::os::unix::fs::symlink(&target, p).unwrap();
+                link_file(&target, p).unwrap();
             }
         });
         let mut load = FolderLoad::list(&inside, |_| Ok(()), only_inside(&inside)).unwrap();

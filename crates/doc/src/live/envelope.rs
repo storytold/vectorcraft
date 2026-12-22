@@ -44,7 +44,8 @@ pub enum EnvelopeKind {
         path: PathData,
         /// The anchors (indices into the outline, the path's largest subpath, in its own order)
         /// at the top left, top right, bottom right and bottom left corners, as a saved file gives
-        /// them. `None`: the corners are found from the outline.
+        /// them or as the first edit of the outline found them. `None`: the corners are found from
+        /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
     },
@@ -604,11 +605,16 @@ pub fn smooth_handles(rows: u32, cols: u32, points: &[Point]) -> Vec<[Vec2; 4]> 
     out
 }
 
+/// Whether `count` points form a nonempty mesh envelope grid of `rows` by `cols` patches.
+pub fn valid_envelope_grid_size(rows: u32, cols: u32, count: usize) -> bool {
+    rows != 0 && cols != 0 && grid_len(rows, cols) == Some(count)
+}
+
 /// A mesh envelope's grid (`rows`×`cols` patches, `points` and their `handles`; without handles
 /// the smooth ones, see [`smooth_handles`]) as a gradient mesh with black points: what the
 /// canvas draws and the Mesh tool and Direct Selection edit. `None` for a malformed grid.
 pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4]]) -> Option<GradientMesh> {
-    if rows == 0 || cols == 0 || grid_len(rows, cols) != Some(points.len()) {
+    if !valid_envelope_grid_size(rows, cols, points.len()) {
         return None;
     }
     let smooth;
@@ -638,7 +644,8 @@ pub fn envelope_of(doc: &crate::Document, id: NodeId) -> Option<&Node> {
 
 /// What a selected envelope shows on the canvas: its mesh lines (a warp's surface on its
 /// [`warp_grid`], a mesh envelope's own grid) or its top object's outline, and for a warp or mesh
-/// envelope the grid to edit (its points and handles; none while its contents are edited).
+/// envelope the grid to edit (its points and handles; none while its contents are edited). A top
+/// object's outline is edited by its own anchors ([`super::envelope_outline`]).
 pub fn envelope_overlay(n: &Node) -> Option<(PathData, Option<GradientMesh>)> {
     let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return None };
     let points = |grid: GradientMesh| (!*editing).then_some(grid);

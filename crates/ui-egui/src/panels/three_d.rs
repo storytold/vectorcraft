@@ -33,7 +33,15 @@ use crate::dialogs::three_d_materials as materials;
 
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
+mod material_library;
+#[cfg(not(target_arch = "wasm32"))]
+mod material_source;
 pub(crate) mod raster;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_material_source(app: &mut VectorcraftApp) {
+    material_source::poll(app);
+}
 
 /// The panel's id (`window.panel`).
 pub const ID: &str = "threeD";
@@ -53,6 +61,7 @@ const EDIT_BEVELS: &str = "__editBevels";
 pub(crate) struct Model {
     /// The page the rows show (`rotation`, `materials`, `lighting`); empty until one is picked.
     page: String,
+    library: material_library::Model,
     /// The selected light of the Lighting page.
     light: usize,
     /// What the gesture in progress goes to, taken when it began.
@@ -398,6 +407,12 @@ pub(crate) fn open_materials(app: &mut VectorcraftApp) -> Result<Value, String> 
     Ok(result)
 }
 
+/// Select a material imported through File Open and show its panel.
+pub(crate) fn opened_material(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
+    material_library::select_imported(app, name);
+    open_materials(app)
+}
+
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target = target(app);
@@ -435,11 +450,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(action) = out.values.as_ref().and_then(action_of) {
             run_action(app, action);
         }
+        material_library::show(app, ui);
         export_button(app, ui);
         return;
     };
     let (params, fields) = rows(app, &t);
-    let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
+    let rows = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone()));
+    let out = crate::panels::color::printed_rows(rows, crate::panels::color::cmyk_document(app)).show(ui);
     apply(app, &params, &fields, &out.events);
     let mut edit_bevels = false;
     let mut action = None;
@@ -476,6 +493,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(action) = action {
         run_action(app, action);
+    }
+    if app.three_d.page == "materials" {
+        material_library::show(app, ui);
     }
     export_button(app, ui);
 }
