@@ -104,6 +104,9 @@ fn translate_outline_bounds(bounds: &mut Vec<Rect>, delta: craft_geom::Vec2, cop
 /// Why a live object past the shared budget of [`Scratch`] is not flattened.
 const TOO_MANY_LIVE_OBJECTS: &str = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
 
+/// Why a placed file's art with more in its opacity masks than that budget is not flattened.
+const TOO_MANY_MASK_OBJECTS: &str = "Flatten Transparency: the opacity masks in a placed file make too many objects";
+
 /// Converts art into what the compositor works on.
 pub(super) struct Scratch {
     /// A copy of the document the art comes from (outlining allocates ids in it).
@@ -113,7 +116,7 @@ pub(super) struct Scratch {
     /// since this field was last cleared.
     /// Planning takes it after each root and checks it when that root contributes to a flattened group.
     pub(super) outline_error: Option<EngineError>,
-    /// A live object that can show in the output could not be expanded.
+    /// A live object, or the art in a placed file's opacity mask, that can show in the output could not be expanded.
     pub(super) live_refused: bool,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
@@ -378,9 +381,14 @@ impl Scratch {
     }
 
     /// Whether the opacity mask of `n` shows art that could not be baked before the current live
-    /// object bent it. Masks are drawn whole, so [`Self::plain_in`] does not visit their art.
+    /// object bent it. Masks are drawn whole, so [`Self::plain_in`] does not visit their art. A path
+    /// without paint and effects shows nothing through its mask.
     fn mask_bake_failed(&self, n: &Node) -> bool {
-        !self.failed_bakes.is_empty() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && !self.failed_bake_bounds(&m.art, false).is_empty())
+        let paints = || {
+            !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || has_effects(n) || n.appearance.items.iter().any(effects::paints)
+        };
+        !self.failed_bakes.is_empty()
+            && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && paints() && !self.failed_bake_bounds(&m.art, false).is_empty())
     }
 
     /// Where `n` shows art that could not be baked, inside its clip groups. Art at 0% opacity shows
@@ -437,7 +445,11 @@ impl Scratch {
                 {
                     // The count below takes the art of the masks from the budget with the rest.
                     let mut left = self.symbol_nodes_left;
-                    effects::draw_mask_art(&self.doc, group, &mut left);
+                    if !effects::draw_mask_art(&self.doc, group, &mut left) {
+                        self.symbol_nodes_left = left;
+                        self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
+                        return n.clone();
+                    }
                 }
                 let mut made = art.filter(|art| {
                     let count = art.count_with_masks() as u64;
@@ -709,7 +721,12 @@ impl Scratch {
             self.placed_xf = placed_xf;
             (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
-        g = self.effects_in_file(g, placed_xf);
+        let masks_fit;
+        (g, masks_fit) = self.effects_in_file(g, placed_xf);
+        // Opacity masks do not change a clipping region.
+        if !masks_fit && !self.clipping {
+            self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
+        }
         if let Some(own) = own
             && let Some(children) = g.children_mut()
         {
@@ -737,7 +754,8 @@ impl Scratch {
     /// Inspection counts live effects as transparency. Coverage removes opacity before rendering.
     /// Baking effects while preparing can freeze translucent source paint into generated art that
     /// `opaque()` cannot reach, so they stay live there.
-    fn effects_in_file(&mut self, mut g: Node, xf: Affine) -> Node {
+    /// → the placed art, and whether the art in its masks fit the shared budget.
+    fn effects_in_file(&mut self, mut g: Node, xf: Affine) -> (Node, bool) {
         let bakes = !self.preparing && g.children().is_some_and(|ch| ch.iter().any(|c| effects::needs_bake(c)));
         // These are the placement's, in the document's coordinates.
         let own_effects = std::mem::take(&mut g.appearance.effects);
@@ -747,7 +765,7 @@ impl Scratch {
         }
         // Masks are drawn whole, not taken apart as the art is: the symbols and geometry effects in
         // them, in the file's coordinates, are placed with it too.
-        effects::draw_mask_art(&self.doc, &mut g, &mut self.symbol_nodes_left);
+        let masks_fit = effects::draw_mask_art(&self.doc, &mut g, &mut self.symbol_nodes_left);
         if self.preparing
             && !vectorcraft_doc::node::keeps_gradient_fit(xf)
             && g.children().is_some_and(|ch| ch.iter().any(|c| holds_visible_effects(c)))
@@ -766,7 +784,7 @@ impl Scratch {
                 g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
             }
         }
-        g
+        (g, masks_fit)
     }
 
     /// `n` with its pattern fills whose tile art has transparency expanded; `None` when it has
@@ -2494,6 +2512,54 @@ mod tests {
         assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
     }
 
+    /// The art of a symbol in an opacity mask of a placed file, on an object of the file and in the
+    /// art of a symbol there, is past the object limit while the art around the mask fits.
+    #[test]
+    fn placed_files_report_opacity_masks_past_the_object_limit() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let dir = Folder::new("flatten-placed-mask-limit");
+        for symbol in [false, true] {
+            let mut source = Document::new(100.0, 50.0);
+            let squares = (0..10).map(|i| Arc::new(black_square(&mut source, Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 1.0)))).collect();
+            let many = Node::group(source.alloc_id(), squares);
+            source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            let mut art = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
+            let mask = instance(&mut source, "Many");
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            if symbol {
+                source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+                art = instance(&mut source, "Masked");
+            }
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{symbol}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            let id = place(&mut s, &path);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": 160})).unwrap();
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let n = d.node(id).unwrap().clone();
+            let mut sc = Scratch::new(d, Default::default());
+
+            let plain = sc.plain(&n);
+
+            let mut instances = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&plain, &mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(instances, 0, "in a symbol: {symbol}");
+            assert!(!sc.live_refused && sc.outline_error.is_none());
+
+            // The mask draws 11 objects.
+            sc.symbol_nodes_left = 6;
+            sc.plain(&n);
+            assert!(sc.live_refused, "in a symbol: {symbol}");
+            assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_MASK_OBJECTS));
+        }
+    }
+
     #[test]
     fn plain_clipping_envelopes_keep_the_shapes_their_strokes_follow() {
         use vectorcraft_color::Paint;
@@ -2726,6 +2792,17 @@ mod tests {
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
             assert_eq!(sc.mask_bake_failed(&masked), shows, "{knockout:?}");
         }
+
+        // The mask of a path without paint and effects shows nothing.
+        let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(failed.clone(), true)));
+        assert!(sc.mask_bake_failed(&masked));
+        let mut row = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(Color::BLACK), 0.0);
+        row.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: Default::default(), visible: true });
+        masked.appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(row)];
+        assert!(sc.mask_bake_failed(&masked), "an effect on a stroke without weight can paint");
+        masked.appearance.items.clear();
+        assert!(!sc.mask_bake_failed(&masked), "a path that paints nothing");
 
         // The mask of a clipping path shows only when the path paints something.
         for paints in [true, false] {
