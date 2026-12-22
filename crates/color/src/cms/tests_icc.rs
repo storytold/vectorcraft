@@ -993,6 +993,45 @@ fn a_builtin_space_file_of_an_earlier_version_is_that_space() {
     assert_eq!(a, b);
 }
 
+/// The Display P3 working space of versions up to 0.25, byte for byte: without a name.
+const EARLIER_UNNAMED_P3: &str = "0000025800000000043000006d6e74725247422058595a2007ea0001000100000000000061637370000000000000000000000000000000\
+    000000000000000000000000000000f6c3000100000000d323000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000b7258595a00000108000000146758595a0000011c000000146258595a0000013000\
+    00001463686164000001440000002c72545243000001700000002067545243000001900000002062545243000001b00000002077747074\
+    000001d00000001463696370000001e40000000c64657363000001f00000003063707274000002200000003658595a2000000000000083\
+    d400003db9ffffffbb58595a200000000000004ac90000b13d00000ab958595a20000000000000283a0000110a0000c8cb736633320000\
+    00000000e52500004433ffffd6aeffff3ff30001b6a800000965000009f5ffffee77000107947061726100000000000300000002666600\
+    00f2a700000d59000013d000000a5b706172610000000000030000000266660000f2a700000d59000013d000000a5b7061726100000000\
+    00030000000266660000f2a700000d59000013d000000a5b58595a20000000000000f33d000100000001169863696370000000000b0d01\
+    006d6c756300000000000000010000000c656e5553000000140000001c0044006900730070006c006100790020005000336d6c75630000\
+    0000000000010000000c656e55530000001a0000001c005000750062006c0069006300200044006f006d00610069006e0000";
+
+/// #13965: a built-in working space's exported file is that space, and so is the unnamed file
+/// earlier versions held it as. Other primaries under the space's name are not.
+#[test]
+fn a_builtin_working_space_is_the_space_of_its_files() {
+    let read = |file: &[u8]| IccProfile::from_bytes(None, file).unwrap();
+    let working = |name: &str| Cms::new(&ColorSettings { rgb: name.into(), ..ColorSettings::default() }).unwrap();
+    for name in [DISPLAY_P3, PROPHOTO_RGB, WIDE_GAMUT_RGB] {
+        let mut file = icc_bytes(name).unwrap().to_vec();
+        for other in [DISPLAY_P3, PROPHOTO_RGB, WIDE_GAMUT_RGB] {
+            assert_eq!(working(other).uses_rgb_icc(&read(&file)), name == other, "{name} in {other}");
+        }
+        let tags = file[132..].as_chunks::<12>().0;
+        let red = tags.iter().find(|tag| tag.starts_with(b"rXYZ")).unwrap();
+        let at = u32::from_be_bytes(red[4..8].try_into().unwrap()) as usize;
+        file[at + 10] ^= 1;
+        let changed = read(&file);
+        assert_eq!(changed.name, name);
+        assert!(!working(name).uses_rgb_icc(&changed), "{name} with another red");
+    }
+    let digits = EARLIER_UNNAMED_P3.as_bytes().as_chunks::<2>().0;
+    let file: Vec<u8> = digits.iter().map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap()).collect();
+    let earlier = read(&file);
+    assert!(working(DISPLAY_P3).uses_rgb_icc(&earlier));
+    assert_eq!(earlier.bytes().unwrap(), file);
+}
+
 /// An image in a press's inks matches a fill of the same inks, also where a channel is near 0 and
 /// a table over the whole conversion would be several steps off.
 #[test]

@@ -146,13 +146,18 @@ fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
 }
 
 /// The SHA-256 of the RGB and gray files that versions up to 0.25 wrote for the built-in spaces,
-/// whose primaries they rounded otherwise.
-const EARLIER_FILES: [(&str, &str); 5] = [
+/// whose primaries they rounded otherwise. The last four have no name or copyright: they are the
+/// RGB working spaces as those versions held them.
+const EARLIER_FILES: [(&str, &str); 9] = [
     (super::SRGB, "b4bbf9c90f5a08f889a91bda159d1c01b0745cc6f13fff741f059c2f810ae26d"),
     (super::DISPLAY_P3, "b7100c7bea0f970d4386d6741671465db37514ccc3e3747c6a698ca21b4e026e"),
     (super::PROPHOTO_RGB, "89a933fef549685db89f091f20f2d6ef1829bd1ce4a99ca5eeac3d71dd7d1077"),
     (super::WIDE_GAMUT_RGB, "b739a490d0682377c025555899c705f345fbf4db907928082af940ed0318d2ca"),
     (super::GRAY, "747a189cd1fe4d83294c77926219cc2eed3ac8a6b9f000d065652e128b5d6420"),
+    (super::SRGB, "2340f9a7ead5f4a59e9b9ec07a818ec96a0f5148b14a5afaae91a2ae4d827623"),
+    (super::DISPLAY_P3, "8c264a232145ba78dcec227b0798b51038264126c7aeaae5b968b5b2a01a809b"),
+    (super::PROPHOTO_RGB, "be34c720fce1b0932ce8930dd94ba9ba6eecd3252b9f6a56f62d7f6dfb8ec619"),
+    (super::WIDE_GAMUT_RGB, "f04d47a1e8f203b5cc0156b8cab0a35137256730aad930f49330fe2ae76393a4"),
 ];
 
 /// The present file of the built-in space that ICC `bytes`, written by an earlier version, are of.
@@ -751,9 +756,10 @@ fn rgb_space(name: &str) -> Option<Profile> {
     Profile::parse(&space.profile().to_bytes()).ok()
 }
 
-/// Built-in RGB working spaces from `craft-cms`'s standard primaries.
+/// Built-in RGB working spaces from `craft-cms`'s standard primaries. Each is the profile
+/// [`builtin_rgb_bytes`] writes, so an image tagged with that file is in the working space.
 pub fn builtin_rgb(name: &str) -> Option<IccProfile> {
-    IccProfile::from_profile(Some(name.to_string()), rgb_space(name)?).ok()
+    IccProfile::from_profile(Some(name.to_string()), labelled(rgb_space(name)?, name)).ok()
 }
 
 /// Built-in RGB space `name` as an ICC file, under its name here.
