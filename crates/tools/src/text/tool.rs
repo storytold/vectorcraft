@@ -724,7 +724,9 @@ impl Tool for TypeTool {
             }
         } else if a == b {
             let at = self.caret.min(len);
-            o.extend(caret_line(at));
+            let primary = caret_line(at);
+            let primary_visible = primary.is_some();
+            o.extend(primary);
             if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
                 if let Some((a, b)) = line(top, bottom) {
                     o.push(Overlay::TextCaret { a, b, dashed: true });
@@ -732,7 +734,8 @@ impl Tool for TypeTool {
                 let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
                 let d = bottom - top;
                 let toward = top + craft_geom::Vec2::new(d.y, -d.x) * if primary_rtl { -1.0 } else { 1.0 };
-                if let Some((a, b)) = line(top, toward)
+                if primary_visible
+                    && let Some((a, b)) = line(top, toward)
                     && (b - a).hypot2() > 1e-12
                 {
                     o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false });

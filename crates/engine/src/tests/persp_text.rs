@@ -193,6 +193,36 @@ fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
 }
 
 #[test]
+fn projected_point_type_skips_a_direction_tick_without_its_caret() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, _) = persp_session();
+    let text = "abc שלום";
+    let at = text.find('ש').unwrap();
+    let id = s.execute("text.create", &json!({"x": 430, "y": 400, "text": text, "size": 48})).unwrap()["id"].as_u64().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": at, "caret": at}));
+    let marks = |s: &mut Session| s.overlays(v).into_iter().filter(|mark| matches!(mark, Overlay::TextCaret { .. })).count();
+    assert_eq!(marks(&mut s), 3, "both caret strokes and the direction tick are visible");
+
+    let text = node(&s, NodeId(id));
+    let NodeKind::Text(t) = &text.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (top, bottom) = vectorcraft_text::caret_position(&layout, at);
+    let horizon = Homography([[40.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, -1.0, (t.xf * bottom).y]]);
+    assert!(horizon.apply(t.xf * top).is_some() && horizon.apply(t.xf * bottom).is_none());
+    let doc = &mut s.doc_mut().unwrap().doc;
+    let mut extras = std::sync::Arc::make_mut(doc).node_mut(NodeId(id)).unwrap().extras_mut();
+    extras.perspective.as_deref_mut().unwrap().projection = Some(horizon.to_array());
+    drop(extras);
+    assert!(s.tool_ime_caret(v).is_none());
+    assert_eq!(marks(&mut s), 0, "the tick does not appear by itself");
+}
+
+#[test]
 fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
     use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
 
