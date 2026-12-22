@@ -9,6 +9,8 @@ description = "VectorCraft text: font database, shaping, layout, glyph outlines"
 workspace = true
 
 [dependencies]
+# The shared placed-glyph model (the glyph type a laid-out text hands its callers).
+craft-text = { git = "https://github.com/storytold/craft-libs", rev = "48dcbe61b1d4887f7b08f51b76e54cfb00d51c75", default-features = false, features = ["positioned"] }
 # The shared font catalog (the installed fonts, and the outline, bidi and caret helpers used here),
 # with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
 # PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.

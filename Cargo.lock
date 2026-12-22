@@ -1222,7 +1222,7 @@ dependencies = [
  "craft-settings",
  "craft-table",
  "craft-tablet",
- "craft-text",
+ "craft-text 0.1.0 (git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e)",
  "craft-theme",
  "craft-timeline",
  "craft-tracked",
@@ -2093,7 +2093,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81c
 dependencies = [
  "craft-behavior",
  "craft-keymap",
- "craft-text",
+ "craft-text 0.1.0 (git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e)",
  "craft-theme",
  "craft-ui",
  "egui",
@@ -2451,6 +2451,14 @@ dependencies = [
  "unicode-bidi-mirroring",
  "unicode-linebreak",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "craft-text"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=48dcbe61b1d4887f7b08f51b76e54cfb00d51c75#48dcbe61b1d4887f7b08f51b76e54cfb00d51c75"
+dependencies = [
+ "kurbo 0.13.1",
 ]
 
 [[package]]
@@ -9348,6 +9356,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-geom",
  "craft-proof",
+ "craft-text 0.1.0 (git+https://github.com/storytold/craft-libs?rev=48dcbe61b1d4887f7b08f51b76e54cfb00d51c75)",
  "fontique",
  "harfrust 0.13.3",
  "icu_segmenter",
