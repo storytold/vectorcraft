@@ -243,14 +243,14 @@ pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
             }
             Some(Access::NotChosen) => {
                 Text::new(tl!(
-                    "Download gets the font files from the internet and installs them for every Craft app. It also turns on font downloads in every Craft app."
+                    "Download gets the font files from the internet and installs them for every Craft app. It also turns on font and language pack downloads in every Craft app."
                 ))
                 .shade(Shade::Muted)
                 .show(ui);
             }
             Some(Access::Off) => {
-                Notice::new(Tone::Warn, tl!("Font downloads are turned off in every Craft app, so nothing is downloaded.")).show(ui);
-                if clicked(&Button::new(tl!("Turn On Font Downloads")).id_salt("downloads-on").show(ui)) {
+                Notice::new(Tone::Warn, tl!("Font and language pack downloads are turned off in every Craft app.")).show(ui);
+                if clicked(&Button::new(tl!("Turn On Font and Language Pack Downloads")).id_salt("downloads-on").show(ui)) {
                     ask = Some(Ask::TurnOn(caller(ui)));
                 }
             }

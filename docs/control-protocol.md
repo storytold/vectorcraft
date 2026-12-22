@@ -946,7 +946,8 @@ The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownloa
 returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open
 documents again with no undo step. The dialog lists the fonts still missing or closes when there are none.
 
-Only the person using a Craft app can turn font downloads on by clicking Download or Turn On Font Downloads.
+Only the person using a Craft app can turn font downloads on, by clicking Download or Turn On Font and Language Pack
+Downloads. The same setting allows language pack downloads.
 Confirming a download returns an error until the person has turned downloads on, or while another download is
 running. It also returns an error under automation roots because the font store is outside them.
 `ui.missingFontsDialog {folder?}` opens the dialog for the active document, searching `folder` when given.
