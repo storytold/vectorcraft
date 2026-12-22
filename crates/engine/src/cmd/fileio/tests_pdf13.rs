@@ -396,6 +396,30 @@ fn art_too_complex_to_divide_is_an_opaque_clipped_image_without_a_soft_mask() {
         assert_eq!(transparency(&pdf), Vec::<&str>::new(), "{format}, faded {faded}");
         assert!(String::from_utf8_lossy(&pdf).contains("/Subtype/Image"), "{format}, faded {faded}: the bars are an image");
         assert_eq!(warnings.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), faded, "{format}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == crate::cmd::flatten::GAPS_COVERED), "{format}: {warnings:?}");
+    }
+}
+
+/// The bars across and down in one path are too complex to resolve. Bars that wind opposite ways
+/// leave the places where they cross open, which the image covers: the export says so. Bars that
+/// all wind the same way have no such places.
+#[test]
+fn an_image_that_covers_gaps_in_its_art_is_noted() {
+    use craft_geom::{PathData, shapes};
+
+    for opposed in [true, false] {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            let mut down = shapes::rectangle(Rect::new(at, 0.0, at + 0.25, 550.0));
+            if opposed {
+                down.reverse();
+            }
+            shapes::rectangle(Rect::new(0.0, at, 550.0, at + 0.25)).subpaths.into_iter().chain(down.subpaths)
+        };
+        let mut s = see_through_over(vec![PathData::new((0..1100).flat_map(bar).collect())], false);
+        let (pdf, warnings) = export(&mut s, json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"lineArtPpi": 72}}));
+        assert_eq!(transparency(&pdf), Vec::<&str>::new());
+        assert_eq!(warnings.iter().any(|w| w == crate::cmd::flatten::GAPS_COVERED), opposed, "{warnings:?}");
     }
 }
 
