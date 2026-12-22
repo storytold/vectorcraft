@@ -1147,8 +1147,10 @@ pub struct UiState {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
     /// Direct confirmations invalidate pending Export As SVG defaults.
+    #[serde(skip)]
     pub(crate) svg_options_generation: u64,
     /// Recency of successful Export As SVG writes, independent of the overall export format.
+    #[serde(skip)]
     pub(crate) svg_options_written: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) export_as_last: Option<crate::dialogs::export_as::LastExport>,
