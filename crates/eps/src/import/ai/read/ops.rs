@@ -1,7 +1,8 @@
 use super::containers::close;
 use super::document::slot_of;
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TYPE_STYLE_UNREAD, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TYPE_STYLE_UNREAD, URL_TAG,
+    line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -549,6 +550,11 @@ impl<'a> Reader<'a> {
         if self.frames.is_empty() {
             return;
         }
+        if w == "p" {
+            self.gs.fill_for = SetFor::Next;
+        } else {
+            self.gs.stroke_for = SetFor::Next;
+        }
         let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.text(v));
         let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
             self.unread_pattern(w);
@@ -608,6 +614,7 @@ impl<'a> Reader<'a> {
         // path) is the next object's paint, not the gradient.
         if w.ends_with(|c: char| c.is_ascii_lowercase()) {
             self.gs.fill = p;
+            self.gs.fill_for = SetFor::Next;
             self.pending_fill = None;
             self.pending_unread_fill = false;
             if let Some(head) = self.symbol.as_mut() {
@@ -615,6 +622,7 @@ impl<'a> Reader<'a> {
             }
         } else {
             self.gs.stroke = p;
+            self.gs.stroke_for = SetFor::Next;
             self.pending_stroke = None;
             self.pending_unread_stroke = false;
             if let Some(head) = self.symbol.as_mut() {

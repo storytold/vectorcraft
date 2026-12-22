@@ -345,6 +345,17 @@ impl<'a> Reader<'a> {
         }
         let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
+        let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
+            "f" => (true, false),
+            "s" => (false, true),
+            "b" => (true, true),
+            _ => (false, false),
+        };
+        self.gs.fill_for.painted(clip && fill && fill_paint.is_none());
+        // `1 BB` can still stroke a clipping path a gradient fills ([`Self::stroke_last`]).
+        if stroke || !clip || fill_paint.is_none() {
+            self.gs.stroke_for.painted(clip && stroke && stroke_paint.is_none());
+        }
         if bp.elements().is_empty() {
             return Ok(());
         }
@@ -358,12 +369,6 @@ impl<'a> Reader<'a> {
         let to_doc = self.space();
         let path = path_data(&(to_doc * bp), &kinds);
         let gs = self.gs.clone();
-        let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
-            "f" => (true, false),
-            "s" => (false, true),
-            "b" => (true, true),
-            _ => (false, false),
-        };
         // A symbol's art painted with a gradient the file doesn't define is left out.
         if (missing.0 && fill) || (missing.1 && stroke) {
             self.left_out_of_symbol();
@@ -498,6 +503,8 @@ impl<'a> Reader<'a> {
         if !matches!(n.kind, NodeKind::Path { .. }) || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_))) {
             return;
         }
+        let clips = matches!(n.kind, NodeKind::Path { clipping: true, .. });
+        self.gs.stroke_for.painted(clips);
         let st = self.stroke_layer(gs.stroke.clone(), &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
         if close_path

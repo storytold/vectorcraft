@@ -63,10 +63,34 @@ pub(super) const MAX_TAG_TEXT: usize = 64 * 1024;
 /// The object tag that holds the object's URL (version 7 specification §7).
 pub(super) const URL_TAG: &str = "AdobeURL";
 
+/// What the color in force was set for ([`GState::fill_for`], [`GState::stroke_for`]): one set for a
+/// clipping path stays after the end of its clipping group ([`super::Reader::end_container`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SetFor {
+    /// The next path: none was painted since it was set, or one a gradient fills that `1 BB` can stroke.
+    Next,
+    /// A clipping path, which it paints.
+    ClippingPath,
+    /// Any other art.
+    Art,
+}
+
+impl SetFor {
+    /// After a path is painted: `clips` when it is a clipping path painted with this color.
+    pub(super) fn painted(&mut self, clips: bool) {
+        if *self == Self::Next {
+            *self = if clips { Self::ClippingPath } else { Self::Art };
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     pub(crate) fill: Paint,
     pub(crate) stroke: Paint,
+    /// What the fill and the stroke color in force were set for.
+    pub(super) fill_for: SetFor,
+    pub(super) stroke_for: SetFor,
     pub(crate) width: f64,
     pub(crate) cap: LineCap,
     pub(crate) join: LineJoin,
@@ -93,6 +117,7 @@ impl GState {
     /// Take the fill, the stroke, its attributes and the fill rule of `from`.
     pub(super) fn take_paint(&mut self, from: &Self) {
         (self.fill, self.stroke, self.dash) = (from.fill.clone(), from.stroke.clone(), from.dash.clone());
+        (self.fill_for, self.stroke_for) = (from.fill_for, from.stroke_for);
         (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
         (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
     }
@@ -104,6 +129,8 @@ impl Default for GState {
         Self {
             fill: black.clone(),
             stroke: black,
+            fill_for: SetFor::Art,
+            stroke_for: SetFor::Art,
             width: 1.0,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
