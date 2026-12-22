@@ -28,10 +28,11 @@ pub const ON_ACTIVE_ARTBOARD: [&str; 11] = [
 /// `indices` instead.
 pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitToSelection"];
 
-/// The commands that the Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment
-/// tools and their dialogs, and the Shaper tool for a shape it recognizes, run to draw a shape
-/// ([`crate::Session::take_shape_drawn`]).
-pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
+/// The commands that the Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Heart, Arrow, Gear
+/// and Line Segment tools and their dialogs, and the Shaper tool for a shape it recognizes, run to
+/// draw a shape ([`crate::Session::take_shape_drawn`]).
+pub const DRAWS_SHAPE: [&str; 8] =
+    ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.heart", "shape.arrow", "shape.gear", "shape.line"];
 
 /// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
 /// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle

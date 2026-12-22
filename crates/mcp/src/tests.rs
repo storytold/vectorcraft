@@ -386,6 +386,23 @@ fn headless_does_not_send_keyboard_only_commands_to_connect() {
 
 // ---------- headless end-to-end ----------
 
+/// A gear in its box, with its own numbers (#3865); an arrow's head out of range is an error.
+#[test]
+fn draw_shape_draws_a_gear_and_refuses_an_arrow_out_of_range() {
+    let mut s = server();
+    rpc(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
+    s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let r = call(&mut s, 2, "draw_shape", json!({"shape": "gear", "x": 100, "y": 100, "width": 80, "height": 80, "teeth": 9, "depth": 30}));
+    assert_eq!(r["isError"], false, "{r}");
+    let gear: Value = serde_json::from_str(&text_of(&r)).unwrap();
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "arrow", "x": 100, "y": 200, "width": 80, "height": 40, "head": 99}));
+    assert_eq!(r["isError"], true, "{r}");
+    let doc: Value = serde_json::from_str(&text_of(&call(&mut s, 4, "inspect_document", json!({})))).unwrap();
+    let drawn = doc["layers"][0]["children"].as_array().unwrap().iter().find(|c| c["id"] == gear["id"]).cloned().expect("gear in layer");
+    let w = drawn["bounds"]["width"].as_f64().unwrap();
+    assert!(w > 40.0 && w <= 82.0, "the gear fills its box (its stroke around it): {drawn}");
+}
+
 #[test]
 fn headless_end_to_end() {
     let dir = TempFolder::new("headless-end-to-end");
