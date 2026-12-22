@@ -683,17 +683,20 @@ fn light_index(fields: &DialogFields, count: usize) -> usize {
     fields.int("__light").and_then(|v| usize::try_from(v).ok()).unwrap_or(0).min(count.saturating_sub(1))
 }
 
-/// Only the selected light's six settings are overlaid. Selection is UI state and never enters effect parameters, so
-/// selecting another light creates no document history.
+/// Overlays the selected light's settings. For omitted settings the effect supports, use the light-list defaults,
+/// which match modern Revolve's defaults. Selecting another light creates no document history.
 pub(super) fn selected_light(fields: &DialogFields) -> DialogFields {
     let mut selected = fields.clone();
     selected.remove("lights");
     if let Some(list) = explicit_lights(fields)
         && let Some(light) = list.get(light_index(fields, list.len()))
     {
-        let defaults = vectorcraft_effects::default_params(fields.text("__effect").unwrap_or_default()).unwrap_or(json!({}));
+        let effect_defaults = fields.text("__effect").and_then(vectorcraft_effects::default_params);
+        let list_defaults = vectorcraft_effects::default_params(REVOLVE);
         for (key, field) in LIGHT_KEYS {
-            if let Some(value) = light.get(key).or_else(|| defaults.get(field)) {
+            let default = list_defaults.as_ref().and_then(|defaults| defaults.get(field));
+            let supported = effect_defaults.as_ref().and_then(|defaults| defaults.get(field));
+            if let Some(value) = light.get(key).or(supported.and(default)) {
                 set_value(&mut selected, field, value);
             }
         }

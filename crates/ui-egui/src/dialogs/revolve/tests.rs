@@ -1075,6 +1075,23 @@ fn light_list_add_select_edit_delete_and_reset_keep_each_light_independent() {
 }
 
 #[test]
+fn a_classic_light_list_uses_the_rendered_intensity_default() {
+    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    h.set("__page", json!("lighting"));
+    h.set("lights", json!([{"rotation": 10}]));
+    assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(80.0));
+
+    h.set("lightRotation", json!(20.0));
+    h.ok();
+    let params = stored(&h, CLASSIC_EXTRUDE);
+    let light = &params["lights"][0];
+    assert_eq!(light["rotation"].as_f64(), Some(20.0));
+    assert_eq!(light["intensity"].as_f64(), Some(80.0));
+    assert!(light.get("color").is_none());
+    assert!(light.get("softness").is_none());
+}
+
+#[test]
 fn light_list_stops_at_ten_and_cancel_restores_the_source() {
     let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
     let before = source(&h);

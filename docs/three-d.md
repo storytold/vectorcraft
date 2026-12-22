@@ -149,8 +149,9 @@ pages describe it.
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.
   The list of lights shows the first object's lights, and an edit to it (Add Light, Delete Light, or a setting
-  of one light in a list) reaches only the objects whose list of lights matches the first object's. Add Light is
-  unavailable while a setting of a single light differs between the selected effects.
+  of one light in a list) reaches only the objects whose list of lights matches the first object's. A color
+  picked for a light in a list also reaches objects whose lists differ only in colors, and each keeps its other
+  lights. Add Light is unavailable while a setting of a single light differs between the selected effects.
 - Each change is one undo step. Dragging a value or a slider previews it on the artboard and records one step
   when the pointer is released; a typed value is recorded when it is entered. Drawing the panel records nothing.
 - **Quick Actions › Expand as Wireframes** sits under the Object tab (under the first tab for Revolve and Rotate,
