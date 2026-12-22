@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, shapes};
+use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
 use vectorcraft_doc::{
-    Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef,
+    RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -173,21 +174,25 @@ fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
     let mut d = Document::new(200.0, 200.0);
     d.symbols.push(Symbol { name: "brushed".into(), art: Arc::new(brushed.clone()), dynamic: false });
     d.patterns.push(PatternDef::new("brushed", vec![Arc::new(brushed.clone())]));
+    let mut clear_art = square(5, vec![]);
+    clear_art.opacity = 0.0;
     for (scale, fits) in [(1.0, false), (2.0, true)] {
         let xf = Affine::scale(scale);
         let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "brushed".into(), xf });
         let mut patterned = square(3, vec![]);
         patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "brushed".into(), xf };
         for (what, n, draws) in [("symbol", instance, fits), ("pattern", patterned, true)] {
-            let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
-                let none = path.is_some_and(|p| p.bounding_box().width() < 75.0);
-                Some(if none { vec![] } else { vec![square(4, vec![])] })
-            };
-            assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut art), draws, "{what} at scale {scale}");
+            // On a shorter path the brush places nothing, or only a tile that is clear.
+            for short in [vec![], vec![clear_art.clone()]] {
+                let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
+                    let is_short = path.is_some_and(|p| p.bounding_box().width() < 75.0);
+                    Some(if is_short { short.clone() } else { vec![square(4, vec![])] })
+                };
+                let looked = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut art);
+                assert_eq!(looked, draws, "{what} at scale {scale}, {} pieces on a short path", short.len());
+            }
         }
     }
-    let mut clear_art = square(5, vec![]);
-    clear_art.opacity = 0.0;
     let mut along_paths = 0;
     let draws = art_draws(&d, &brushed, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| {
         along_paths += usize::from(path.is_some());
@@ -242,7 +247,7 @@ fn a_blend_draws_when_its_steps_do() {
     let mut left = MAX_LOOKED_AT;
     assert!(!draws(&clear, &mut left), "clear steps");
     let looked_at = MAX_LOOKED_AT - left;
-    assert!((16..100).contains(&looked_at), "two steps of the eight anchors are looked at, not 1,000: {looked_at}");
+    assert!((16..100).contains(&looked_at), "four steps of the eight anchors are looked at, not 1,000: {looked_at}");
     assert!(draws(&clear, &mut 2), "steps past what may be looked at");
     // A single step takes a pattern from the nearer key by the color shift.
     let mut d = Document::new(100.0, 100.0);
@@ -257,6 +262,63 @@ fn a_blend_draws_when_its_steps_do() {
     });
     assert!(!middle, "the middle step takes the unpainted key's paint");
     assert_ne!(behind, ahead, "the color shift moves the step to the patterned key one way only");
+    // At -100% the colors of up to 15 steps are all nearer the second key, the unpainted one.
+    for (steps, color_shift, expected) in
+        [(2, 0.0, true), (2, 100.0, true), (2, -100.0, false), (14, -100.0, false), (16, -100.0, true), (1000, -100.0, true)]
+    {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), color_shift, ..Default::default() });
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys.clone(), spec });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "{steps} steps, color shift {color_shift}");
+    }
+    // The easing chooses the key that a step is a copy of. Ease In puts both steps nearer the first
+    // key, the unpainted one, and does nothing between keys in one place, which have no line.
+    d.symbols.push(Symbol { name: "shown".into(), art: Arc::new(square(4, vec![])), dynamic: false });
+    let center = |n: &Node| n.geometric_bounds().unwrap().center();
+    for (ramp, x, expected) in [(0.0, 60.0, true), (1.0, 60.0, false), (1.0, 0.0, true)] {
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "shown".into(), xf: Affine::IDENTITY });
+        instance.transform(Affine::translate(center(&keys[1]) - center(&instance) + Vec2::new(x, 0.0)), true);
+        instance.visible = false;
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(2),
+            orientation: BlendOrientation::AlignToPath,
+            ease: BlendEase { kind: BlendEaseType::In, ramp },
+            ..Default::default()
+        };
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[1].clone(), Arc::new(instance)], spec: Box::new(spec) });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "ramp {ramp}, {x} pt apart");
+    }
+    // Blended to a copy twice its size, a blend of hidden keys 10 pt apart has them 16 pt apart at
+    // 3/5 of the way and 18 pt apart at 4/5. At a distance of 11.5 pt it makes a step from 17.25 pt.
+    let inner = |scale: f64| {
+        let side = |x: f64| {
+            let mut n = Node::clone(&key(false, 1.0, true));
+            n.transform(Affine::translate((x, 0.0)), true);
+            Arc::new(n)
+        };
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(11.5), ..Default::default() });
+        let mut n = Node::new(NodeId(6), NodeKind::Blend { children: vec![side(0.0), side(10.0)], spec });
+        n.transform(Affine::scale(scale), true);
+        n.visible = false;
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![inner(1.0), inner(2.0)], spec });
+    assert!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), "the last copy of the inner blend");
+    // Each pair of keys has its own count: the patterned key is too near the next one for a step, and
+    // the many steps after that are between unpainted keys.
+    let unpainted = |x: f64| {
+        let mut n = Node::clone(&keys[1]);
+        n.transform(Affine::translate((x, 0.0)), true);
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(1.0), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[0].clone(), keys[1].clone(), unpainted(500.0)], spec });
+    let mut left = MAX_LOOKED_AT;
+    assert!(!art_draws(&d, &n, false, &mut left, &mut |_, _, _| None), "no step takes the pattern");
+    let looked_at = MAX_LOOKED_AT - left;
+    assert!((16..200).contains(&looked_at), "not all of the 499 steps are looked at: {looked_at}");
 }
 
 /// A Repeater whose copies take a color from its backdrop draws source art with only a clear
