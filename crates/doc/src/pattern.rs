@@ -1913,7 +1913,7 @@ impl RepeatSpec {
     /// reach past the copies that draw that source, stretched as [`Self::transforms`] places them.
     /// The named symbols of Templates are measured by `symbols`, so nested symbols keep the boxes it
     /// has made.
-    pub(crate) fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
+    pub fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
         let most = reach.iter().copied().fold(0.0, f64::max);
         // Only a Repeater scales its copies, and paint that reaches nowhere needs no layout. A
         // clipped Repeater measures as its boundary, which its copies do not paint past.

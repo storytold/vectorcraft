@@ -242,8 +242,11 @@ impl<'a> Scene<'a> {
             return;
         }
         if !n.is_layer() && !self.whole_tiles {
+            // Off the region, an object is still written when its type can paint past its box onto the
+            // region.
+            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => return,
+                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => return,
                 None if !n.is_container() => return,
                 _ => {}
             }

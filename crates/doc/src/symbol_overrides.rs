@@ -145,7 +145,7 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
 }
 
 /// A copy of each object of symbol art `art` that `overrides` changes, with that change.
-pub(crate) fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
+pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
     overrides.iter().filter_map(|o| {
         let mut n = part(art, &o.path)?.clone();
         o.apply(&mut n, None);
