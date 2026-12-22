@@ -4547,7 +4547,7 @@ fn copies_of_an_image_are_each_colorized_in_their_own_way() {
     let blue = Color::rgb(0.0, 0.0, 1.0);
     let first = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 255)], 3, solid(blue), false);
     // The color, whether white is opaque, and whether the color overprints.
-    let copies = [(blue, false, false), (Color::rgb(1.0, 0.0, 0.0), false, false), (blue, false, true), (blue, true, false), (blue, false, false)];
+    let copies = [(blue, false, false), (blue, false, true), (Color::rgb(1.0, 0.0, 0.0), false, false), (blue, true, false), (blue, false, false)];
     for (color, opaque, overprint) in copies {
         let mut copy = first.clone();
         copy.id = doc.alloc_id();
@@ -4571,7 +4571,7 @@ fn copies_of_an_image_are_each_colorized_in_their_own_way() {
     let (clear, red) = (in_color([0, 0, 255]), in_color([255, 0, 0]));
     // White less blue's red and green at 127 of 255.
     let tinted = vec![0, 0, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255];
-    assert_eq!(shown, [clear.clone(), red, clear.clone(), tinted, clear]);
+    assert_eq!(shown, [clear.clone(), clear.clone(), red, tinted, clear]);
 }
 
 /// How much of the color a colored, partly transparent pixel shows is rounded once, as the canvas
@@ -5138,6 +5138,40 @@ fn linked_images_in_masks_and_tiles_are_embedded() {
     assert_eq!(out.warnings, [writer::LINKS_EMBEDDED]);
     let text = program_shown(&doc);
     assert!(!text.contains("BeginPlace") && text.contains("%_%AI5_BeginRaster"), "{text}");
+}
+
+/// A linked black-and-white image in a symbol's art is embedded as an image mask, still colorized.
+#[test]
+fn a_linked_colorized_image_in_a_symbol_is_embedded_in_its_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut art = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(im) = &mut art.kind else { panic!("{:?}", art.kind) };
+    im.link = Some(vectorcraft_doc::LinkInfo::new("/tmp/lines.png"));
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Picture", Affine::translate((50.0, 10.0)));
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::LINKS_EMBEDDED]);
+    let mut colorized = 0;
+    read_back(&doc).symbols[0].art.walk(&mut |n| colorized += usize::from(n.extras().colorize.is_some()));
+    assert_eq!(colorized, 1);
+}
+
+/// An image mask in an opacity mask's art is on `%_` lines: its color before it, its 1-bit samples
+/// without `%_`, and the `F` that ends it.
+#[test]
+fn an_image_mask_in_an_opacity_mask_is_on_hidden_lines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let art = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(group(&mut doc, vec![art], false), false)));
+    doc.insert(Some(layer), usize::MAX, masked).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let text = program_shown(&doc);
+    assert!(text.contains("%_0 O\n%_%AI5_File:\n"), "{text}");
+    assert!(text.contains(" 0 0 10 2 10 2 1 1 0 0 1 1 4 4 0 0\n%_%%BeginData: 8\n"), "{text}");
+    assert!(text.contains("XI\n<4 bytes>%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_F\n"), "{text}");
 }
 
 /// An image in an opacity mask's art inside a pattern's tile is hidden once: its samples end
