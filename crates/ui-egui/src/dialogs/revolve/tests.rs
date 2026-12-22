@@ -1378,27 +1378,26 @@ fn isometric_presets_keep_their_exact_tilt_and_their_name() {
     assert_eq!(stored(&h, EXTRUDE), applied, "an untouched dialog keeps the exact angles");
 }
 
-/// The reset dot is pointer-only, so click the mark beside the actual Intensity caption.
+/// Resets Intensity with Delete on its focused slider. A dialog's stacked slider rows have no reset dot; the 3D and
+/// Materials panel's rows do.
 fn reset_intensity(h: &mut ThreeD) {
     use craft::ui::contract::Role;
-    use craft::ui::testing::pointer::part_rect_of_node;
+    use craft::ui::testing::focus::AccessActionKind;
 
-    let shapes = h.fixture.frame_shapes();
-    let tree = h.fixture.tree();
-    let label = h
-        .fixture
-        .by_role(Role::LABEL)
-        .into_iter()
-        .find(|target| tree.name_of(target.node) == Some("Intensity"))
-        .expect("the light's Intensity caption");
-    let reset = part_rect_of_node(h.fixture.ctx(), label.node.into(), craft::behavior::PartKey::new("reset")).expect("the Intensity reset part");
-    assert!(
-        shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(mark) if reset.contains(mark.center) && mark.fill.a() > 0)),
-        "the Intensity reset part paints a filled dot"
-    );
-    h.fixture.click_at(reset.center()).settle();
+    let slider = {
+        let tree = h.fixture.tree();
+        let sliders = h.fixture.by_role(Role::SLIDER);
+        sliders.into_iter().find(|target| tree.name_of(target.node) == Some("Intensity")).expect("the light's Intensity slider")
+    };
+    h.fixture.access(AccessActionKind::Focus, &slider);
+    h.settle();
+    assert_eq!(h.fixture.tree().focused_key(), slider.node, "the Intensity slider has the focus");
+    h.fixture.key(Key::Delete, Modifiers::NONE);
+    h.settle();
 }
 
+/// A reset of the selected light's Intensity in the dialog gives 80 in the 3D effects and in every light list, and 100
+/// for the single light of the classic effects. The other lights of a list stay as they are.
 #[test]
 fn intensity_reset_restores_the_selected_lights_effect_default() {
     for (effect, single_light) in [(REVOLVE, 80.0), (CLASSIC_REVOLVE, 100.0)] {
