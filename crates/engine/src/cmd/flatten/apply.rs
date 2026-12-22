@@ -3254,9 +3254,7 @@ fn outline_kept(
                 Ok(out) => out,
                 // For output, the plan has reported each of these objects that shows on a page. As
                 // there, one that clips art at 0% opacity counts when strokes become outlines.
-                Err(TooManyLiveObjects)
-                    if regions.is_none() && d.is_visible(id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
-                {
+                Err(TooManyLiveObjects) if regions.is_none() && d.is_visible(id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) => {
                     return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                 }
                 // One that is hidden, clips art that paints nothing or is outside the output stays
