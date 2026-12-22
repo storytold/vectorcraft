@@ -1227,6 +1227,11 @@ pub fn filter_selection_ids(s: &Session) -> Result<Vec<NodeId>> {
     Ok(s.doc()?.selection.objects.clone())
 }
 
+/// Check explicit filter target IDs before opening a parameter dialog.
+pub fn validate_filter_ids(params: &Value, command: &str) -> Result<()> {
+    ids_param(params, "ids", command).map(|_| ())
+}
+
 fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let m = p.manifest();
     let id = command_id(&m.id, &c.id);
