@@ -72,7 +72,7 @@ impl AppearanceInputs {
         let shown = (
             (n.id, n.opacity, panels::selection_target(app)),
             (effects, named, effects_editable(app)),
-            profile_shows(app).then(|| stroke::profile_select_inputs(app)),
+            profile_shows(app).then(|| stroke::profile_select_inputs(app, ctx)),
         );
         AppearanceInputs {
             rows: RowInputs::of(app, ctx),
