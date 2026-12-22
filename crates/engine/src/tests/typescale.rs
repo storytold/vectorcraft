@@ -406,6 +406,16 @@ fn scale_text_attributes_keeps_a_fitted_radial_gradient_as_drawn() {
     near(after.aspect, ellipse.aspect);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(text(&s, id), before);
+
+    // Type without measured bounds is measured first: its estimated box is another one.
+    assert!((before.estimate_bounds().center().x - before.cached_bounds.unwrap().center().x).abs() > 1e-3);
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    t.cached_bounds = None;
+    s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+    let after = drawn(&s);
+    assert!(after.start.distance(ellipse.start) < 1e-8 && after.end.distance(ellipse.end) < 1e-8, "{after:?} != {ellipse:?}");
+    near(after.aspect, ellipse.aspect);
 }
 
 /// Scaling type without its strokes keeps the character stroke's weight on the page, and Scale Text

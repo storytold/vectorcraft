@@ -1651,6 +1651,24 @@ fn baking_text_scale_keeps_fitted_character_gradients_as_drawn() {
     }
 }
 
+/// A freeform fill fitted to wide type gets the same grid of points on type stretched wider, so it
+/// stays fitted. Wide type that becomes tall gets another grid, and the points are placed.
+#[test]
+fn baking_text_scale_places_a_freeform_fill_only_for_another_grid() {
+    use crate::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let freeform = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    let bounds = Rect::new(0.0, -9.0, 100.0, 3.0);
+    for (sx, sy, stays) in [(3.0, 1.0, true), (0.1, 3.0, false)] {
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { fill: freeform.clone(), ..Default::default() });
+        text.xf = Affine::scale_non_uniform(sx, sy);
+        text.cached_bounds = Some(bounds);
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+        assert_eq!(text.runs[0].style.fill == freeform, stays, "{sx}x{sy}");
+    }
+}
+
 /// Type that is joined to other type keeps its fitted gradients fitted.
 #[test]
 fn baking_text_scale_to_join_leaves_gradients_fitted() {
