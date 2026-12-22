@@ -3291,7 +3291,11 @@ mod tests {
         tile_art.opacity = 0.5;
         d.symbols.push(Symbol { name: "Tile art".into(), art: Arc::new(tile_art), dynamic: false });
         let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile art".into(), xf: Affine::IDENTITY });
-        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(instance)]));
+        let mut tile = PatternDef::new("Tile", vec![Arc::new(instance)]);
+        // The instance's placeholder bounds are larger than the art. Use the art's actual
+        // five-point tile so the clipping path's fill and stroke both paint translucent pixels.
+        tile.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
+        d.patterns.push(tile);
         let options = FlattenOptions::default();
         assert!(!symbol_art_shows_transparency(&d, &options), "an unused pattern does not count");
 
@@ -3327,7 +3331,7 @@ mod tests {
         *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
         assert!(symbol_art_shows_transparency(&d, &options), "a clipping path's exposed pattern fill paints the translucent symbol");
         let options = FlattenOptions { preserve_alpha: true, ..options };
-        let check_clip = |d: &Document| {
+        let check_clip = |d: &Document, case: &str| {
             let flat = flatten_document(d, &options).unwrap().expect("the painted clipping path needs flattening");
             assert!(!symbol_art_shows_transparency(&flat, &options), "the output no longer paints the transparent pattern");
             let mut renderer = vectorcraft_render::Renderer::new();
@@ -3337,26 +3341,26 @@ mod tests {
             let (x, y) = (10..20)
                 .flat_map(|x| (0..20).map(move |y| (x, y)))
                 .find(|&(x, y)| (1..255).contains(&before.pixel(x, y)[3]))
-                .expect("the exposed pattern paints a translucent pixel");
-            assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent pattern survives flattening");
-            assert_eq!(before.pixel(3, 10)[3], 255, "the child paints inside the clip");
-            assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "the visible child paint survives flattening");
-            assert_eq!(after.pixel(3, 22)[3], 0, "the clip still hides paint outside its outline");
+                .unwrap_or_else(|| panic!("{case}: the exposed pattern paints a translucent pixel"));
+            assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "{case}: the translucent pattern survives flattening");
+            assert_eq!(before.pixel(3, 10)[3], 255, "{case}: the child paints inside the clip");
+            assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "{case}: the visible child paint survives flattening");
+            assert_eq!(after.pixel(3, 22)[3], 0, "{case}: the clip still hides paint outside its outline");
         };
-        check_clip(&d);
+        check_clip(&d, "group clip fill with symbol tile");
         let mut layer_only = d.clone();
         let layer = Arc::make_mut(&mut layer_only.layers[0]);
         let children = layer.children_mut().unwrap();
         *children = children[0].children().unwrap().clone();
         layer.set_clips(true);
-        check_clip(&layer_only);
+        check_clip(&layer_only, "layer clip fill with symbol tile");
         layer_only.patterns[0].art = vec![layer_only.symbols[0].art.clone()];
         layer_only.symbols.clear();
-        check_clip(&layer_only);
+        check_clip(&layer_only, "layer clip fill with direct tile art");
         let clip = Arc::make_mut(&mut Arc::make_mut(&mut layer_only.layers[0]).children_mut().unwrap()[0]);
         clip.set_clipping_path(false);
         clip.appearance = Appearance::basic(Paint::None, Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, 4.0).into();
-        check_clip(&layer_only);
+        check_clip(&layer_only, "layer clip stroke with direct tile art");
         let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
         clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
