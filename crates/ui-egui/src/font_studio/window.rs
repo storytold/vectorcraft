@@ -667,7 +667,15 @@ impl Contents<'_> {
         }
         let label = ui.label(layers);
         changed |= ui.text_edit_singleline(&mut f.layers).labelled_by(label.id).changed();
-        changed | edit_palettes(ui, s, &st.doc, lang)
+        changed |= edit_palettes(ui, s, &st.doc, lang);
+        if !s.features.weight_masters.trim().is_empty() || !s.features.intermediate_masters.is_empty() {
+            let (inspect, jump) = s.master_view.show(ui, lang);
+            if inspect {
+                self.asked.action = Some("master-view");
+            }
+            self.asked.jump = self.asked.jump.or(jump);
+        }
+        changed
     }
 
     /// The Features tab: the OpenType substitutions, and the feature file that exchanges them. → whether a setting

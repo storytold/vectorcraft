@@ -12,9 +12,9 @@ use std::cell::OnceCell;
 use std::f64::consts::PI;
 use std::ops::Range;
 
+use crate::{LineCap, LineJoin, StepClusters, StrokeLayer, WidthProfile};
 use craft_pathops::fit_cubics_through;
 use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Vec2};
-use vectorcraft_doc::{LineCap, LineJoin, StepClusters, StrokeLayer, WidthProfile};
 
 use super::expand::corners_of;
 use super::{OUTLINE_TOL, kink, segments, subpaths, tangent, unit};
@@ -1587,7 +1587,7 @@ mod tests {
     use super::*;
     use kurbo::Shape;
 
-    use crate::stroke::width_outline;
+    use crate::stroke_geometry::width_outline;
 
     fn line() -> BezPath {
         let mut b = BezPath::new();
@@ -2155,7 +2155,7 @@ mod tests {
         // Dashed stroke with Taper Start and shifted profile_start steps cleanly at t = 0.25.
         let mut dashed = st.clone();
         dashed.profile = Some(WidthProfile::taper_start());
-        dashed.dash = Some(vectorcraft_doc::Dash { pattern: vec![300.0, 100.0], offset: 350.0, ..Default::default() });
+        dashed.dash = Some(crate::Dash { pattern: vec![300.0, 100.0], offset: 350.0, ..Default::default() });
         let dash_out = super::super::line_outline(&sq, &dashed, 10.0, 0.01);
         // With offset 350 on a 400 pt square, the dash runs s = 50..350 (t = 0.125..0.875), crossing t = 0.25 (100, 0).
         // Just before t = 0.25 (at x = 95, y = 0) width approaches 1.0 (half = 5 pt); just after (x = 100, y = 5) it starts near 0.
@@ -2164,7 +2164,7 @@ mod tests {
 
         // A dot on the shifted seam takes the widths drawn either side of it, not an unused end point.
         let mut dotted = capped(LineCap::Round);
-        dotted.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
+        dotted.dash = Some(crate::Dash { pattern: vec![0.0, 400.0], offset: 350.0, ..Default::default() });
         dotted.profile_start = 0.125;
         let dot_at = |points: Vec<(f64, f64, f64)>| {
             let mut st = dotted.clone();
@@ -2180,7 +2180,7 @@ mod tests {
         let mut before_seam = capped(LineCap::Round);
         before_seam.profile = Some(WidthProfile::taper_start());
         before_seam.profile_start = 0.125;
-        before_seam.dash = Some(vectorcraft_doc::Dash { pattern: vec![50.0, 350.0], offset: 350.0000002, ..Default::default() });
+        before_seam.dash = Some(crate::Dash { pattern: vec![50.0, 350.0], offset: 350.0000002, ..Default::default() });
         let out_before = super::super::line_outline(&sq, &before_seam, 10.0, 0.01);
         assert!(out_before.contains(Point::new(47.0, 0.0)), "start cap 2e-7 pt before seam must keep ~5 pt radius: {out_before:?}");
 
@@ -2188,7 +2188,7 @@ mod tests {
         let mut after_seam = capped(LineCap::Round);
         after_seam.profile = Some(WidthProfile::taper_start());
         after_seam.profile_start = 0.125;
-        after_seam.dash = Some(vectorcraft_doc::Dash { pattern: vec![50.0000002, 349.9999998], offset: 0.0, ..Default::default() });
+        after_seam.dash = Some(crate::Dash { pattern: vec![50.0000002, 349.9999998], offset: 0.0, ..Default::default() });
         let out_after = super::super::line_outline(&sq, &after_seam, 10.0, 0.01);
         assert!(!out_after.contains(Point::new(52.0, 0.0)), "end cap 2e-7 pt after seam must use ~0 pt outgoing width: {out_after:?}");
 
@@ -2204,7 +2204,7 @@ mod tests {
         let mut dot_past_seam = capped(LineCap::Round);
         dot_past_seam.profile = Some(WidthProfile::taper_start());
         dot_past_seam.profile_start = 0.125;
-        dot_past_seam.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 349.9999998, ..Default::default() });
+        dot_past_seam.dash = Some(crate::Dash { pattern: vec![0.0, 400.0], offset: 349.9999998, ..Default::default() });
         let out_dot_past = super::super::line_outline(&sq, &dot_past_seam, 10.0, 0.01);
         assert!(!out_dot_past.contains(Point::new(50.0, -1.0)), "dot 2e-7 pt past seam stays on narrow side: {out_dot_past:?}");
 
@@ -2244,7 +2244,7 @@ mod tests {
         let mut rev_dot = capped(LineCap::Round);
         rev_dot.profile = Some(WidthProfile::taper_start());
         rev_dot.profile_start = 0.0;
-        rev_dot.dash = Some(vectorcraft_doc::Dash { pattern: vec![0.0, 400.0], offset: 0.0, ..Default::default() });
+        rev_dot.dash = Some(crate::Dash { pattern: vec![0.0, 400.0], offset: 0.0, ..Default::default() });
         let out_rev_dot = super::super::line_outline(&sq, &rev_dot, 10.0, 0.01);
         assert!(out_rev_dot.contains(Point::new(0.0, -3.5)), "closed dot at t=0 keeps 5 pt seam radius: {out_rev_dot:?}");
 
@@ -2252,7 +2252,7 @@ mod tests {
         let mut tiny_before = capped(LineCap::Round);
         tiny_before.profile = Some(WidthProfile::taper_start());
         tiny_before.profile_start = 0.125;
-        tiny_before.dash = Some(vectorcraft_doc::Dash { pattern: vec![50.0, 350.0], offset: 350.0000000006, ..Default::default() });
+        tiny_before.dash = Some(crate::Dash { pattern: vec![50.0, 350.0], offset: 350.0000000006, ..Default::default() });
         let out_tiny_before = super::super::line_outline(&sq, &tiny_before, 10.0, 0.01);
         assert!(out_tiny_before.contains(Point::new(47.0, 0.0)), "start cap 6e-10 pt before seam keeps 5 pt radius");
         assert!(!out_tiny_before.contains(Point::new(75.0, -2.0)), "dash body past seam drops to zero width instead of ramping");

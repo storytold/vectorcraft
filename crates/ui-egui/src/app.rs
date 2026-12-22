@@ -293,6 +293,8 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            font_downloads: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
