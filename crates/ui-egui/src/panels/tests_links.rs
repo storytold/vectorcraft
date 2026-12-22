@@ -1583,6 +1583,31 @@ fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
     assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
 }
 
+/// A name typed without an extension that becomes the name of a file already there asks before
+/// replacing it: Cancel writes and links nothing, and OK does.
+#[test]
+fn unembed_asks_before_an_added_extension_replaces_a_file() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+    let dir = Folder::new("unembed-replace");
+    let (mut app, _, embedded) = app(&dir);
+    let there = dir.file("photo.png", b"another file");
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let typed = dir.0.join("photo").to_string_lossy().into_owned();
+    for proceed in [false, true] {
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        picker.answer_saved(&typed, None);
+        poll(&mut app, &ctx);
+        assert_eq!(replace_asked(&app).as_deref(), Some("photo.png"));
+        assert_eq!(std::fs::read(&there).unwrap(), b"another file", "nothing is written before the answer");
+        answer_replace(&mut app, proceed);
+        let info = app.run("links.info", json!({"id": embedded})).unwrap();
+        assert_eq!(info["path"].as_str(), proceed.then_some(there.as_str()), "{}", app.ui.status);
+        assert_eq!(std::fs::read(&there).unwrap() == b"another file", !proceed);
+    }
+}
+
 #[test]
 fn switching_documents_dismisses_a_links_row_menu() {
     let dir = Folder::new("context-switched-document");

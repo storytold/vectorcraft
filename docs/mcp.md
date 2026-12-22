@@ -13846,7 +13846,9 @@ command needs values. A shortcut still runs `symbol.new`, `assets.export`, `asse
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
-The array must name embedded images, each once.
+The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
+asks before an extension added to the name typed for one image replaces a file. On the web it downloads copies, and the
+images stay embedded.
 
 A command without a menu path of its own is listed when an item of the menu bar runs it with no params, or when every
 item that runs it gives it the same params. It is listed in the group named by the first part of its id. These

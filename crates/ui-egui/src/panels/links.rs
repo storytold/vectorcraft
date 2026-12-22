@@ -549,11 +549,13 @@ fn download(app: &mut VectorcraftApp, id: u64) -> Result<(), String> {
 
 /// Asks `request`'s save panel where to write embedded image `id`, and unembeds it there. In the
 /// document portal, which takes only the name answered, a name without an extension opens the panel
-/// again with the stored format's extension added, in the answer's folder.
+/// again with the stored format's extension added, in the answer's folder. Elsewhere, a question
+/// asks before the file with the extension added replaces one that is there.
 fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Result<Value, String> {
     ask(app, request, move |app, path| {
         let written = vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path);
-        if let Some((name, folder)) = written.and_then(|written| crate::io::save::portal_ask_again(app, &path, &written)) {
+        let written = written.unwrap_or_else(|| path.clone());
+        if let Some((name, folder)) = crate::io::save::portal_ask_again(app, &path, &written) {
             let mut request = PickRequest::save("links").file_name(name);
             if let Some(folder) = folder {
                 request = request.directory(folder);
@@ -561,8 +563,24 @@ fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Resul
             let asked = ask_unembed(app, id, request);
             return say_failure(app, asked);
         }
-        let r = app.run("links.unembed", json!({ "id": id, "path": path }));
-        report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
+        // The id names the image only in this document, and not after a revert or an undo brought
+        // other art back.
+        let document = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.reverts, st.history_restores));
+        let asked_in = document(app);
+        // The command gets the name as typed and adds the extension of the stored format itself.
+        let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, move |app, confirmed| {
+            if document(app) != asked_in {
+                return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+            }
+            // An image replaced by one of another format meanwhile would write another file.
+            if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {
+                return Err("The image changed: choose Unembed again".into());
+            }
+            let r = app.run("links.unembed", json!({ "id": id, "path": path }));
+            report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
+            Ok(Value::Null)
+        });
+        say_failure(app, r);
     })
 }
 
