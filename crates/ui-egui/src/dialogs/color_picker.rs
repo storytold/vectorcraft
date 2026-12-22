@@ -776,8 +776,8 @@ pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose OK answers nothing
-/// ([`answer_problem`]). The picker stays open.
+/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor Artwork row or
+/// Effect Gallery layer no longer takes the color ([`answer_problem`]). The picker stays open.
 pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
     let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
@@ -788,7 +788,8 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
 }
 
 /// Why the dialog `parent` no longer takes a picked color for `key`: its Recolor Artwork row is not `row` any more, or
-/// the Effect Gallery layer that asked was deleted or took another filter. `None` while it takes the color.
+/// the Effect Gallery layer that asked was deleted, replaced with the stack or took another filter. `None` while it
+/// takes the color.
 fn answer_problem(host: &craft::ui::dialog::DialogHost, parent: DialogId, key: &str, row: Option<&Value>) -> Option<String> {
     if row.is_some() && super::recolor::row_identity_in(host, parent, key).as_ref() != row {
         return Some(rows_changed());
