@@ -1115,6 +1115,24 @@ fn held_in(root: &Node, id: NodeId) -> Option<usize> {
     held
 }
 
+/// A template layer that nothing around it reads keeps its art. A filled group in it reads its own
+/// members, so the template layer in the group is emptied.
+#[test]
+fn template_layers_in_a_filled_group_are_emptied_inside_a_template_layer_too() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut d = Document::new(100.0, 100.0);
+    let (mut group, notes) = group_with_template(&mut d);
+    group.appearance.set_fill(Paint::solid(Color::BLACK));
+    let outer = d.layers[0].id;
+    d.insert(Some(outer), 0, group).unwrap();
+    if let NodeKind::Layer { template, .. } = &mut d.node_mut(outer).unwrap().kind {
+        *template = true;
+    }
+    let out = d.without_template_sublayers();
+    assert_eq!((held_in(&out.layers[0], outer), held_in(&out.layers[0], notes)), (Some(1), Some(0)));
+}
+
 /// The art of an opacity mask on a path or a layer is emptied by its own appearances alone.
 #[test]
 fn template_sublayers_in_opacity_masks_are_emptied() {
@@ -1141,7 +1159,8 @@ fn template_sublayers_in_opacity_masks_are_emptied() {
 
 /// The template layers of a symbol are emptied when an appearance around an instance reads its art:
 /// an effect reads every instance, and a fill the instances in compound shapes, also through another
-/// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art.
+/// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art, also in
+/// a hidden template layer.
 #[test]
 fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
     use vectorcraft_color::{Color, Paint};
@@ -1181,6 +1200,13 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
         assert_eq!(size(&d), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
         assert_eq!(size(&out), size(&d), "shape {shape}: the box that the guides cut");
         assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: nothing is left to empty");
+        // The box counts the hidden members of a group, so a hidden template layer keeps its share.
+        let art = Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap();
+        Arc::make_mut(&mut art[0]).visible = false;
+        let out = d.without_template_sublayers().into_owned();
+        assert!(!out.symbols[0].art.children().unwrap()[0].visible, "shape {shape}: it stays hidden");
+        assert_eq!(size(&out), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "shape {shape}: the box with a hidden template layer");
+        assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: the hidden layer is left as it is");
     }
 }
 

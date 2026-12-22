@@ -492,7 +492,8 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
-        // Symbol art without a box draws nothing: its instance would measure as a default square.
+        // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
+        // measure as a default square.
         NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),

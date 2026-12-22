@@ -135,9 +135,9 @@ impl Document {
     /// art of its sublayers, so this comes before they are evaluated. The art of an opacity mask is a
     /// tree of its own. The template layers in a symbol's art are emptied too when such an appearance
     /// reads the art through an instance ([`Self::appearance_symbols`]). In the art of a symbol with
-    /// 9-slice guides, which cut the box of all of it, they stay visible and hold only a guide path
-    /// round the art they held. The emptied layers stay in their places. Borrowed when there are none;
-    /// other template layers stay as they are.
+    /// 9-slice guides, which cut the box of all of it, they are hidden only if they were before, and
+    /// hold a guide path round the art they held. The emptied layers stay in their places. Borrowed
+    /// when there are none; other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
         self.with_templates_emptied(false)
     }
@@ -171,6 +171,15 @@ impl Document {
         std::borrow::Cow::Owned(d)
     }
 
+    /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
+    pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
+        for layer in layers {
+            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None) {
+                *layer = new;
+            }
+        }
+    }
+
     /// The symbols whose art the appearance of an object reads through an instance ([`Reads`]), at
     /// any depth of symbols, and the symbols with 9-slice guides, with the symbols in their art. The
     /// guides cut the box of the whole art. Both are empty when no symbol's art holds a template layer.
@@ -193,15 +202,6 @@ impl Document {
         let read = with_symbols_inside(&arts, found, read_inside);
         let sliced = arts.keys().copied().filter(|name| self.symbol_nine_slice(name).is_some()).collect();
         (read, with_symbols_inside(&arts, sliced, symbols_shown_in))
-    }
-
-    /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
-    pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
-        for layer in layers {
-            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None) {
-                *layer = new;
-            }
-        }
     }
 
     /// The roots of every tree of the document's art: the layers, symbol definitions, graph designs,
@@ -428,17 +428,18 @@ fn with_symbols_inside<'a>(
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
 /// or effect. `all`: every template layer is to be emptied. `sliced`, the boxes of the symbols:
-/// 9-slice guides cut the box of the art `n` is in, so a visible template layer keeps its box, as a
-/// guide in place of its art. The clipping path of a clipping layer or group stays as it is.
+/// 9-slice guides cut the box of the art `n` is in, which counts the hidden members of a group, so a
+/// template layer keeps its box, as a guide in place of its art. The clipping path of a clipping
+/// layer or group stays as it is.
 fn with_template_sublayers_emptied(n: &Arc<Node>, all: bool, read: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
     let children = n.children().map_or(&[][..], Vec::as_slice);
-    if n.is_template() {
-        if !(all || read) || (!n.visible && children.is_empty()) {
+    // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
+    if n.is_template() && (all || read) {
+        if !n.visible && children.is_empty() {
             return None;
         }
         let mut guide = None;
-        if n.visible
-            && let Some(boxes) = sliced
+        if let Some(boxes) = sliced
             && let Some(first) = children.first()
         {
             if children.len() == 1 && first.is_guide() {
@@ -452,7 +453,7 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, all: bool, read: bool, sliced:
                 Arc::new(outline)
             });
         }
-        let mut empty = Node { visible: guide.is_some(), ..Node::new(n.id, n.kind.clone()) };
+        let mut empty = Node { visible: n.visible && guide.is_some(), ..Node::new(n.id, n.kind.clone()) };
         if let Some(held) = empty.children_mut() {
             held.clear();
             held.extend(guide);

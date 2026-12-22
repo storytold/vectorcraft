@@ -1105,6 +1105,31 @@ fn the_bleed_check_leaves_out_template_sublayers() {
     std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
     doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
     assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "symbol art that is all template art");
+    // The same through another symbol, also when no fill reads the template sublayer.
+    let instance = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() };
+    let outer = vectorcraft_doc::Node::new(doc.alloc_id(), instance("S"));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art: std::sync::Arc::new(outer), dynamic: false });
+    let placed = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(placed).unwrap().kind = instance("Outer");
+    for fill in ["with a fill", "without a fill"] {
+        // The right edge is at the side of the template art, then at the side of that square.
+        for edge in [80.0, vectorcraft_doc::SYMBOL_HALF] {
+            doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, edge, 100.0);
+            let short = super::pdf::short_of_bleed(&doc, [9.0; 4], None, false);
+            assert_eq!(short, 0, "a symbol of a symbol that is all template art, {fill}, edge at {edge}");
+        }
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    }
+    // An ordinary sublayer that is hidden draws nothing either. Shown, its square reaches the edge.
+    let sublayer = std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap();
+    if let NodeKind::Layer { template, .. } = &mut std::sync::Arc::make_mut(&mut sublayer[0]).kind {
+        *template = false;
+    }
+    std::sync::Arc::make_mut(&mut sublayer[0]).visible = false;
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "a symbol of a symbol that is all hidden art");
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap()[0]).visible = true;
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 1, "a symbol of a symbol with art");
 }
 
 /// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
