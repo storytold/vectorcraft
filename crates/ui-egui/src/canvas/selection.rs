@@ -26,6 +26,7 @@ use vectorcraft_engine::{DocState, Prefs, ViewInfo};
 use vectorcraft_tools::{HoverTarget, Mods};
 
 use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
+use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
@@ -94,6 +95,8 @@ pub(super) struct Dots {
     pub key_anchor: Option<(Point, Color32)>,
     /// Points bigger or smaller than the default anchor size.
     pub grow: f32,
+    /// The registration point of a selected symbol instance.
+    pub registrations: Vec<(Point, Color32)>,
 }
 
 /// A hash of what a `SelectionOutline` is given: every element of `paths` and of `key`, the element kinds, and
@@ -155,6 +158,96 @@ pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
 /// Points bigger (or smaller) than the default size, per step of Size.
 fn grow(prefs: &Prefs) -> f32 {
     prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+}
+
+/// An ordinary symbol instance in a visible layer or group whose artwork is outlined.
+struct OutlineRegistration {
+    at: Point,
+    template: bool,
+}
+
+/// Collect registration points from ordinary layer and group contents, respecting each layer's Preview option.
+fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistration> {
+    fn walk(
+        doc: &Document,
+        symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+        node: &vectorcraft_doc::Node,
+        outline: bool,
+        template: bool,
+        out: &mut Vec<OutlineRegistration>,
+    ) {
+        if !node.visible {
+            return;
+        }
+        match &node.kind {
+            NodeKind::Layer { preview, template: layer_template, .. } => {
+                // Template layers stay in Preview; other layers inherit Outline or choose it themselves.
+                let outline = !layer_template && (outline || !preview);
+                let template = template || *layer_template;
+                for child in node.drawn_children() {
+                    walk(doc, symbols, child, outline, template, out);
+                }
+            }
+            NodeKind::Group { .. } => {
+                for child in node.drawn_children() {
+                    walk(doc, symbols, child, outline, template, out);
+                }
+            }
+            NodeKind::SymbolInstance { symbol, .. } if outline && symbols.symbol(symbol).is_some() => {
+                if let Some(at) = doc.instance_registration_point(node, symbols) {
+                    out.push(OutlineRegistration { at, template });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if !doc.symbols.is_empty() {
+        let symbols = doc.symbol_boxes();
+        for layer in &doc.layers {
+            walk(doc, &symbols, layer, outline, false, &mut out);
+        }
+    }
+    out
+}
+
+/// Registration marks are screen overlays, independent of document zoom or the artwork's raster cache.
+fn registration_shapes(center: egui::Pos2, arm: f32, color: Color32) -> [Shape; 2] {
+    let stroke = Stroke::new(1.0, color);
+    [vec2(arm, 0.0), vec2(0.0, arm)].map(|arm| Shape::line_segment([center - arm, center + arm], stroke))
+}
+
+/// The small registration marks in Outline view also show when selection edges are hidden. Keep the
+/// document positions between frames, separately for Preview and Outline, as the other document memos do.
+pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace) {
+    let Some(st) = app.session.active() else { return };
+    if st.doc.symbols.is_empty()
+        || super::revolve_editing(app)
+        || st.isolation.is_some()
+        || st.doc.pattern_edit.is_some()
+        || st.doc.symbol_edit.is_some()
+        || st.doc.mask_edit.is_some()
+        || app.ui.screen_mode == 3
+        || app.ui.view.trim_view
+        || hidden(app)
+    {
+        return;
+    }
+    thread_local! {
+        static MARKS: std::cell::RefCell<[Memo<Document, Vec<OutlineRegistration>>; 2]> = Default::default();
+    }
+    let outline = app.outline_view();
+    let marks = MARKS.with(|memo| memo.borrow_mut()[usize::from(outline)].get(&st.doc, st.revision, || outline_registrations(&st.doc, outline)));
+    let painter = ui.painter().with_clip_rect(space.view.rect);
+    let near = space.view.rect.expand(3.0);
+    for mark in marks.iter().filter(|mark| app.ui.view.templates || !mark.template) {
+        let center = space.view.to_screen(mark.at);
+        if near.contains(center) {
+            for shape in registration_shapes(center, 2.0, Color32::BLACK) {
+                painter.add(shape);
+            }
+        }
+    }
 }
 
 /// The mark rules do not apply: Halftone Preview selects its dots, whose marks would hide the art.
@@ -642,6 +735,12 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         {
             out.origins.push((tx.xf * Point::ZERO, color));
         }
+        if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
+            && symbols.symbol(symbol).is_some()
+            && let Some(at) = st.doc.instance_registration_point(&node, &symbols)
+        {
+            out.registrations.push((at, Color32::BLACK));
+        }
     }
     if let Some((id, (si, ai))) = st.selection.key_anchor
         && let Some(node) = drawn_object(&st.doc, id)
@@ -670,6 +769,7 @@ struct SelectionDots<'a> {
     #[common]
     common: Common,
     dots: &'a Dots,
+    registrations_visible: bool,
 }
 
 impl Component for SelectionDots<'_> {
@@ -701,6 +801,14 @@ impl Component for SelectionDots<'_> {
         }
         for &(at, color) in &dots.origins {
             painter.painter.add(Shape::circle_filled(view.to_screen(at), ORIGIN_RADIUS, color));
+        }
+        // Symbol registration marks are upright, eight screen points across.
+        if self.registrations_visible {
+            for &(at, color) in &dots.registrations {
+                for shape in registration_shapes(view.to_screen(at), 4.0, color) {
+                    painter.painter.add(shape);
+                }
+            }
         }
         // The key anchor: a filled square bigger than the other anchors, in a frame as thick as a key object's outline.
         if let Some((at, color)) = dots.key_anchor {
@@ -1428,8 +1536,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     paint_anchor_marks(ui, rect, &marks);
     let dots = &marks.dots;
-    if !(dots.centers.is_empty() && dots.origins.is_empty() && dots.key_anchor.is_none()) {
-        SelectionDots { common: Common::new(), dots }.label("Selection dots").show_at(ui, rect);
+    let registrations_visible = app.ui.screen_mode != 3;
+    if !(dots.centers.is_empty() && dots.origins.is_empty() && (!registrations_visible || dots.registrations.is_empty()) && dots.key_anchor.is_none())
+    {
+        SelectionDots { common: Common::new(), dots, registrations_visible }.label("Selection dots").show_at(ui, rect);
     }
     app.canvas.selection_marks = Some(marks);
 }
@@ -1508,6 +1618,9 @@ impl SelectionMarks {
         let mesh = self.mesh.get_mut();
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
+        }
+        for (at, _) in &mut self.dots.registrations {
+            *at += by;
         }
         let shift = craft_geom::Affine::translate(by);
         for o in &mut self.outlines {

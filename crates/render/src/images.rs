@@ -485,6 +485,30 @@ pub fn image_cached(blob: &ImageBlob) -> bool {
     store().peek(&key).is_some()
 }
 
+/// Whether a renderer can decode `blob`, as far as the process has found out by decoding it: `None`
+/// when it hasn't tried, or had no room for the pixels when it did. Nothing is decoded.
+pub fn image_known_decodable(blob: &ImageBlob) -> Option<bool> {
+    let id = blob_id(blob);
+    if id.size.is_some() || image_cached(blob) {
+        return Some(true);
+    }
+    store().is_undecodable(&id.content).then_some(false)
+}
+
+/// Returns false only when the store knows `blob` can't be decoded. A decode is attempted only when
+/// [`image_known_decodable`] can't tell, and the store keeps any decoded pixels. A temporary shortage
+/// of room for the pixels leaves the result unknown and returns true. A failure is not counted in
+/// [`decode_failures`](crate::decode_failures), as nothing was drawn.
+pub fn image_decodable(blob: &ImageBlob) -> bool {
+    if let Some(decodes) = image_known_decodable(blob) {
+        return decodes;
+    }
+    let failures = crate::paint::decode_failures();
+    let _ = crate::blobs::blob_pixmap(blob, false);
+    crate::paint::restore_decode_failures(failures);
+    image_known_decodable(blob) != Some(false)
+}
+
 /// `blob`'s content key and kind, hashed and sniffed once per blob allocation.
 pub(crate) fn blob_id(blob: &ImageBlob) -> BlobId {
     if let Some(id) = store().known_id(&blob.bytes) {

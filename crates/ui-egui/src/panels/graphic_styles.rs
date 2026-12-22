@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::overlay::{Align, Side};
@@ -222,31 +224,43 @@ fn slash(img: &mut egui::ColorImage) {
 }
 
 /// What a style's thumbnail paints with besides the style: the patterns, brushes and color mode of
-/// a document, or the patterns of a library (in RGB).
+/// a document, or the patterns and brushes of a library (in RGB).
 #[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
-    brushes: Option<&'a Value>,
+    /// The stored brush library; `None` draws with the brushes a new document has.
+    brushes: Option<&'a [Value]>,
     mode: ColorMode,
 }
 
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
-        Self { patterns: &d.patterns, brushes: d.unknown.get("brushes"), mode: d.color_mode }
+        let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
+        Self { patterns: &d.patterns, brushes, mode: d.color_mode }
     }
 
-    /// The patterns of a library, whose styles have no document.
-    fn library(patterns: &'a [PatternDef]) -> Self {
-        Self { patterns, brushes: None, mode: ColorMode::Rgb }
+    /// The patterns and brushes of a library. An empty brush list uses no brushes.
+    fn library(lib: &'a StyleLibrary) -> Self {
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), mode: ColorMode::Rgb }
+    }
+
+    /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
+    /// brushes. 0 when none of `styles` strokes with a brush, since [`look_hash`] then reads no hash.
+    fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
+        if !styles.iter().any(uses_brush) {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        self.brushes.map(|brushes| serde_json::to_vec(brushes).unwrap_or_default()).hash(&mut h);
+        h.finish()
     }
 }
 
-/// The look of `g` hashed: its appearance and transparency, the patterns and brushes it paints
-/// with, and the color mode, active color settings and profiles it is drawn in. A thumbnail is
-/// made again only when its look changes.
-fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+/// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
+/// and profiles of `g`. For a style with a brushed stroke, include the hash of the entire brush
+/// list that [`render`] makes available to pattern tiles and brush artwork.
+fn look_hash(paints: Paints, brush_hash: u64, g: &GraphicStyle) -> u64 {
+    let mut h = DefaultHasher::new();
     super::color_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
@@ -257,7 +271,7 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
         }
     }
     if uses_brush(g) {
-        paints.brushes.map(Value::to_string).hash(&mut h);
+        brush_hash.hash(&mut h);
     }
     h.finish()
 }
@@ -269,7 +283,9 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
-            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(Paints::of(&st.doc), g)).collect());
+            let paints = Paints::of(&st.doc);
+            let brush_hash = paints.brush_hash(&st.doc.graphic_styles);
+            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(paints, brush_hash, g)).collect());
             panel.looks = Some((key, looks.clone()));
             looks
         }
@@ -297,7 +313,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     if uses_brush(g)
         && let Some(b) = paints.brushes
     {
-        doc.unknown.insert("brushes".into(), b.clone());
+        doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
@@ -344,10 +360,13 @@ pub(crate) struct StyleThumbs<'a> {
 
 impl ThumbSource<StyleKey> for StyleThumbs<'_> {
     fn revision(&self, key: &StyleKey, _: &ThumbRequest) -> Revision {
-        let look = self
-            .d
-            .graphic_style_index(key)
-            .map(|i| self.looks.get(i).copied().unwrap_or_else(|| look_hash(Paints::of(self.d), &self.d.graphic_styles[i])));
+        let look = self.d.graphic_style_index(key).map(|i| {
+            self.looks.get(i).copied().unwrap_or_else(|| {
+                let g = &self.d.graphic_styles[i];
+                let paints = Paints::of(self.d);
+                look_hash(paints, paints.brush_hash(std::slice::from_ref(g)), g)
+            })
+        });
         thumb_revision(look.unwrap_or_default(), self.look)
     }
 
@@ -369,9 +388,15 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
     }
 
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
-        let paints = Paints::library(&self.style.lib.patterns);
+        let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
+}
+
+#[cfg(test)]
+pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> ThumbRender {
+    let source = LibThumbs { style, look: ThumbLook::of(app, Preview::Square) };
+    source.render(&style.style().name, &ThumbRequest::for_cell(100.0, 1.0))
 }
 
 /// Paint `key`'s thumbnail of `source` into `rect`; white until the picture is there.
@@ -474,10 +499,12 @@ fn selected(app: &VectorcraftApp) -> Vec<String> {
     st.doc.graphic_styles.iter().filter(|g| app.ui.graphic_styles_panel.selection.contains(&g.name)).map(|g| g.name.clone()).collect()
 }
 
-/// Select `names` in the panel; the last is the lead.
+/// Select `names` in the panel; the last is the lead, which the symbolism tools take
+/// ([`follow_symbolism_style`]).
 fn select(app: &mut VectorcraftApp, names: Vec<String>) {
     let lead = names.last().cloned();
-    app.ui.graphic_styles_panel.selection = Selection::new(names, lead.clone(), lead);
+    let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, Selection::new(names, lead.clone(), lead));
+    follow_symbolism_style(app, &before);
 }
 
 /// The styles a command on `key` acts on: the selection when `key` is one of them, else `key` alone.
@@ -516,7 +543,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
         return;
     };
-    let sel = selected(app);
+    let has_selected_style = doc.graphic_styles.iter().any(|g| app.ui.graphic_styles_panel.selection.contains(&g.name));
     // The panel's state is out of the app while the browser writes it and the thumbnails read the app.
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -540,7 +567,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
             .pressed(library_panel::any_open::<GraphicStyleLibraries>(&app.ui)),
         FooterAction::new(svg("link-2-off"), tl!("Break Link to Graphic Style")).enabled(linked),
         FooterAction::new(svg("trash-2"), tl!("Delete Graphic Style (Alt-click: without asking)"))
-            .enabled(!sel.is_empty())
+            .enabled(has_selected_style)
             .takes_drops_disabled(true)
             .accepts_drops(ours),
         // A style dropped here is duplicated with or without art selected.
@@ -597,14 +624,23 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     if let Some(out) = footer {
         on_footer(app, &out);
     }
-    // The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected; Shift and
-    // Cmd/Ctrl selections apply nothing, so they are followed here and not through `Select`.
+    follow_symbolism_style(app, &before);
+}
+
+/// The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected, and no style once
+/// the panel has none selected. Shift and Cmd/Ctrl selections apply nothing, so they are followed here and not
+/// through `Select`.
+fn follow_symbolism_style(app: &mut VectorcraftApp, before: &Selection<StyleKey>) {
     let now = &app.ui.graphic_styles_panel.selection;
-    if *now != before
-        && let Some(lead) = now.lead.clone().filter(|l| now.contains(l))
-    {
-        run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": lead}}));
+    if now == before {
+        return;
     }
+    let style = match now.lead.clone().filter(|l| now.contains(l)) {
+        Some(lead) => json!(lead),
+        None if selected(app).is_empty() => Value::Null,
+        None => return,
+    };
+    run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style}}));
 }
 
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
@@ -908,8 +944,8 @@ fn override_ref(app: &VectorcraftApp) -> CommandRef {
 }
 
 /// Save Graphic Style Library… of the styles selected in the panel.
-fn save_library(app: &VectorcraftApp) -> CommandRef {
-    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": selected(app) }))
+fn save_library(names: &[String]) -> CommandRef {
+    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": names }))
 }
 
 /// The panel menu's rows, in production's order.
@@ -936,7 +972,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("options"),
         PanelRow::Submenu(tl!("Open Graphic Style Library").into(), libraries),
-        PanelRow::Command(save_library(app)),
+        PanelRow::Command(save_library(&selected(app))),
     ]);
     rows
 }
@@ -959,7 +995,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("new", selection_len(app) > 0),
         ("duplicate", one),
         ("merge", sel.len() > 1),
-        ("delete", !doomed(&sel).is_empty()),
+        ("delete", sel.iter().any(|name| name != DEFAULT_GRAPHIC_STYLE)),
         ("selectUnused", app.session.active().is_some()),
         ("options", one && sel[0] != DEFAULT_GRAPHIC_STYLE),
     ];
@@ -970,7 +1006,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(id("text")), CommandState::new().checked(preview == Preview::Text));
     states.set(CommandRef::new("graphicStyle.breakLink"), CommandState::new().enabled(app.session.selection_graphic_style().is_some()));
     states.set(override_ref(app), CommandState::new().checked(app.session.prefs.override_char_color));
-    states.set(save_library(app), CommandState::new().enabled(app.session.active().is_some()));
+    states.set(save_library(&sel), CommandState::new().enabled(app.session.active().is_some()));
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
@@ -1059,9 +1095,11 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
             return shown.clone();
         }
-        let paints = Paints::library(&lib.patterns);
-        let shown: LibStyles =
-            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, g) }).collect());
+        let paints = Paints::library(&lib);
+        let brush_hash = paints.brush_hash(&lib.styles);
+        let shown: LibStyles = Arc::new(
+            lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, brush_hash, g) }).collect(),
+        );
         if c.len() >= 16 {
             c.remove(0);
         }
@@ -1168,7 +1206,7 @@ impl LibraryKind for GraphicStyleLibraries {
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
         MenuItem::command(CommandRef::new("window.graphicStyleLibrary.other")).show(ui);
-        MenuItem::command(save_library(app)).show(ui);
+        MenuItem::command(save_library(&selected(app))).show(ui);
     }
 }
 
@@ -1412,7 +1450,7 @@ mod tests {
         let lib = Arc::new(StyleLibrary {
             name: "Plain".into(),
             styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
-            patterns: vec![],
+            ..Default::default()
         });
         let before = shown_library(lib.clone());
         let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
@@ -1423,6 +1461,45 @@ mod tests {
             assert!(Arc::ptr_eq(&after, &shown_library(lib)), "idle frames reuse the library looks");
             assert!(shown_library(Arc::new(StyleLibrary::default())).is_empty(), "an empty library has no stale pictures");
         });
+    }
+
+    /// A library style's thumbnail draws the stroke with the library's brush, as the document the
+    /// library was saved from does, and is made again when that brush changes.
+    #[test]
+    fn a_library_thumbnail_draws_the_librarys_brush() {
+        let mut app = app();
+        app.run("brush.new", json!({"type": "calligraphic", "name": "Wide Nib", "params": {"angle": 30, "roundness": 20, "size": 28}})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].clone();
+        app.run("brush.apply", json!({"ids": [id], "name": "Wide Nib"})).unwrap();
+        app.run("graphicStyle.new", json!({"name": "Inked", "id": id})).unwrap();
+        let data = app.run("graphicStyle.saveLibrary", json!({"names": ["Inked"]})).unwrap()["data"].clone();
+        let key = app.run("graphicStyle.loadLibrary", json!({"data": data, "name": "inks.vcstyles"})).unwrap()["library"].clone();
+        let lib = stylelib::library(&app.session, key.as_str().unwrap()).unwrap().1;
+        let look = ThumbLook::of(&app, Preview::Square);
+        let picture = |paints: Paints, g: &GraphicStyle| render(paints, g, look, 40).unwrap().pixels;
+        let d = doc(&app);
+        let own = picture(Paints::of(&d), d.graphic_style("Inked").unwrap());
+        let style = &lib.styles[0];
+        assert!(picture(Paints::library(&lib), style) == own);
+        let without = StyleLibrary { brushes: vec![], ..(*lib).clone() };
+        assert!(picture(Paints::library(&without), style) != own);
+        assert_ne!(shown_library(lib.clone())[0].look, shown_library(Arc::new(without))[0].look);
+    }
+
+    #[test]
+    fn a_library_style_with_a_brushed_stroke_tracks_the_whole_brush_list() {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let plain = GraphicStyle::new("Plain", Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() });
+        stroke.brush = Some("Nib".into());
+        let inked = GraphicStyle::new("Inked", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        let nib = |name: &str, size: f64| json!({"name": name, "type": "calligraphic", "angle": 30.0, "roundness": 20.0, "size": size});
+        let mut lib = StyleLibrary { styles: vec![inked, plain], brushes: vec![nib("Nib", 10.0), nib("Other", 20.0)], ..Default::default() };
+        let original = shown_library(Arc::new(lib.clone()));
+        // Pattern tiles and brush artwork can use Other even though Inked only names Nib.
+        lib.brushes[1] = nib("Other", 40.0);
+        let updated = shown_library(Arc::new(lib));
+        assert_ne!(updated[0].look, original[0].look, "the brushed style tracks changes to other brushes");
+        assert_eq!(updated[1].look, original[1].look, "the plain stroke keeps its thumbnail hash");
     }
 
     /// Is `c` the slash's red?
@@ -1459,7 +1536,9 @@ mod tests {
             let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
             assert!(near(centre(&cmyk), want), "opacity {opacity}: {:?} vs the page's {want:?}", centre(&cmyk));
             assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
-            assert_ne!(look_hash(Paints::of(&rgb), &g), look_hash(Paints::of(&cmyk), &g));
+            let (rgb_paints, cmyk_paints) = (Paints::of(&rgb), Paints::of(&cmyk));
+            let one = std::slice::from_ref(&g);
+            assert_ne!(look_hash(rgb_paints, rgb_paints.brush_hash(one), &g), look_hash(cmyk_paints, cmyk_paints.brush_hash(one), &g));
         }
     }
 
@@ -1876,6 +1955,48 @@ mod tests {
         select(&mut app, n[..3].to_vec());
         assert_eq!(linked(&app).as_ref(), Some(&n[0]));
         assert_eq!(selected(&app), n[..3]);
+    }
+
+    /// The Symbol Styler takes the lead style the panel selects, keeps it while other styles stay selected
+    /// without a lead, and has no style once the panel selects none.
+    #[test]
+    fn the_symbol_styler_follows_the_panel_selection_and_clears_with_it() {
+        let mut app = app();
+        let n = names(&app);
+        let style = |app: &VectorcraftApp| app.session.tool_options_of("symbolStyler")["style"].clone();
+        let follow = |app: &mut VectorcraftApp, next: Selection<StyleKey>| {
+            let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, next);
+            follow_symbolism_style(app, &before);
+        };
+        follow(&mut app, Selection::new(vec![n[1].clone()], Some(n[1].clone()), Some(n[1].clone())));
+        assert_eq!(style(&app), json!(n[1]));
+        follow(&mut app, Selection::new(vec![n[1].clone(), n[2].clone()], None, None));
+        assert_eq!(style(&app), json!(n[1]), "a selection without a lead keeps the style");
+        follow(&mut app, Selection::new(Vec::<String>::new(), None, None));
+        assert_eq!(style(&app), Value::Null, "no style selected, no style");
+        // The panel menu's commands change the selection outside the panel's own list.
+        duplicate(&mut app, &n[1..2]);
+        assert_eq!(selected(&app), [format!("{} copy", n[1])]);
+        assert_eq!(style(&app), json!(format!("{} copy", n[1])), "the highlighted copy");
+    }
+
+    /// At start the panel has no style selected, so the style the last session saved is not restored: the Symbol
+    /// Styler and the Symbol Sprayer start with none. The brush they share is.
+    #[test]
+    fn a_restart_leaves_the_symbolism_tools_without_a_style() {
+        let mut last = app();
+        let style = names(&last)[1].clone();
+        last.run("tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style, "diameter": 120}})).unwrap();
+        crate::prefs_dialog::snapshot(&mut last);
+        let mut next = app();
+        next.ui.engine_prefs = last.ui.engine_prefs.clone();
+        crate::prefs_dialog::restore(&mut next);
+        assert!(selected(&next).is_empty(), "the panel starts with nothing selected");
+        for tool in ["symbolStyler", "symbolSprayer"] {
+            let options = next.session.tool_options_of(tool);
+            assert_eq!(options["style"], Value::Null, "{tool}");
+            assert_eq!(options["diameter"].as_f64(), Some(120.0), "{tool}");
+        }
     }
 
     /// The context menu's rows run their commands; Duplicate acts on the whole selection.

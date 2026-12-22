@@ -1182,35 +1182,48 @@ fn wanted_fonts_match_as_resolve_finds_them() {
     };
     let (four_regular, four_bold) = (four("Regular", "標準"), four("Bold", "太字"));
     let five = named(&[(3, EN, 1, "Parity Five"), (3, EN, 2, "Bold"), (3, EN, 6, "ParityFive-Bold"), (3, EN, 17, "Bold"), (3, JA, 17, "太字")]);
-    // (family, style, Parity Four Regular installed, candidate file, provides it)
-    let cases: Vec<(&str, &str, bool, &[u8], bool)> = vec![
-        ("Parity One", "Regular", false, &one, true),
-        ("parity one", "REGULAR", false, &one, true),
-        ("Parity One", "Bold", false, &one, false),
-        ("Parity One", "Regular", false, &four_bold, false),
-        ("パリティ二", "Regular", false, &two, true),
-        ("パリティ二", "Bold", false, &two, false),
-        ("Parity Three W3", "Regular", false, &three_ps, true),
-        ("Parity Three W3", "Bold", false, &three_ps, false),
-        ("PThree-W3", "Bold", false, &three_ps, true),
+    // A family whose regular face is named Book (as DejaVu Sans names it), and its condensed face.
+    use crate::tests::regular_style::face;
+    let six_book = face(&[(1, "Parity Six"), (2, "Book"), (4, "Parity Six"), (6, "ParitySix")], 400, 5);
+    let six_condensed = face(
+        &[(1, "Parity Six Condensed"), (2, "Book"), (4, "Parity Six Condensed"), (6, "ParitySix-Condensed"), (16, "Parity Six"), (17, "Condensed")],
+        400,
+        3,
+    );
+    let four_installed = Some(four_regular.as_slice());
+    // (family, style, the face installed, candidate file, provides it)
+    type Case<'a> = (&'a str, &'a str, Option<&'a [u8]>, &'a [u8], bool);
+    let cases: Vec<Case> = vec![
+        ("Parity One", "Regular", None, &one, true),
+        ("parity one", "REGULAR", None, &one, true),
+        ("Parity One", "Bold", None, &one, false),
+        ("Parity One", "Regular", None, &four_bold, false),
+        ("パリティ二", "Regular", None, &two, true),
+        ("パリティ二", "Bold", None, &two, false),
+        ("Parity Three W3", "Regular", None, &three_ps, true),
+        ("Parity Three W3", "Bold", None, &three_ps, false),
+        ("PThree-W3", "Bold", None, &three_ps, true),
         // The legacy family reads as the PostScript name, which names the W3 face.
-        ("Parity Three W3", "Bold", false, &three, true),
-        ("パリティ三", "W3", false, &three, true),
-        ("パリティ三", "Bold", false, &three, false),
-        ("Findme", "Bold", false, &findme, false),
-        ("Find-me", "Regular", false, &findme, true),
+        ("Parity Three W3", "Bold", None, &three, true),
+        ("パリティ三", "W3", None, &three, true),
+        ("パリティ三", "Bold", None, &three, false),
+        ("Findme", "Bold", None, &findme, false),
+        ("Find-me", "Regular", None, &findme, true),
         // A family's name goes before a PostScript name that reads the same.
-        ("Find-me", "Bold", false, &findme, false),
-        ("PsdiffSans-Regular", "Bold", false, &psdiff, true),
-        ("Varitest Sans", "SemiBold", false, &variable, true),
-        ("Varitest Sans", "Normal", false, &variable, true),
-        ("VaritestSans-Bold", "Regular", false, &variable, true),
-        ("Varitest Sans", "Black", false, &variable, false),
-        ("Parity Five", "太字", false, &five, true),
-        ("Parity Four", "Bold", true, &four_bold, true),
-        ("パリティ四", "Bold", true, &four_bold, true),
-        ("Parity Four", "太字", true, &four_bold, false),
-        ("Parity Four", "Bold", true, &one, false),
+        ("Find-me", "Bold", None, &findme, false),
+        ("PsdiffSans-Regular", "Bold", None, &psdiff, true),
+        ("Varitest Sans", "SemiBold", None, &variable, true),
+        ("Varitest Sans", "Normal", None, &variable, true),
+        ("VaritestSans-Bold", "Regular", None, &variable, true),
+        ("Varitest Sans", "Black", None, &variable, false),
+        ("Parity Five", "太字", None, &five, true),
+        ("Parity Four", "Bold", four_installed, &four_bold, true),
+        ("パリティ四", "Bold", four_installed, &four_bold, true),
+        ("Parity Four", "太字", four_installed, &four_bold, false),
+        ("Parity Four", "Bold", four_installed, &one, false),
+        ("Parity Six", "Regular", None, &six_book, true),
+        ("Parity Six", "", None, &six_book, true),
+        ("Parity Six", "Regular", Some(six_condensed.as_slice()), &six_book, true),
     ];
     for (i, (family, style, installed, candidate, provides)) in cases.into_iter().enumerate() {
         let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-wanted-{i}", std::process::id()));
@@ -1218,12 +1231,12 @@ fn wanted_fonts_match_as_resolve_finds_them() {
         let (base, new) = (dir.join("base"), dir.join("new"));
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&new).unwrap();
-        if installed {
-            std::fs::write(base.join("ParityFour-Regular.ttf"), &four_regular).unwrap();
+        if let Some(installed) = installed {
+            std::fs::write(base.join("Installed.ttf"), installed).unwrap();
         }
         let db = FontDb::with_font_dirs(vec![base, new.clone()]);
         let (face, m) = db.resolve(family, style).unwrap();
-        assert_eq!(m, if installed { FontMatch::Style } else { FontMatch::Missing }, "case {i}: {family} {style}");
+        assert_eq!(m, if installed.is_some() { FontMatch::Style } else { FontMatch::Missing }, "case {i}: {family} {style}");
         let wanted = WantedFont { family: family.into(), style: style.into(), installed: (m == FontMatch::Style).then(|| face.family.clone()) };
         let file = new.join("Candidate.ttf");
         std::fs::write(&file, candidate).unwrap();
