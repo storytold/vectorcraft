@@ -769,11 +769,16 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         fresh_ids(d, &mut baked, &mut HashSet::new());
         return Some(baked);
     }
-    // Colour adjustments: the object recoloured (inside it too), then baked as it is.
+    // Colour adjustments: the object recoloured (inside it too), then baked as it is. A symbol
+    // instance is a plain group of its art then, copied by its Transform effects.
     if has_adjustment(n)
         && let Some(m) = adjust_in_document(d, n, None)
     {
-        return Some(bake_node(d, &m).unwrap_or(m));
+        let mut baked = bake_node(d, &m).unwrap_or(m);
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            own_piece_ids(d, &mut baked);
+        }
+        return Some(baked);
     }
     // Crop marks: the object and its marks.
     if let Some(m) = crop_marks_art(n) {

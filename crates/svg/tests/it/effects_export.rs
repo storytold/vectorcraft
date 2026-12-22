@@ -288,9 +288,10 @@ fn assert_attributes_once(svg: &str, id: &str, links: usize, what: &str) {
     assert_eq!(svg.matches("onclick=").count(), 1, "{what}: {svg}");
 }
 
-/// Type, an image, a symbol instance and a repeat of a named square reshaped by a geometry effect,
-/// copied with a drop shadow, or in a group with a geometry effect (type), keep their attributes on
-/// one element, with their SVG id or, without one, their layer name as its id.
+/// Type, an image, symbol instances and a repeat of a named square reshaped by a geometry effect,
+/// copied with a drop shadow, copied and recolored by a color adjustment, or in a group with a
+/// geometry effect (type), keep their attributes on one element, with their SVG id or, without one,
+/// their layer name as its id.
 #[test]
 fn objects_drawn_through_their_outlines_keep_their_attributes() {
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -312,16 +313,27 @@ fn objects_drawn_through_their_outlines_keep_their_attributes() {
         ("type", NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Hi", CharStyle { size: 40.0, ..Default::default() })))),
         ("image", NodeKind::Image(Box::new(image))),
         ("symbol instance", NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }),
+        ("instance of two squares", NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY }),
     ];
     for (kind, node) in kinds {
-        for (case, effects) in [("reshaped", vec![offset()]), ("copied", copied())] {
+        let levels = || Effect { params: json!({"outputBlack": 40}), ..fx("adjust.levels") };
+        let mut cases =
+            vec![("reshaped", vec![offset()]), ("copied", copied()), ("copied and recolored", copied().into_iter().chain([levels()]).collect())];
+        if matches!(node, NodeKind::SymbolInstance { .. }) {
+            cases.push(("copied without a shadow and recolored", copied().into_iter().skip(1).chain([levels()]).collect()));
+        }
+        for (case, effects) in cases {
             let mut n = Node::new(NodeId(0), node.clone());
             n.appearance.effects = effects;
             n.extras_mut().attrs = Some(Box::new(attributes()));
             let mut d = doc_with(n);
             d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1, 2, 3]));
-            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), red.clone());
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: std::sync::Arc::new(art) });
+            let mut square = |x| std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), red.clone()));
+            let (mark, squares) = (square(20.0), vec![square(20.0), square(45.0)]);
+            let pair = std::sync::Arc::new(Node::group(d.alloc_id(), squares));
+            for (name, art) in [("Mark", mark), ("Pair", pair)] {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+            }
             assert_attributes_once(&export(&d, &ExportOptions::default()), "badge", 1, &format!("{case} {kind}"));
             let id = d.layers[0].children().unwrap()[0].id;
             let n = d.node_mut(id).unwrap();
