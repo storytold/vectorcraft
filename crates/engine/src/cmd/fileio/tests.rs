@@ -1111,6 +1111,54 @@ fn an_eps_carries_its_template_sublayers_for_editing() {
     assert_eq!(square, Some(craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0)));
 }
 
+/// The editing copy of a `.ai` file and an EPS draws a layer's own appearance as the page does,
+/// without its template sublayers, which it keeps. The layers of a `.ai` file match its page and are
+/// used when they are compared with it.
+#[test]
+fn an_editing_copy_with_template_sublayers_matches_the_page() {
+    use vectorcraft_doc::{Document, Node};
+
+    // The boxes of the paths that print, and how many paths the layer `Notes` holds.
+    fn read(n: &Node, boxes: &mut Vec<[i64; 4]>, notes: &mut Option<usize>) {
+        if n.name.as_deref() == Some("Notes") {
+            let held = n.children().map_or(0, Vec::len);
+            *notes = Some(notes.unwrap_or(0) + held);
+            return;
+        }
+        if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
+            boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            read(c, boxes, notes);
+        }
+    }
+    let open = |doc: &Document, format: &str| {
+        let params = if format == "eps" { json!({"editableEps": true, "cmykPostScript": false}) } else { json!({}) };
+        let bytes = super::encode::encode(doc, format, &params).unwrap();
+        let (doc, notes) = if format == "eps" {
+            let r = vectorcraft_eps::import_trusting(&bytes, true, true).unwrap();
+            (r.document, r.warnings)
+        } else {
+            // With the page's box chosen, the layers are compared with the page.
+            let opts = LoadOptions { native: false, explicit_crop_box: true, ..Default::default() };
+            let r = load::load_with("a.ai", &bytes, &opts).unwrap();
+            (r.doc, r.warnings)
+        };
+        let (mut boxes, mut held) = (vec![], None);
+        doc.layers.iter().for_each(|l| read(l, &mut boxes, &mut held));
+        (boxes, held, notes)
+    };
+    for look in LOOKS {
+        for format in ["ai", "eps"] {
+            let [template, empty] = [Sublayer::Template, Sublayer::EmptyTemplate].map(|s| open(&dressed_layer(look, s).0, format));
+            assert_eq!(template.1, Some(1), "{look}, {format}: the layers are used, {:?}", template.2);
+            assert_eq!(template.0, empty.0, "{look}, {format}: the art that prints");
+            // A note says how much the layers differ from the page.
+            assert_eq!(template.2, empty.2, "{look}, {format}: the template adds no difference");
+        }
+    }
+}
+
 #[test]
 fn export_for_screens_vector_rows_drop_scale_suffixes_and_names_ignore_case() {
     let mut s = session(100.0, 80.0, 3);

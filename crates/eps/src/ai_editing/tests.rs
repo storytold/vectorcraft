@@ -1832,6 +1832,109 @@ fn a_layer_with_crop_marks_keeps_its_art_and_gets_the_marks() {
     }
 }
 
+/// A layer dressed by `look` (red `fill`, or a Transform effect with those params) that holds a
+/// green square and the template sublayer `Notes`, which holds a blue square when `drawn`.
+fn dressed(doc: &mut Document, look: Option<serde_json::Value>, drawn: bool) -> Node {
+    let mut square = |r: Rect, c: Color| Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(solid(c), Paint::None, 0.0));
+    let green = square(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+    let blue = square(Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.extend(drawn.then(|| Arc::new(blue)));
+    }
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    *art.children_mut().unwrap() = vec![Arc::new(green), Arc::new(notes)];
+    match look {
+        None => art.appearance.set_fill(solid(Color::rgb(1.0, 0.0, 0.0))),
+        Some(params) => art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }),
+    }
+    art
+}
+
+/// The boxes of the paths in `n` that print, in order, to a hundredth of a point, and the layers
+/// that don't print.
+fn printed_boxes(n: &Arc<Node>) -> (Vec<[i64; 4]>, Vec<Arc<Node>>) {
+    fn walk(n: &Arc<Node>, boxes: &mut Vec<[i64; 4]>, kept: &mut Vec<Arc<Node>>) {
+        if matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return kept.push(n.clone());
+        }
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 100.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, boxes, kept);
+        }
+    }
+    let (mut boxes, mut kept) = (vec![], vec![]);
+    walk(n, &mut boxes, &mut kept);
+    (boxes, kept)
+}
+
+/// A layer's own fill and geometry effects are written as the pages draw them, without the art of
+/// its template sublayers, on the layers and in a symbol's art. The template sublayer keeps its art.
+#[test]
+fn a_layers_appearance_is_written_without_its_template_sublayers() {
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    let copies = serde_json::json!({"moveH": 5, "copies": 2});
+    for look in [None, Some(half), Some(copies)] {
+        for in_symbol in [false, true] {
+            let read = |drawn: bool| {
+                let mut doc = Document::new(100.0, 80.0);
+                let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+                if in_symbol {
+                    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+                } else {
+                    doc.layers = vec![art];
+                }
+                let back = read_back(&doc);
+                printed_boxes(if in_symbol { &back.symbols[0].art } else { &back.layers[0] })
+            };
+            let ((boxes, kept), (without, _)) = (read(true), read(false));
+            assert_eq!(boxes, without, "{look:?}, in a symbol {in_symbol}: the art that prints");
+            if look.is_none() {
+                let green = [1000, 1000, 3000, 3000];
+                assert_eq!(boxes, [green, green], "in a symbol {in_symbol}: the layer's fill and the square");
+            }
+            let [notes] = kept.as_slice() else { panic!("{look:?}, in a symbol {in_symbol}: {} layers that don't print", kept.len()) };
+            assert!(notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
+            assert!(!notes.children().unwrap().is_empty(), "{look:?}, in a symbol {in_symbol}: the template's art");
+        }
+    }
+}
+
+/// The objects of a template sublayer that is put back have ids that no other object has, and the
+/// layers of a template layer beside it, a hidden one without art included, stay.
+#[test]
+fn template_sublayers_put_back_keep_the_ids_apart() {
+    let template = |doc: &mut Document, visible: bool, held: Vec<Arc<Node>>| {
+        let mut n = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(2));
+        n.visible = visible;
+        if let NodeKind::Layer { children, template, .. } = &mut n.kind {
+            (*children, *template) = (held, true);
+        }
+        Arc::new(n)
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5, "copies": 2})), true);
+    let notes = art.children().unwrap()[1].id;
+    let empty = template(&mut doc, false, vec![]);
+    let beside = template(&mut doc, true, vec![empty.clone()]);
+    doc.layers = vec![Arc::new(art), beside.clone()];
+    let baked = baked(&doc).unwrap();
+    let (mut ids, mut objects, mut templates) = (HashSet::new(), 0, vec![]);
+    baked.walk(|n| {
+        ids.insert(n.id);
+        objects += 1;
+        if n.is_template() {
+            templates.push((n.id, n.visible));
+        }
+    });
+    assert_eq!(ids.len(), objects);
+    assert_eq!(templates, [(notes, true), (beside.id, true), (empty.id, false)]);
+}
+
 #[test]
 fn geometry_effects_in_a_symbol_are_written_as_their_result() {
     let mut doc = Document::new(200.0, 100.0);

@@ -223,12 +223,13 @@
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
 //! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{Document, Node, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Unit};
 use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
@@ -484,13 +485,148 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 
 /// `doc` with its geometry effects and group paint baked ([`vectorcraft_effects::bake_document`]),
 /// in its symbols' art, its patterns' tile art (which instances and pattern fills are written as)
-/// and its opacity masks' art too ([`baked_masks`]); `None` when nothing changes.
+/// and its opacity masks' art too ([`baked_masks`]); `None` when nothing changes. The fills, strokes
+/// and effects of layers and groups are baked without their template sublayers
+/// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
+/// sublayers are kept as the effects show them on the canvas. Those that an effect joins into one
+/// shape with the other art are left out.
 fn baked(doc: &Document) -> Option<Document> {
+    let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
+    let full = baked_whole(doc)?;
+    let printed = baked_whole(&printed).unwrap_or(printed);
+    Some(with_template_sublayers(full, printed, doc))
+}
+
+/// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
+fn baked_whole(doc: &Document) -> Option<Document> {
     let art = baked_art(doc);
     baked_masks(art.as_ref().unwrap_or(doc)).or(art)
 }
 
-/// [`baked`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
+/// The template layers of an art tree before and after its baking, to put back into the tree baked
+/// without their art.
+struct Templates<'a> {
+    /// The document that gives new ids.
+    doc: &'a mut Document,
+    /// The template layers by id.
+    layers: HashMap<NodeId, Arc<Node>>,
+    /// The ids in use.
+    seen: HashSet<NodeId>,
+}
+
+impl Templates<'_> {
+    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one?
+    fn emptied(n: &Node) -> bool {
+        n.is_template() && !n.visible && n.children().is_none_or(|c| c.is_empty())
+    }
+
+    /// Keep the outermost template layers in `n` that have an id under `end`: baking gives the
+    /// copies an effect makes ids from there on.
+    fn find(&mut self, n: &Arc<Node>, end: u64) {
+        if n.is_template() {
+            if n.id.0 < end {
+                self.layers.entry(n.id).or_insert_with(|| n.clone());
+            }
+            return;
+        }
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind {
+            for c in children {
+                self.find(c, end);
+            }
+        }
+    }
+
+    /// Note the ids in `n`, other than those of its emptied template layers.
+    fn note_ids(&mut self, n: &Node) {
+        if Self::emptied(n) {
+            return;
+        }
+        self.seen.insert(n.id);
+        for c in n.children().into_iter().flatten() {
+            self.note_ids(c);
+        }
+    }
+
+    /// `n` with each emptied template layer in it replaced by the layer kept under its id, and
+    /// without the others; `None` when it holds none. Other template layers stay as they are.
+    fn put_back(&mut self, n: &Node) -> Option<Arc<Node>> {
+        if n.is_template() {
+            return None;
+        }
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
+        let mut any = false;
+        let mut held = Vec::with_capacity(children.len());
+        for c in children {
+            if Self::emptied(c) {
+                any = true;
+                if let Some(mut layer) = self.layers.remove(&c.id) {
+                    vectorcraft_effects::fresh_ids(self.doc, Arc::make_mut(&mut layer), &mut self.seen);
+                    held.push(layer);
+                }
+            } else if let Some(new) = self.put_back(c) {
+                any = true;
+                held.push(new);
+            } else {
+                held.push(c.clone());
+            }
+        }
+        if !any {
+            return None;
+        }
+        let mut new = n.clone();
+        if let Some(children) = new.children_mut() {
+            *children = held;
+        }
+        Some(Arc::new(new))
+    }
+}
+
+/// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
+/// sublayers of `full`, which is `doc` baked whole, in their places. The first of the copies that an
+/// effect makes of a template layer is kept.
+fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
+    // `full` has the resources of all the placed art; the art of `printed` can add images.
+    for (key, image) in std::mem::take(&mut printed.images) {
+        full.images.entry(key).or_insert(image);
+    }
+    full.raise_next_id(printed.peek_next_id());
+    let end = doc.peek_next_id();
+    let put = |full: &mut Document, from: &[Arc<Node>], to: &mut [Arc<Node>]| {
+        let mut templates = Templates { doc: full, layers: HashMap::new(), seen: HashSet::new() };
+        from.iter().for_each(|n| templates.find(n, end));
+        if templates.layers.is_empty() {
+            return;
+        }
+        to.iter().for_each(|n| templates.note_ids(n));
+        for n in to {
+            if let Some(new) = templates.put_back(n) {
+                *n = new;
+            }
+        }
+    };
+    let from = std::mem::take(&mut full.layers);
+    let mut to = std::mem::take(&mut printed.layers);
+    put(&mut full, &from, &mut to);
+    full.layers = to;
+    // The symbols and patterns of placed art come after the document's own.
+    for (i, symbol) in printed.symbols.iter_mut().enumerate().take(doc.symbols.len()) {
+        let Some(from) = full.symbols.get(i).map(|s| s.art.clone()) else { break };
+        put(&mut full, std::slice::from_ref(&from), std::slice::from_mut(&mut symbol.art));
+        if let Some(s) = full.symbols.get_mut(i) {
+            s.art = symbol.art.clone();
+        }
+    }
+    for (i, pattern) in printed.patterns.iter_mut().enumerate().take(doc.patterns.len()) {
+        let Some(from) = full.patterns.get(i).map(|p| p.art.clone()) else { break };
+        put(&mut full, &from, &mut pattern.art);
+        if let Some(p) = full.patterns.get_mut(i) {
+            p.art = std::mem::take(&mut pattern.art);
+        }
+    }
+    full
+}
+
+/// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
 fn baked_art(doc: &Document) -> Option<Document> {
     let baked = vectorcraft_effects::bake_document(doc);
     let d = baked.as_ref().unwrap_or(doc);
