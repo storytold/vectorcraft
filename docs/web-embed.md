@@ -104,10 +104,37 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   it sends `failed`, whose `error` says whether the unsaved changes are kept in the browser for a
   reload to get back.
 - **The rest of the contract.** `host`, `fonts`, `saved` and `handoff-done` change nothing
-  (VectorCraft doesn't take host fonts), and an
+  (session fonts use the page API below), and an
   `attach-pdf` is answered with `failed` (open a PDF with `vectorcraft:open`); one missing a
   field the contract requires (`bytes`, a whole `page` from 1, three `insertion` numbers, a
   positive `width` and `height`), or carrying a `file` (even beside `bytes`), isn't heard.
+
+## Add document fonts for this session
+
+The Type menu's Add Font Files command opens the browser's file picker for
+TTF, OTF, TTC and OTC files. The chosen fonts become available to document text
+and font menus until the page reloads.
+
+A script running in the app's page can also register bytes it already has:
+
+```js
+const result = vectorcraft.addFont("MyFamily-Regular.ttf", fontBytes);
+console.log(result.added);
+```
+
+`fontBytes` is a Uint8Array. The method returns an object with an `added`
+field containing the number of new faces. It throws an Error for an invalid
+file, a duplicate, or a file over the byte limit.
+Each font file is limited to 64 MiB, and fonts added through the picker and this
+method share a 256 MiB session budget. The catalog holds up to 1,000 added face
+records. A collection with new faces uses one record for each readable face in
+the file.
+The picker rejects the entire selection before reading if a file exceeds the
+per-file limit or the session budget remaining when the picker opened. The app
+checks the live budget as it adds each file and skips individual files that
+exceed it.
+The app does not install these fonts into the
+operating system.
 
 ## An example host
 

@@ -30,6 +30,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
     let data: &[u8] = match &bytes {
         FontBytes::Static(b) => b,
         FontBytes::Owned(v) => v.as_slice(),
+        FontBytes::Shared(b) => b,
     };
     let f = skrifa::FontRef::from_index(data, index).ok()?;
     let FaceStyle { family, native_family, style, keys, variations, weight, italic, traits } = spec;
