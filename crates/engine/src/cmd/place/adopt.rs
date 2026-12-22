@@ -649,18 +649,12 @@ fn reuse_remapped_resources(
     }
 }
 
-/// Remap only incoming users before resource equality decides whether to share or copy.
+/// Remap only incoming resources before resource equality decides whether to share or copy. The
+/// placed nodes keep their families until nothing can fail anymore.
 /// Report actual family renaming for the final copied-resource reuse phase.
-fn remap_composite_families(src: &Document, nodes: &mut [Node], used: &Used, brushes: &mut [Brush], plan: &CompositeImport) -> (Document, bool) {
+fn remap_composite_families(src: &Document, used: &Used, brushes: &mut [Brush], plan: &CompositeImport) -> (Document, bool) {
     let mut staged = src.clone();
     let mut aliased = false;
-    for node in nodes.iter_mut() {
-        each_mut(node, &mut |node| {
-            node_families(node, &mut |family| {
-                aliased |= plan.rename(family);
-            });
-        });
-    }
     let symbols = staged.symbols.iter_mut().filter(|symbol| used.symbols.contains(&symbol.name)).map(|symbol| &mut symbol.art);
     let designs = staged.graph_designs.iter_mut().filter(|design| used.graph_designs.contains(&design.name)).map(|design| &mut design.art);
     for art in symbols.chain(designs) {
@@ -1140,7 +1134,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {
-        (staged, aliased) = remap_composite_families(src, nodes, &used, &mut src_brushes, plan);
+        (staged, aliased) = remap_composite_families(src, &used, &mut src_brushes, plan);
         &staged
     } else {
         src
@@ -1268,7 +1262,15 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         return Err(super::super::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
     }
 
+    // Nothing below fails.
     if let Some(plan) = plan {
+        for n in nodes.iter_mut() {
+            each_mut(n, &mut |n| {
+                node_families(n, &mut |family| {
+                    plan.rename(family);
+                });
+            });
+        }
         dst.composite_fonts = plan.combined.into();
     }
     let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches, &rasters, &designs]);
@@ -2076,6 +2078,31 @@ mod reference_tests {
         assert_ne!(first.0[0], first.0[1]);
         assert_eq!(first.1, 4);
         assert_eq!(place(), first);
+    }
+
+    /// Type in a font that the document defines as a composite font of its own gets a family of its
+    /// own when placing works, and stays as it was when the document's designs would pass the limit.
+    #[test]
+    fn a_refused_placement_keeps_the_fonts_of_the_placed_type() {
+        let mut source = Document::new(10.0, 10.0);
+        source.graph_designs.push(design("Coin", square(900, Color::WHITE)));
+        let mut text = TextObject::point(Point::ZERO, "Label", Default::default());
+        text.runs[0].style.font_family = "Adopt Mix".into();
+        let placed = [graph("Coin", "Coin"), Node::new(NodeId(3), NodeKind::Text(Box::new(text)))];
+
+        let mut target = Document::new(10.0, 10.0);
+        target.composite_fonts.push(CompositeFont::new("Adopt Mix", "Adopt Mix Part", "Regular"));
+        let art = Arc::new(square(900, Color::BLACK));
+        target.graph_designs = (1..GraphDesign::MAX).map(|i| GraphDesign { name: format!("Design {i}"), art: art.clone() }).collect();
+        let mut nodes = placed.clone();
+        adopt(&mut target.clone(), &source, &mut nodes, "file.place").unwrap();
+        let NodeKind::Text(text) = &nodes[1].kind else { panic!("type") };
+        assert_eq!(text.runs[0].style.font_family, "Adopt Mix 2");
+
+        target.graph_designs.push(GraphDesign { name: "Last".into(), art });
+        let mut nodes = placed.clone();
+        assert!(adopt(&mut target, &source, &mut nodes, "file.place").is_err());
+        assert_eq!(nodes, placed, "the refused art keeps its font family");
     }
 
     /// Placing fails and leaves the document as it was when its designs would pass the limit.
