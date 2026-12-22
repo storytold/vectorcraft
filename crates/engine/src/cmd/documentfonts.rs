@@ -222,7 +222,7 @@ fn fonts_folder(beside: Option<&str>) -> Option<PathBuf> {
 
 /// The fonts (family, style, version) the type of `d` is set in, its composite fonts' parts
 /// included.
-fn used_fonts(d: &Document) -> BTreeSet<super::fonts::UsedFont> {
+pub(crate) fn used_fonts(d: &Document) -> BTreeSet<super::fonts::UsedFont> {
     let _composites = FontDb::global().lend_document_composite_fonts(&d.composite_fonts);
     let mut fonts = super::fonts::used_fonts(d);
     for design in &d.graph_designs {

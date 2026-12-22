@@ -270,7 +270,8 @@ struct Collector<'a> {
     visiting: BTreeMap<String, String>,
     taken: HashSet<String>,
     link_names: HashSet<String>,
-    font_files: HashSet<String>,
+    font_names: HashSet<String>,
+    font_entries: BTreeMap<String, Vec<usize>>,
     fonts: usize,
     missing: Vec<String>,
     skipped: Vec<Value>,
@@ -292,7 +293,8 @@ impl<'a> Collector<'a> {
             visiting: BTreeMap::new(),
             taken,
             link_names: HashSet::new(),
-            font_files: HashSet::new(),
+            font_names: HashSet::new(),
+            font_entries: BTreeMap::new(),
             fonts: 0,
             missing: Vec::new(),
             skipped: Vec::new(),
@@ -486,7 +488,7 @@ impl<'a> Collector<'a> {
         if self.opts.copy_fonts {
             let db = vectorcraft_text::FontDb::global();
             heading(&mut lines, "FONTS");
-            let mut used_fonts = super::fonts::used_fonts(doc);
+            let mut used_fonts = super::documentfonts::used_fonts(doc);
             used_fonts.append(&mut placed_fonts);
             for used in used_fonts {
                 let font = super::fonts::font_label(&used);
@@ -504,13 +506,21 @@ impl<'a> Collector<'a> {
                 let reason = match resolved {
                     Some((f, _)) if f.embeddable() => {
                         let data = f.file_data();
-                        let file = packaged_name(f.path(), &f.family, &f.style, data);
-                        // A collection, or a style shown in another face's file, is copied once.
-                        if self.font_files.insert(file.to_lowercase()) {
-                            self.entries.push((format!("Fonts/{file}"), data.to_vec()));
-                            self.fonts += 1;
-                        }
-                        lines.push(format!("{font}{shown} → Fonts/{file}"));
+                        // The hash narrows the search. Matching bytes share one copy.
+                        let copies = self.font_entries.entry(hash_bytes(data)).or_default();
+                        let index = match copies.iter().copied().find(|&i| self.entries[i].1.as_slice() == data) {
+                            Some(i) => i,
+                            None => {
+                                let file = packaged_name(f.path(), &f.family, &f.style, data);
+                                let file = free_name(&file, &mut self.font_names);
+                                let i = self.entries.len();
+                                self.entries.push((format!("Fonts/{file}"), data.to_vec()));
+                                copies.push(i);
+                                self.fonts += 1;
+                                i
+                            }
+                        };
+                        lines.push(format!("{font}{shown} → {}", self.entries[index].0));
                         continue;
                     }
                     Some(_) => "its licence doesn't allow embedding",
