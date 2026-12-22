@@ -1817,10 +1817,37 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     .unwrap();
     let envelope_interior = Point::new(200.0, 30.0);
     assert_eq!(hit_test(&d, envelope_interior, painted), None);
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions { unfilled_interiors: true, ..painted }), None, "nor by its unfilled interior");
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), painted).map(|hit| hit.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
+}
+
+/// Inside an isolated blend, a click, the list of overlapping objects and the list of locked objects
+/// all find a symbol key by its artwork with `painted_live_art_only`, and not in the gap in its art.
+#[test]
+fn an_isolated_blends_keys_hit_by_artwork_in_every_walk() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |x: f64| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 40.0)), Appearance::default_art()));
+    d.symbols.push(crate::Symbol { name: "Bars".into(), art: Arc::new(Node::group(NodeId(0), vec![bar(0.0), bar(50.0)])), dynamic: false });
+    let (blend, first, second) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let key = |id, x| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Bars".into(), xf: craft_geom::Affine::translate((x, 0.0)) }));
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: vec![key(first, 0.0), key(second, 200.0)], spec: Box::new(spec) })).unwrap();
+    let (gap, on_bar) = (Point::new(30.0, 20.0), Point::new(5.0, 20.0));
+    let bounds = HitOptions { scope: Some(blend), ..Default::default() };
+    let by_art = HitOptions { painted_live_art_only: true, ..bounds };
+    let click = |d: &Document, p, opt| hit_test(d, p, opt).map(|hit| hit.leaf);
+    let listed = |d: &Document, p, opt| leaves_at(d, p, opt).iter().map(|hit| hit.leaf).collect::<Vec<_>>();
+    assert_eq!((click(&d, gap, bounds), listed(&d, gap, bounds)), (Some(first), vec![first]));
+    assert_eq!((click(&d, gap, by_art), listed(&d, gap, by_art)), (None, vec![]));
+    assert_eq!((click(&d, on_bar, by_art), listed(&d, on_bar, by_art)), (Some(first), vec![first]));
+    d.node_mut(first).unwrap().locked = true;
+    assert_eq!(locked_objects_at(&d, gap, bounds), [first]);
+    assert!(locked_objects_at(&d, gap, by_art).is_empty());
+    assert_eq!(locked_objects_at(&d, on_bar, by_art), [first]);
 }
 
 /// The leading key `id` of a blend, off to the upper left, and the options of the blend: its spine

@@ -1356,6 +1356,7 @@ fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>,
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         let whole = if isolated.is_container() {
             let Some(isolated) = placed_node(doc, scope) else { return Ok(hits) };
+            let _art_only = LiveArtOnly::for_isolated(&isolated, opt);
             leaves_in(&isolated, p, opt, &symbols, &on_locked, &mut chain, &mut hits)
         } else {
             // A single object isolated: only it hits, among its siblings.
@@ -1432,7 +1433,7 @@ fn leaves_in(
             NodeKind::Blend { .. } => {
                 let placed = placed_keys(c);
                 let whole = {
-                    let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                    let _art_only = LiveArtOnly::set(opt);
                     leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits)
                 };
                 if whole && hits.len() < MAX_LEAVES_AT {
@@ -1479,6 +1480,7 @@ pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeI
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         let Some(placed) = placed_node(doc, scope) else { return out };
         if isolated.is_container() {
+            let _art_only = LiveArtOnly::for_isolated(&placed, opt);
             locked_children(&placed, p, opt, &symbols, &mut out);
         } else if isolated.visible && isolated.locked && locked_hit(&placed, p, opt, &symbols) {
             out.push(isolated.id);
@@ -1550,7 +1552,7 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
                 locked_children(c, p, HitOptions { outline: true, ..opt }, symbols, out)
             }
             NodeKind::Blend { .. } => {
-                let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                let _art_only = LiveArtOnly::set(opt);
                 locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out);
             }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => {
@@ -1575,7 +1577,7 @@ fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editab
         NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => inside(n),
         NodeKind::Blend { .. } => {
             let key_hit = {
-                let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                let _art_only = LiveArtOnly::set(opt);
                 inside(placed_keys(n).as_deref().unwrap_or(n))
             };
             key_hit || hit_leaf(n, p, opt, symbols).is_some()
@@ -1869,7 +1871,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         if isolated.is_container() {
             let isolated = placed_node(doc, scope)?;
-            let _art_only = (opt.painted_live_art_only && matches!(isolated.kind, NodeKind::Blend { .. })).then(ArtOnly::set);
+            let _art_only = LiveArtOnly::for_isolated(&isolated, opt);
             return hit_children(&isolated, p, opt, &symbols, skip, &mut chain, editable_only).map(finish);
         }
         // A single object isolated (a path, an image…): only it hits, among its siblings.
@@ -2828,7 +2830,7 @@ fn hit_children(
             // Group Selection pick them. Its steps hit as the blend.
             NodeKind::Blend { .. } => {
                 let key_hit = {
-                    let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                    let _art_only = LiveArtOnly::set(opt);
                     hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
                 };
                 key_hit.or_else(|| {
@@ -3258,7 +3260,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                 return Some(HitKind::Bounds);
             }
             let _charge = opt.painted_live_art_only.then(ArtWalk::charge);
-            let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+            let _art_only = LiveArtOnly::set(opt);
             hit_live_art(n, &live_art(symbols.document(), n, opt.outline), p, opt, symbols)
         }
         NodeKind::Repeat(_) if opt.outline => hit_live_art(n, &live_art(symbols.document(), n, true), p, opt, symbols),
@@ -3280,7 +3282,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
 
 /// What a click at `p` hits of `n`, type or a placed document: the painted path of area type or type
 /// on a path, then its bounds. Type is hit only where its characters and inline graphics paint while
-/// [`ArtOnly`] is on with [`HitOptions::painted_live_art_only`].
+/// [`LiveArtOnly`] is on.
 fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     if !opt.outline
         && let Some(shape) = n.type_path_shape()
@@ -3291,7 +3293,7 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
             return Some(hit);
         }
     }
-    if ArtOnly::on() && opt.painted_live_art_only && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
+    if LiveArtOnly::on() && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
         return hit_outlined_type(n, p, opt, symbols, true);
     }
     if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
@@ -3377,9 +3379,11 @@ impl Drop for InlineDepth {
 }
 
 /// Is path or compound path `n`, which has no visible fill, hit inside its closed subpaths
-/// ([`HitOptions::unfilled_interiors`])? Not a clipping path ([`InMask`]) or a guide.
+/// ([`HitOptions::unfilled_interiors`])? Not a clipping path ([`InMask`]), a guide, or the art of a
+/// blend or an envelope hit only where it paints ([`LiveArtOnly`]).
 fn takes_interior(n: &Node, opt: HitOptions) -> bool {
     opt.unfilled_interiors
+        && !LiveArtOnly::on()
         && !opt.outline
         && !opt.path_only
         && !IN_MASK.get()
@@ -3962,6 +3966,42 @@ impl ArtOnly {
 impl Drop for ArtOnly {
     fn drop(&mut self) {
         ART_ONLY.set(self.was);
+    }
+}
+
+thread_local! {
+    /// Whether the keys or the art of a blend or an envelope are being tested where they paint
+    /// ([`LiveArtOnly`]).
+    static LIVE_ART_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The [`ArtOnly`] guard for the keys of a blend and the art of a blend or an envelope with
+/// [`HitOptions::painted_live_art_only`]. While it lives, type is also hit only where its characters
+/// and inline graphics paint, and an unfilled path is not hit by its interior.
+struct LiveArtOnly {
+    _art_only: ArtOnly,
+    was: bool,
+}
+
+impl LiveArtOnly {
+    /// The guard, or `None` without the option.
+    fn set(opt: HitOptions) -> Option<Self> {
+        opt.painted_live_art_only.then(|| Self { _art_only: ArtOnly::set(), was: LIVE_ART_ONLY.replace(true) })
+    }
+
+    /// [`Self::set`] for what isolated container `n` holds, when it is a blend.
+    fn for_isolated(n: &Node, opt: HitOptions) -> Option<Self> {
+        matches!(n.kind, NodeKind::Blend { .. }).then(|| Self::set(opt)).flatten()
+    }
+
+    fn on() -> bool {
+        LIVE_ART_ONLY.get()
+    }
+}
+
+impl Drop for LiveArtOnly {
+    fn drop(&mut self) {
+        LIVE_ART_ONLY.set(self.was);
     }
 }
 

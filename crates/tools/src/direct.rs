@@ -2216,7 +2216,7 @@ impl DirectSelectionTool {
             return vec![a];
         }
         // A double-click edits what is drawn: not a clipping path's outline.
-        let hit = hit_test(cx.doc, p, cx.hit_options());
+        let hit = hit_test(cx.doc, p, cx.double_click_hit_options());
         if hit.as_ref().and_then(|h| cx.doc.node(h.leaf)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
             return vec![Action::SwitchTool("type".into())];
         }
