@@ -475,6 +475,38 @@ fn outlining_type_in_perspective_refuses_geometry_over_budget() {
     }
 }
 
+/// Run outlines are prepared before the perspective effect can reshape them.
+#[test]
+fn outlining_perspective_text_refuses_an_incomplete_character_stroke() {
+    use vectorcraft_color::{Color, Paint};
+
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= craft_geom::Affine::scale_non_uniform(1.1, 0.9);
+        for run in &mut t.runs {
+            run.style.stroke = Paint::solid(Color::BLACK);
+            run.style.stroke_width = 2.0;
+            run.style.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![0.012, 0.012], offset: 0.0, align_corners: false });
+        }
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: json!({"bend": 20}), visible: true });
+        let before = (node(&s, id), undo_len(&s));
+        use vectorcraft_render::effects;
+        assert!(effects::try_live_outlines(|| effects::outline_text(&before.0)).is_err(), "fixture must exceed the stroke cleanup budget");
+
+        let error = s.execute(command, &json!({})).unwrap_err();
+        assert!(
+            matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+            "{command} must refuse incomplete projected strokes"
+        );
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{command}: the document and history are unchanged");
+    }
+}
+
 /// A 3D effect is drawn from flat outlines, which type in perspective keeps with the live effect.
 #[test]
 fn outlining_type_in_perspective_keeps_its_flat_3d_profile() {
