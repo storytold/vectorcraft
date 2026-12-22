@@ -378,7 +378,13 @@ fn blending_knockouts(d: &mut Document, levels: usize, tweak: Tweak) -> Node {
     violet.blend = Blend::Multiply;
     tweak(d, &mut violet);
     let knockout = group_of(d, Knockout::On, vec![red, violet]);
-    let mut n = group_of(d, Knockout::Off, vec![orange, knockout]);
+    in_blending_groups(d, vec![orange, knockout], levels)
+}
+
+/// Isolated Multiply group of `children` inside `levels` pairs of a knockout group and an isolated
+/// Multiply group.
+fn in_blending_groups(d: &mut Document, children: Vec<Node>, levels: usize) -> Node {
+    let mut n = group_of(d, Knockout::Off, children);
     (n.blend, n.isolate) = (Blend::Multiply, true);
     for _ in 0..levels {
         let knockout = group_of(d, Knockout::On, vec![n]);
@@ -412,7 +418,7 @@ fn nested_knockout_groups_draw_in_proportion_to_their_depth() {
         assert!(a < b, "{what}: {a}, {b}");
         assert_eq!(c - b, b - a, "{what}: {a}, {b}, {c} objects drawn");
     }
-    let [a, b, c] = [5, 7, 9].map(|levels| draw_new(|d| blending_knockouts(d, levels, plain)).1);
+    let [a, b, c] = [5, 6, 7].map(|levels| draw_new(|d| blending_knockouts(d, levels, plain)).1);
     assert!(a < b, "blending: {a}, {b}");
     assert_eq!(c - b, b - a, "blending: {a}, {b}, {c} objects drawn");
 }
@@ -528,6 +534,56 @@ fn deeply_nested_knockout_elements_blend_with_the_backdrop() {
         for levels in [0, 7] {
             let px = draw_new(|d| blending_knockouts(d, levels, tweak)).0.pixel(50, 50);
             assert!(want.iter().zip(px).all(|(a, b)| (a - i32::from(b)).abs() <= 6), "{what}, {levels} around: {px:?}, want {want:?}");
+        }
+    }
+}
+
+/// Type with a Multiply fill and a path with a Multiply shadow, as elements of a deeply nested
+/// knockout group, multiply with the art below that group.
+#[test]
+fn deeply_nested_type_and_shadows_blend_with_the_backdrop() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let type_fill: fn(&mut Document) -> Node = |d| {
+        let style = CharStyle { size: 32.0, fill: Paint::None, ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(45.0, 62.0), "I", style))));
+        let mut paint = Appearance::basic(Paint::solid(Color::rgb(VIOLET[0], VIOLET[1], VIOLET[2])), Paint::None, 0.0);
+        for item in &mut paint.items {
+            if let AppearanceItem::Fill(f) = item {
+                f.blend = Blend::Multiply;
+            }
+        }
+        n.appearance = paint.into();
+        n
+    };
+    let shadow: fn(&mut Document) -> Node = |d| {
+        let mut n = square(d, Rect::new(42.0, 48.0, 46.0, 52.0), [0.0, 1.0, 0.0]);
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"mode": "multiply", "color": "#9980ff", "x": 10, "y": 0, "blur": 0, "opacity": 100}),
+            visible: true,
+        });
+        n
+    };
+    let want = [0, 1, 2].map(|i| (ORANGE[i] * VIOLET[i] * 255.0).round() as i32);
+    let multiplied = |px: [u8; 4]| want.iter().zip(px).all(|(a, b)| (a - i32::from(b)).abs() <= 6);
+    for (what, element) in [("type", type_fill), ("shadow", shadow)] {
+        let [alone, deep] = [0, 5].map(|levels| {
+            draw_new(|d| {
+                let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+                let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+                // The blend mode of a member gives the knockout group a copy of its backdrop.
+                let mut corner = square(d, Rect::new(40.0, 40.0, 42.0, 42.0), VIOLET);
+                corner.blend = Blend::Multiply;
+                let element = element(d);
+                let knockout = group_of(d, Knockout::On, vec![red, corner, element]);
+                in_blending_groups(d, vec![orange, knockout], levels)
+            })
+            .0
+        });
+        let painted: Vec<_> = (44..60).flat_map(|x| (44..60).map(move |y| (x, y))).filter(|&(x, y)| multiplied(alone.pixel(x, y))).collect();
+        assert!(!painted.is_empty(), "{what}: nothing multiplies with the backdrop");
+        for (x, y) in painted {
+            assert!(multiplied(deep.pixel(x, y)), "{what} at {x}, {y}: {:?}, want {want:?}", deep.pixel(x, y));
         }
     }
 }

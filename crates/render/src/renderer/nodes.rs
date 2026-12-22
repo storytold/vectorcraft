@@ -1603,8 +1603,8 @@ impl Renderer {
                 return;
             }
             // Each pass draws the element, and so every knockout group in it, again. Elements
-            // drawing only plain leaves cannot multiply the work of nested groups, and a piece
-            // of a mesh-warped image is erased by its outline.
+            // drawing only plain leaves, type and effects included, cannot multiply the work of
+            // nested groups, and a piece of a mesh-warped image is erased by its outline.
             let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
             if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());

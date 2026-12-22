@@ -373,9 +373,9 @@ impl Renderer {
     ///
     /// Without a `backdrop`, an element that shows as its knockout shape replaces what is below it
     /// by that shape's alpha, which is source-over. For the others the shape is drawn offscreen,
-    /// and the element is that picture at its own opacity, mask and blend mode. Only a member that
-    /// blends through a plain group inside `c` differs: it blends inside `c` and doesn't reach
-    /// `backdrop`.
+    /// and the element is that picture at its own opacity, mask and blend mode. What blends inside
+    /// `c` (a fill, a stroke, an effect, the art of a symbol, a member of a plain group) blends with
+    /// the art of `c` alone and doesn't reach `backdrop`.
     #[inline(never)]
     pub(crate) fn knockout_once(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
         let (opacity, blend) = if self.outline_for(f, c) { (1.0, Blend::Normal) } else { self.object_composite(f, c) };
