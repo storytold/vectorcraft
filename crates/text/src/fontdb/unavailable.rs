@@ -159,6 +159,7 @@ mod tests {
     /// A document with one point type object for each (family, style, text) of `type_in`.
     fn document(type_in: &[(&str, &str, &str)]) -> Document {
         let mut d = Document::new(100.0, 100.0);
+        d.layers.clear();
         for (i, (family, style, text)) in type_in.iter().enumerate() {
             let style = CharStyle { font_family: (*family).into(), font_style: (*style).into(), ..Default::default() };
             let t = TextObject::point(Point::ZERO, text, style);
