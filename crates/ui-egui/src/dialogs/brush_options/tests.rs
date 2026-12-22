@@ -814,6 +814,9 @@ fn preview_key_color(fields: &DialogFields) -> vectorcraft_color::Color {
 fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
     use crate::tests::panel_harness::Panel;
     use vectorcraft_color::cms;
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::sampling_the_brush_preview_preserves_the_document_rgb_profile") {
+        return;
+    }
 
     let mut app = app();
     app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
