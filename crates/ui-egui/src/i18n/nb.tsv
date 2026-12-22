@@ -1659,6 +1659,7 @@
 	Flare	Lysglimt
 	Flare Tool	Lysglimtverktøy
 	Flare Tool Options	Valg for lysglimtverktøy
+	Flat	Flatt
 	Flat Angle	Flat vinkel
 	Flat Blunt	Flat butt
 	Flat Curve	Flat kurve
@@ -4234,6 +4235,8 @@
 	Tint	Fargetone
 	Tiny Lens	Bitteliten linse
 	Titling Alternates	Tittelalternativer
+	To Center	Mot midten
+	To Edge	Mot kanten
 	Tolerance	Toleranse
 	Tolerance:	Toleranse:
 	Tool	Verktøy
@@ -4334,6 +4337,7 @@
 @plural	{n} Layer|{n} Layers	{n} lag|{n} lag
 @plural	{n} item|{n} items	{n} element|{n} elementer
 @plural	{n} step|{n} steps	{n} trinn|{n} trinn
+@plural	{n} linked file not found|{n} linked files not found	{n} koblet fil ikke funnet|{n} koblede filer ikke funnet
 anchor	Points:	Punkter:
 axis	Both	Begge
 axis	Horizontal	Horisontal
@@ -4397,6 +4401,7 @@ theme	Appearance	Utseende
 @msgplural	Packaged {n} file ({note}) in {folder}|Packaged {n} files ({note}) in {folder}	Pakketert {n} fil ({note}) i {folder}|Pakketert {n} filer ({note}) i {folder}
 @msgplural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	Pakketert {n} fil i {folder}|Pakketert {n} filer i {folder}
 @msgplural	Packaged {n} file {note}|Packaged {n} files {note}	Pakketert {n} fil {note}|Pakketert {n} filer {note}
+@msgplural	({n} linked file not found)|({n} linked files not found)	({n} koblet fil ikke funnet)|({n} koblede filer ikke funnet)
 @msg	variables that aren't text were left out: {kinds}	variabler som ikke er tekst ble utelatt: {kinds}
 @msg	a new document won't read these variables back with their kind: {names}	et nytt dokument leser ikke tilbake disse variablene med sin type: {names}
 @msg	fonts not copied: {fonts}	skrifter som ikke ble kopiert: {fonts}
