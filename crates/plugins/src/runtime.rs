@@ -935,7 +935,9 @@ impl Plugin {
             let out = crate::js::run(script, m, &call, run, &mut report);
             return (None, Step::Done(out, report));
         }
-        let mut live = match self.instantiate(run, &m.permissions(), &mut report) {
+        // A tool's start function takes its instructions from the budget of the whole event.
+        let start_fuel = if m.kind == Kind::Tool { limits.run_fuel(input.len()) } else { self.limits.fuel_base };
+        let mut live = match self.instantiate_with(run, &m.permissions(), &mut report, start_fuel) {
             Ok(live) => live,
             Err(e) => return (None, Step::Done(Err(e), report)),
         };
@@ -943,13 +945,16 @@ impl Plugin {
         if calls {
             live.store.data_mut().run.allow_calls(m.command_allowlist.clone());
         }
-        let mut left = 0;
+        // What the start function left of its slice, and the rest of the budget.
+        let mut left = start_fuel.saturating_sub(FUEL_SLICE).saturating_add(live.store.get_fuel().unwrap_or(0));
         let call = self.start_live(&mut live, &mut left, input, params, limits, &deadline);
         self.advance(live, left, deadline, limits.clone(), call)
     }
 
     /// Hands `input` and `params` to the instance `live` and starts `vc_run`, on the first slice of
-    /// its instructions; the rest is left in `left`.
+    /// its instructions; the rest is left in `left`. A tool's `vc_alloc` calls and `vc_run` share the
+    /// instructions `left` holds, what its start function left of the event's; each call of any other
+    /// plug-in gets a budget of its own.
     fn start_live(
         &self,
         live: &mut Live,
@@ -961,8 +966,13 @@ impl Plugin {
     ) -> Result<TypedResumableCall<i64>> {
         let alloc: TypedFunc<i32, i32> = live.func("vc_alloc")?;
         let run: TypedFunc<RunArgs, i64> = live.func("vc_run")?;
-        let place = |live: &mut Live, bytes: &[u8]| -> Result<usize> {
-            let ptr = self.call(live, &alloc, bytes.len().max(1) as i32, limits.fuel_base, deadline)? as u32 as usize;
+        let shared = self.manifest.kind == Kind::Tool;
+        let mut place = |live: &mut Live, bytes: &[u8]| -> Result<usize> {
+            let size = bytes.len().max(1) as i32;
+            let ptr = match shared {
+                true => Self::call_budget(live, &alloc, size, left, deadline, None)?,
+                false => self.call(live, &alloc, size, limits.fuel_base, deadline)?,
+            } as u32 as usize;
             if ptr == 0 {
                 return Err(Error::Failed("vc_alloc returned 0 (out of memory)".into()));
             }
@@ -973,7 +983,9 @@ impl Plugin {
         };
         let iptr = place(live, input)?;
         let pptr = place(live, params)?;
-        *left = limits.run_fuel(input.len());
+        if !shared {
+            *left = limits.run_fuel(input.len());
+        }
         let args = (iptr as i32, input.len() as i32, pptr as i32, params.len() as i32);
         Self::first_slice(live, left, |store| run.call_resumable(store, args))
     }

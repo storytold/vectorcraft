@@ -464,7 +464,9 @@ when the plug-in is installed, and leaves them when it is removed. Its name is f
 without the group (Basic leaves some out) does not show it, and the All Tools drawer does. A toolbar the user edited is
 left as it is: the tool is dragged into it from the drawer, and keeps its place there while the plug-in is not
 installed. In Safe Mode no tool is listed. Double-clicking the tool opens a dialog with its `params`; the values stay
-its options, also after a restart.
+its options, also after a restart. When another version of the plug-in is installed while the dialog is open, OK keeps
+the values of the parameters the new manifest still declares, brought into its ranges, and a parameter whose value it no
+longer takes gets its default. The dialog of a [generator](#generators) does the same.
 
 **Events.** `vc_run` is called once for each event, in a fresh instance, and never to draw a frame. `params` holds the
 tool's options and `"_context": {"mode": "tool"}`; `input` is:
@@ -528,7 +530,7 @@ does not run again until it is chosen again or its plug-in is replaced.
 
 | Limit | Value |
 |---|---|
-| Instructions | 20 M + 200 per input byte |
+| Instructions | 20 M + 200 per input byte, for the module's start function, `vc_alloc` and `vc_run` together |
 | Wall clock | 200 ms |
 | Linear memory | 64 MiB |
 | Answer | 1 MiB of JSON, 1,000 `objects`, 256 `guides` with 10,000 points together |

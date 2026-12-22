@@ -59,7 +59,8 @@ pub const ICONS: &[&str] = &[
 /// The pointers a tool may show; the first is a tool's that names none.
 pub const CURSORS: &[&str] = &["crosshair", "arrow", "pen", "move"];
 
-/// Instructions one event may use, besides [`FUEL_PER_BYTE`] for each byte of input.
+/// Instructions one event may use, besides [`FUEL_PER_BYTE`] for each byte of input: the module's
+/// start function, `vc_alloc` and `vc_run` share them.
 pub const FUEL: u64 = 20_000_000;
 
 /// Instructions one event may use for each byte of its input.

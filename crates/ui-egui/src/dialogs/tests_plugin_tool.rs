@@ -50,8 +50,10 @@ fn an_installed_tool_joins_the_toolbars_and_a_removed_one_leaves_them() {
     assert_eq!(listed(tool), [true; 3]);
     for advanced in [false, true] {
         app.ui.toolbar_advanced = advanced;
-        let slot = slot(&app, tool).unwrap();
-        assert_eq!((slot.first(), slot.last()), (Some(&"rectangle"), Some(&tool)), "ends the Rectangle tool's slot");
+        // Without the tools another test's plug-ins may add to the same slot meanwhile.
+        let others = |t: &&str| *t != tool && vectorcraft_tools::plugin_tool::plugin_id(t).is_some();
+        let slot: Vec<_> = slot(&app, tool).unwrap().into_iter().filter(|t| !others(t)).collect();
+        assert_eq!((slot.first(), slot.last()), (Some(&"rectangle"), Some(&tool)), "follows the Rectangle slot's own tools");
     }
     app.run("tool.select", json!({"tool": tool})).unwrap();
     assert_eq!(app.session.tool_id(), tool);
@@ -182,5 +184,27 @@ fn a_tools_parameters_open_as_its_options() {
     assert!(app.run("plugin.dialog", json!({"id": id})).unwrap_err().contains("is a tool"));
     install(&mut app, id, "rectangle", json!({}));
     assert!(!crate::toolbar::has_options_dialog(tool) && crate::toolbar::open_options(&mut app, tool).is_err(), "no parameters");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// OK in the options dialog keeps the edits another version of the tool, installed meanwhile, still
+/// takes: one of a parameter it lost, or whose type changed, is dropped, and one past a new range is
+/// brought into it.
+#[test]
+fn options_open_while_the_tool_is_replaced_keep_what_the_new_one_takes() {
+    let (id, tool) = ("test.ui.tool.replaced", "plugin.test.ui.tool.replaced");
+    let int = |max: i32| json!({"type": "int", "min": 1, "max": max, "default": 10});
+    let mut app = app(id, "rectangle", json!({"rays": int(100), "size": int(100), "turns": int(100), "gone": int(100)}));
+    crate::toolbar::open_options(&mut app, tool).unwrap();
+    frame(&mut app);
+    for name in ["rays", "size", "turns", "gone"] {
+        set(&mut app, name, json!(40));
+    }
+    let turns = json!({"type": "bool", "default": true});
+    install(&mut app, id, "rectangle", json!({"rays": int(100), "size": int(30), "turns": turns, "added": int(100)}));
+    assert_eq!(kind(&app).as_deref(), Some(plugin::TOOL_KIND), "the dialog stays open");
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    assert_eq!(app.session.tool_options_of(tool)["params"], json!({"rays": 40, "size": 30, "turns": true, "added": 10}));
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }

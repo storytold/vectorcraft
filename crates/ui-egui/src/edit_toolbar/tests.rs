@@ -419,7 +419,11 @@ fn a_torn_off_pen_group_shows_smart_pen() {
             app.run("window.toolbarAdvanced", json!({})).unwrap();
         }
         app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
-        let pen = |app: &VectorcraftApp| crate::toolbar::strips(app, None).into_iter().find(|g| g.first() == Some(&"pen"));
+        // Without the tools another test's plug-ins may add meanwhile.
+        let pen = |app: &VectorcraftApp| {
+            let group = crate::toolbar::strips(app, None).into_iter().find(|g| g.first() == Some(&"pen"))?;
+            Some(group.into_iter().filter(|t| vectorcraft_tools::plugin_tool::plugin_id(t).is_none()).collect::<Vec<_>>())
+        };
         assert_eq!(pen(&app).and_then(|g| g.last().copied()), Some(id), "advanced: {advanced}");
         app.run("toolbar.removeTool", json!({"tool": id})).unwrap();
         assert!(pen(&app).is_some_and(|g| !g.contains(&id)), "advanced: {advanced}");
