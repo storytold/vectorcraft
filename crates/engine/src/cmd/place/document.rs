@@ -935,6 +935,8 @@ fn verified_placed_file(
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
+/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
+/// frame, so the path clips to the same region.
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -948,10 +950,12 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let mut nodes = a.nodes;
     super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
-    if let Some(r) = a.clip {
+    // A clipping path clips by the frame, not by the shapes of the art.
+    let clip = a.clip.or_else(|| d.stored_in_clipping_path(id).then_some(a.frame));
+    if let Some(r) = clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
     }
-    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
+    let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), m);
     let mut out = n.clone();
     out.kind = art.kind;
     if d.node(id).is_none() {

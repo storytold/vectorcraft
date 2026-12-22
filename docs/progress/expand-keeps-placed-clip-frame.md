@@ -1,0 +1,1 @@
+Object › Expand and Break Link keep the region that a placed document clips to in a clipping path. The editable copy of a document placed at the bounds of its art is clipped to the placed document's frame there, so the path does not start to clip by the separate shapes of the art. Elsewhere the copy stays a plain group.
