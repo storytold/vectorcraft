@@ -720,7 +720,14 @@ fn encode_carrying_at(
             let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
             let prepared = {
-                let cropped = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(art), &regions);
+                let source = flat.as_ref().unwrap_or(art);
+                let cropped = super::export::trim_raster_export_source(source, &regions);
+                // The crop leaves out flattener images the pages do not write, and the fallbacks they hold.
+                if let std::borrow::Cow::Owned(d) = &cropped {
+                    let all = super::export::image_bytes(source);
+                    let kept: std::collections::HashSet<_> = super::export::image_bytes(d).iter().map(Arc::as_ptr).collect();
+                    vectorcraft_render::leave_out_band_fallback_images(all.iter().filter(|b| !kept.contains(&Arc::as_ptr(b))));
+                }
                 match super::super::rasterfx::flatten_raster_effects(&cropped) {
                     Some(d) => Some(d),
                     None => match cropped {
