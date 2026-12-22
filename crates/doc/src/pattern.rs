@@ -4283,6 +4283,29 @@ mod tests {
         assert_eq!(moved(&ungrouped, true), [[100.0; 3], [120.0; 3]]);
     }
 
+    /// A pattern fill in the unlinked mask of a graph's design copy follows a transform of the graph's
+    /// patterns, and counts as one that does; outside a graph it does neither.
+    #[test]
+    fn graphs_carry_the_patterns_in_the_unlinked_masks_of_their_design_copies() {
+        for in_graph in [true, false] {
+            let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+            art.appearance.set_fill(pattern_paint("tiles"));
+            let mut mask = crate::node::OpacityMask::new(art, true);
+            mask.linked = false;
+            let mut copy = (*sq(0.0, 0.0, 10.0)).clone();
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut n = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(copy)], clip: false });
+            n.extras_mut().graph = in_graph.then(Box::default);
+            assert_eq!(uses_pattern_with_linked_masks(&n), in_graph);
+            let by = Affine::translate((100.0, 0.0));
+            transform_patterns_only(&mut n, by);
+            let fill = n.children().unwrap()[0].extras().mask.as_ref().unwrap().art.appearance.fill_paint();
+            let want = if in_graph { by } else { Affine::IDENTITY };
+            assert_eq!(fill, Paint::Pattern { pattern: "tiles".into(), xf: want }, "in a graph {in_graph}");
+        }
+    }
+
     #[test]
     fn preview_offsets_count() {
         let mut def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
