@@ -125,6 +125,8 @@ fn a_chosen_file_is_read_by_the_run_ok_starts() {
     assert_eq!(kind(&panel.app()), None);
     assert_eq!(steps(&panel), before + 1);
 
+    // The run's triangle is selected, and a run that returns nothing would delete it.
+    panel.app().run("select.none", json!({})).unwrap();
     panel.app().run("plugin.run", json!({"id": id})).unwrap();
     assert_eq!(steps(&panel), before + 1, "a run nobody chose files for is given none");
     panel.app().run(plugin::APPLY_LAST, json!({})).unwrap();

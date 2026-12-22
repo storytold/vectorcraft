@@ -64,37 +64,39 @@ fn steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// Whether a run of `command` with nothing selected adds the triangle. A run leaves what it made
+/// selected, and one that is given no file would delete it.
+fn draws(s: &mut Session, command: &str, params: &Value) -> bool {
+    s.execute("select.none", &json!({})).unwrap();
+    let before = steps(s);
+    s.execute(command, params).unwrap();
+    steps(s) > before
+}
+
 /// The run the files were handed to reads them; the next run, and a run of anything else, does not.
 #[test]
 fn only_the_run_they_were_picked_for_reads_the_files() {
     let id = "test.engine.files.once";
     let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
     let load = command_id(id, "load");
-    for (command, params) in [("plugin.run", json!({"id": id})), (load.as_str(), json!({}))] {
-        let before = steps(&s);
-        s.execute(command, &params).unwrap();
-        assert_eq!(steps(&s), before, "{command}: no file was picked");
+    let (filter, none) = (json!({"id": id}), json!({}));
+    for (command, params) in [("plugin.run", &filter), (load.as_str(), &none)] {
+        assert!(!draws(&mut s, command, params), "{command}: no file was picked");
         let files = picked(&s, id, &file);
         s.hand_plugin_files(command, files);
-        s.execute(command, &params).unwrap();
-        assert_eq!(steps(&s), before + 1, "{command}: the picked file was read");
-        s.execute(command, &params).unwrap();
-        assert_eq!(steps(&s), before + 1, "{command}: the files were spent");
+        assert!(draws(&mut s, command, params), "{command}: the picked file was read");
+        assert!(!draws(&mut s, command, params), "{command}: the files were spent");
     }
 
-    let before = steps(&s);
     let files = picked(&s, id, &file);
     s.hand_plugin_files(&load, files);
-    s.execute("plugin.run", &json!({"id": id})).unwrap();
-    assert_eq!(steps(&s), before, "they were for the command Load");
-    s.execute(&load, &json!({})).unwrap();
-    assert_eq!(steps(&s), before, "the other run dropped them");
+    assert!(!draws(&mut s, "plugin.run", &filter), "they were for the command Load");
+    assert!(!draws(&mut s, &load, &none), "the other run dropped them");
 
     let files = picked(&s, id, &file);
     install(&mut s, id, "2");
     s.hand_plugin_files("plugin.run", files);
-    s.execute("plugin.run", &json!({"id": id})).unwrap();
-    assert_eq!(steps(&s), before, "they were for the module installed before");
+    assert!(!draws(&mut s, "plugin.run", &filter), "they were for the module installed before");
     registry::remove(id);
 }
 
