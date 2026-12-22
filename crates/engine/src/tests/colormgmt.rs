@@ -506,7 +506,7 @@ fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
         st.brush_options.insert("colorization".into(), json!({"method": "hueShift", "key": key}));
         let appearance = (*n.appearance).clone();
         d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Brushed", appearance));
-        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c));
+        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c), false);
         for appearance in [&d.node(stroke).unwrap().appearance, &d.graphic_styles.last().unwrap().appearance] {
             let actual = &appearance.stroke().unwrap().brush_options["colorization"]["key"];
             if key.is_string() {

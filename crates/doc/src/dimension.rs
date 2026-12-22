@@ -745,6 +745,29 @@ pub struct Dimension {
     /// it into a new placement unless the measured art moved too.
     #[serde(skip)]
     pub moved: Option<Vec2>,
+    /// In a CMYK document, the saved separations of the line, extension and label option colors.
+    /// Redraws reuse them while the option colors stay the same. Profile conversions update them.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub inks: DimensionInks,
+}
+
+/// An option color of a dimension and the CMYK color it was converted to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionInk {
+    pub option: [u8; 3],
+    pub color: vectorcraft_color::Color,
+}
+
+/// The CMYK colors of a dimension's line, extension lines and label ([`Dimension::inks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DimensionInks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<DimensionInk>,
 }
 
 impl Dimension {

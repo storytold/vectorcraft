@@ -151,6 +151,8 @@ pub struct Session {
     /// While Cmd lends `tool` (a selection tool) for a drag: the tool it was lent to, which comes
     /// back as it was at the release ([`Session::pointer`]).
     pub(crate) lender: Option<Box<dyn Tool>>,
+    /// The lender available to preview cancellation while the borrowed tool deactivates.
+    pub(crate) returning_lender: Option<Box<dyn Tool>>,
     /// While tool actions that end by switching back to a tool that paints with the chosen colors
     /// are applied (the Eyedropper's sample into a stop of the Live Paint Bucket's gradient), and
     /// while a tool such a tool lent is deactivated as it goes back, that tool's id: their paint
@@ -213,6 +215,7 @@ pub struct Session {
     /// the document state, active tool and keys it was found for. None when it was last asked
     /// without Cmd.
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
+    pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.
