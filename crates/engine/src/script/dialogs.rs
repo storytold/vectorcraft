@@ -417,13 +417,18 @@ impl Dialogs {
         Ok(())
     }
 
-    /// `show()` opens `dialog`. A run with nobody to ask takes its next answer, which must be a
-    /// `window` answer.
-    pub(crate) fn window_open(&self, mut dialog: ScriptUiDialog) -> Result<(), HostError> {
+    /// `show()` opens `dialog`, keeping its `onDraw` errors in its record, also when no answer
+    /// is left for it, and passing each to `report`. A run with nobody to ask takes its next
+    /// answer, which must be a `window` answer.
+    pub(crate) fn window_open(&self, mut dialog: ScriptUiDialog, report: &dyn Fn(&str)) -> Result<(), HostError> {
         self.cannot_wait()?;
         self.shows.set(self.shows.get().saturating_add(1));
         dialog.shown = self.shows.get();
-        let mut showing = Showing { dialog, steps: None, events: 0 };
+        let errors = dialog.draw_errors();
+        let mut showing = Showing { dialog, steps: None, events: 0, draw_errors: Vec::new() };
+        for e in showing.add_draw_errors(errors) {
+            report(&e);
+        }
         if !self.framed {
             let next = self.answers.borrow_mut().pop_front();
             match next {
@@ -484,6 +489,12 @@ impl Dialogs {
         if let Some(slot) = records.get_mut(i) {
             *slot = r;
         }
+    }
+
+    /// Keeps the `onDraw` errors in `errors` that the dialog that is showing has not had yet. →
+    /// the ones it kept.
+    pub(crate) fn window_draw_errors(&self, errors: Vec<String>) -> Vec<String> {
+        self.window.borrow_mut().as_mut().map_or_else(Vec::new, |s| s.add_draw_errors(errors))
     }
 
     /// The dialog that is showing waits, as `dialog` now is. A run with nobody to ask takes the
