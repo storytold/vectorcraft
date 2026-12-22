@@ -102,6 +102,7 @@ fn a_raster_that_left_out_a_symbol_is_drawn_again_when_there_is_room() {
         add(&mut d, 10.0, std::slice::from_ref(&effect));
         let mut r = Renderer::new();
         let empty = draw(&mut r, &d, 0, &plain());
+        assert!(!empty.pixels.is_empty());
         assert!(empty.pixels.iter().all(|&v| v == 0), "{}: no room for the instance", effect.0);
         let warm = draw(&mut r, &d, 10, &plain());
         let fresh = draw(&mut Renderer::new(), &d, 10, &plain());
@@ -118,6 +119,7 @@ fn a_raster_whose_symbols_do_not_fit_is_not_reused() {
         let mut r = Renderer::new();
         draw(&mut r, &d, 10, &plain());
         let warm = draw(&mut r, &d, 0, &plain());
+        assert!(!warm.pixels.is_empty());
         assert!(warm.pixels.iter().all(|&v| v == 0), "{}: a fresh frame has no room for the instance", effect.0);
     }
 }
