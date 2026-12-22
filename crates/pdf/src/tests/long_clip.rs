@@ -271,7 +271,12 @@ fn a_long_clipping_path_far_along_a_page_stays_whole_in_early_files() {
             let pdf = pdf_with(&d, settings);
             let outlines = clip_outlines(&pdf);
             assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), whole, "{artboard:?}, {version}: {outlines:?}");
-            assert_eq!(draws(&pdf) > 1, whole == 0, "{artboard:?}, {version}: the image is drawn once for each part");
+            if whole == 1 {
+                assert_eq!((draws(&pdf), outlines.len()), (1, 1), "{artboard:?}, {version}: one image in the whole path");
+            } else {
+                assert!(draws(&pdf) > 1, "{artboard:?}, {version}");
+                assert_eq!(outlines.len(), 2 * draws(&pdf), "{artboard:?}, {version}: each part has its rectangle and its path");
+            }
         }
     }
 }
