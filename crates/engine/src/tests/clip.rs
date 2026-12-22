@@ -109,6 +109,7 @@ fn a_clipping_paths_halftone_dots_do_not_clip_the_output() {
     s.execute("effect.apply", &json!({"ids": [mask.0], "effect": "addon.color.halftone", "params": {"frequency": 5}})).unwrap();
     // Closer together than the dots, whose cells are 14.4 pt wide.
     let probes: Vec<(u32, u32)> = (25..76).step_by(5).flat_map(|x| (25..76).step_by(5).map(move |y| (x, y))).collect();
+    assert_eq!(probes.len(), 121);
     let r = render(&s);
     assert!(probes.iter().all(|&(x, y)| opaque(&r, x, y)), "the art fills the clip on the canvas");
     assert_outputs_agree(&mut s, &probes);
