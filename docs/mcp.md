@@ -21476,7 +21476,8 @@ that names `plugin.generate`. In the app, Object › Plug-ins lists the generato
 opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-ins › Edit Generated Art…
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. When another version of the
 plug-in is installed while that dialog or a tool plug-in's options dialog (`pluginTool`) is open, OK keeps the values the
-new manifest still takes, brought into its ranges, and gives the default to a parameter whose value it doesn't. A panel plug-in has a panel in
+new manifest still takes, brought into its ranges, and gives the default to a parameter whose value it doesn't. For a
+parameter the Edit Generated Art… dialog has no row for, that value is the one the object was drawn with. A panel plug-in has a panel in
 the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
 event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
 "file", target, name, dataBase64}`, or `{type: "selection"}` or `{type: "document"}` to a panel explicitly subscribed to that event) and runs the commands it answers

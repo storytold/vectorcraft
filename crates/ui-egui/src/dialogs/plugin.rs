@@ -1224,8 +1224,12 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
 /// The answers `values` of a generator's or tool's dialog, opened for the installation `serial` of
 /// plug-in `id`, as it takes them now. When it was installed again since, they are the parameters
 /// its manifest still declares, brought into range, and the default for a value it no longer takes.
-fn still_taken(id: &str, serial: u64, values: Map<String, Value>) -> Map<String, Value> {
+/// The `saved` parameters of the generated art object being edited are answers too, for those the
+/// dialog has no row for.
+fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<String, Value>) -> Map<String, Value> {
     let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
+    let mut answers = saved;
+    answers.extend(values);
     let m = plugin.manifest();
     let mut defaults = m.defaults();
     let taken = |(k, v): (String, Value)| {
@@ -1235,7 +1239,7 @@ fn still_taken(id: &str, serial: u64, values: Map<String, Value>) -> Map<String,
         };
         v.map(|v| (k, v))
     };
-    values.into_iter().filter_map(taken).collect()
+    answers.into_iter().filter_map(taken).collect()
 }
 
 /// Once per frame, after the shell pass: the plug-in install answer, then the open plug-in dialog,
@@ -1318,13 +1322,15 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         Opened::Filter { command: Some(_), .. } => Ok(Value::Null),
         Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values),
         Opened::Generate { plugin, serial, edit, .. } => {
-            let values = still_taken(&plugin, serial, values);
+            let info = edit.as_ref().and_then(|e| app.run("plugin.generatedInfo", json!({"id": e.object})).ok());
+            let saved = info.and_then(|info| info.get("params")?.as_object().cloned()).unwrap_or_default();
+            let values = still_taken(&plugin, serial, saved, values);
             generate_with(app, plugin, edit, values)
         }
         Opened::Export { export, document, .. } => export_with(app, export, document, values),
         Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
         Opened::Tool { plugin, serial, tool, .. } => {
-            let values = Value::Object(still_taken(&plugin, serial, values));
+            let values = Value::Object(still_taken(&plugin, serial, Map::new(), values));
             let values = Map::from_iter([(vectorcraft_tools::plugin_tool::PARAMS.to_string(), values)]);
             super::tool_options::set_options(app, &tool, values).map(|()| Value::Null)
         }
