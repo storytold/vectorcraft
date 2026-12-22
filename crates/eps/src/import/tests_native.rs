@@ -7953,6 +7953,75 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     assert!((spacings[11] - spacings[0] / 20.0 * 1000.0).abs() < 1e-9, "{spacings:?}");
 }
 
+/// Type on a closed path whose object's own path in the art is its frame's curve drawn from another
+/// anchor and the other way round stays where the frame puts it, as the page draws it: the
+/// brackets are places on the frame's path, and carried as fractions onto a path that starts
+/// elsewhere they would land elsewhere (#13186). Three stories on identical frames, centred near
+/// the frame's start; the second object has its own path from another anchor the other way round,
+/// the third from another anchor the same way round.
+#[test]
+fn path_type_whose_own_path_starts_elsewhere() {
+    let k = 40.0 * 0.552_284_75;
+    // The frame: a circle round the page's middle from its top, counterclockwise on the page.
+    let points = [
+        (50.0, 90.0),
+        (50.0 - k, 90.0),
+        (10.0, 50.0 + k),
+        (10.0, 50.0),
+        (10.0, 50.0 - k),
+        (50.0 - k, 10.0),
+        (50.0, 10.0),
+        (50.0 + k, 10.0),
+        (90.0, 50.0 - k),
+        (90.0, 50.0),
+        (90.0, 50.0 + k),
+        (50.0 + k, 90.0),
+        (50.0, 90.0),
+    ];
+    let all: Vec<(f64, f64)> = points.iter().map(|(x, y)| canvas(*x, *y)).collect();
+    let segment = |i: usize| (0..4).map(|j| format!("{} {}", all[i * 3 + j].0, all[i * 3 + j].1)).collect::<Vec<_>>().join(" ");
+    let segs = (0..4).map(segment).collect::<Vec<_>>().join(" ");
+    let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segs} ] >> /2 << /0 2 /6 [ 3.98 3.97 ] >> >> >>");
+    let stories: Vec<String> = (0..3usize).map(|i| story("ABCDEFG\\r", &[i], "/0 2", "/1 8.0")).collect();
+    let doc = document_of(&[frame.clone(), frame.clone(), frame], &stories);
+    // The second object's own path: the same circle from its right, the other way round.
+    let own =
+        format!("90 50 m\n90 {a} {b} 10 50 10 c\n{a} 10 10 {a} 10 50 c\n10 {b} {a} 90 50 90 c\n{b} 90 90 {b} 90 50 c\n", a = 50.0 - k, b = 50.0 + k);
+    // The third object's own path: the same circle from its right, the same way round.
+    let turned =
+        format!("90 50 m\n90 {b} {b} 90 50 90 c\n{a} 90 10 {b} 10 50 c\n10 {a} {a} 10 50 10 c\n{b} 10 90 {a} 90 50 c\n", a = 50.0 - k, b = 50.0 + k);
+    let with_own = |story: usize, path: &str| {
+        format!(
+            "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{path}N\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
+        )
+    };
+    let objects = text_object(0) + &with_own(1, &own) + &with_own(2, &turned);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 3, "{:?}", r.warnings);
+    // The middle of the laid-out glyphs' outlines, and which way round the circle they run (the
+    // sign of the turn from the first glyph to the last about its centre).
+    let laid_out = |t: &vectorcraft_doc::TextObject| {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let c: Vec<kurbo::Point> =
+            layout.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| kurbo::Shape::bounding_box(&g.outline).center()).collect();
+        assert!(c.len() > 1, "glyphs drawn");
+        let n = c.len() as f64;
+        let middle = c.iter().fold((0.0, 0.0), |(x, y), p| (x + p.x / n, y + p.y / n));
+        let (first, last) = (c[0] - kurbo::Point::new(50.0, 50.0), c[c.len() - 1] - kurbo::Point::new(50.0, 50.0));
+        (middle, first.cross(last).signum())
+    };
+    let (a, a_way) = laid_out(texts[0]);
+    // All centred at the bottom of the circle on the page, running the same way.
+    assert!((a.0 - 48.0).abs() < 2.0 && (a.1 - 86.0).abs() < 2.0, "{a:?}");
+    for t in &texts[1..] {
+        let (b, b_way) = laid_out(t);
+        assert!((b.0 - a.0).abs() < 0.5 && (b.1 - a.1).abs() < 0.5, "{a:?} {b:?}");
+        assert_eq!(a_way, b_way);
+    }
+}
+
 /// Type aligned to its path by its ascender: the file's baselines run on a smaller circle than the
 /// path, and the type comes in spaced as it runs along the path, not along those baselines.
 #[test]
