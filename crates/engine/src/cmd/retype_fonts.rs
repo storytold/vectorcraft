@@ -15,11 +15,11 @@ use std::sync::Arc;
 
 use kurbo::BezPath;
 use serde_json::{Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_text::retype::{RetypeIndex, shape_key};
 use vectorcraft_text::{FontDb, FontFace};
 
-use super::super::{CommandSpec, Result, Session, bad, cmd, has_selected_path};
+use super::super::{CommandSpec, Result, Session, bad, cmd};
 use super::installed::Installed;
 use super::{candidate_faces, selected_pieces};
 
@@ -30,9 +30,39 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         [],
         None,
         "{count?: 1..96 (default 10), installed?: bool} the fonts whose glyphs match the selected outlined text, as the Retype panel lists them: each selected shape (paths and compound paths, inside groups too) is compared with the glyphs of up to 96 loaded fonts, those of the document's live type first, by type.retype's matching (exact matches only), a font whose glyphs match the shapes only as combining marks not listed, and, unless installed is false (true, omitted or null: compared), with the installed fonts not loaded yet, within type.retype's limits on reading them (every file within them is read, and the fonts that match are loaded while the list holds fewer than 96 fonts, loaded ones included); of two versions of a font, only the version its family and style name gives is compared, the one choosing the font sets; the fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style name; the document does not change → {fonts: [{family, style, matched (shapes it matches)}] (the first count), shapes (shapes compared), more (more fonts match than count), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, or an installed that is not true, false or null, is an error",
-        has_selected_path,
+        has_searchable_outlines,
         retype_fonts
     )]
+}
+
+/// The selection must contain an outline the matcher collects. Stop at the first eligible shape,
+/// without constructing paths or running a font search as the menus and panel ask this each frame.
+fn has_searchable_outlines(s: &Session) -> std::result::Result<(), String> {
+    let roots = super::selected_roots(s).map_err(|e| e.to_string())?;
+    let doc = &s.doc().map_err(|e| e.to_string())?.doc;
+    if roots.iter().filter_map(|id| doc.node(*id)).any(|node| searchable_outline(node, 0)) {
+        Ok(())
+    } else {
+        Err("Retype: select outlined text (paths or compound paths)".into())
+    }
+}
+
+/// The shape eligibility of `super::collect`, without cloning its geometry or appearance.
+fn searchable_outline(node: &Node, depth: usize) -> bool {
+    if !node.visible || node.locked || depth > super::MAX_DEPTH {
+        return false;
+    }
+    match &node.kind {
+        NodeKind::Path { path, clipping: false, guide: false, .. } => path.is_closed(),
+        NodeKind::Group { children, clip: false } => children.iter().any(|child| searchable_outline(child, depth + 1)),
+        NodeKind::Compound { children, .. } => {
+            !children.is_empty()
+                && children
+                    .iter()
+                    .all(|child| child.visible && !child.locked && matches!(&child.kind, NodeKind::Path { path, .. } if path.is_closed()))
+        }
+        _ => false,
+    }
 }
 
 /// The fonts listed when `count` is left out.
