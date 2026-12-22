@@ -1508,6 +1508,55 @@ fn a_script_translate_of_patterns_alone_moves_the_tiles_in_a_linked_mask() {
     }
 }
 
+/// `pattern.transform` that moves no tiles (objects without a pattern, a pattern in an unlinked mask
+/// only, the identity matrix, type flattened to a line) records no undo step: the step to redo stays
+/// and the document stays unmodified. It still counts the objects with a pattern. One that moves tiles
+/// is one step.
+#[test]
+fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
+    use crate::tests::history;
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let plain = rect(&mut s, 10.0, 200.0, 50.0, 50.0);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+    let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(node(&s, tile), true) };
+    edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+    sel(&mut s, &[plain]);
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let start = history(&s);
+    assert_eq!((start.1, start.2), (1, false), "a step to redo, and nothing to save");
+    let (moved, identity) = (json!([2, 0, 0, 2, 5, 7]), json!([1, 0, 0, 1, 0, 0]));
+    for (why, p, count) in [
+        ("the selected object has no pattern", json!({"matrix": moved}), 0),
+        ("no object has a pattern", json!({"ids": [plain.0, masked.0], "matrix": moved}), 0),
+        ("the identity on a path", json!({"ids": [tile.0], "matrix": identity}), 1),
+        ("the identity on turned type", json!({"ids": [text.0], "matrix": identity}), 1),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("pattern.transform", &p).unwrap();
+        assert_eq!(r["count"], count, "{why}");
+        assert_eq!(history(&s), start, "{why}");
+        assert!(s.doc().unwrap().doc == before, "{why}: the document stays");
+    }
+    let r = s.execute("pattern.transform", &json!({"ids": [plain.0, tile.0], "matrix": moved})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(history(&s), (start.0 + 1, 0, true), "the tiles of one object move");
+    // The tiles on type flattened to a line have no place to move to.
+    edit_node(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        t.xf = Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let before = history(&s);
+    let r = s.execute("pattern.transform", &json!({"ids": [text.0], "matrix": moved})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(history(&s), before, "flattened type");
+}
+
 /// Type in the unlinked mask of a graph's copy of a design has its tiles moved with the graph's, and
 /// out of a graph they stay.
 #[test]
