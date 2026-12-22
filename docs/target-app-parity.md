@@ -4048,7 +4048,7 @@ ellipse, polygon and star with 3 to 1,000 sides or points, ring, arrow, cross, h
 limited to the middle of a side; the rectangle, ellipse, polygon and star cut as a slice between a start and an end
 angle that returns through the center, and the ring as a slice that returns along its hole): a drag from the centre
 sizes and turns one, the arrow keys change its count and values while dragging, handles edit a selected one, a
-double-click places one with the last settings, and its panel edits the numbers other than the slice angles (its W and
+double-click places one with the last settings, and its panel edits the numbers (its W and
 H keep the point chosen in the shared reference point locator in place, and the center when anchors are
 direct-selected). The slice angles are set with `sliceStart` and `sliceEnd` on `addon.pathtools.shape.create` and
 `addon.pathtools.shape.set`. Reverse Slice swaps a slice’s start and end. Duplicate and Reverse Slice adds a copy holding the rest of the shape. A shape is a plain path
@@ -4060,6 +4060,8 @@ recovery after transforms, recognition), `addons::parametric_shape` in `vectorcr
 stored data), `cmd::addons::pathtools::tests` in `vectorcraft-engine` (each command one undo step, bad params refused,
 anchor edits and transforms, the SVG export filter, the tool's gestures), `addons::pathtools::tests` in
 `vectorcraft-ui-egui` (submenu and panel) and `command_sweep`.
+
+For shapes that support slicing, Slice Start and Slice End in the panel edit the selected shape or set the next shape's angles. The angles run 0–360° clockwise from the top of the shape, regardless of its rotation. Drag either slice handle to adjust its angle. Shift snaps to 45° increments, and double-click resets both angles.
 
 The 3D Box and shapes add-on's commands (`addon.shapes.*`, 2026-11-13) refuse a value outside its range with an error
 that names the parameter and the range, and draw or change nothing: polygon sides and star points are whole numbers
