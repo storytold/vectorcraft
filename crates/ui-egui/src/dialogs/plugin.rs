@@ -429,6 +429,7 @@ pub(crate) enum Opened {
         params: Arc<[Param]>,
         /// The explicit objects this dialog was opened to filter.
         ids: Option<Value>,
+        use_selection: bool,
         /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
     },
@@ -788,8 +789,7 @@ pub(crate) fn last_filter_name(app: &VectorcraftApp) -> Option<String> {
 pub fn apply_last(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.active().ok_or("no document open")?;
     let (plugin, params) = last_filter(app).ok_or(NO_LAST_FILTER)?;
-    let ids = repeat_selection(app)?;
-    let p = json!({"id": plugin.id(), "params": params, "ids": ids});
+    let p = json!({"id": plugin.id(), "params": params, "useSelection": true});
     run(app, &plugin, p)
 }
 
@@ -798,19 +798,14 @@ pub fn apply_last(app: &mut VectorcraftApp) -> Result<Value, String> {
 pub fn open_last(app: &mut VectorcraftApp) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document open")?.uid;
     let (plugin, params) = last_filter(app).ok_or(NO_LAST_FILTER)?;
-    let ids = repeat_selection(app)?;
+    vectorcraft_engine::cmd::plugin::validate_filter_selection(&app.session).map_err(|error| error.to_string())?;
     if plugin.manifest().params.is_empty() {
-        return run(app, &plugin, json!({"id": plugin.id(), "params": params, "ids": ids}));
+        return run(app, &plugin, json!({"id": plugin.id(), "params": params, "useSelection": true}));
     }
     let m = plugin.manifest();
-    let target = FilterTarget { command: None, ids: Some(json!(ids)), doc };
+    let target = FilterTarget { command: None, ids: None, doc };
     open_filter(app, &plugin, m.clone(), Some(target), m.name.trim_end_matches('…').to_string(), params)?;
     Ok(Value::Null)
-}
-
-fn repeat_selection(app: &VectorcraftApp) -> Result<Vec<u64>, String> {
-    let ids = vectorcraft_engine::cmd::plugin::filter_selection_ids(&app.session).map_err(|error| error.to_string())?;
-    Ok(ids.into_iter().map(|id| id.0).collect())
 }
 
 /// `plugin.dialog {id, params?}`: run filter or generator `id` at once when it takes no parameters
@@ -860,6 +855,7 @@ fn open_filter(
     heading: String,
     values: Map<String, Value>,
 ) -> Result<(), String> {
+    let use_selection = target.as_ref().is_some_and(|target| target.command.is_none());
     let (command, ids, doc) = match target {
         Some(target) => (target.command, target.ids, Some(target.doc)),
         None => (None, None, None),
@@ -888,6 +884,7 @@ fn open_filter(
         refused: false,
         params,
         ids,
+        use_selection,
         doc,
     };
     app.plugin_dialog = Some(PluginDialog { id, kind });
@@ -935,10 +932,11 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
 
 /// The command a filter dialog runs and its params: `plugin.run` for the filter's own dialog, else
 /// its plug-in command, given objects `ids` when a context menu opened it.
-fn command(plugin: &str, command: Option<&str>, ids: Option<&Value>, values: Map<String, Value>) -> (String, Value) {
+fn command(plugin: &str, command: Option<&str>, ids: Option<&Value>, values: Map<String, Value>, use_selection: bool) -> (String, Value) {
     match (command, ids) {
-        (None, Some(ids)) => (CMD.to_string(), json!({"id": plugin, "ids": ids, "params": values})),
+        (None, _) if use_selection => (CMD.to_string(), json!({"id": plugin, "params": values, "useSelection": true})),
         (None, None) => (CMD.to_string(), json!({"id": plugin, "params": values})),
+        (None, Some(ids)) => (CMD.to_string(), json!({"id": plugin, "ids": ids, "params": values})),
         (Some(c), Some(ids)) => (c.to_string(), json!({"ids": ids, "params": values})),
         (Some(c), None) => (c.to_string(), json!({"params": values})),
     }
@@ -1142,9 +1140,11 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
     if kind.elsewhere(app) {
         return Ok(Value::Null);
     }
-    let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, .. } = kind else { return Ok(Value::Null) };
+    let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
+        return Ok(Value::Null);
+    };
     let preview = std::mem::take(preview);
-    let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values);
+    let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
     let kept = *light && *previewing && app.session.in_interaction() && !*refused;
     match registry::get(plugin) {
         // On the web, with no Preview, the filter or its command always runs in a worker; a command
@@ -1228,10 +1228,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             app.plugin_dialog = Some(open);
             return;
         }
-        if let Opened::Filter { plugin, command: own, label, preview, previewing, refused, light, ids, .. } = &mut open.kind {
+        if let Opened::Filter { plugin, command: own, label, preview, previewing, refused, light, ids, use_selection, .. } = &mut open.kind {
             *previewing = on;
             if *light {
-                let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values);
+                let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
                 if let Some(answer) = preview.run(app, on, label, &cmd, &p) {
                     *refused = answer.is_err();
                 }

@@ -123,8 +123,8 @@ of numbers and colors, labelled, explained and sorted into sections as its manif
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
 else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
-**Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the selection
-from when the dialog opened. Once a filter has run they read **Apply** followed by the filter's name and the filter's name with an
+**Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
+Once a filter has run they read **Apply** followed by the filter's name and the filter's name with an
 ellipsis. A run counts once it succeeds: from its menu item, its dialog's OK, a shortcut, `plugin.run` or a
 `command.batch` step (each such step in the order the batch ran them, so the last one runs again), an Action Batch (`action.batch`) step once a file or data set
 ran it, and a background run once its

@@ -176,7 +176,7 @@ fn last_filter_opens_its_dialog_with_the_last_parameters() {
 }
 
 #[test]
-fn last_filter_confirms_on_the_selection_from_opening() {
+fn last_filter_confirms_on_the_current_selection() {
     let mut h = window(app());
     let id = "test.ui.last.scope";
     let manifest = json!({
@@ -200,8 +200,8 @@ fn last_filter_confirms_on_the_selection_from_opening() {
     h.state_mut().run("select.set", json!({"ids": [second.0]})).unwrap();
     answer(&mut h, true);
     let doc = &h.state().session.active().unwrap().doc;
-    assert!(doc.node(first).is_none());
-    assert!(doc.node(second).is_some());
+    assert!(doc.node(first).is_some());
+    assert!(doc.node(second).is_none());
 }
 
 /// Each filter's own dialog opens with the parameters that filter last ran with, never another

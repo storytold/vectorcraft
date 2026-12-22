@@ -2230,7 +2230,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "plugin.lastFilter",
         "Last Filter…",
         "",
-        "{} Object › Plug-ins › <filter name>…: open the dialog of the object filter that last ran in this session (see plugin.applyLastFilter) with the parameters it ran with (dialog `plugin`); OK filters the objects selected when the dialog opened and records one undo step. Cancel discards the preview. A filter without parameters runs at once. The same errors as plugin.applyLastFilter",
+        "{} Object › Plug-ins › <filter name>…: open the dialog of the object filter that last ran in this session (see plugin.applyLastFilter) with the parameters it ran with (dialog `plugin`); OK filters the current selection and records one undo step. Cancel discards the preview. A filter without parameters runs at once. The same errors as plugin.applyLastFilter",
     ),
     (
         "ui.installPlugin",

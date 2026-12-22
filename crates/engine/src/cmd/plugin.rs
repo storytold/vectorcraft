@@ -181,6 +181,9 @@ pub fn describe(p: &Plugin) -> Value {
     v
 }
 
+/// The selection IDs of a completed background filter in the replay journal.
+pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
+
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.
 pub fn plugin_params(p: &Value) -> Value {
@@ -315,12 +318,20 @@ impl FilterRun {
         let st = s.doc()?;
         let ids = ids_param(p, "ids", c)?;
         let declared = command.as_ref().and_then(|cmd| cmd.input_scope).unwrap_or(m.input_scope);
-        let scope = if ids.is_some() { InputScope::Selection } else { declared };
+        let use_selection = p
+            .get("params")
+            .filter(|_| command.is_none())
+            .and_then(|_| p.get("useSelection"))
+            .map_or(Ok(false), |value| value.as_bool().ok_or_else(|| bad(c, "useSelection must be a boolean")))?;
+        let scope = if ids.is_some() || use_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
         let inputs = if scope.is_selection() {
             let selected = match ids {
                 Some(ids) => ids,
-                None => filter_selection_ids(s)?,
+                None => {
+                    validate_filter_selection(s)?;
+                    st.selection.objects.clone()
+                }
             };
             if may.contains(&Permission::DocRead) {
                 let editable = st.doc.editable();
@@ -697,6 +708,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = end_held(s, "plugin.run", p, &mut handed) {
         return r;
     }
+    let mut resolved_params;
+    let p = if (handed.is_some() || super::SAVED_STEP.get())
+        && p.get("ids").is_none()
+        && p.get("params").is_some()
+        && p.get("useSelection").and_then(Value::as_bool) == Some(true)
+        && let Some(ids) = p.get(RESOLVED_SELECTION_IDS)
+    {
+        resolved_params = p.clone();
+        resolved_params["ids"] = ids.clone();
+        &resolved_params
+    } else {
+        p
+    };
     let r = FilterRun::prepare(s, p)?;
     // One that calls commands runs here, where it can make them, on the document with any edit in
     // progress committed.
@@ -1221,10 +1245,9 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
 /// capped, and followed by the plug-in's name when it is listed in another menu), its menu
 /// ([`placed_menu`], else Object › Plug-ins › the plug-in's name, or Effect › Plug-ins › it for a
 /// live effect) and its params description.
-/// The current selection for a filter that does not use a broader input scope.
-pub fn filter_selection_ids(s: &Session) -> Result<Vec<NodeId>> {
-    super::edit::refuse_symbol_part(s)?;
-    Ok(s.doc()?.selection.objects.clone())
+/// Check whether the selection can serve as the input for a filter.
+pub fn validate_filter_selection(s: &Session) -> Result<()> {
+    super::edit::refuse_symbol_part(s)
 }
 
 /// Check explicit filter target IDs before opening a parameter dialog.
@@ -2709,7 +2732,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Plug-in",
             [],
             None,
-            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; artwork on locked artboards, hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
+            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; artwork on locked artboards, hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
         ),

@@ -8704,6 +8704,27 @@ fn a_filter_reads_eligible_objects_from_all_layers_without_a_selection() {
 }
 
 #[test]
+fn recorded_filter_selection_uses_current_ids() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.recorded-selection";
+    install_scoped_echo(&mut s, id, "document");
+    let journal = json!({"id": id, "params": {}, "useSelection": true, "_resolvedSelectionIds": [scene.selected]});
+    let selected = json!({"ids": [scene.on_layer[0]]});
+    run(&mut s, "select.set", selected.clone());
+    assert_eq!(s.replay("plugin.run", &journal).unwrap()["ids"], json!([scene.selected]));
+    let mut action = journal;
+    crate::command_sets::strip_replay_only("plugin.run", &mut action);
+    run(&mut s, "select.set", selected);
+    assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
+
+    let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});
+    crate::command_sets::strip_replay_only("plugin.run", &mut flat);
+    assert_eq!(flat["_resolvedSelectionIds"], json!([scene.selected]));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
 fn explicit_ids_restrict_a_filter_that_declares_a_broader_input_scope() {
     let mut s = session();
     let scene = scoped_input_scene(&mut s);
