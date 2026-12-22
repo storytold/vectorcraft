@@ -1397,7 +1397,9 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let patterned = st.simple_pattern_fill || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
+            let patterned = st.simple_pattern_fill
+                || st.pattern_stroke
+                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
             let scribbled =
                 patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
             if patterned && (scribbled || !st.plain) {

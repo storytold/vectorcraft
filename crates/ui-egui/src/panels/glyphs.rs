@@ -502,7 +502,8 @@ fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) 
     if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
         return Cow::Borrowed(menu);
     }
-    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+    let composite_names: HashSet<&str> = composites.iter().map(String::as_str).collect();
+    let mut families: Vec<String> = menu.iter().filter(|f| !composite_names.contains(f.as_str())).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }
@@ -514,9 +515,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let db = FontDb::global();
     let marked = marked_cell(app);
     // The grid scrolls to the marked cell only in the pass it moves to another cell, so it still
-    // scrolls freely meanwhile.
+    // scrolls freely meanwhile. A measuring run scrolls nothing and leaves the move to the run that shows the grid.
     let reveal = (marked != app.ui.glyphs_marked).then_some(marked).flatten();
-    app.ui.glyphs_marked = marked;
+    if !super::measuring(ui) {
+        app.ui.glyphs_marked = marked;
+    }
     let source = VcGlyphs::of(app);
     let (mut family, mut style) = {
         let (family, style) = source.font();

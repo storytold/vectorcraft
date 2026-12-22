@@ -380,7 +380,11 @@ impl VectorcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         if self.font_preview_owner.is_some() {
+            if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
+                panels::character::check_panel_preview_text_range(self)?;
+            }
             let dismiss = match id {
+                "edit.cut" if self.session.tool_wants_text() => false,
                 "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
                 // The font menu can resize its own sample rows while a preview is active.
                 "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
@@ -419,12 +423,14 @@ impl VectorcraftApp {
         let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result

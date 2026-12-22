@@ -1157,14 +1157,14 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 
 /// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
 /// shown stroke, the listed profiles, the brush state and the commands that are on.
-pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
     let shown = current_stroke(app);
     let brushed = brush_keeps_size(app, shown.as_ref());
     let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
     (
         shown,
         brushed,
-        crate::dock::inputs::stroke_profiles(app),
+        crate::dock::inputs::stroke_profiles(app, ctx),
         crate::menus::control_enabled(app, "stroke.set"),
         enabled.map(|id| crate::menus::enabled(app, id)),
         (app.ui.stroke_panel.profile_orphaned, app.ui.stroke_panel.profile_generation),
