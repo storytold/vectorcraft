@@ -343,11 +343,7 @@ impl<'s, 'a> Search<'s, 'a> {
         let meets = |bounds: Rect| {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
         };
-        if !n.appearance.effects.is_empty()
-            || n.appearance.items.iter().any(|i| !i.effects().is_empty())
-            || n.extras().perspective.is_some()
-            || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.brush.is_some() && st.paint.is_none()))
-        {
+        if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().perspective.is_some() {
             return true;
         }
         if let Some(shape) = n.type_path_shape()
@@ -593,7 +589,7 @@ impl<'s, 'a> Search<'s, 'a> {
         let runs = t.runs.iter().any(|r| run_draws_art(r, self.sought));
         let rows = n.appearance.items.iter().filter(|i| i.visible()).any(|i| match i {
             AppearanceItem::Fill(fl) => matches!(fl.paint, Paint::Pattern { .. }),
-            AppearanceItem::Stroke(st) => st.width > 0.0 && (matches!(st.paint, Paint::Pattern { .. }) || st.brush.is_some()),
+            AppearanceItem::Stroke(st) => !st.paint.is_none() && st.width > 0.0 && (matches!(st.paint, Paint::Pattern { .. }) || st.brush.is_some()),
         });
         if !runs && !rows {
             return false;
@@ -658,7 +654,7 @@ impl<'s, 'a> Search<'s, 'a> {
             AppearanceItem::Fill(fl) => {
                 matches!(fl.paint, Paint::Pattern { .. }) && text.is_none_or(|text| text.reaches(page, 0.0)) && self.paint(&fl.paint, fl.opacity, at)
             }
-            AppearanceItem::Stroke(st) => (text.is_some() || !st.paint.is_none()) && st.width > 0.0 && self.stroke(n, st, page, at, text),
+            AppearanceItem::Stroke(st) => !st.paint.is_none() && st.width > 0.0 && self.stroke(n, st, page, at, text),
         })
     }
 

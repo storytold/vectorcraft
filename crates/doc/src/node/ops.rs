@@ -1314,8 +1314,8 @@ impl Node {
     }
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
-    /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke),
-    /// directly or through children that don't isolate their own blending.
+    /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
+    /// a paint), directly or through children that don't isolate their own blending.
     pub fn blends_through(&self) -> bool {
         self.blends_through_with(&mut |c| c.blends_through())
     }
@@ -1327,7 +1327,7 @@ impl Node {
         }
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
-            _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
+            _ => self.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && i.blend() != BlendMode::Normal),
         }
     }
 
