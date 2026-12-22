@@ -238,6 +238,15 @@ fn a_hex_grid_fits_the_art_of_symbol_instances() {
     s.execute("object.repeater.options", &json!({"extentW": 5, "angle": 90})).unwrap();
     assert_numbers(&info(&mut s), &[("extentW", 5.0), ("extentH", 5.0 / 6.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
     assert!((scale(&s) - 1.0 / 6.0).abs() < 1e-9, "{}", scale(&s));
+
+    // Turned off, by an option or by a stretch, it leaves the copies at their size.
+    for (command, params) in [("object.repeater.options", json!({"hexGrid": "none"})), ("object.scale", json!({"sx": 200, "sy": 100}))] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(info(&mut s)["hexGrid"], json!("none"), "{command}");
+        assert!((scale(&s) - 1.0 / 6.0).abs() < 1e-9, "{command}: {}", scale(&s));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(info(&mut s)["hexGrid"], json!("auto"), "{command} undone");
+    }
 }
 
 #[test]

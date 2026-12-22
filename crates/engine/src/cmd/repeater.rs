@@ -981,7 +981,7 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
                 "hexGap needs a hex grid: set hexGrid to auto, hexByRow or hexByColumn, and leave out spaces, shifts and fixedTileCount",
             ));
         }
-        n.hex = None;
+        n.turn_hex_off();
         return Ok(());
     };
     let sets = |key: &str| given(p, key).is_some();

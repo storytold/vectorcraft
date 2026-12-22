@@ -144,9 +144,22 @@ impl RepeaterGrid {
             if close(sx, sy, sx) && across.dot(down).abs() <= ROUNDING * sx * sy {
                 hex.gap *= sx;
             } else {
-                self.hex = None;
+                self.turn_hex_off();
             }
         }
+    }
+
+    /// Turn the hex grid off. The cell, Space and Shift stay, and the copies keep the size and place
+    /// the hex grid gave them.
+    pub fn turn_hex_off(&mut self) {
+        self.symbol_art = self.fits_symbol_art();
+        self.hex = None;
+    }
+
+    /// Whether the cell fits symbol instances by their symbols' art: with a hex grid on, or left by
+    /// one. Otherwise it fits the square that stands for a symbol, placed as the instance.
+    pub fn fits_symbol_art(&self) -> bool {
+        self.hex.is_some() || self.symbol_art
     }
 }
 

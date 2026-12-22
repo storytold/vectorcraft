@@ -10996,7 +10996,8 @@ three quarters of its length plus the gap times √3/2. A gap no larger than min
 column, is refused, and so is `hexGrid` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
 `fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different
 space or shift, or `fixedTileCount: true`, turns the hex grid off and keeps the other values, as the panel's fields and
-the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is. Turning, mirroring or evenly scaling the
+the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is. After a hex grid is turned
+off, the cell still fits symbol instances by their artwork, so the copies keep their size. Turning, mirroring or evenly scaling the
 Repeater keeps the hex grid, and a stretch or skew turns it off.
 `fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching
 or shrinking the steps while leaving the cell extents unchanged. Before shifts, the outer cell centers sit half a

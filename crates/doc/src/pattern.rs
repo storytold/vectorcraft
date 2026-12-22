@@ -1823,21 +1823,22 @@ impl RepeatSpec {
         self.source_in_frame(grid, bounds, &NestedCount::new(None)).ok().flatten()
     }
     /// The bounds of a Repeater's shapes measured in the source frame of `grid`
-    /// ([`RepeaterGrid::source_frame`]), as the Grid layout measures them: with a hex grid on, by the
-    /// art of the symbols that instances show. None when the shapes have no geometry, or when nested
-    /// layouts take more work to measure than the layout limits allow.
+    /// ([`RepeaterGrid::source_frame`]), as the Grid layout measures them: by the art of the
+    /// symbols that instances show when [`RepeaterGrid::fits_symbol_art`] is true. None when the
+    /// shapes have no geometry, or when nested layouts take more work to measure than the layout
+    /// limits allow.
     pub fn repeater_source_bounds(&self, grid: &RepeaterGrid, doc: &Document) -> Option<Rect> {
         let symbols = doc.symbol_boxes();
         let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
         let interrupted = Cell::new(false);
-        let measure = |n| source_node_bounds(n, grid.source_frame(), grid.hex.is_some(), &count, &interrupted);
+        let measure = |n| source_node_bounds(n, grid.source_frame(), grid.fits_symbol_art(), &count, &interrupted);
         let bounds = self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)));
         bounds.filter(|_| !interrupted.get())
     }
     /// Whether the layout measures symbol instances in the source by their symbols' art. A hex grid
     /// spaces the drawn shapes evenly; the other layouts keep the square that stands for a symbol.
     fn fits_symbol_art(&self) -> bool {
-        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.hex.is_some() && grid.geometry == RepeaterGeometry::Grid)
+        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.fits_symbol_art() && grid.geometry == RepeaterGeometry::Grid)
     }
     /// An interrupted walk returns an error even if some source art contributed bounds.
     fn source_in_frame(&self, grid: &RepeaterGrid, bounds: Option<Rect>, count: &NestedCount) -> Result<Option<Rect>, ()> {

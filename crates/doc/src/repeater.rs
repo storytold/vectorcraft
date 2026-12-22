@@ -157,6 +157,10 @@ pub struct RepeaterGrid {
     /// The hex grid that sets the spaces and shifts ([`Self::follow_hex`]). None leaves them as given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hex: Option<HexGrid>,
+    /// The cell keeps fitting the art of symbol instances after the hex grid was turned off
+    /// ([`Self::turn_hex_off`]), so the copies keep their size.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub symbol_art: bool,
     /// How much of a cell a copy fills, in percent (0 to 1000).
     #[serde(default = "hundred")]
     pub content: f64,
@@ -216,6 +220,7 @@ impl RepeaterGrid {
             shift_x: 0.0,
             shift_y: 0.0,
             hex: None,
+            symbol_art: false,
             content: 100.0,
             angle: 0.0,
             fixed_tile_count: false,
