@@ -947,6 +947,45 @@ fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() 
     }
 }
 
+/// The art of an image or a symbol instance that a geometry effect reshapes has the object's
+/// attributes, baked for export and expanded, and nothing in it repeats them.
+#[test]
+fn reshaped_images_and_instances_keep_their_attributes() {
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::path(NodeId(60), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    for kind in [NodeKind::Image(Box::new(image)), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }] {
+        for effects in [
+            vec![fx("path.offsetPath", json!({"offset": 2.0}))],
+            vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 60, "copies": 2}))],
+        ] {
+            let mut n = Node::new(NodeId(50), kind.clone());
+            n.appearance.effects = effects;
+            n.edit_attrs(|a| {
+                a.url = "https://example.com/mark".into();
+                a.note = "keep".into();
+            });
+            let mut d = doc_with(n.clone());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art.clone()) });
+            let baked = bake_document(&d).unwrap();
+            let expanded = crate::expand_outlined(Some(&d), &n, Some(&art)).unwrap();
+            for out in [baked.node(NodeId(50)).unwrap(), &expanded] {
+                assert_eq!(out.extras().attrs, n.extras().attrs, "{kind:?}");
+                let mut holders = 0;
+                out.walk(&mut |c| holders += usize::from(c.extras().attrs.is_some()));
+                assert_eq!(holders, 1, "{kind:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {

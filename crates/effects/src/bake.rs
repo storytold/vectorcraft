@@ -31,8 +31,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, paints};
 use crate::reshape::{
-    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, knockout_inside, outline_nested_text,
-    paint_type_clip, reshape_leaves,
+    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
+    outline_nested_text, paint_type_clip, reshape_leaves,
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
@@ -952,7 +952,8 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
         fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
         return Some(baked);
     };
-    let paint = first.clip_paint();
+    let mut paint = first.clip_paint();
+    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
     let mut seen = std::collections::HashSet::from([n.id, first.id]);

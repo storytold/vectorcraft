@@ -26,7 +26,8 @@ use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, ObjectAttributes, PerspectiveAttachment,
+    SymbolBoxes, TextObject,
 };
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
@@ -1823,10 +1824,11 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
         return;
     }
-    let paint = first.clip_paint();
+    let mut paint = first.clip_paint();
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return;
     }
+    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
     let Some(clip) = clip_region_path(first) else {
         if let Some(children) = n.children_mut() {
@@ -1863,8 +1865,8 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
 /// fills and strokes that paint a shape ([`image_rows`]) become paths below and above it, along
 /// its frame or, from Outline Object, along the outline of its opaque area ([`opaque_area`]),
 /// reshaped with it, and keep their effects from their first Convert to Shape or Outline Object
-/// on. The result is a group with `n`'s id, name, visibility, lock, transparency, opacity mask
-/// and remaining (raster) effects. For type, `symbol_art` is a group of its flat outlines to use in
+/// on. The result is a group with `n`'s id, name, visibility, lock, transparency, opacity mask,
+/// attributes and remaining (raster) effects. For type, `symbol_art` is a group of its flat outlines to use in
 /// place of [`outline_text`]'s: its pieces take `n`'s id, which seeds their random effects. The
 /// symbol instances among them (type's inline graphics) take its Transform effects using the
 /// letters' bounds when available, and are drawn through its projection. Their presence can
@@ -1996,7 +1998,7 @@ fn as_art_opts(
     // The checked caller supplies projected type, excluded by copied_raster_at.
     if let Some(t) = copied_raster_at(n) {
         let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| dressed_keeping_effects(art, n));
+        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2104,7 +2106,26 @@ fn as_art_opts(
     }
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
-    Some(dressed(art, n))
+    Some(with_attributes(dressed(art, n), n))
+}
+
+/// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
+/// among them) when `n` is drawn through its outlines ([`needs_outline`]). The pieces of a path or
+/// compound path are copies of it that have its attributes already.
+fn with_attributes(mut art: Node, n: &Node) -> Node {
+    if needs_outline(n) && n.extras().attrs.is_some() {
+        art.extras_mut().attrs = n.extras().attrs.clone();
+    }
+    art
+}
+
+/// Leaves `stroke`, the strokes of a clipping path ([`Node::clip_paint`]), only the link of its
+/// attributes when `fills`: the clipping path's fills then have all of them, and the SVG id, data
+/// and events go on one element.
+pub(crate) fn keep_stroke_link(stroke: &mut Option<Node>, fills: bool) {
+    if let Some(stroke) = stroke.as_mut().filter(|s| fills && s.extras().attrs.is_some()) {
+        stroke.edit_attrs(|a| *a = ObjectAttributes { url: std::mem::take(&mut a.url), image_map: a.image_map, ..Default::default() });
+    }
 }
 
 /// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask and
@@ -2136,7 +2157,8 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// Transform effect, each copy an object of its own carrying those raster effects moved, turned,
 /// reflected and scaled with it ([`follow_art`]), and then reshaped by the geometry effects after
 /// it. The art keeps `n`'s id and carries the raster effects from `t` on, without `n`'s name,
-/// visibility, lock, transparency and opacity mask. The copies stop where [`copy_art`]'s do, each with
+/// visibility, lock, transparency and opacity mask, and the copies of type, an image or a symbol
+/// instance are without its attributes. The copies stop where [`copy_art`]'s do, each with
 /// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
 /// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
 /// `outlined` ([`as_art_opts`]) before it is copied: type as its outlines, an image in its frame
@@ -2170,7 +2192,9 @@ fn copied_raster_art(
             art.name = None;
             (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);
-            art.extras_mut().mask = None;
+            let mut extras = art.extras_mut();
+            (extras.mask, extras.attrs) = (None, None);
+            drop(extras);
             art
         }
         None => {
