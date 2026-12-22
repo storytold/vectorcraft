@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use vectorcraft_doc::dimension::{ArrowStyle, DimensionInk, DimensionInks, DimensionOptions};
 use vectorcraft_doc::{Arrowhead, ColorMode, NodeId};
-use vectorcraft_engine::cmd::dimension_option_paint;
+use vectorcraft_engine::cmd::{dimension_cmyk_ink, dimension_option_paint};
 use vectorcraft_text::FontDb;
 
 /// The key of the Tool Options dialog: its id on the host and the name `ui.dialog.set` and the control channel know it by.
@@ -401,9 +401,28 @@ fn read(o: &DimensionOptions) -> Result<(), String> {
 /// Writes `color` into the colour the swatch `key` edits; whether `key` names one.
 fn set_color(o: &mut DimensionOptions, key: &str, color: Srgba) -> bool {
     let Some(tint) = TINTS.iter().find(|tint| tint.key == key) else { return false };
-    let Rgba([r, g, b, _]) = color.to_rgba();
-    *(tint.slot)(o) = [r, g, b];
+    *(tint.slot)(o) = option_bytes(color);
     true
+}
+
+fn option_bytes(color: Srgba) -> [u8; 3] {
+    let Rgba([r, g, b, _]) = color.to_rgba();
+    [r, g, b]
+}
+
+pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> Srgba {
+    let rgb = option_bytes(color);
+    if let Some(ink) = ink.filter(|ink| ink.option == rgb && dimension_cmyk_ink(ink.color)) {
+        return srgba(&ink.color);
+    }
+    let settings = color_key();
+    CMYK_SWATCHES.with_borrow_mut(|(cached_settings, colors)| {
+        if *cached_settings != settings || colors.len() >= CMYK_SWATCH_CACHE_MAX {
+            *cached_settings = settings;
+            colors.clear();
+        }
+        *colors.entry(rgb).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(color, |paint| srgba(&paint)))
+    })
 }
 
 /// Runs `dimension.update` with the whole style, or reports why it is not one.
@@ -539,23 +558,9 @@ thread_local! {
 /// ([`dimension_option_paint`]: its CMYK conversion, black as K only). Artwork drawn before a color settings change
 /// keeps its inks until the dimension is drawn again. The swatch still reports and picks the stored RGB color.
 fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
-    let rgb @ [r, g, b] = *(tint.slot)(o);
+    let [r, g, b] = *(tint.slot)(o);
     let stored = Srgba::from(Rgba::rgb(r, g, b));
-    let ink = (tint.ink)(&e.inks).filter(|ink| ink.option == rgb);
-    let drawn = if !e.cmyk {
-        stored
-    } else if let Some(ink) = ink {
-        srgba(&ink.color)
-    } else {
-        let settings = color_key();
-        CMYK_SWATCHES.with_borrow_mut(|(cached_settings, colors)| {
-            if *cached_settings != settings || colors.len() >= CMYK_SWATCH_CACHE_MAX {
-                *cached_settings = settings;
-                colors.clear();
-            }
-            *colors.entry(rgb).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(stored, |color| srgba(&color)))
-        })
-    };
+    let drawn = if e.cmyk { printed_picker_color(stored, (tint.ink)(&e.inks)) } else { stored };
     let swatch = Swatch::new(tl!(tint.name), stored).drawn(drawn).picker(tint.key).show(ui);
     if let Some(request) = swatch.pick_color {
         e.pick = Some(request);
@@ -817,7 +822,9 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         && let Some(dialogs) = app.dialogs()
     {
         let key = request.key.clone();
-        let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None);
+        let ink = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(&edited.inks));
+        let preview = super::color_picker::SwatchPreview::Dimension(ink);
+        let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None, preview);
         let picker = dialogs.with(|host| host.open(picker));
         app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id) });
     }
@@ -959,11 +966,11 @@ mod tests {
         }
     }
 
-    /// Line Color's picker, opened from the Properties panel and from Dimension Tool Options, draws an out-of-gamut
-    /// swatch of a CMYK document as its nearest CMYK color.
+    /// Both Dimension pickers preview the paint made from the bytes they store, using a working profile other than sRGB.
     #[test]
     fn line_color_pickers_draw_a_cmyk_documents_swatches_as_they_print() {
-        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use crate::tests::panel_harness::{Panel, previews_of};
+        use vectorcraft_color::cms::{DISPLAY_P3, GENERIC_CMYK};
 
         fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
             properties_section(app, ui);
@@ -972,12 +979,19 @@ mod tests {
             }
             super::super::host::pump(app, ui.ctx());
             super::super::color_picker::pump(app, ui.ctx());
+            pump(app, ui.ctx());
         }
 
+        if !crate::testing::in_own_process("dialogs::dimension::tests::line_color_pickers_draw_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+        let swatch = vectorcraft_color::Color::lab(36.0, 72.0, -102.0);
         for options in [false, true] {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("edit.colorSettings", json!({"rgb": DISPLAY_P3, "cmyk": GENERIC_CMYK, "intent": "relative", "bpc": true})).unwrap();
             app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
-            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            let Rgba([r, g, b, _]) = srgba(&swatch).to_rgba();
+            app.run("swatch.new", json!({"name": "Vivid", "color": crate::panels::color_json(&swatch), "keepModel": true})).unwrap();
             let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
             let selected = if options { json!([]) } else { json!([made]) };
             app.run("select.set", json!({"ids": selected})).unwrap();
@@ -994,7 +1008,24 @@ mod tests {
             dialogs.with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
             panel.frame();
             panel.frame();
-            assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+            let paint = dimension_option_paint([r, g, b], ColorMode::Cmyk).color().unwrap();
+            assert_eq!(previews_of(&mut panel, paint), 1, "the swatch previews the paint Dimension saves");
+            panel.click("Vivid");
+            assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+            // The picker pump forwards the answer after the parent has drawn its first frame.
+            panel.frame();
+            panel.frame();
+            let app = panel.app();
+            if options {
+                let draft = dialogs.with(|h| h.get::<DimensionDialog>().unwrap().draft.line_color);
+                assert_eq!(draft, [r, g, b]);
+            } else {
+                let id = NodeId(made.as_u64().unwrap());
+                let state = app.session.active().unwrap();
+                let dimension = state.doc.node(id).unwrap().extras().dimension.as_deref().unwrap();
+                assert_eq!(dimension.options.line_color, [r, g, b]);
+                assert_eq!(dimension.inks.line, Some(DimensionInk { option: [r, g, b], color: paint }));
+            }
         }
     }
 
@@ -1148,6 +1179,8 @@ mod tests {
         let stored = vectorcraft_color::Color::BLACK;
         let rich = crate::panels::color::printable_color(true, stored);
         let paint = dimension_option_paint([0, 0, 0], ColorMode::Cmyk).color().unwrap();
+        let invalid = DimensionInk { option: [0, 0, 0], color: vectorcraft_color::Color::rgb8(255, 0, 0) };
+        assert_eq!(printed_picker_color(srgba(&stored), Some(invalid)), srgba(&paint));
         let mut panel = Panel::new(app, properties_section);
         panel.room(egui::vec2(1000.0, 1400.0));
         panel.frame();

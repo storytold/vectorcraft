@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, GradientStop, Paint};
+use vectorcraft_doc::dimension::DimensionInk;
 use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
@@ -378,18 +379,25 @@ fn swatch_view_of(app: &VectorcraftApp, background: Option<(&Document, &cms::Cms
     (PickerSwatches::new(libraries, tl!("Open a document to see its swatches.")), kept)
 }
 
-/// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
-pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
-    let (swatches, listed) = swatch_view_of(app, None, false);
-    let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
-    drawn_in_print(dialog, &swatches, &listed, cmyk, inks.or(profiles.as_ref()), SwatchPreview::Picker).swatch_view(swatches)
-}
-
 #[derive(Clone, Copy)]
-enum SwatchPreview {
+pub(super) enum SwatchPreview {
     Picker,
     Recolor,
     Raster,
+    Dimension(Option<DimensionInk>),
+}
+
+/// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
+pub(super) fn with_swatch_view(
+    app: &VectorcraftApp,
+    dialog: ColorPickerDialog,
+    cmyk: bool,
+    inks: Option<&Arc<cms::Cms>>,
+    preview: SwatchPreview,
+) -> ColorPickerDialog {
+    let (swatches, listed) = swatch_view_of(app, None, false);
+    let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
+    drawn_in_print(dialog, &swatches, &listed, cmyk, inks.or(profiles.as_ref()), preview).swatch_view(swatches)
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
@@ -420,7 +428,7 @@ fn drawn_in_print(
                 .zip(swatches)
                 .map(|((_, shown), swatch)| {
                     let color = swatch.paint.color()?;
-                    (matches!(preview, SwatchPreview::Raster) || matches!(color, Color::Rgb { .. } | Color::Lab { .. }))
+                    (matches!(preview, SwatchPreview::Raster | SwatchPreview::Dimension(_)) || matches!(color, Color::Rgb { .. } | Color::Lab { .. }))
                         .then(|| (color, *shown, recolor_keeps_swatch(swatch), OnceLock::<Srgba>::new()))
                 })
                 .collect()
@@ -430,15 +438,18 @@ fn drawn_in_print(
     let gamut = gamut_of(profiles.clone());
     dialog.swatches_drawn(move |at| {
         let (color, shown, keeps_native, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
-        Some(*mapped.get_or_init(|| match preview {
-            SwatchPreview::Recolor if *keeps_native => crate::panels::color::printable_native_display(&profiles, color, *shown),
-            SwatchPreview::Raster => raster_background_preview(&profiles, *shown),
-            SwatchPreview::Picker | SwatchPreview::Recolor => {
+        Some(match preview {
+            SwatchPreview::Dimension(ink) => super::dimension::printed_picker_color(*shown, ink),
+            SwatchPreview::Recolor if *keeps_native => {
+                *mapped.get_or_init(|| crate::panels::color::printable_native_display(&profiles, color, *shown))
+            }
+            SwatchPreview::Raster => *mapped.get_or_init(|| raster_background_preview(&profiles, *shown)),
+            SwatchPreview::Picker | SwatchPreview::Recolor => *mapped.get_or_init(|| {
                 #[cfg(test)]
                 crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
                 gamut.nearest(*shown).unwrap_or(*shown)
-            }
-        }))
+            }),
+        })
     })
 }
 
@@ -644,7 +655,7 @@ fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Opti
         .add_to_swatches(false)
         .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
         .working_rgb(WorkingRgb);
-    in_own_model(with_swatch_view(app, dialog, cmyk, inks), color, converter.as_ref())
+    in_own_model(with_swatch_view(app, dialog, cmyk, inks, SwatchPreview::Picker), color, converter.as_ref())
 }
 
 /// The converter a picker's CMYK fields show `color` through: the CMYK profile of `inks` whenever given, else the
@@ -970,9 +981,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             child = child.working_rgb(DocumentRgb(profiles.clone()));
         }
         let profiles = owner.or(active).map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
-        let preview = match (over_recolor, export) {
-            (true, _) => SwatchPreview::Recolor,
-            (_, true) => SwatchPreview::Raster,
+        let dimension = dialogs.with(|h| h.get_by_id::<super::dimension::DimensionDialog>(parent).is_some());
+        let preview = match (over_recolor, export, dimension) {
+            (true, _, _) => SwatchPreview::Recolor,
+            (_, true, _) => SwatchPreview::Raster,
+            (_, _, true) => SwatchPreview::Dimension(None),
             _ => SwatchPreview::Picker,
         };
         child = drawn_in_print(child, &swatches, &listed, printed, profiles.as_ref(), preview).swatch_view(swatches);

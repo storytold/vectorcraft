@@ -27,7 +27,7 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
-pub use dimension::paint as dimension_option_paint;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;

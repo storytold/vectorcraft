@@ -105,11 +105,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         values.insert(CLICK_REVERTS.into(), json!(reverts.to_string()));
         values.insert(CLICK_ALT.into(), json!(click.alt));
     }
-    let ink = (kind == "arc" && click.is_none()).then(|| {
+    let preview = kind == "arc" && click.is_none();
+    if preview {
         ArcPreviewPrefs::sync(&ctx, app, None);
-        ArcInk::of(app)
-    });
-    let params = shape_params(kind, &values, lengths, ink);
+        ArcInk::sync(&ctx, app, None);
+    }
+    let params = shape_params(kind, &values, lengths, preview);
     let fields = form::fields_of(&params, &values);
     let (key, title) = (kind.to_owned(), title(kind, click.is_none()));
     let dialog = HostedParamDialog::new(&ctx, kind, fields, move |fields: &mut DialogFields| {
@@ -167,8 +168,8 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
     values
 }
 
-/// The rows of the `kind` dialog over its start `values`; `ink` is the arc picture's, for the Arc's Tool Options.
-fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, ink: Option<ArcInk>) -> Vec<Param> {
+/// The rows of the `kind` dialog over its start `values`. Arc Tool Options show a preview.
+fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, preview: bool) -> Vec<Param> {
     match kind {
         "rectangle" | "roundedRectangle" | "ellipse" => {
             let mut params = vec![size_param(lengths, kind == "ellipse")];
@@ -179,7 +180,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, i
             }
             params
         }
-        "arc" => arc_params(lengths, ink),
+        "arc" => arc_params(lengths, preview),
         _ => {
             let mut params = Vec::new();
             if matches!(kind, "rectangularGrid" | "polarGrid") {
@@ -208,8 +209,8 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, i
     }
 }
 
-/// The Arc's rows; with `ink` (Tool Options) the picture of the arc they describe comes last.
-fn arc_params(lengths: LengthUnits, ink: Option<ArcInk>) -> Vec<Param> {
+/// The Arc's rows. In Tool Options the arc picture comes last.
+fn arc_params(lengths: LengthUnits, preview: bool) -> Vec<Param> {
     let contextual = |context: &str, text: &'static str| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), context, text));
     let mut params = vec![
         reference_param("reference", ""),
@@ -235,8 +236,8 @@ fn arc_params(lengths: LengthUnits, ink: Option<ArcInk>) -> Vec<Param> {
             .marks_labelled([(-100.0, tl!("Concave")), (100.0, tl!("Convex"))]),
         Param::new("fillArc", tl!("Fill Arc"), ParamKind::bool(false)),
     ];
-    if let Some(ink) = ink {
-        params.push(Param::custom("preview", tl!("Preview"), move |ui, fields, _| arc_picture(ui, fields, &ink)).full_width());
+    if preview {
+        params.push(Param::custom("preview", tl!("Preview"), |ui, fields, _| arc_picture(ui, fields)).full_width());
     }
     params
 }
@@ -421,17 +422,39 @@ fn arc_preview_color(cmyk: bool, paint: &Paint) -> Option<egui::Color32> {
     }
 }
 
-/// What the arc picture draws in, read when the dialog opens: the current fill and stroke as document colors. The
-/// picture draws black when there is no stroke, as `shape.arc` draws it.
+/// The arc picture's current fill and stroke. The picture uses black when there is no stroke.
+#[derive(Clone, Copy, PartialEq)]
 struct ArcInk {
-    fill: Paint,
-    stroke: Paint,
+    fill: Option<egui::Color32>,
+    stroke: egui::Color32,
 }
 
 impl ArcInk {
+    fn id() -> egui::Id {
+        egui::Id::unique("arc.toolOptions.ink")
+    }
+
     fn of(app: &VectorcraftApp) -> Self {
         let paint = &app.session.paint;
-        Self { fill: paint.fill.clone(), stroke: paint.stroke.clone() }
+        let cmyk = crate::panels::color::cmyk_document(app);
+        Self { fill: arc_preview_color(cmyk, &paint.fill), stroke: arc_preview_color(cmyk, &paint.stroke).unwrap_or(egui::Color32::BLACK) }
+    }
+
+    fn sync(ctx: &egui::Context, app: &VectorcraftApp, fields: Option<&DialogFields>) {
+        let ink = Self::of(app);
+        let old = ctx.data_mut(|data| {
+            let old = data.get_temp::<Self>(Self::id());
+            data.insert_temp(Self::id(), ink);
+            old
+        });
+        if old != Some(ink) {
+            ctx.request_repaint();
+        }
+        if let (Some(old), Some(fields)) = (old, fields)
+            && (old.stroke != ink.stroke || (fields.bool("fillArc") == Some(true) && old.fill != ink.fill))
+        {
+            announce(ctx, tl!("The arc preview colors changed."), Politeness::Polite);
+        }
     }
 }
 
@@ -485,19 +508,20 @@ impl ArcPreviewPrefs {
 /// fields as they are then: in the current stroke, filled with the current fill when Fill Arc is on, turned by
 /// General › Constrain Angle, eased by General › Ease Arc Ends Toward the Chord, with a mark on its reference point.
 /// Its fill and stroke come from [`ArcInk`] and are mapped with the active drawing's current color mode.
-fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields, ink: &ArcInk) -> egui::Response {
+fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields) -> egui::Response {
     let filled = fields.bool("fillArc").unwrap_or(false);
     let prefs = ui.data(|data| data.get_temp::<ArcPreviewPrefs>(ArcPreviewPrefs::id())).unwrap_or_default();
+    let ink = ui.data(|data| data.get_temp::<ArcInk>(ArcInk::id())).unwrap_or(ArcInk { fill: None, stroke: egui::Color32::BLACK });
     Picture::painter(tl!("Preview"), ThumbAspect::new(4, 3), |cx, rect| {
         cx.with_draw(|draw| {
             let data = DataColor::new;
             draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), data(egui::Color32::WHITE));
             let Some(arc) = arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect) else { return };
             // A closed arc is seen whole from its corner (its last point), and an open arc closed by its chord.
-            if filled && let Some(fill) = arc_preview_color(prefs.cmyk, &ink.fill) {
+            if filled && let Some(fill) = ink.fill {
                 draw.data_fill(&PaintShape::Polygon(arc.outline.clone()), data(fill));
             }
-            let stroke = arc_preview_color(prefs.cmyk, &ink.stroke).unwrap_or(egui::Color32::BLACK);
+            let stroke = ink.stroke;
             let line = if arc.closed { PaintShape::Polygon(arc.outline) } else { PaintShape::Path(arc.outline) };
             draw.stroke(&line, StrokeWidth::Medium, data(stroke));
             let mark = PaintShape::Circle(arc.reference, 3.0);
@@ -693,7 +717,7 @@ fn rounded_radius(app: &VectorcraftApp, fields: &DialogFields) -> Result<f64, St
     Ok(r)
 }
 
-/// Refreshes an open Arc Options picture's preferences and keeps a size dialog's link for the next opening,
+/// Refreshes an open Arc Options picture's preferences and colors and keeps a size dialog's link for the next opening,
 /// also when the dialog is canceled.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
@@ -706,6 +730,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     if let Some(fields) = &arc_picture_fields {
         ArcPreviewPrefs::sync(ctx, app, Some(fields));
+        ArcInk::sync(ctx, app, Some(fields));
     }
     if let Some(link) = link {
         app.object_dialogs.shape_link = link;
@@ -1093,24 +1118,25 @@ mod tests {
         }
     }
 
-    /// The picture draws the out-of-gamut fill and stroke of a CMYK document as their nearest CMYK colors, and those of an
-    /// RGB document as they are.
+    /// The open arc picture follows changes to the document color mode and the current fill and stroke.
     #[test]
     fn a_cmyk_documents_arc_picture_draws_its_printable_fill_and_stroke() {
-        for cmyk in [true, false] {
-            let (mut app, mut fx) = shown();
+        let (mut app, mut fx) = shown();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let stored = [Color::rgb8(0, 255, 0), Color::rgb8(0, 0, 255)];
+        [app.session.paint.fill, app.session.paint.stroke] = stored.map(Paint::solid);
+        open_options(&mut app, "arc").unwrap();
+        set(&app, &fx, "arc", "fillArc", json!(true)).unwrap();
+        let changed = [stored[1], stored[0]];
+        for (cmyk, stored) in [(true, stored), (false, stored), (false, changed)] {
             app.run("file.documentColorMode", json!({"mode": if cmyk { "cmyk" } else { "rgb" }})).unwrap();
-            let stored = [Color::rgb8(0, 255, 0), Color::rgb8(0, 0, 255)];
             [app.session.paint.fill, app.session.paint.stroke] = stored.map(Paint::solid);
-            open_options(&mut app, "arc").unwrap();
-            set(&app, &fx, "arc", "fillArc", json!(true)).unwrap();
             settle(&mut app, &mut fx);
             assert_arc_picture_colors(&mut fx, stored, cmyk);
         }
     }
 
-    /// The open picture keeps the fill and stroke read when the dialog opened, and draws them again when the
-    /// document's color mode changes.
+    /// The open picture draws the current fill and stroke after a color mode change.
     #[test]
     fn the_open_arc_picture_follows_a_color_mode_change() {
         let (mut app, mut fx) = shown();
@@ -1122,9 +1148,9 @@ mod tests {
         settle(&mut app, &mut fx);
         assert_arc_picture_colors(&mut fx, stored, false);
 
-        [app.session.paint.fill, app.session.paint.stroke] = [Paint::None, Paint::None];
         for (mode, cmyk) in [("cmyk", true), ("rgb", false)] {
             app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            [app.session.paint.fill, app.session.paint.stroke] = stored.map(Paint::solid);
             settle(&mut app, &mut fx);
             assert!(is_open(&app, "arc"));
             assert_arc_picture_colors(&mut fx, stored, cmyk);
