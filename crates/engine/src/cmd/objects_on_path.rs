@@ -28,10 +28,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
-use vectorcraft_geom::Rect;
 
 use super::edit::{roots_of, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The Objects on Path groups of `ids`: the ones among them, and the innermost one around each
 /// object in one.
-fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));

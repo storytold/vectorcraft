@@ -4,10 +4,10 @@
 //! edited as commands, listed in the catalogue, drawn on the canvas, and written to PDF and SVG
 //! as images of the effected object.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::Rect;
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::*;

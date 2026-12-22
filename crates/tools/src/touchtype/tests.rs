@@ -3,6 +3,19 @@ use vectorcraft_doc::{Document, Node, Selection};
 use super::*;
 use crate::testutil::{cx, paint};
 
+#[test]
+fn hit_box_prefers_last_containing_and_first_nearest_tie() {
+    let rect = |x| [Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)];
+    let overlapping = [(12, rect(0.0)), (7, rect(5.0))];
+    assert_eq!(hit_box(overlapping.into_iter(), Point::new(7.0, 5.0)), Some(7));
+    // A later, non-containing box cannot override an earlier containing one.
+    assert_eq!(hit_box(overlapping.into_iter(), Point::new(2.0, 5.0)), Some(12));
+    let separated = [(12, rect(0.0)), (7, rect(20.0))];
+    assert_eq!(hit_box(separated.into_iter(), Point::new(15.0, 5.0)), Some(12));
+    assert_eq!(hit_box(separated.into_iter(), Point::new(19.0, 5.0)), Some(7));
+    assert_eq!(hit_box(std::iter::empty(), Point::ZERO), None);
+}
+
 /// 40 pt point type "Type" at (100, 200), selected.
 fn doc_with_type() -> (Document, NodeId, Selection) {
     let mut d = Document::new(500.0, 500.0);
@@ -397,8 +410,7 @@ fn a_character_before_an_open_paths_start_has_no_box() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { size: 40.0, ..Default::default() });
-    let line =
-        vectorcraft_geom::PathData::new(vec![vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(500.0, 200.0)], false)]);
+    let line = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(500.0, 200.0)], false)]);
     text.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: -0.05, end: None };
     d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(text.clone())))).unwrap();
     let mut s = Selection::default();

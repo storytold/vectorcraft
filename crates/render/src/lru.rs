@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
 
+use craft_geom::{Anchor, BezPath, SubPath};
 use vectorcraft_doc::Node;
-use vectorcraft_geom::{Anchor, BezPath, SubPath};
 
 use crate::PtrHasher;
 
@@ -28,6 +28,8 @@ pub(crate) const TEXT_BUDGET: usize = 128 << 20;
 /// Expanded character strokes per run of the glyph outlines kept in `texts`
 /// (`Renderer::cached_stroke`).
 pub(crate) const CHAR_STROKE_BUDGET: usize = 128 << 20;
+/// Expanded plain strokes on the immutable paths kept by live effects, per renderer.
+pub(crate) const EFFECT_STROKE_BUDGET: usize = 32 << 20;
 /// Clip regions per clipping path (`Renderer::clip_of`), and separately what clipping paths
 /// paint (`Renderer::clip_paint_of`).
 pub(crate) const CLIP_BUDGET: usize = 32 << 20;

@@ -2,7 +2,7 @@
 //! items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
@@ -587,7 +587,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
-    drafts
+    let commands = drafts
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
@@ -626,7 +626,18 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let preferences = crate::i18n::tr(lang, "Preferences");
+    let pages = crate::prefs_dialog::drawing_page_search_words(lang).map(|(page, words)| {
+        let shown_page = crate::i18n::tr(lang, page);
+        HelpEntry::new(CommandRef::with_params("edit.preferences", serde_json::json!({"category": page})), format!("{preferences} › {shown_page}"))
+            .with_english(format!("Preferences › {page}"))
+            .with_home(preferences)
+            .with_icon(IconSpec::svg(IconId::new("menu")))
+            .with_ids([format!("preferences:{page}")])
+            .with_words(words)
+    });
+    commands.into_iter().chain(pages).collect()
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
@@ -648,16 +659,24 @@ pub(crate) struct Built {
     tool_homes: Vec<String>,
     /// Where each result id is in `entries`.
     by_id: Arc<HashMap<String, usize>>,
+    /// The menu bar's items that a toolbar can hold and the palette does not list
+    /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
+    menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let entries = entries(app, crate::i18n::current());
+    let index = index_of(ui, &entries);
+    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id), menu_items: Arc::default() }
+}
+
+/// The index of `entries`, which `ui`'s words fold and expand.
+fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
     let env = Env::of(ui);
     let view = env.view();
-    let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
-    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
-    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id) }
+    SearchIndex::new(&view, entries, &Synonyms::of(&view.words::<SearchWords>()))
 }
 
 /// What a command button on a toolbar made with New Toolbar shows for the result `id`
@@ -697,8 +716,7 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
     let label = e.label().as_str().trim_end();
-    let label = label.rsplit(" › ").next().unwrap_or(label);
-    let label = label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end();
+    let label = without_ellipsis(label.rsplit(" › ").next().unwrap_or(label));
     let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
     // A label that already starts with its menu path (a plug-in command's) is the full name.
     let joined = path.join(" › ");
@@ -707,23 +725,40 @@ fn button_text_of(e: &HelpEntry) -> ButtonText {
     ButtonText { label: label.to_string(), name, command: e.command().clone() }
 }
 
-/// The results a toolbar made with New Toolbar can hold as command buttons that the query `q`
-/// matches, best first, at most `most`: the results [`is_command`] allows. Each is its id and its
-/// name in the interface language ([`ButtonText::name`]).
+/// `label` without the … or ... at its end.
+pub(crate) fn without_ellipsis(label: &str) -> &str {
+    label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end()
+}
+
+/// What a toolbar made with New Toolbar can hold as command buttons that the query `q` matches, at
+/// most `most`: the results [`is_command`] allows, best first, then the menu bar's items that are
+/// no results of the palette, best first, which take up to half of the list. Each is its id and
+/// its name in the interface language ([`ButtonText::name`]).
 pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, most: usize) -> Vec<(String, String)> {
     if q.trim().is_empty() {
         return Vec::new();
     }
     let built = kept_build(app, ui);
-    let mut seen = std::collections::HashSet::new();
-    craft::ui::menu::rank(&built.index, q, &[], &|_| 0)
-        .into_iter()
-        .filter_map(|at| built.entries.get(at))
-        .filter_map(|e| Some((e.ids().first()?.clone(), e)))
-        .filter(|(id, _)| is_command(id) && seen.insert(id.clone()))
-        .take(most)
-        .map(|(id, e)| (id, button_text_of(e).name))
-        .collect()
+    let found = |entries: &[HelpEntry], index: &SearchIndex, allowed: fn(&str) -> bool, most: usize| -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        craft::ui::menu::rank(index, q, &[], &|_| 0)
+            .into_iter()
+            .filter_map(|at| entries.get(at))
+            .filter_map(|e| Some((e.ids().first()?.clone(), e)))
+            .filter(|(id, _)| allowed(id) && seen.insert(id.clone()))
+            .take(most)
+            .map(|(id, e)| (id, button_text_of(e).name))
+            .collect()
+    };
+    let (items, items_index) = built.menu_items.get_or_init(|| {
+        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current());
+        let index = index_of(ui, &items);
+        (items, index)
+    });
+    let items = found(items, items_index, |_| true, most / 2);
+    let mut out = found(&built.entries, &built.index, is_command, most - items.len());
+    out.extend(items);
+    out
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
@@ -1694,7 +1729,11 @@ mod tests {
         let app = app_on(Session::new());
         let entries = entries(&app, Lang::EN);
         for e in &entries {
-            assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            if let Some(page) = id_of(e).strip_prefix("preferences:") {
+                assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else {
+                assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            }
         }
         let named = names(Lang::EN);
         let picks: Vec<(String, String)> =
@@ -1711,6 +1750,20 @@ mod tests {
                 assert_eq!(label(&app, other) != before, other == id, "{name}: {other}");
             }
         }
+    }
+
+    #[test]
+    fn searching_a_drawing_setting_opens_its_preferences_page() {
+        let mut app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(ranked(&built, "glyph").iter().any(|result| result == "preferences:Smart Guides"));
+        let id = "preferences:Guides & Grid";
+        assert!(ranked(&built, "Gridline Every").iter().any(|result| result == id));
+        let command = entry(&built.entries, id).command().clone();
+        let ctx = app.ui_ctx.clone().unwrap();
+        fire(&mut app, &ctx, command, FireSource::Palette);
+        let fields = crate::prefs_dialog::fields(&app).expect("Preferences opened");
+        assert_eq!(fields["__category"], json!("Guides & Grid"));
     }
 
     /// Each filter plug-in has one result, also when two share a name: its menu path translates,
@@ -1756,6 +1809,8 @@ mod tests {
     /// out (with no document, one object selected or several) changes neither the document, its
     /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
     /// query is still listed.
+    /// These fixtures hold no remembered Export for Screens settings. On a document that holds
+    /// some, a bare Export for Screens replaces them with empty ones.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1849,6 +1904,40 @@ mod tests {
         for id in PICK_RUNS.iter().chain(&["object.group", "select.key", "view.preciseCursors"]) {
             assert!(listed.contains(*id), "{id} stays");
         }
+    }
+
+    /// The commands that write nothing when they run with no params (the library saves, Export for
+    /// Screens, Save Metadata Template, and Save Color Table), the ones that change
+    /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
+    /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
+    /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
+    /// the dialogs of the four library saves and of Export for Screens stay results, and toolbars
+    /// hold them.
+    #[test]
+    fn commands_that_need_a_path_or_a_name_are_no_results() {
+        let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for id in [
+            "appearance.setNewArt",
+            "symbol.saveLibrary",
+            "brush.saveLibrary",
+            "swatch.library.save",
+            "graphicStyle.saveLibrary",
+            "document.exportForScreens",
+            "file.info.saveTemplate",
+            "document.exportForWeb.saveColorTable",
+            "perspective.plane.infer",
+            "object.repeater.geometry.apply",
+        ] {
+            assert!(crate::shortcut_editor::needs_a_value(id), "{id} needs a value");
+            assert!(!listed.contains(id), "{id} is no result");
+            assert!(!crate::custom_toolbars::items::can_hold(id), "a toolbar holds no {id} button");
+        }
+        for id in ["ui.saveSymbolLibrary", "ui.saveBrushLibrary", "ui.saveSwatchLibrary", "ui.saveGraphicStyleLibrary", "file.exportForScreens"] {
+            assert!(listed.contains(id), "{id} stays");
+            assert!(crate::custom_toolbars::items::can_hold(id), "a toolbar holds {id}");
+        }
+        // Paste Repeater Geometry pastes the session clipboard without params, so it stays.
+        assert!(listed.contains("object.repeater.geometry.paste"));
     }
 
     /// A pick of a query that changes the session runs it: Clear Script Console empties the Script
@@ -2171,6 +2260,34 @@ mod tests {
         let none =
             entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
+    }
+
+    /// A Recent Fonts row the menu adds after the palette's results were built is found in Type › Recent Fonts.
+    #[test]
+    fn a_recent_font_row_added_later_has_its_menu_home() {
+        crate::i18n::set_current(Lang::EN);
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        let ctx = crate::testing::ui_context();
+        let home = |app: &mut VectorcraftApp, id: &str| {
+            let mut home = String::new();
+            let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+                crate::menus::model::refresh(app, ui.ctx());
+                let built = kept_build(app, ui);
+                home = entry(&built.entries, id).home().map(|h| h.as_str().to_string()).unwrap_or_default();
+            });
+            home
+        };
+        let path = format!("{} › {}", tl!("Type"), tl!("Recent Fonts"));
+        app.ui.recent_fonts = vec!["Font A".into()];
+        let first = home(&mut app, "type.recentFont1");
+        assert!(first.starts_with(&path), "{first}");
+        assert_eq!(home(&mut app, "type.recentFont2"), tl!("No menu item"));
+        app.ui.recent_fonts.insert(0, "Font B".into());
+        let second = home(&mut app, "type.recentFont2");
+        assert!(second.starts_with(&path), "{second}");
+        app.ui.recent_fonts.swap(0, 1);
+        assert_eq!(home(&mut app, "type.recentFont1"), format!("{path} › Font A"));
+        assert_eq!(home(&mut app, "type.recentFont2"), format!("{path} › Font B"));
     }
 
     /// eval-menus must-fix 18: no two results' rows show the same kind, label and home, in any

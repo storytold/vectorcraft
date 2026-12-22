@@ -300,21 +300,21 @@ pub(super) fn is_dark(fill: &Paint) -> bool {
     })
 }
 
-fn dir(a: f64) -> vectorcraft_geom::Vec2 {
-    vectorcraft_geom::Vec2::new(a.cos(), a.sin())
+fn dir(a: f64) -> craft_geom::Vec2 {
+    craft_geom::Vec2::new(a.cos(), a.sin())
 }
 
 /// A wedge of `ring` from angle `a0` over `sweep`; a ring segment when the ring has a hole.
 fn wedge_path(ring: Ring, a0: f64, sweep: f64) -> BezPath {
     let Ring { centre, rad, hole } = ring;
     let mut bp = BezPath::new();
-    let arc = vectorcraft_geom::kurbo::Arc::new(centre, (rad, rad), a0, sweep, 0.0);
+    let arc = craft_geom::kurbo::Arc::new(centre, (rad, rad), a0, sweep, 0.0);
     if hole > 0.0 {
         // A ring segment: out along the outer arc, back along the inner one.
         bp.move_to(centre + dir(a0) * rad);
         arc.to_cubic_beziers(0.1, |p1, p2, p| bp.curve_to(p1, p2, p));
         bp.line_to(centre + dir(a0 + sweep) * hole);
-        let back = vectorcraft_geom::kurbo::Arc::new(centre, (hole, hole), a0 + sweep, -sweep, 0.0);
+        let back = craft_geom::kurbo::Arc::new(centre, (hole, hole), a0 + sweep, -sweep, 0.0);
         back.to_cubic_beziers(0.1, |p1, p2, p| bp.curve_to(p1, p2, p));
     } else {
         bp.move_to(centre);
@@ -531,7 +531,7 @@ impl<'a> Plot<'a> {
         let (lo, hi, step) = radar_axis(g);
         let at = |c: usize, v: f64| {
             let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * c as f64 / ncat as f64;
-            centre + vectorcraft_geom::Vec2::new(a.cos(), a.sin()) * (rad * ((v - lo) / (hi - lo)).clamp(0.0, 1.0))
+            centre + craft_geom::Vec2::new(a.cos(), a.sin()) * (rad * ((v - lo) / (hi - lo)).clamp(0.0, 1.0))
         };
         let mut axes = vec![];
         for c in 0..ncat {

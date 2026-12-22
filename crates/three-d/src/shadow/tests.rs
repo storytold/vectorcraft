@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
 
 use super::*;
 use crate::{Extrude, Inflate, Light, Lights, Revolve, View};
@@ -328,7 +328,7 @@ fn inflated_solids_and_their_shadows_match_the_two_built_apart() {
             Point::new(100.0 + 90.0 * c, 100.0 + 90.0 * s)
         })
         .collect();
-    let ring = PathData::single(vectorcraft_geom::SubPath::polyline(&ring, true));
+    let ring = PathData::single(craft_geom::SubPath::polyline(&ring, true));
     let sets = [vec![(&star, FillRule::NonZero), (&box_, FillRule::NonZero), (&star, FillRule::EvenOdd)], vec![(&ring, FillRule::NonZero)]];
     let bounds = Rect::new(0.0, 0.0, 280.0, 200.0);
     let options = [
@@ -347,6 +347,7 @@ fn inflated_solids_and_their_shadows_match_the_two_built_apart() {
                 let facets: Vec<_> = crate::inflate_each(shapes, bounds, o, view).collect();
                 let mut caster = ShadowCaster::new();
                 let added = caster.inflate(shapes, &vec![true; shapes.len()], bounds, o, view);
+                assert_eq!(added.len(), shapes.len());
                 assert!(added.iter().all(Result::is_ok));
                 assert_eq!(built.len(), shapes.len());
                 let mut one = ShadowCaster::new();

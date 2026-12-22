@@ -276,6 +276,7 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
     app.run("file.place", json!({ "path": path.to_string_lossy(), "at": [100, 100] })).unwrap();
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
     let mut panel = Panel::new(app, show);
     panel.frame();
     let rev = panel.app().session.active().unwrap().revision;
@@ -300,4 +301,81 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     std::fs::remove_file(&path).unwrap();
     panel.click("Recheck");
     assert!(panel.shows(&missing), "Recheck notices a newly missing file before the timer");
+}
+
+#[test]
+fn preflight_panel_refreshes_print_art_after_the_background_check() {
+    let dir = vectorcraft_testkit::TempDir::new("ui-preflight-print-link-worker");
+    let image = dir.join("photo.png");
+    let saved = dir.join("print.vectorcraft");
+    image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&image).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+    app.session.execute("file.place", &json!({"path": image, "at": [200, 150]})).unwrap();
+    app.session.execute("document.save", &json!({"path": saved})).unwrap();
+    let bytes = std::fs::read(&image).unwrap();
+    std::fs::remove_file(&image).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    std::fs::write(&image, bytes).unwrap();
+    app.ui.preflight_panel.options.output = 1;
+
+    let jobs = Arc::new(craft::host::ManualJobs::new());
+    app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    let mut panel = Panel::new(app, show);
+    let warning = "linked image output as its preview";
+    let warns = |panel: &Panel| panel.app().ui.preflight_panel.cache.report["outputWarnings"].to_string().contains(warning);
+    assert!(!warns(&panel));
+    assert_eq!(jobs.waiting(), 1, "the panel queues a source check");
+    panel.advance(RECHECK);
+    panel.frame();
+    assert_eq!(jobs.waiting(), 1, "the timer leaves the running check in place");
+    std::fs::remove_file(&image).unwrap();
+    panel.frame();
+    assert!(!warns(&panel), "the cached report is still displayed until the worker answers");
+    assert!(jobs.run_next());
+    panel.frame();
+    assert!(warns(&panel), "the result refreshes the report before the next timer tick");
+}
+
+/// A missing file's finding offers Relink… under its row and in its menu where a file can be picked, and neither in
+/// the web build, whose picks give no path to relink to.
+#[test]
+fn missing_link_offers_relink_only_outside_the_web_build() {
+    let dir = vectorcraft_testkit::temp_dir("ui-preflight-web-relink");
+    let path = dir.join("picture.png");
+    let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 16])
+        .unwrap();
+    std::fs::write(&path, craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &Default::default()).unwrap()).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
+    app.run("file.place", json!({ "path": path.to_string_lossy(), "at": [100, 100] })).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let missing = row(&mut panel.app(), "missingLink");
+    assert!(panel.shows(&missing));
+    assert!(panel.shows_role("Relink…", craft::ui::contract::Role::BUTTON), "the desktop offers Relink…");
+    panel.app().services.download = Some(Box::new(|_, _| Ok(())));
+    panel.frame();
+    assert!(panel.shows(&missing));
+    assert!(!panel.shows("Relink…"), "no Relink… button in the web build");
+    panel.secondary_click(&missing);
+    panel.frame();
+    assert!(panel.shows("Select and Zoom"));
+    assert!(!panel.shows("Relink…"), "no Relink… menu item in the web build");
+}
+
+/// The Screen output never shows the blend mode's translation of the plain "Screen" row: it shows
+/// its own `preflight-output` row, or English without one.
+#[test]
+fn screen_output_does_not_borrow_the_blend_mode_translation() {
+    use crate::i18n::{Lang, LangExt as _, tr, tr_ctx_row};
+    let de = Lang::from_code("de").unwrap();
+    assert_ne!(tr(de, "Screen"), "Screen", "the test language translates the plain row");
+    for lang in Lang::all() {
+        let shown = output_names(lang)[2];
+        assert_eq!(shown, tr_ctx_row(lang, "preflight-output", "Screen").unwrap_or("Screen"), "{lang:?}");
+    }
+    assert_ne!(output_names(de)[2], tr(de, "Screen"));
 }

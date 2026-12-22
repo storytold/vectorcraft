@@ -2,6 +2,7 @@
 //! module and every held dialog.
 
 use craft::ui::dialog::{DialogId, DialogResult, HoldsOk};
+use craft::ui::patterns::form_dialogs::ParamDialog;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::WindowDialogs;
 use serde_json::Value;
@@ -40,6 +41,9 @@ pub(crate) struct HeldOptions {
 
 /// Rolls back what a held dialog did, when it is cancelled.
 pub(crate) type Cancel = Box<dyn FnOnce(&mut VectorcraftApp)>;
+
+/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
+pub(crate) type HeldOk<A> = Box<dyn FnMut(&mut VectorcraftApp, &A) -> Result<(), String>>;
 
 /// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
 type Drain = Box<dyn FnMut(&mut VectorcraftApp) -> Option<bool>>;
@@ -140,31 +144,60 @@ pub(crate) fn open_held_with<D: HoldsOk>(
     Some(id)
 }
 
+/// The canvas of the window that shows the active document, for a dialog that previews on it.
+pub(crate) fn preview_canvas(app: &VectorcraftApp) -> Option<egui::Id> {
+    crate::doc_windows::current(app).map(crate::canvas::canvas_id)
+}
+
+/// A parameter dialog's Preview box over a document canvas.
+pub(crate) trait PreviewsOn {
+    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer leaves
+    /// that canvas open to the wheel, which still moves the view.
+    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self;
+}
+
+impl PreviewsOn for ParamDialog<'_> {
+    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self {
+        let dialog = self.previews(on);
+        match canvas.filter(|_| on) {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
+    }
+}
+
 /// The dialog on top of the stack.
 pub(crate) fn top_dialog(app: &VectorcraftApp) -> Option<DialogId> {
     // `open_dialogs` lists in opening order, the top one last.
     app.dialogs()?.with(|h| h.open_dialogs().last().map(|d| d.id))
 }
 
+/// The top dialog Reset acts on: the top one that is still open to automation, past a dialog whose held OK the app
+/// accepted, which closes at the next pass.
+fn reset_target(app: &VectorcraftApp) -> Option<DialogId> {
+    app.dialogs()?.with(|h| craft::automation::dialogs::open_ids(h).last().copied())
+}
+
 /// Whether the top dialog has a Reset to run.
 pub(crate) fn can_reset_top(app: &VectorcraftApp) -> bool {
-    let (Some(host), Some(top)) = (app.dialogs(), top_dialog(app)) else { return false };
+    let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return false };
     host.with(|h| h.can_reset_by_id(top))
 }
 
 /// `ui.dialogReset`: resets the top dialog.
 pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), top_dialog(app)) else {
+    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), reset_target(app)) else {
         return Err("no dialog open".into());
     };
     if host.with(|h| h.reset_by_id(&ctx, top)) { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke).
+/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::cut::sync(app);
 }
 
 macro_rules! pumps {
@@ -188,6 +221,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_links::pump,
     );
     super::missing_fonts::open_next(app);
+    super::text_import::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
         super::import_pdf::pump,
@@ -207,32 +241,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::three_d::pump,
         super::svg_filter::pump,
         super::export_host::pump,
+        super::cut::pump,
         super::export_for_screens::pump,
         super::save_for_web::pump,
         super::save_pdf::pump,
         super::flatten::pump,
         super::preset_manager::pump,
+        super::repeater_style::pump,
         super::print::pump,
         super::javascript_files::pump,
         super::script_check::pump,
         super::object_dialogs::pump,
-        super::transform::pump,
-        super::transform_each::pump,
-        super::shapes::pump,
-        super::path_ops::pump,
-        super::dimension::pump,
-        super::option_form::pump,
-        super::live_paint_gaps::pump,
-        super::graph_type::pump,
-        super::graph_data::pump,
-        super::graph_design::pump,
-        super::perspective_grid::pump,
-        super::perspective_presets::pump,
-        super::blend_options::pump,
-        super::saved_names::pump,
-        super::object_mosaic::pump,
-        super::width_point::pump,
-        super::indexed_color::pump,
         super::tracing_presets::pump,
         super::plugin::pump,
         crate::addons::dialogs::pump,
@@ -240,6 +259,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::para_style_options::pump,
         super::new_text_style::pump,
         super::justification::pump,
+        super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
         super::bullets_numbering::pump,
@@ -255,7 +275,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::recolor::pump,
         super::saturate::pump,
         super::color_balance::pump,
-        super::flare_options::pump,
         super::gradient_stop::pump,
         super::swatch_options::pump,
         super::new_swatch::pump,

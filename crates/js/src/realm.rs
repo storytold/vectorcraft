@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bytecode::CodeKind;
-use crate::heap::{Func, HIDDEN, Object, Prop, key};
+use crate::heap::{Class, Func, HIDDEN, Object, Prop, key};
 use crate::interp::{Abrupt, CompileError, Interp};
 use crate::module::{LinkFail, ModuleLimits, ModuleLoader};
 use crate::value::Value;
@@ -865,6 +865,11 @@ impl Realm {
     pub fn reset_folder_current(&mut self) -> Result<(), RunError> {
         self.interp.last_thrown = Value::Undefined;
         self.interp.last_error = Value::Null;
+        for id in std::mem::take(&mut self.interp.host_file_objects) {
+            if let Class::Host(host) = &mut self.interp.object_mut(id).map_err(|_| internal_error("missing host file object"))?.class {
+                host.files.clear();
+            }
+        }
         match crate::file_classes::reset_current(&mut self.interp) {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),

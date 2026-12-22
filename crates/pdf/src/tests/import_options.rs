@@ -1,8 +1,8 @@
 //! Import options: the pages picked, the box each artboard gets (Crop To), passwords and `info`.
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, NodeKind};
-use vectorcraft_geom::Rect;
-use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with, pdf_with_catalog};
 
 use crate::*;
 
@@ -278,6 +278,115 @@ fn a_page_without_area_gets_the_size_viewers_give_it() {
         let ab = open(&bytes, ImportOptions { crop, ..Default::default() }).artboards[0].rect;
         assert_eq!((ab.width(), ab.height()), (w, h), "{crop:?}");
     }
+}
+
+/// The reports of a multi-page import, in order, while `stop_at` (pages read) cancels it.
+fn page_reports(bytes: &[u8], opts: &ImportOptions, stop_at: Option<u64>) -> (Result<Document, PdfError>, Vec<(u64, u64)>) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    let token = CancelToken::new();
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sink: ProgressSink = {
+        let (seen, token) = (seen.clone(), token.clone());
+        Rc::new(move |done, total, what| {
+            assert_eq!(what, PAGE_STEP);
+            seen.borrow_mut().push((done, total));
+            if Some(done) == stop_at {
+                token.cancel();
+            }
+        })
+    };
+    let r = cancel::scope(&token, Some(sink), || import_with_report(bytes, opts).map(|r| r.document));
+    let seen = seen.borrow().clone();
+    (r, seen)
+}
+
+#[test]
+fn a_multi_page_import_counts_its_pages_and_stops_between_them_once_cancelled() {
+    let page = |n: usize| PdfPage::new(200.0, 100.0, &format!("0 0 1 rg {n} 10 20 20 re f"));
+    let bytes = pdf(&(0..6).map(page).collect::<Vec<_>>(), None);
+    let (r, seen) = page_reports(&bytes, &ImportOptions::default(), None);
+    assert_eq!(r.unwrap().artboards.len(), 6);
+    let every: Vec<_> = (0..=6).map(|i| (i, 6)).collect();
+    assert_eq!(seen, every, "one report before each page and one after the last");
+    // The picked pages are the steps.
+    let picked = ImportOptions { pages: Some(vec![4, 1]), ..Default::default() };
+    assert_eq!(page_reports(&bytes, &picked, None).1, [(0, 2), (1, 2), (2, 2)]);
+    // Cancellation at the third report stops before page 3 starts.
+    let (r, seen) = page_reports(&bytes, &ImportOptions::default(), Some(2));
+    assert_eq!(r.unwrap_err(), PdfError::Cancelled);
+    assert_eq!(seen, [(0, 6), (1, 6), (2, 6)]);
+    let (r, seen) = page_reports(&bytes, &ImportOptions::default(), Some(6));
+    assert_eq!(r.unwrap_err(), PdfError::Cancelled);
+    assert_eq!(seen, every);
+    // The last page fails if decoded, so cancellation at its report must stop before decoding it.
+    let mut pages: Vec<_> = (0..6).map(page).collect();
+    pages[5].content.push_str(" (unfinished");
+    let broken = pdf(&pages, None);
+    assert!(matches!(page_reports(&broken, &ImportOptions::default(), None).0, Err(PdfError::Parse(_))));
+    let (r, seen) = page_reports(&broken, &ImportOptions::default(), Some(5));
+    assert_eq!(r.unwrap_err(), PdfError::Cancelled);
+    assert_eq!(seen, (0..6).map(|i| (i, 6)).collect::<Vec<_>>());
+    // One page reports nothing: placing a page inside another job leaves that job's counts alone.
+    let one = ImportOptions { pages: Some(vec![0]), ..Default::default() };
+    let (r, seen) = page_reports(&bytes, &one, None);
+    assert_eq!((r.unwrap().artboards.len(), seen), (1, vec![]));
+}
+
+#[test]
+fn a_multi_page_import_reports_progress_before_scanning_hidden_layers() {
+    let group = first_extra(2);
+    let catalog = format!("/OCProperties << /OCGs [{group} 0 R] /D << /OFF [{group} 0 R] >> >>");
+    let layer = "<< /Type /OCG /Name (Hidden) >>";
+    let page =
+        PdfPage { resources: format!("/Properties << /G {group} 0 R >>"), ..PdfPage::new(200.0, 100.0, "/OC /G BDC 0 0 1 rg 10 10 20 20 re f EMC") };
+    let mut pages = [page.clone(), page];
+    let bytes = pdf_with_catalog(&pages, &[layer], &catalog, None);
+    let opts = ImportOptions::default();
+    let (r, seen) = page_reports(&bytes, &opts, None);
+    assert_eq!(r.unwrap().artboards.len(), 2);
+    assert_eq!(seen, [(0, 2), (1, 2), (2, 2)]);
+    let (r, seen) = page_reports(&bytes, &opts, Some(0));
+    assert_eq!(r.unwrap_err(), PdfError::Cancelled);
+    assert_eq!(seen, [(0, 2)]);
+
+    // A parse error in the visibility scan shows whether cancellation reaches it in time.
+    pages[0].content.push_str(" (unfinished");
+    let broken = pdf_with_catalog(&pages, &[layer], &catalog, None);
+    assert!(matches!(page_reports(&broken, &opts, None).0, Err(PdfError::Parse(_))));
+    let (r, seen) = page_reports(&broken, &opts, Some(0));
+    assert_eq!(r.unwrap_err(), PdfError::Cancelled);
+    assert_eq!(seen, [(0, 2)]);
+}
+
+#[test]
+fn a_pdf_import_from_a_page_report_keeps_the_outer_page_count() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+
+    let page = PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f");
+    let outer = pdf(&[page.clone(), page.clone()], None);
+    let inner = pdf(&[page.clone(), page.clone(), page], None);
+    let opened = open_pdf(&inner, None).unwrap();
+    let token = CancelToken::new();
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sink: ProgressSink = {
+        let (seen, token) = (seen.clone(), token.clone());
+        Rc::new(move |done, total, what| {
+            assert_eq!(what, PAGE_STEP);
+            seen.borrow_mut().push((done, total));
+            if (done, total) == (0, 2) {
+                page_step(0, 4).unwrap();
+                assert_eq!(import_opened(&inner, &opened, &ImportOptions::default()).unwrap().document.artboards.len(), 3);
+                token.cancel();
+                assert_eq!(import_opened(&inner, &opened, &ImportOptions::default()).unwrap_err(), PdfError::Cancelled);
+            }
+        })
+    };
+    assert_eq!(cancel::scope(&token, Some(sink), || import(&outer)).unwrap_err(), PdfError::Cancelled);
+    assert_eq!(*seen.borrow(), [(0, 2)]);
 }
 
 #[test]

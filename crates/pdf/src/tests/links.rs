@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name};
+use craft_geom::{Affine, Rect, shapes};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use super::{add, doc, rect_node};
 use crate::*;

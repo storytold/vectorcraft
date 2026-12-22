@@ -49,14 +49,18 @@ impl Default for Options {
     }
 }
 
+/// Document identity, revision, output, artboard scope, resolution threshold, and stroke trimming for output warnings.
+type ReportKey = (u64, u64, usize, Option<usize>, u64, Option<u64>);
+
 /// The last report and what it was made for.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cache {
-    /// Document identity, revision, output, artboard scope and resolution threshold.
-    key: Option<(u64, u64, usize, Option<usize>, u64)>,
+    key: Option<ReportKey>,
     at: f64,
     /// Shared so a frame clones a pointer, not the report.
     report: Arc<Value>,
+    /// The flat list's positions, grouped from this report only once.
+    entries: Arc<[Entry_]>,
     error: Option<String>,
 }
 
@@ -65,20 +69,38 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let Some(st) = app.session.active() else { return Cache::default() };
     let (uid, revision) = (st.uid, st.revision);
     let board = o.active_only.then(|| app.view().map_or(0, |v| v.artboard));
-    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits()));
+    let trim =
+        (o.output == 1 || o.output == 0 && st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(vectorcraft_render::effects::stroke::trim_key);
+    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits(), trim));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
-    if force || c.key != key || now - c.at >= RECHECK {
+    let due = force || c.key != key || now - c.at >= RECHECK;
+    let links_changed = app.session.poll_preflight_print_links();
+    if due || links_changed {
         let output = ["pdf", "print", "screen"].get(o.output).copied().unwrap_or("pdf");
         let mut params = json!({ "output": output, "minPpi": o.min_ppi });
         if let Some(i) = board {
             params["artboards"] = json!([i]);
         }
-        let (report, error) = match app.session.execute("document.preflight", &params) {
+        let (report, error) = match app.session.preflight_panel_report(&params) {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         };
-        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), error };
+        let entries = PreflightRows::grouped_entries(&report).into();
+        app.ui.preflight_panel.cache = Cache { key, at: now, report: Arc::new(report), entries, error };
+    }
+    if due
+        && o.output == 1
+        && let Some(check) = app.session.preflight_print_link_check()
+    {
+        let ctx = ui.ctx().clone();
+        app.jobs().spawn(
+            "preflight-print-link-check",
+            Box::new(move || {
+                check();
+                ctx.request_repaint();
+            }),
+        );
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RECHECK));
     app.ui.preflight_panel.cache.clone()
@@ -87,7 +109,7 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
 fn kind_label(kind: &str) -> &str {
     match kind {
         "fonts" => tl!("Fonts"),
-        "text" => tl!("Text Overflow"),
+        "text" => tl!("Text"),
         "links" => tl!("Linked Files"),
         _ => tl!("Image Resolution"),
     }
@@ -98,6 +120,7 @@ fn reason(code: &str) -> &str {
         "missingFont" => tl!("Missing font; fallback will be used"),
         "substitutedFont" => tl!("Missing font style; closest style will be used"),
         "overflow" => tl!("Text past the frame will be left out"),
+        "rubyOmitted" => tl!("Ruby readings omitted to keep text layout bounded"),
         "missingLink" => tl!("Linked file is missing"),
         "modifiedLink" => tl!("Linked file changed; update it before delivery"),
         _ => tl!("Image resolution is below the minimum"),
@@ -138,6 +161,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
 type Pending = RefCell<Vec<(&'static str, Value)>>;
 
 /// A line of the findings list.
+#[derive(Debug)]
 enum Entry_ {
     /// The check at this index of the report.
     Heading(usize),
@@ -150,11 +174,17 @@ enum Entry_ {
 struct PreflightRows<'a> {
     checks: &'a [Value],
     findings: &'a [Value],
-    entries: Vec<Entry_>,
+    entries: &'a [Entry_],
 }
 
 impl<'a> PreflightRows<'a> {
-    fn new(report: &'a Value) -> Self {
+    fn new(report: &'a Value, entries: &'a [Entry_]) -> Self {
+        let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
+        let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
+        Self { checks, findings, entries }
+    }
+
+    fn grouped_entries(report: &Value) -> Vec<Entry_> {
         let checks = report["checks"].as_array().map_or(&[][..], Vec::as_slice);
         let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
         let mut entries = Vec::new();
@@ -162,7 +192,7 @@ impl<'a> PreflightRows<'a> {
             entries.push(Entry_::Heading(c));
             entries.extend(findings.iter().enumerate().filter(|(_, f)| f["kind"] == check["kind"]).map(|(f, _)| Entry_::Finding(f)));
         }
-        Self { checks, findings, entries }
+        entries
     }
 }
 
@@ -216,17 +246,19 @@ fn heading_row<'r>(check: &Value, pending: &'r Pending) -> ListRow<'r> {
     row
 }
 
-fn link_action(finding: &Value) -> Option<(&str, &'static str, u64)> {
+/// The button that repairs a finding's link: Relink… for a missing file where Relink can ask for one
+/// ([`crate::dialogs::relink::can_ask`]; `can_relink`), Update Link for a modified one.
+fn link_action(finding: &Value, can_relink: bool) -> Option<(&str, &'static str, u64)> {
     let id = finding["sourceId"].as_u64()?;
     match finding["code"].as_str()? {
-        "missingLink" => Some((tl!("Relink…"), "ui.relinkDialog", id)),
+        "missingLink" if can_relink => Some((tl!("Relink…"), "ui.relinkDialog", id)),
         "modifiedLink" => Some((tl!("Update Link"), "links.update", id)),
         _ => None,
     }
 }
 
 /// The row of one finding, with the button that repairs a link under it.
-fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'r Pending) -> ListRow<'r> {
+fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, can_relink: bool, pending: &'r Pending) -> ListRow<'r> {
     let code = finding["code"].as_str().unwrap_or_default();
     let mut detail = reason(code).to_owned();
     if let Some(ppi) = finding["effectivePpi"].as_array() {
@@ -234,7 +266,7 @@ fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'
         detail = format!("{detail}; {}", effective_ppi_line(&values));
     }
     let row = Finding::new(key, Severity::Warning, finding["name"].as_str().unwrap_or_default()).detail(detail).row(words).row_menu();
-    match link_action(finding) {
+    match link_action(finding, can_relink) {
         Some((label, command, id)) => row.below(Button::new(label.to_owned()), move |out| {
             if out.clicks == 1 {
                 pending.borrow_mut().push((command, json!({ "ids": [id] })));
@@ -244,11 +276,18 @@ fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'
     }
 }
 
+/// The Output choices in `lang`. "Screen" is looked up in its `preflight-output` row alone and is
+/// shown in English without one: the plain "Screen" row names the blend mode in several catalogs.
+fn output_names(lang: crate::i18n::Lang) -> [&'static str; 3] {
+    let screen = crate::i18n::tr_ctx_row(lang, "preflight-output", "Screen").unwrap_or("Screen");
+    [crate::i18n::tr(lang, "PDF"), crate::i18n::tr(lang, "Print"), screen]
+}
+
 /// The Output, Minimum PPI, Active Artboard Only and Recheck controls; true when Recheck was pressed.
 fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let current = app.ui.preflight_panel.options.clone();
     let outputs: Vec<Entry<usize>> =
-        [tl!("PDF"), tl!("Print"), tl!("Screen")].into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
+        output_names(crate::i18n::current()).into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
     let (mut output, mut ppi, mut active_only, mut force) = (None, None, None, false);
     FieldGroup::new(tl!("Preflight Options").to_owned()).show(ui, |ui, _| {
         Field::new(tl!("Output:").to_owned()).show(ui, |ui, _| {
@@ -308,16 +347,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
-    results(app, ui, document, &cache.report);
+    results(app, ui, document, &cache.report, &cache.entries);
 }
 
-fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value) {
-    let rows = PreflightRows::new(report);
+fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value, entries: &[Entry_]) {
+    let rows = PreflightRows::new(report, entries);
     let pending = Pending::default();
+    let can_relink = crate::dialogs::relink::can_ask(app);
     let list = FindingsList::new(tl!("Findings")).id(ui.scope_id().with(("preflight-findings", document)));
     let out = list.show_items(ui, &rows, &mut |key, icx| match rows.entries.get(*key as usize) {
         Some(Entry_::Heading(c)) => heading_row(&rows.checks[*c], &pending),
-        Some(Entry_::Finding(f)) => finding_row(*key, &rows.findings[*f], &icx.words::<FindingsWords>(), &pending),
+        Some(Entry_::Finding(f)) => finding_row(*key, &rows.findings[*f], &icx.words::<FindingsWords>(), can_relink, &pending),
         None => ListRow::new(String::new()),
     });
     let mut located = None;
@@ -343,7 +383,7 @@ fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value)
             if finding["kind"] == "fonts" && MenuItem::new(tl!("Find Font…")).show(ui).ran {
                 pending.borrow_mut().push(("type.findFont", json!({})));
             }
-            if let Some((label, command, id)) = link_action(finding)
+            if let Some((label, command, id)) = link_action(finding, can_relink)
                 && MenuItem::new(label.to_owned()).show(ui).ran
             {
                 pending.borrow_mut().push((command, json!({ "ids": [id] })));

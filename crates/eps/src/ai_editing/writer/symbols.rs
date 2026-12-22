@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
-use vectorcraft_geom::Affine;
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
@@ -19,6 +19,9 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// Version 1 declares that pattern matrices in this definition use its art coordinates.
+/// Foreign definitions without that declaration retain the reader's conservative fallback.
+pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
 const MAX_OVERRIDES_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
@@ -53,7 +56,9 @@ pub(in crate::ai_editing) const SYMBOL_COUNT: &str = "symbols past 4,096 are lef
 pub(super) fn redrawn(n: &Node) -> bool {
     let rounded = |l: &vectorcraft_doc::LiveShape| match l {
         vectorcraft_doc::LiveShape::Rectangle { radii, .. } => radii.iter().any(|r| *r > 0.0),
-        vectorcraft_doc::LiveShape::Polygon { radii, .. } | vectorcraft_doc::LiveShape::Path { radii, .. } => radii.iter().any(|r| *r > 0.0),
+        vectorcraft_doc::LiveShape::Polygon { radii, .. }
+        | vectorcraft_doc::LiveShape::Star { radii, .. }
+        | vectorcraft_doc::LiveShape::Path { radii, .. } => radii.iter().any(|r| *r > 0.0),
         vectorcraft_doc::LiveShape::Ellipse { .. } | vectorcraft_doc::LiveShape::Line { .. } => false,
     };
     match &n.kind {
@@ -134,8 +139,8 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
 impl Writer<'_> {
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, is written as an instance: not on the
     /// layers of a large canvas, in a pattern's tile or in art cut to a clipping object, without a
-    /// fill or appearance changes of its own (which stain or change the art it draws; a dynamic
-    /// symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
+    /// fill, generated color, scaled art strokes or appearance changes of its own (which stain or change the art it draws;
+    /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
     /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
@@ -147,7 +152,10 @@ impl Writer<'_> {
         let sym = doc.symbols.iter().find(|s| s.name == symbol);
         let dynamic = sym.is_some_and(|s| s.dynamic);
         let overrides = &n.extras().symbol_overrides;
-        let own = vectorcraft_brush::stain(n).is_some() || (!dynamic && !overrides.is_empty());
+        let own = vectorcraft_brush::stain(n).is_some()
+            || n.extras().repeater_color.is_some()
+            || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
@@ -331,7 +339,7 @@ impl Writer<'_> {
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
-        let (art_start, bound) = (self.charges(), self.bound.len());
+        let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         if !self.take_objects(1) {
             self.defining_symbols.pop();
             self.keep_since(before);
@@ -383,6 +391,9 @@ impl Writer<'_> {
         if wrap {
             self.line("u");
             self.node(root);
+            if self.symbols_live && self.wrote_pattern {
+                let _ = writeln!(entries, "%_1 /Int ({PATTERN_SPACE_KEY}) ,");
+            }
             let _ = write!(self.body, "U\n%_/ArtDictionary :\n{entries}%_;\n%_\n9 () XW\n");
         } else {
             // A group always writes its dictionary ([`Self::dictionary`]), which takes the entries.
@@ -425,6 +436,7 @@ impl Writer<'_> {
         if self.left_out_since(art_start) {
             self.give_back(art_start, &art);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             self.keep_since(before);
             return false;
         }

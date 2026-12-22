@@ -22,7 +22,7 @@ fn view(app: &VectorcraftApp) -> CanvasView {
 
 fn layout(app: &mut VectorcraftApp, show: Show) -> Layout {
     let (view, info) = (view(app), app.view_info());
-    app.session.with_tool_context(info, |cx| Layout::of(cx, &view, show))
+    app.session.with_tool_context(info, |cx| Layout::of(cx, &view, show, None, None))
 }
 
 fn widgets(l: &Layout, w: Widget) -> usize {
@@ -98,6 +98,12 @@ fn radial_of(app: &VectorcraftApp, id: u64) -> (u32, f64) {
     let NodeKind::Repeat(spec) = &node(app, id).kind else { panic!("a repeat") };
     let RepeatKind::Radial { instances, radius, .. } = spec.kind else { panic!("a radial") };
     (instances, radius)
+}
+
+fn radial_center_of(app: &VectorcraftApp, id: u64) -> Point {
+    let NodeKind::Repeat(spec) = &node(app, id).kind else { panic!("a repeat") };
+    let RepeatKind::Radial { center, .. } = spec.kind else { panic!("a radial") };
+    center
 }
 
 #[test]
@@ -203,6 +209,41 @@ fn grid_repeat_handles_set_rows_and_spacing_in_one_undo_step_each() {
     assert_eq!(grid_of(&app, id).0, rows, "and the rows theirs");
 }
 
+/// At Selection & Anchor Display › Size 7 the bounding box's handles are drawn bigger, and the repeat grid's controls
+/// leave the whole drawn square of each handle to the handle, its corners included.
+#[test]
+fn grid_repeat_controls_leave_a_large_handles_whole_square_to_it() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.grid", json!({"hSpacing": 10, "vSpacing": 10})).unwrap();
+    app.run("prefs.set", json!({"key": "anchorSize", "value": 7})).unwrap();
+    let (v, info) = (view(&app), app.view_info());
+    let (handles, half) = app.session.with_tool_context(info, |cx| {
+        let points: Vec<Pos2> = select::bbox_handle_points(cx).into_iter().map(|p| v.to_screen(p)).collect();
+        (points, (cx.box_handle_side() / 2.0) as f32)
+    });
+    assert!(!handles.is_empty(), "the selection shows its bounding box");
+    let l = layout(&mut app, ALL);
+    let holes: Vec<(Pos2, f32)> = l
+        .items
+        .iter()
+        .filter(|i| i.widget == Widget::Grid)
+        .filter_map(|i| match &i.hit {
+            HitShape::Excluding { holes, .. } => Some(holes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!holes.is_empty(), "the grid controls leave room for the box's handles");
+    for h in &handles {
+        let corner = *h + Vec2::splat(half);
+        assert!(
+            holes.iter().any(|(c, r)| c.distance(*h) < 0.01 && c.distance(corner) <= *r),
+            "the drawn corner {corner:?} of the handle at {h:?} is left to the handle"
+        );
+    }
+}
+
 #[test]
 fn radial_repeat_handles_set_instances_and_radius_in_one_undo_step_each() {
     let mut app = app();
@@ -223,6 +264,157 @@ fn radial_repeat_handles_set_instances_and_radius_in_one_undo_step_each() {
     assert_eq!(radial_of(&app, id), (8, 60.0));
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(radial_of(&app, id), (6, 60.0));
+}
+
+#[test]
+fn radial_repeat_center_handle_follows_the_preference_and_moves_the_center_in_one_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    let id = app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap()["id"].as_u64().unwrap();
+    let before = radial_center_of(&app, id);
+    // Off by default: the instances, radius and splitter handles only, and a press at the center takes no handle.
+    let l = layout(&mut app, ALL);
+    let (centre, _) = l.radial.as_ref().unwrap().circle.unwrap();
+    assert_eq!(l.radial.as_ref().unwrap().handles.len(), 3);
+    assert!(!l.radial.as_ref().unwrap().handles.iter().any(|(c, _)| c.distance(centre) < 0.5));
+    let n = widgets(&l, Widget::Radial);
+    drag_through(&mut app, Widget::Radial, centre, centre + Vec2::new(30.0, 0.0));
+    assert_eq!(radial_center_of(&app, id), before, "off: the center does not move");
+    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    let l = layout(&mut app, ALL);
+    let handles = &l.radial.as_ref().unwrap().handles;
+    assert_eq!(handles.len(), 4);
+    assert!(handles[3].0.distance(centre) < 0.5, "the fourth handle sits at the circle's center");
+    assert_eq!(widgets(&l, Widget::Radial), n + 1);
+    let zoom = view(&app).zoom;
+    drag_through(&mut app, Widget::Radial, centre, centre + Vec2::new(30.0, -15.0));
+    let moved = radial_center_of(&app, id);
+    assert!((moved.x - before.x - 30.0 / zoom).abs() < 1e-3 && (moved.y - before.y + 15.0 / zoom).abs() < 1e-3, "{before:?} -> {moved:?}");
+    assert_eq!(radial_of(&app, id), (6, 60.0), "the instance count and radius stay");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(radial_center_of(&app, id), before, "the move was one step");
+}
+
+#[test]
+fn escape_cancels_a_radial_repeat_center_drag_without_an_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    let id = app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap()["id"].as_u64().unwrap();
+    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    let before = radial_center_of(&app, id);
+    let steps = app.session.active().unwrap().history.undo.len();
+    let (center, _) = layout(&mut app, ALL).radial.unwrap().circle.unwrap();
+    let v = view(&app);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Radial, Gesture::Press(v.to_doc(center)), Mods::default());
+    let pointer = v.to_doc(center + Vec2::new(30.0, -15.0));
+    advance(&mut app, &mut held, Widget::Radial, Gesture::Move(pointer), Mods::default());
+    assert_ne!(radial_center_of(&app, id), before, "the drag previews a new center");
+    advance(&mut app, &mut held, Widget::Radial, Gesture::Cancel, Mods::default());
+    assert!(held.is_none());
+    assert_eq!(radial_center_of(&app, id), before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn radial_center_handle_accepts_presses_around_the_shown_center_and_keeps_its_part_while_held() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
+    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    // A shown center point on the circle's center: the center handle refuses a new press there.
+    app.run("attributes.set", json!({"showCenter": true})).unwrap();
+    let (v, info) = (view(&app), app.view_info());
+    let free = layout(&mut app, ALL);
+    let (centre, _) = free.radial.as_ref().unwrap().circle.unwrap();
+    let disc_at = |hit: &HitShape| match hit {
+        HitShape::Circle { center, .. } => Some(*center),
+        HitShape::Excluding { shape, .. } => match shape.as_ref() {
+            HitShape::Circle { center, .. } => Some(*center),
+            _ => None,
+        },
+        _ => None,
+    };
+    let on_centre = |centre: Pos2| move |i: &&Item| i.widget == Widget::Radial && disc_at(&i.hit).is_some_and(|c| c.distance(centre) < 0.5);
+    let center_handle = free.items.iter().find(on_centre(centre)).expect("the center handle has a part");
+    let HitShape::Excluding { shape, holes, .. } = &center_handle.hit else {
+        panic!("the center handle leaves holes for competing controls");
+    };
+    let beside_center = centre + Vec2::new(5.0, 0.0);
+    assert!(shape.hit(beside_center), "the offset press is within the center handle's disc");
+    assert!(holes.iter().all(|(c, r)| c.distance(beside_center) > *r), "the offset press is outside every hole");
+    let (drag, held) = app.session.with_tool_context(info, |cx| {
+        let (_, shown_center) = select::shown_centers(cx)[0];
+        let shown_center = v.to_screen(shown_center);
+        assert!(holes.iter().any(|(c, r)| c.distance(shown_center) < 0.01 && c.distance(centre) <= *r));
+        assert!(!center_handle.hit.hit(centre), "a press at the midpoint goes to the shown center point");
+        assert!(repeat_radial::RadialDrag::hit(cx, v.to_doc(shown_center), Mods::default()).is_none());
+        let drag = repeat_radial::RadialDrag::hit(cx, v.to_doc(beside_center), Mods::default());
+        assert!(drag.is_some(), "the press takes the center handle");
+        let held = Layout::of(cx, &v, ALL, None, drag.as_ref());
+        (drag, held)
+    });
+    // Every available control stays declared under its own key while a drag holds one.
+    assert_eq!(widgets(&held, Widget::Radial), held.radial.as_ref().unwrap().handles.len());
+    assert_eq!(widgets(&held, Widget::Radial), widgets(&free, Widget::Radial));
+    assert_eq!(held.items.iter().filter(on_centre(centre)).count(), 1, "the held center handle keeps its part until the release");
+    // Zoomed far out, a control on a bounding-box handle refuses a new press, but stays a part while a drag holds one.
+    app.view_mut().unwrap().zoom = 0.02;
+    let (v, info) = (view(&app), app.view_info());
+    let free = layout(&mut app, ALL);
+    assert!(widgets(&free, Widget::Radial) < free.radial.as_ref().unwrap().handles.len(), "a control refuses a new press");
+    let held = app.session.with_tool_context(info, |cx| Layout::of(cx, &v, ALL, None, drag.as_ref()));
+    assert_eq!(widgets(&held, Widget::Radial), held.radial.as_ref().unwrap().handles.len());
+    let (centre, _) = free.radial.as_ref().unwrap().circle.unwrap();
+    let free_center = free.items.iter().find(on_centre(centre)).expect("the free center handle has a part");
+    let held_center = held.items.iter().find(on_centre(centre)).expect("the held center handle has a part");
+    assert_eq!(free_center.index, held_center.index, "the center handle keeps its key until release");
+}
+
+/// The drag a press on handle `n` of the selected radial repeat begins.
+fn radial_press(app: &mut VectorcraftApp, n: usize) -> repeat_radial::RadialDrag {
+    let at = layout(app, ALL).radial.unwrap().handles[n].0;
+    let (v, info) = (view(app), app.view_info());
+    app.session.with_tool_context(info, |cx| repeat_radial::RadialDrag::hit(cx, v.to_doc(at), Mods::default())).expect("the press takes the handle")
+}
+
+#[test]
+fn radial_center_stays_as_the_press_found_it_when_the_preference_changes_during_a_drag() {
+    let is_center = |item: &Item| item.widget == Widget::Radial && item.index == radial_index(repeat_radial::RadialPart::Center);
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
+    for shown in [true, false] {
+        for n in 0..if shown { 4 } else { 3 } {
+            app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": shown})).unwrap();
+            let drag = radial_press(&mut app, n);
+            app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": !shown})).unwrap();
+            let (v, info) = (view(&app), app.view_info());
+            let held = app.session.with_tool_context(info, |cx| Layout::of(cx, &v, ALL, None, Some(&drag)));
+            assert_eq!(held.items.iter().any(is_center), shown, "handle {n} held, center shown at the press: {shown}");
+            assert_eq!(held.radial.as_ref().unwrap().handles.len(), if shown { 4 } else { 3 }, "handle {n}");
+            // The release lets the preference decide again.
+            assert_eq!(layout(&mut app, ALL).items.iter().any(is_center), !shown);
+        }
+    }
+}
+
+#[test]
+fn radial_center_keeps_its_key_at_zero_radius_during_a_radius_drag() {
+    use repeat_radial::RadialPart;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 180, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap();
+    app.run("prefs.set", json!({"key": "radialRepeatCenterHandle", "value": true})).unwrap();
+    let drag = radial_press(&mut app, 1);
+    app.run("object.repeat.options", json!({"radius": 0})).unwrap();
+
+    let (v, info) = (view(&app), app.view_info());
+    let (held, free) = app.session.with_tool_context(info, |cx| (Layout::of(cx, &v, ALL, None, Some(&drag)), Layout::of(cx, &v, ALL, None, None)));
+    let is_center = |item: &Item| item.widget == Widget::Radial && item.index == radial_index(RadialPart::Center);
+    assert!(held.items.iter().any(is_center));
+    assert!(!free.items.iter().any(is_center));
 }
 
 #[test]
@@ -402,4 +594,72 @@ fn cmd_held_with_direct_selection_shows_the_selection_tools_widgets() {
     assert_eq!(lent, "selection");
     let visible = shown(&app, lent);
     assert!(widgets(&layout(&mut app, visible), Widget::Mirror) > 0, "the Selection tool's, lent by Cmd");
+}
+
+#[test]
+fn escape_cancels_a_repeater_handle_preview_without_an_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = app.session.active().unwrap().history.undo.len();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(at + DocVec::new(5.0, 0.0)), Mods::default());
+    assert_ne!(app.session.active().unwrap().doc, before, "the drag applied a preview");
+    // The press arena sends Cancel for Escape.
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Cancel, Mods::default());
+    assert!(held.is_none());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn repeater_review_repeater_widgets_survive_overlapping_box_handles() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x":0,"y":0,"width":5,"height":5})).unwrap();
+    app.run("shape.rectangle", json!({"x":20,"y":0,"width":1,"height":1})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({"extentW":1,"extentH":1,"spaceX":39,"spaceY":39})).unwrap();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    let shown = shown(&app, "selection");
+    let rebuilt = layout(&mut app, shown);
+    end_hidden(&mut app, &mut held, &rebuilt);
+    assert!(held.is_some());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    assert_eq!(app.session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0]["spaceX"], json!(0.0));
+}
+
+#[test]
+fn review_shift_handles_keep_their_grab_offset_during_preview() {
+    for (index, delta) in [(1, DocVec::new(4.0, 0.0)), (2, DocVec::new(0.0, 4.0))] {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({"extentW":20,"extentH":20,"spaceX":0,"spaceY":0,"shiftX":100,"shiftY":100})).unwrap();
+        let info = app.view_info();
+        let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().parts()[index].1);
+        let mut held = None;
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+        let pointer = at + delta;
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(pointer), Mods::default());
+        let Some(Held { drag: Drag::Repeater(drag), .. }) = held.as_ref() else { panic!("shift drag") };
+        assert!(drag.adjusting());
+        let view = view(&app);
+        let visible = shown(&app, "selection");
+        let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &view, visible, Some(drag), None));
+        let drawn = layout.grid[index].at;
+        assert!(drawn.distance(view.to_screen(pointer)) < 0.1, "{drawn:?} should be under the pointer");
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Cancel, Mods::default());
+        assert!(held.is_none());
+    }
 }

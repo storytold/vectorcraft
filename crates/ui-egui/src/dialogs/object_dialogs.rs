@@ -30,12 +30,16 @@ pub(crate) struct ObjectDialogs {
     pub shape_link: bool,
     /// The open Blend Options dialog's drawing and live preview.
     pub blend: Option<blend_options::Open>,
+    /// The open Blend Options dialog of Make's drawing and live preview.
+    pub blend_make: Option<blend_options::Making>,
     /// The open Indexed Color dialog's live preview.
     pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
     pub dimension: Option<dimension::Pick>,
+    /// The Artboard Properties section's pending Guide Label color pick.
+    pub artboard_guide_label: Option<super::artboard_guide_label::Pick>,
 }
 
 /// Pushes app data into the open dialogs that read it, so a caller reaching an open dialog sees it current.
@@ -54,6 +58,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     shapes::pump(app, ctx);
     flare_options::pump(app, ctx);
     dimension::pump(app, ctx);
+    super::artboard_guide_label::pump(app, ctx);
     option_form::pump(app, ctx);
     live_paint_gaps::pump(app, ctx);
     graph_type::pump(app, ctx);

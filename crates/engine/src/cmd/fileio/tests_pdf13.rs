@@ -2,8 +2,8 @@
 //! no transparency (no soft masks, blend modes, constant opacity or transparency groups): it is
 //! flattened with the chosen preset, and reads back looking like the canvas.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::{Rendered, Renderer};
 
 use super::*;
@@ -279,7 +279,7 @@ fn pdf_1_3_flattens_all_transparency_and_looks_the_same() {
     flat.page_isolate = true;
     let l = flat.default_layer().unwrap();
     let id = flat.alloc_id();
-    let rect = vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
+    let rect = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
     flat.insert(Some(l), 0, vectorcraft_doc::Node::path(id, rect, vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0)))
         .unwrap();
@@ -318,6 +318,28 @@ fn the_flattener_preset_and_options_apply() {
     // Other versions keep their transparency, whatever the preset.
     let (kept, warnings) = export(&mut s, json!({"flattenerPreset": "low", "compression": {"compressText": false}}));
     assert!(!transparency(&kept).is_empty() && !warnings.iter().any(|w| w.contains("flattened")));
+}
+
+#[test]
+fn a_selected_pdf13_page_keeps_the_flattener_raster_fringe() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, writes_image) in [(100.5, false, true), (100.5, true, true), (130.0, true, false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#406080"})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let (pdf, _) = with_trim_inner_lobes(trim, || {
+            export(
+                &mut s,
+                json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false,
+                       "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}),
+            )
+        });
+        assert_eq!(String::from_utf8_lossy(&pdf).contains("/Subtype/Image"), writes_image, "source x={x}, trim={trim}");
+    }
 }
 
 #[test]

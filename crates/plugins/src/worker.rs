@@ -430,7 +430,7 @@ mod tests {
             FromWorker::Call { command: "select.all".into(), args: json!({}) },
             FromWorker::Done(Ok(vec![]), vec![line.clone()]),
             FromWorker::Done(Err(Error::Cancelled), vec![]),
-            FromWorker::Done(Err(Error::Limit("time budget".into())), vec![line]),
+            FromWorker::Done(Err(Error::Limit(crate::TIME_BUDGET.into())), vec![line]),
         ];
         for m in from {
             assert_eq!(FromWorker::decode(&m.encode()), Some(m));

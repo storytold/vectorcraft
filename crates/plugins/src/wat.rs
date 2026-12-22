@@ -243,6 +243,25 @@ pub fn manifest(id: &str, kind: &str, params: &str) -> String {
     format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"{kind}","params":{params}}}"#)
 }
 
+/// The manifest of a test live effect `id` without parameters, at the API level that lets it show
+/// an overlay ([`crate::permissions::OVERLAY_API`]).
+pub fn showing_effect(id: &str) -> String {
+    let api = crate::permissions::OVERLAY_API;
+    format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":{api},"params":{{}}}}"#)
+}
+
+/// The permissions a test panel lists ([`panel`]), which installing it has to grant: its panel,
+/// the objects and data it is given, and the commands its answers run.
+pub const PANEL_PERMISSIONS: &str = r#"["ui.panel","doc.read","state","commands"]"#;
+
+/// The manifest of a test panel `id` whose answers may run the commands `allowlist` names (a
+/// non-empty JSON list), asking for `panel_events` (a JSON list).
+pub fn panel(id: &str, allowlist: &str, panel_events: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"panel","api":2,"permissions":{PANEL_PERMISSIONS},"commandAllowlist":{allowlist},"panelEvents":{panel_events},"params":{{}}}}"#
+    )
+}
+
 /// The manifest of a test exporter `id` writing `extensions` (a JSON list) with `params`.
 pub fn exporter(id: &str, extensions: &str, params: &str) -> String {
     format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"exporter","extensions":{extensions},"params":{params}}}"#)

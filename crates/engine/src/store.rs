@@ -204,7 +204,15 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let bytes = read_past_cap(path, max).map_err(|e| e.to_string())?;
+    read_capped_checked(path, max, |_| Ok(()))
+}
+
+/// [`read_capped`], reading the file only when `opened` accepts it once it is open.
+pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    opened(&file)?;
+    let mut bytes = vec![];
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));
     }
@@ -258,7 +266,7 @@ pub(crate) fn read_capped_plain(path: &Path, max: u64) -> Result<Vec<u8>, String
 /// `path` opened for reading, without following a link there. A pipe put in its place does not hold
 /// the open up.
 #[cfg(unix)]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     std::fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path)
@@ -266,14 +274,14 @@ fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// `path` opened for reading; a link or junction there is opened itself, not its target.
 #[cfg(windows)]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
@@ -754,7 +762,11 @@ impl Session {
     /// saved presets (see the module docs). Call it once, after the preferences were restored.
     pub fn attach_pdf_preset_store(&mut self, dir: PathBuf) {
         if dir.is_dir() {
-            self.prefs.pdf_presets = load_presets(&dir);
+            let loaded = load_presets(&dir);
+            if loaded != self.prefs.pdf_presets {
+                self.export_presets_changed();
+            }
+            self.prefs.pdf_presets = loaded;
             self.pdf_preset_dir = Some(dir);
         } else {
             self.pdf_preset_dir = Some(dir);

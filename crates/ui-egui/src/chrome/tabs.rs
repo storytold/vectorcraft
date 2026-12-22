@@ -1,30 +1,31 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::doc_windows::{self, GRAB, Win};
 use crate::panel_drag::PanelDrag;
-use craft::ui::bars::{Bar, BarKind, BreadcrumbBar};
+use craft::host::target::{Caps, Os};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
+use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
 
 /// [`view_tab_title`] for a document with one view.
 #[cfg(test)]
 pub(super) fn tab_title(d: &vectorcraft_engine::DocState, zoom: f64, outline: bool, print: Option<f64>) -> String {
-    view_tab_title(d, None, true, zoom, outline, print)
+    view_tab_title(d, &view_tab_name(d, None, true), zoom, outline, print)
 }
 
 /// A document tab's title: "Name* @ 66.67 % (RGB/Preview)", or while an opacity mask is edited
-/// "Name* @ 66.67 % (<Opacity Mask>/Opacity Mask)". For a view of a document with more than one
-/// view, the view's `number` follows the name: "Name:2* @ 66.67 % (RGB/Preview)". The `*` of unsaved changes shows
-/// when `marked`; a document tab shows its own modified mark instead.
-fn view_tab_title(d: &vectorcraft_engine::DocState, number: Option<u32>, marked: bool, zoom: f64, outline: bool, print: Option<f64>) -> String {
+/// "Name* @ 66.67 % (<Opacity Mask>/Opacity Mask)". The supplied `name` ([`view_tab_name`]) carries the view
+/// number and any modified mark.
+fn view_tab_title(d: &vectorcraft_engine::DocState, name: &str, zoom: f64, outline: bool, print: Option<f64>) -> String {
     let mode = if d.doc.mask_edit.is_some() {
         format!("<{0}>/{0}", tl!("Opacity Mask"))
     } else {
         let color = if d.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { "CMYK" } else { "RGB" };
         format!("{color}/{}", if outline { tl!("Outline") } else { tl!("Preview") })
     };
-    format!("{} @ {} ({mode})", view_tab_name(d, number, marked), zoom_label(zoom, print).replace('%', " %"))
+    format!("{name} @ {} ({mode})", zoom_label(zoom, print).replace('%', " %"))
 }
 
 /// The start of [`view_tab_title`], which an inactive document tab shows alone (#8582): "Name*",
@@ -34,18 +35,17 @@ fn view_tab_name(d: &vectorcraft_engine::DocState, number: Option<u32>, marked: 
     format!("{}{number}{}", d.title(), if marked && d.is_dirty() { "*" } else { "" })
 }
 
-/// The title of window `w`, a view of document `d`: with the view's zoom and Outline or Preview,
-/// and the view's number while the document has more than one view; `marked` as in [`view_tab_title`].
-fn window_tab_title(app: &VectorcraftApp, w: crate::doc_windows::Win, d: &vectorcraft_engine::DocState, marked: bool) -> String {
+/// The title of window `w`, a view of document `d`: its prepared name with the view's zoom and Outline or Preview.
+fn window_tab_title(app: &VectorcraftApp, w: crate::doc_windows::Win, d: &vectorcraft_engine::DocState, name: &str) -> String {
     let view = crate::doc_windows::view(app, w);
     let zoom = view.map_or(1.0, |v| v.zoom);
-    view_tab_title(d, crate::doc_windows::label(app, w), marked, zoom, view.is_some_and(|v| v.outline), app.print_ppi_of(Some(w)))
+    view_tab_title(d, name, zoom, view.is_some_and(|v| v.outline), app.print_ppi_of(Some(w)))
 }
 
 /// The title of window `w`'s tab and floating window ([`crate::doc_windows`]).
 pub(crate) fn document_window_title(app: &VectorcraftApp, w: crate::doc_windows::Win) -> Option<String> {
     let d = app.session.documents().get(w.0)?;
-    Some(window_tab_title(app, w, d, true))
+    Some(window_tab_title(app, w, d, &view_tab_name(d, doc_windows::label(app, w), true)))
 }
 
 /// Runs command `id`, reporting its failure in the status line.
@@ -67,6 +67,32 @@ pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<W
     if from < gap { gap - 1 } else { gap }
 }
 
+/// What a close asked for on a document tab closes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabClose {
+    /// The tab's own window.
+    Window,
+    /// Every open document: a Shift-click on the tab's ×.
+    All,
+}
+
+/// What a close that a tab strip reports in this pass closes. The strip reports a middle click and a click on the × alike,
+/// so the button that came up tells them apart. Both come up in one pass only when they were held down together; the close
+/// is then the tab's own.
+fn tab_close(ui: &Ui) -> TabClose {
+    ui.input(|i| {
+        // Whether Shift was held as `wanted` came up, when it came up in this pass.
+        let released = |wanted| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == wanted => Some(modifiers.shift),
+                _ => None,
+            })
+        };
+        let shift_click = released(egui::PointerButton::Primary) == Some(true) && released(egui::PointerButton::Middle).is_none();
+        if shift_click { TabClose::All } else { TabClose::Window }
+    })
+}
+
 /// Document tab strip: the current window's tab shows "Name @ 66.67 % (RGB/Preview)", each other
 /// tab "Name" alone with the whole title as its tooltip (#8582), and the tab of a document with
 /// unsaved changes the strip's modified mark. Each view Window › New Window
@@ -75,18 +101,19 @@ pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<W
 /// its view in a window; one from a floating window's strip docks here. A middle click closes a tab
 /// as its × does (#6506). On the Home screen no tab is the current one.
 pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let shown = doc_windows::tab_window(app).filter(|_| app.ui.home.is_none());
+    let shown = doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app));
     let tabs: Vec<DocumentTab<Win>> = doc_windows::docked_windows(app)
         .into_iter()
         .filter_map(|w| {
             let d = app.session.documents().get(w.0)?;
             // The tab's modified mark shows unsaved changes, so its text has no `*`.
-            let whole = window_tab_title(app, w, d, false);
+            let name = view_tab_name(d, doc_windows::label(app, w), false);
+            let whole = window_tab_title(app, w, d, &name);
             let tab = if Some(w) == shown {
                 // The modified mark follows the document's name, before the view's zoom and mode.
-                DocumentTab::new(w, whole).name_len(view_tab_name(d, doc_windows::label(app, w), false).len())
+                DocumentTab::new(w, whole).name_len(name.len())
             } else {
-                DocumentTab::new(w, view_tab_name(d, doc_windows::label(app, w), false)).tooltip(whole)
+                DocumentTab::new(w, name).tooltip(whole)
             };
             Some(tab.modified(d.is_dirty()))
         })
@@ -119,6 +146,11 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             DocumentTabsEvent::CloseRequested(w) => {
+                if tab_close(ui) == TabClose::All {
+                    ui.data_mut(|d| d.remove::<Win>(pressed));
+                    run_reporting(app, "file.closeAll", json!({}));
+                    return;
+                }
                 if let Err(e) = doc_windows::close_window(app, w) {
                     app.status(e);
                 }
@@ -159,12 +191,42 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The tab at the top of window `w`'s floating OS window ([`crate::doc_windows`]): a strip with the
 /// window's tab and its ×, as the tab has under the main strip. Dragged onto the main strip it
-/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. →
-/// whether the tab's × or a middle click asked to close the window.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win) -> bool {
+/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
+/// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
+/// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
+/// asked to close the window or all documents.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> Option<TabClose> {
     let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
     let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
-    strip.show(ui).events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
+    let out = strip.show(ui);
+    if in_title_bar {
+        move_by_empty_room(ui, &out.response, out.hovered.is_some());
+    }
+    out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui))
+}
+
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
+fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
+    let key = strip.id.with("vectorcraft.movesWindow");
+    let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
+    if pressed {
+        let on_room = strip.contains_pointer() && !on_tab;
+        let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
+        if on_room && from_press {
+            ui.data_mut(|d| d.remove::<bool>(key));
+            WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
+        } else {
+            ui.data_mut(|d| d.insert_temp(key, on_room));
+        }
+    }
+    if !down {
+        ui.data_mut(|d| d.remove::<bool>(key));
+    } else if dragging && ui.data_mut(|d| d.remove_temp::<bool>(key)) == Some(true) {
+        WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
+    }
 }
 
 /// Makes document `i` the current one, as a click on its tab does: the Home screen closes, and
@@ -196,7 +258,7 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
     if n == 0 {
         return Err("no document open".into());
     }
-    let current = crate::doc_windows::current(app).filter(|_| app.ui.home.is_none()).and_then(|c| all.iter().position(|w| *w == c));
+    let current = crate::doc_windows::current(app).filter(|_| !crate::menus::home_showing(app)).and_then(|c| all.iter().position(|w| *w == c));
     let k = match (current, forward) {
         (Some(a), true) => (a + 1) % n,
         (Some(a), false) => (a + n - 1) % n,
@@ -253,11 +315,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
     let mut nav: Option<(&str, serde_json::Value)> = None;
     let mut pattern_cmd: Option<&str> = None;
-    let mut surface_clicked = false;
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    Bar::new(tl!("Isolation mode"), BarKind::Options).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().senses_surface().show(ui, |ui, cx| {
+    // The bar must own empty-space presses ahead of the canvas beneath it.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
+        Row::new().fill().show(ui, |ui, _| {
             if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
                 if pattern_edit.is_some() {
                     pattern_cmd = Some("object.pattern.done");
@@ -284,13 +346,11 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
                     }
                 }
             }
-            // A click on the bar's own surface, the current object's name included, is the background's.
-            surface_clicked = cx.surface_clicked();
         });
     });
     // A click on the background leaves isolation mode altogether, symbol editing mode included.
     // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
-    let leave = surface_clicked && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none();
     if let Some((cmd, params)) = nav {
         app.run(cmd, params).ok();
     }

@@ -138,8 +138,38 @@ fn targa_depth_reaches_the_file() {
     }
     let tga = export(&mut s, json!({"format": "tga"}));
     assert_eq!(tga[16], 24, "24 bits by default");
-    for bad in [json!({"depth": 8}), json!({"colorModel": "gray"})] {
-        assert!(s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).is_err(), "{bad}");
+    for bad in [
+        json!({"depth": 8}),
+        json!({"colorModel": "cmyk"}),
+        json!({"colorModel": "lab"}),
+        json!({"colorModel": "gray", "depth": 24}),
+        json!({"colorModel": "gray", "depth": 32}),
+    ] {
+        let e = s.execute("document.export", &merge(json!({"format": "tga"}), bad.clone())).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn targa_color_model_gray_writes_grayscale() {
+    let mut s = session();
+    let gray = export(&mut s, json!({"format": "tga", "colorModel": "gray"}));
+    assert_eq!((gray[2], gray[16], gray[17]), (3, 8, 0), "grayscale, 8 bits by default, no alpha");
+    let img = image::load_from_memory_with_format(&gray, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (60, 40));
+    assert_eq!(img.get_pixel(5, 5).0, [255; 4], "flattened on white");
+    let black = img.get_pixel(40, 20).0;
+    assert!(black[0] == black[1] && black[1] == black[2] && black[0] < 80, "{black:?}");
+
+    let alpha = export(&mut s, json!({"format": "tga", "colorModel": "gray", "depth": 16}));
+    assert_eq!((alpha[2], alpha[16], alpha[17]), (3, 16, 8), "grayscale with an 8-bit alpha");
+    let img = image::load_from_memory_with_format(&alpha, image::ImageFormat::Tga).unwrap().to_rgba8();
+    assert_eq!(img.get_pixel(5, 5).0[3], 0, "transparent where nothing is drawn");
+    assert_eq!(img.get_pixel(40, 20).0[3], 255);
+
+    for file in [gray, alpha] {
+        let r = s.execute("document.open", &json!({"name": "back.tga", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+        assert_eq!(r["format"], "tga");
     }
 }
 
@@ -177,7 +207,7 @@ fn targa_files_open_and_place() {
         let tga = export(&mut s, json!({"format": "tga", "depth": depth}));
         let r = s.execute("document.open", &json!({"name": "art.tga", "dataBase64": b64(&tga)})).unwrap();
         assert_eq!((&r["format"], &r["warnings"]), (&json!("tga"), &json!([])), "{depth} bits: {r}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(60.0, 40.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(60.0, 40.0));
         let px = stored_pixels(&s);
         assert_eq!(px.dimensions(), (60, 40));
         let corner = if depth == 24 { [255; 4] } else { [0, 0, 0, 0] };
@@ -247,13 +277,18 @@ fn dib_rle_and_pns_files_open_and_place() {
     let (bitmap, png) = (("BMP", &["bmp", "dib", "rle"][..]), ("PNG", &["png", "pns"][..]));
     assert!(open_filters().any(|f| f == bitmap) && place_filters().any(|f| f == bitmap));
     assert!(open_filters().any(|f| f == png) && place_filters().any(|f| f == png));
-    // Exports still write `.png` and `.bmp` only: an export to one of the other names is refused
-    // as before, and save panels don't offer them.
+    // An export picks BMP or PNG by extension only for `.bmp` and `.png`: an export to one of the
+    // other names is refused as before, and save panels don't offer them. An explicit `format`
+    // writes that format to any name except `.dws` and `.dwt`, which are refused with their hint.
     let named: Vec<&str> = export_extensions().into_iter().filter(|e| ["bmp", "dib", "rle", "png", "pns"].contains(e)).collect();
     assert_eq!(named, ["png", "bmp"]);
-    for name in ["x.dib", "x.rle", "x.pns"] {
+    for (name, id) in [("x.dib", "bmp"), ("x.rle", "bmp"), ("x.pns", "png")] {
         assert!(format_for_name(name).is_none() && writable_format(None, Some(name)).is_err(), "{name}");
+        assert_eq!(writable_format(Some(id), Some(name)).map(|f| f.id), Ok(id), "{name}");
         assert!(s.execute("document.export", &json!({"path": name})).is_err(), "{name}");
+    }
+    for id in ["bmp", "png"] {
+        assert!(writable_format(Some(id), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "{id}");
     }
 }
 

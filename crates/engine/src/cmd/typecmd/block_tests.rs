@@ -486,7 +486,7 @@ fn point(s: &mut Session, text: &str, extra: Value) -> u64 {
 }
 
 /// Where the first glyph of the laid-out line starting at byte `start` is in the document.
-fn line_start(t: &TextObject, start: usize) -> vectorcraft_geom::Point {
+fn line_start(t: &TextObject, start: usize) -> craft_geom::Point {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let l = lay.lines.iter().find(|l| l.start == start).expect("a line starts there");
     t.xf * lay.glyphs[l.glyph_start].origin
@@ -610,7 +610,7 @@ fn point_type_with_negative_indents_wider_than_its_line_turns_into_block() {
     let ends = |t: &TextObject| {
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let l = &lay.lines[0];
-        ((t.xf * vectorcraft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * vectorcraft_geom::Point::new(l.x1 - l.trailing, l.baseline)).x)
+        ((t.xf * craft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * craft_geom::Point::new(l.x1 - l.trailing, l.baseline)).x)
     };
     for justify in ["left", "center", "right"] {
         let mut s = session();

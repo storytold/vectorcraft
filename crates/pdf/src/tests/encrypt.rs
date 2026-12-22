@@ -1,9 +1,9 @@
 //! PDF security: password-protected files open only with a password, carry the permissions asked
 //! for, and refuse what a PDF standard forbids.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::encrypt::protect;
 use crate::lab_spot::find;

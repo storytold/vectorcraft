@@ -283,7 +283,7 @@ pub(super) fn column_art(
         let mut b = vectorcraft_render::painted_bounds(d, &art);
         art.walk(&mut |n| {
             if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-                b = vectorcraft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
+                b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
             }
         });
         // A copy that draws nothing (a design of totals alone) needs no clip.
@@ -349,7 +349,8 @@ pub(super) fn column_art(
         ColumnType::Repeating => {
             // When the value per copy is unusable, too small to draw or makes one copy longer than the canvas, the design
             // is drawn vertically scaled.
-            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::MAX_COORD) else {
+            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::coord_limit())
+            else {
                 parts.push(fit(d, rect, left)?);
                 return group(d, parts, label, None, left);
             };

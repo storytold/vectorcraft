@@ -8,27 +8,32 @@ pub(super) fn glow(px: &mut [[u8; 4]], w: usize, h: usize, width: f64, brightnes
     if w == 0 || h == 0 || w.checked_mul(h) != Some(px.len()) {
         return;
     }
-    let src = px.to_vec();
     let pixel = |x: isize, y: isize| -> ([f32; 3], f32) {
         // Beyond the raster's edges is transparency (not the next row's first pixel).
         let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else { return ([0.0; 3], 0.0) };
         if x >= w || y >= h {
             return ([0.0; 3], 0.0);
         }
-        let Some(p) = src.get(y * w + x) else { return ([0.0; 3], 0.0) };
+        let Some(p) = px.get(y * w + x) else { return ([0.0; 3], 0.0) };
         let alpha = f32::from(p[3]) / 255.0;
         let straight =
             if alpha > 0.0 { [f32::from(p[0]) / 255.0 / alpha, f32::from(p[1]) / 255.0 / alpha, f32::from(p[2]) / 255.0 / alpha] } else { [0.0; 3] };
         (straight, alpha)
     };
-    let signal: Vec<f32> = (0..px.len())
-        .map(|i| {
-            let (rgb, alpha) = pixel((i % w) as isize, (i / w) as isize);
-            (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) * alpha
-        })
-        .collect();
-    let coverage: Vec<f32> = src.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-    let mut edges: Vec<f32> = sobel(&signal, w, h).iter().zip(sobel(&coverage, w, h)).map(|(s, a)| s.max(a).clamp(0.0, 1.0)).collect();
+    let mut edges = {
+        let signal: Vec<f32> = (0..px.len())
+            .map(|i| {
+                let (rgb, alpha) = pixel((i % w) as isize, (i / w) as isize);
+                (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) * alpha
+            })
+            .collect();
+        let coverage: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
+        let mut edges = sobel(&signal, w, h);
+        for (s, a) in edges.iter_mut().zip(sobel(&coverage, w, h)) {
+            *s = (*s).max(a).clamp(0.0, 1.0);
+        }
+        edges
+    };
     let mut colours: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; px.len()]);
     for (index, edge) in edges.iter().enumerate() {
         let (rgb, alpha) = pixel((index % w) as isize, (index / w) as isize);
@@ -51,8 +56,9 @@ pub(super) fn glow(px: &mut [[u8; 4]], w: usize, h: usize, width: f64, brightnes
             }
         }
     }
-    for (index, (out, (original, edge))) in px.iter_mut().zip(src.iter().zip(edges)).enumerate() {
-        let alpha = f32::from(original[3]) / 255.0;
+    for (index, (out, edge)) in px.iter_mut().zip(edges).enumerate() {
+        // Each pixel is still original until its own output is written.
+        let alpha = f32::from(out[3]) / 255.0;
         let glow = if peak > 0.0 { (edge / peak * brightness as f32 / 6.0).clamp(0.0, 1.0) } else { 0.0 };
         let colour_weight = colours[0][index].max(colours[1][index]).max(colours[2][index]);
         let straight = if colour_weight > 1e-6 { std::array::from_fn(|channel| colours[channel][index] / colour_weight) } else { [0.0; 3] };

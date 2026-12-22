@@ -17,8 +17,8 @@ fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
 }
 
-fn area(path: &vectorcraft_geom::PathData) -> f64 {
-    vectorcraft_pathops::area(path, vectorcraft_geom::FillRule::NonZero).abs()
+fn area(path: &craft_geom::PathData) -> f64 {
+    craft_pathops::area(path, craft_geom::FillRule::NonZero).abs()
 }
 
 /// The area a path or compound path fills.
@@ -44,6 +44,29 @@ fn two_squares() -> (Session, NodeId, NodeId) {
 
 fn selected(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().selection.objects.clone()
+}
+
+#[test]
+fn optical_center_aligns_the_remaining_area_of_a_live_subtract_shape() {
+    let (mut s, _, _) = two_squares();
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let drawn = effects::compound_shape_area(None, &node(&s, shape), None).unwrap();
+    let center = drawn.bounds().unwrap().center();
+    assert!((center.x - 200.0).abs() < 1e-6 && (center.y - 150.0).abs() < 1e-6, "{center:?}");
+}
+
+#[test]
+fn optical_center_uses_bounds_for_an_unpainted_live_compound_shape() {
+    let (mut s, _, _) = two_squares();
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "subtract"}))["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(shape).unwrap().appearance = Default::default();
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let center = node(&s, shape).geometric_bounds().unwrap().center();
+    assert!(center.distance(craft_geom::Point::new(200.0, 150.0)) < 1e-6, "{center:?}");
 }
 
 /// Make Compound Shape (Alt-clicking a Shape Mode gives its mode) keeps both squares as members in
@@ -296,7 +319,7 @@ fn a_warped_object_is_a_member_as_it_draws() {
     let warped = |s: &Session| {
         let n = node(s, r);
         let (path, _) = crate::cmd::pathops::node_path(&n).unwrap();
-        let bounds = vectorcraft_geom::Shape::bounding_box(&path.to_bezpath());
+        let bounds = craft_geom::Shape::bounding_box(&path.to_bezpath());
         area(&effects::apply_geometry_with(&n.appearance.effects, &path, bounds, &effects::GeomContext::of(&n)))
     };
     let bulged = warped(&s);
@@ -695,6 +718,128 @@ fn a_locked_or_hidden_layer_keeps_the_isolated_compound_shape_from_clicks() {
         }
         assert!(selected(&s).is_empty(), "{prop}: nor by a marquee");
     }
+}
+
+/// A click hits a compound shape only where its area is drawn: the Selection tool selects the shape
+/// there and nothing where a member's area is taken away or left out, and Direct Selection selects
+/// the member under the click inside the area and no member outside it.
+#[test]
+fn clicks_hit_the_area_a_compound_shape_draws() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    // Down the middle of the red square (0–100), their overlap (50–100), the blue square alone
+    // (100–150) and outside both.
+    let xs = [25.0, 75.0, 125.0, 175.0];
+    for (mode, hits, members) in [
+        ("add", [true, true, true, false], [Some(false), Some(true), Some(true), None]),
+        ("subtract", [true, false, false, false], [Some(false), None, None, None]),
+        ("intersect", [false, true, false, false], [None, Some(true), None, None]),
+        ("exclude", [true, false, true, false], [Some(false), None, Some(true), None]),
+    ] {
+        let (mut s, back, front) = two_squares();
+        let id = make(&mut s, mode);
+        let v = ViewInfo::default();
+        let click = |s: &mut Session, tool: &str, x: f64| {
+            run(s, "select.none", json!({}));
+            s.select_tool(tool, v).unwrap();
+            for k in [PointerKind::Down, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(k, x, 50.0), v).unwrap();
+            }
+            selected(s)
+        };
+        for ((x, hit), member) in xs.into_iter().zip(hits).zip(members) {
+            let want = if hit { vec![id] } else { vec![] };
+            assert_eq!(click(&mut s, "selection", x), want, "{mode}: Selection at {x}");
+            let want: Vec<NodeId> = member.map(|front_one| if front_one { front } else { back }).into_iter().collect();
+            assert_eq!(click(&mut s, "directSelection", x), want, "{mode}: Direct Selection at {x}");
+            // Select Behind steps through no member outside the area, and inside it through the
+            // members alone, not the shape after them.
+            let leaves = vectorcraft_doc::hit::leaves_at(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), Default::default());
+            assert_eq!(leaves.is_empty(), !hit, "{mode}: objects under {x}");
+            assert!(leaves.iter().all(|h| h.leaf != id), "{mode}: the members under {x} stand for the shape");
+        }
+        // The shape's own 20 pt stroke round the area is hit where no member is: 5 pt left of the
+        // area's left edge at 0 (in Intersect that edge is inside the red square).
+        if mode != "intersect" {
+            assert!(click(&mut s, "selection", -5.0).is_empty(), "{mode}: no stroke yet");
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+            run(&mut s, "stroke.set", json!({"weight": 20}));
+            assert_eq!(click(&mut s, "selection", -5.0), vec![id], "{mode}: the stroke");
+        }
+        // A locked member is listed under a click only inside the area, too.
+        run(&mut s, "select.set", json!({"ids": [front.0]}));
+        run(&mut s, "object.lock", json!({}));
+        for ((x, hit), member) in xs.into_iter().zip(hits).zip(members) {
+            let locked = vectorcraft_doc::hit::locked_objects_at(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), Default::default());
+            let want = if hit && member == Some(true) { vec![front] } else { vec![] };
+            assert_eq!(locked, want, "{mode}: locked member at {x}");
+        }
+    }
+}
+
+#[test]
+fn path_only_hits_an_internal_compound_shape_member_path() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, leaves_at, locked_objects_at};
+
+    let (mut s, _, front) = two_squares();
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let shape = make(&mut s, "add");
+    let opt = HitOptions { path_only: true, ..Default::default() };
+    let p = Point::new(50.0, 50.0);
+    let doc = &s.doc().unwrap().doc;
+    let hit = hit_test(doc, p, opt).unwrap();
+    assert_eq!((hit.leaf, hit.kind), (front, HitKind::Outline));
+    assert_eq!(leaves_at(doc, p, opt), vec![hit]);
+    assert!(hit_test(doc, Point::new(75.0, 50.0), opt).is_none(), "Path Only skips the shape's fill");
+    assert!(leaves_at(doc, Point::new(75.0, 50.0), opt).is_empty(), "Select Behind skips the fill too");
+
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"weight": 20}));
+    let doc = &s.doc().unwrap().doc;
+    let stroke = Point::new(-5.0, 50.0);
+    let hit = hit_test(doc, stroke, opt).unwrap();
+    assert_eq!((hit.leaf, hit.kind), (shape, HitKind::Stroke));
+    assert_eq!(leaves_at(doc, stroke, opt), vec![hit]);
+
+    run(&mut s, "select.set", json!({"ids": [front.0]}));
+    run(&mut s, "object.lock", json!({}));
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, p, opt), vec![front]);
+}
+
+#[test]
+fn select_behind_keeps_unfilled_compound_members_in_stacking_order() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{Hit, HitOptions, hit_test_visible_skipping, leaves_at};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let bottom = square(&mut s, 0.0, "#00ff00");
+    let back = square(&mut s, 0.0, "#ff0000");
+    let front = square(&mut s, 50.0, "#0000ff");
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let shape = make(&mut s, "add");
+    let top = square(&mut s, 50.0, "#ffff00");
+    let p = Point::new(75.0, 50.0);
+    let want = [top, front, back, bottom];
+    let opt = HitOptions { unfilled_interiors: true, ..Default::default() };
+
+    let doc = &s.doc().unwrap().doc;
+    let mut repeated: Vec<Hit> = Vec::new();
+    while repeated.len() <= want.len()
+        && let Some(hit) = hit_test_visible_skipping(doc, p, opt, &|id| repeated.iter().any(|h| h.leaf == id))
+    {
+        repeated.push(hit);
+    }
+    assert_eq!(repeated.iter().map(|h| h.leaf).collect::<Vec<_>>(), want);
+    assert_eq!(leaves_at(doc, p, opt), repeated);
+
+    for id in [back, front, shape] {
+        run(&mut s, "paint.setFill", json!({"ids": [id.0], "none": true}));
+        run(&mut s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+    }
+    let hits = leaves_at(&s.doc().unwrap().doc, p, opt);
+    assert_eq!(hits.iter().map(|h| h.leaf).collect::<Vec<_>>(), want);
 }
 
 /// A straight line, closed as a compound shape closes open paths, encloses no area, so it

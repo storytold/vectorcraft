@@ -1,8 +1,10 @@
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
 use super::{check, current, fix};
 use crate::VectorcraftApp;
+use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 
 /// An app with a rectangle and a stray point (a path of one anchor), nothing selected.
@@ -37,6 +39,20 @@ fn check_lists_what_it_found_and_fix_clears_it() {
     assert!(after.rows.is_empty() && after.status.contains('1'), "{}", after.status);
     assert_eq!(after.doc, uid);
     assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+}
+
+#[test]
+fn results_are_stale_while_stroke_trimming_differs() {
+    with_trim_inner_lobes(false, || {
+        let mut app = app();
+        check(&mut app, None);
+        let revision = app.session.active().unwrap().revision;
+        let results = current(&app).expect("the check's results");
+
+        assert!(!results.is_stale(revision));
+        with_trim_inner_lobes(true, || assert!(results.is_stale(revision)));
+        assert!(!results.is_stale(revision));
+    });
 }
 
 #[test]
@@ -95,4 +111,25 @@ fn dismissing_the_keyboard_menu_returns_focus_to_the_finding() {
     panel.frame();
     assert!(panel.focused("Stray Points"));
     assert!(!panel.shows("Show Affected Artwork"));
+}
+
+/// In German at a docked panel's width, the buttons of the Text section's rows and Show, Fix Selected and Fix All show
+/// their whole labels: each row continues on a new line instead of cutting them. It runs in a process of its own
+/// ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+#[test]
+fn the_button_rows_show_their_whole_german_labels() {
+    if !crate::testing::in_own_process("addons::cleanup::tests::the_button_rows_show_their_whole_german_labels") {
+        return;
+    }
+    let de = crate::i18n::Lang::from_code("de").expect("de registered");
+    crate::i18n::set_current(de);
+    let mut app = app();
+    check(&mut app, None);
+    let panel = Panel::new(app, super::show);
+    let mut labels: Vec<&str> = ["Left", "Center", "Right", "Split at Cursor", "Reset Transform", "Show", "Fix Selected", "Fix All"]
+        .into_iter()
+        .map(|s| crate::i18n::tr(de, s))
+        .collect();
+    labels.extend(["Lines", "Words", "Glyphs"].into_iter().map(|s| crate::i18n::tr_ctx(de, "breakText", s)));
+    panel.assert_whole(&labels, crate::tests::panel_harness::ROOM.x);
 }

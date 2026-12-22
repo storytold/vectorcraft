@@ -132,6 +132,21 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     assert_eq!((fill_opacity(&p.app()) * 100.0).round(), before + 1.0);
 }
 
+/// The arrow keys step the row's percent field by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_percent_field_steps_at_every_arrow_press() {
+    let mut p = Panel::new(app());
+    for (start, key, steps) in [(50.0, Key::ArrowUp, [51.0, 52.0, 53.0]), (100.0, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        p.run("paint.setFill", json!({"opacity": start}));
+        for percent in steps {
+            let t = field(&p);
+            p.fx.access(AccessActionKind::Focus, &t).key(key, Modifiers::NONE).idle(2);
+            assert_eq!(fill_opacity(&p.app()), (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
 /// Hiding the row during a drag on its slider keeps the opacity the drag previewed as one undo step
 /// and leaves no interaction open.
 #[test]

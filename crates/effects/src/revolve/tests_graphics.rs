@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::Color;
-use vectorcraft_geom::{BezPath, shapes};
 
 use super::*;
 use crate::solids::three_d_params_as;
@@ -521,7 +521,7 @@ fn the_copies_of_a_graphics_paint_have_a_budget_of_their_own() {
     let faces = vectorcraft_three_d::revolve(path, path.bounds().unwrap(), options_of(REVOLVE, &p)).unwrap();
     let parts_of = |symbol: &str, copies: &mut usize| {
         let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
-        crate::solids::graphics::surface_parts(Some(&d), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
+        graphics::surface_parts(&mut SymbolArt::new(Some(&d)), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
             .map(|p| p.concat().len())
     };
     // Each opaque part copies the paint into its fill and its seam stroke; a part with

@@ -52,9 +52,15 @@ impl RowsData {
         RowsData { libraries: swatches::library_entries(app), groups: swatch_groups(app), target: None }
     }
 
-    /// The lists for the active document, for rows that show the selection's settings.
-    pub(crate) fn of_selection(app: &VectorcraftApp) -> Self {
-        RowsData { target: Some(selection_target(app)), ..Self::of(app) }
+    /// Only the lists shown by the selected trace's current settings.
+    pub(crate) fn of_selection(app: &VectorcraftApp, params: &Value) -> Self {
+        let shows_library = params["mode"] == "color" && params["palette"] == "documentLibrary";
+        let shows_groups = shows_library && params["library"].as_str().unwrap_or(DOCUMENT_SWATCHES) == DOCUMENT_SWATCHES;
+        RowsData {
+            libraries: if shows_library { swatches::library_entries(app) } else { Vec::new() },
+            groups: if shows_groups { swatch_groups(app) } else { Vec::new() },
+            target: Some(selection_target(app)),
+        }
     }
 }
 
@@ -166,10 +172,8 @@ fn slider_row(ui: &mut Ui, params: &mut Value, data: &RowsData, spec: Slider, en
         .enabled(enabled)
         .show(ui, |ui, _| {
             let mut field = SliderField::new(label, Bind::given(value), range.clone()).layout(SliderFieldLayout::Inline).step(1.0).enabled(enabled);
-            // Workaround until the craft-libs pin includes craft-libs#5024: keying the field on the selection drops a
-            // value typed for one object when another is selected. The pin bump replaces this with `edit_target`.
             if let Some(target) = &data.target {
-                field = field.id_salt((key, target));
+                field = field.edit_target(target);
             }
             if let Some(unit) = unit {
                 field = field.unit(unit);

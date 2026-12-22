@@ -36,7 +36,7 @@ const REACHES: std::ops::RangeInclusive<f64> = 0.0..=10000.0;
 const REACH: f64 = 10.0;
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMON_TANGENTS, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMON_TANGENTS, params, found: None, pin_opening_artboard: false };
 
 /// Whether the fields ask for a curved bridge: External with Curved.
 fn curved(fields: &DialogFields) -> bool {

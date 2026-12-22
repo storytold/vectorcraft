@@ -1,6 +1,8 @@
 //! Type Tools in the interface: its submenu (Object › Plug-ins › Type Tools) and Text Tweaker's
 //! dialog, which picks an attribute, its start and end values and a shape, previews on the canvas
-//! and runs `addon.type.textTweaker` on OK.
+//! and runs `addon.type.textTweaker` on OK. Create Font Sheet's dialog is [`font_sheet`]'s.
+
+pub mod font_sheet;
 
 use craft::menu::Node;
 use craft::ui::contract::Bind;
@@ -45,6 +47,7 @@ pub fn menu() -> Vec<Node> {
     vec![
         c("Text Tweaker…", COMMAND),
         cp("Release Type on a Path…", RELEASE, json!({"mode": "both", "keepOriginal": false})),
+        c("Create Font Sheet…", font_sheet::COMMAND),
         c("Make Numbers Sequence…", numbers::COMMAND),
     ]
 }
@@ -55,7 +58,7 @@ fn attribute(key: &str) -> &'static Attribute {
 }
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's parameters from the dialog's fields; an end of the ramp not set yet is the attribute's own.
 pub(crate) fn params(fields: &DialogFields) -> Value {

@@ -1,5 +1,6 @@
 use craft::ui::canvas::{PageBorder, PageFill, PasteboardColor};
 use serde_json::json;
+use vectorcraft_doc::GridSize;
 use vectorcraft_engine::Session;
 
 use super::*;
@@ -42,10 +43,25 @@ fn the_artboard_tool_names_its_active_artboard_once() {
 fn shift_clicking_a_name_toggles_selection_and_a_plain_click_activates() {
     let mut app = app_with(2);
     use_tool(&mut app, "artboard");
-    select_named_artboard(&mut app, 1, false);
+    select_named_artboard(&mut app, 1, Mods::default());
     assert_eq!(app.session.tool_options()["active"], json!(1));
-    select_named_artboard(&mut app, 0, true);
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
     assert!(app.session.tool_options()["selected"].as_array().is_some_and(|a| a.contains(&json!(0))));
+}
+
+#[test]
+fn a_plain_name_click_enters_the_artboard_tool_on_the_named_board() {
+    let mut app = app_with(2);
+    app.run("artboard.setProps", json!({"index": 1, "locked": true})).unwrap();
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "selection");
+    assert_eq!(app.view().unwrap().artboard, 1);
+    app.run("artboard.setProps", json!({"index": 1, "locked": false})).unwrap();
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
+    assert_eq!(app.session.tool_id(), "selection");
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "artboard");
+    assert_eq!(app.session.tool_options()["active"], json!(1));
 }
 
 #[test]
@@ -54,12 +70,12 @@ fn outline_has_white_artboards_on_a_white_canvas_with_line_edges() {
     let app = app_with(2);
     let st = app.session.active().unwrap();
     assert_eq!(pasteboard_color(&app, st, true), PasteboardColor::Custom(DataColor::new(Color32::WHITE)));
-    assert_eq!(border(true), PageBorder::Line);
+    assert_eq!(border(&app, true), PageBorder::Line);
     let outline = frames_of(&app, true);
     assert_eq!(outline.len(), 2, "a frame for each artboard");
     assert!(outline.iter().all(|f| f.fill == Some(PageFill::Color(DataColor::new(Color32::WHITE)))));
     assert_eq!(pasteboard_color(&app, st, false), PasteboardColor::Default);
-    assert_eq!(border(false), PageBorder::DropShadow);
+    assert_eq!(border(&app, false), PageBorder::DropShadow);
     let preview = frames_of(&app, false);
     assert_eq!(preview.len(), 2, "a frame for each artboard");
     assert!(preview.iter().all(|f| f.fill.is_some()));
@@ -83,12 +99,12 @@ fn overprint_preview_draws_a_white_canvas_without_shadows() {
             let at = format!("{id} {on}, canvas color {canvas_color}");
             if on {
                 assert_eq!(pasteboard_color(&app, st, false), white, "{at}");
-                assert_eq!(border(false), PageBorder::None, "{at}");
+                assert_eq!(border(&app, false), PageBorder::None, "{at}");
             } else {
                 assert_eq!(pasteboard_color(&app, st, false), before, "{at}");
-                assert_eq!(border(false), PageBorder::DropShadow, "{at}");
+                assert_eq!(border(&app, false), PageBorder::DropShadow, "{at}");
             }
-            assert_eq!(border(true), PageBorder::Line, "{at}");
+            assert_eq!(border(&app, true), PageBorder::Line, "{at}");
             let frames = frames_of(&app, false);
             assert_eq!(frames.len(), 2, "{at}: a frame for each artboard");
             assert!(frames.iter().all(|f| f.fill.is_some()), "{at}");
@@ -224,4 +240,52 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
     app.run("document.activate", json!({"index": 1})).unwrap();
     assert!(shows_transparency_grid(app.session.active().unwrap()));
+}
+
+#[test]
+fn the_global_transparency_grid_appearance_reaches_each_visible_document() {
+    let mut app = app_with(1);
+    app.run("document.setup", json!({"gridSize": "small", "gridColors": ["#123456", "#abcdef"]})).unwrap();
+    app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+    let checker = |app: &VectorcraftApp| match frames_of(app, false).into_iter().next().unwrap().fill {
+        Some(PageFill::Checker(appearance)) => appearance,
+        other => panic!("expected a checkerboard, got {other:?}"),
+    };
+    let first = checker(&app);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("document.setup", json!({"gridSize": "medium", "gridColors": ["#abcdef", "#123456"]})).unwrap();
+    app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+    let second = checker(&app);
+    assert_ne!(first, second);
+    app.run(
+        "prefs.set",
+        json!({"values": {
+            "transparencyGridOverride": true, "transparencyGridSize": "large",
+            "transparencyGridColor1": "#1e1e1e", "transparencyGridColor2": "#1e1e1e"
+        }}),
+    )
+    .unwrap();
+    let global = checker(&app);
+    assert_eq!(global.size, Some(GridSize::Large.cell()));
+    assert_eq!(global.light, Some(DataColor::new(Color32::from_gray(30))));
+    assert_eq!(global.dark, global.light, "matching colors make a solid checkerboard background");
+    assert!(matches!(frames_of(&app, true).first().unwrap().fill, Some(PageFill::Color(_))), "Outline keeps its paper");
+
+    app.display_profile.report(crate::display_profile::Reading {
+        display: Some("DP-1".into()),
+        found: crate::display_profile::Found::Profile { icc: crate::display_profile::tests::p3(), from: "test".into() },
+    });
+    let active = app.session.active().unwrap();
+    let backdrop = super::super::raster::backdrop(&app, active, false).unwrap();
+    assert_eq!(backdrop.grid, Some(([[30; 3]; 2], GridSize::Large.cell())));
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(checker(&app), global);
+    app.run("view.transparencyGrid", json!({"on": false})).unwrap();
+    assert!(matches!(frames_of(&app, false).first().unwrap().fill, Some(PageFill::Color(_))), "the View action still hides the grid");
+    app.run("view.transparencyGrid", json!({"on": true})).unwrap();
+    app.run("prefs.set", json!({"key": "transparencyGridOverride", "value": false})).unwrap();
+    assert_eq!(checker(&app), first);
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    assert_eq!(checker(&app), second);
 }

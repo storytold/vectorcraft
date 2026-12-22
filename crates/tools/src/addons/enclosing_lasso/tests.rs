@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Document, NodeId, Selection};
-use vectorcraft_geom::{Rect, shapes};
 
 fn gesture(d: &Document, s: &Selection, points: &[(f64, f64)], mods: Mods, isolation: Option<NodeId>) -> Vec<Action> {
     let p = paint();
@@ -31,8 +31,11 @@ fn enclosing_lasso_selects_only_whole_objects_and_preserves_modifier_rules() {
     assert_eq!(gesture(&d, &s, AROUND, shift, None), vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))]);
     assert!(gesture(&d, &s, AROUND, alt, None).is_empty());
     s.objects.push(id);
-    assert_eq!(gesture(&d, &s, AROUND, alt, None), vec![Action::Exec("select.toggle".into(), json!({"ids": [id.0]}))]);
+    assert_eq!(gesture(&d, &s, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [id.0]}))]);
     assert!(gesture(&d, &s, corner, shift, None).is_empty());
+    let missing = NodeId(u64::MAX);
+    s.set([missing]);
+    assert!(!can_deselect(&cx(&d, &s, &paint()), missing), "a stale selection cannot name a deselection target");
 }
 
 #[test]
@@ -184,6 +187,7 @@ fn enclosing_lasso_rejects_filled_objects_covering_a_hole_in_the_loop() {
 #[test]
 fn enclosing_lasso_selects_group_members_but_keeps_compounds_whole() {
     let (mut d, id) = doc_with_rect();
+    let outer = d.alloc_id();
     let group = d.alloc_id();
     let a = d.alloc_id();
     let b = d.alloc_id();
@@ -191,9 +195,31 @@ fn enclosing_lasso_selects_group_members_but_keeps_compounds_whole() {
         std::sync::Arc::new(Node::path(a, shapes::rectangle(Rect::new(120.0, 120.0, 140.0, 140.0)), Appearance::default_art())),
         std::sync::Arc::new(Node::path(b, shapes::rectangle(Rect::new(300.0, 300.0, 320.0, 320.0)), Appearance::default_art())),
     ];
-    d.insert(Some(d.layers[0].id), 1, Node::new(group, NodeKind::Group { children: children.clone(), clip: false })).unwrap();
+    let inner = std::sync::Arc::new(Node::new(group, NodeKind::Group { children: children.clone(), clip: false }));
+    d.insert(Some(d.layers[0].id), 1, Node::new(outer, NodeKind::Group { children: vec![inner], clip: false })).unwrap();
     let s = Selection::default();
     assert_eq!(gesture(&d, &s, AROUND, Mods::default(), None), vec![Action::Exec("select.set".into(), json!({"ids": [id.0, a.0]}))]);
+    // Alt takes a member out of the group selected around it.
+    let mut whole = Selection::default();
+    whole.set([outer]);
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
+    whole.set([outer, group, a]);
+    assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
+    d.node_mut(group).unwrap().name = Some(crate::builder::LIVE_PAINT_NAME.into());
+    let mut sources = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: false });
+    sources.name = Some(crate::builder::SOURCES_NAME.into());
+    sources.visible = false;
+    d.insert(Some(group), 0, sources).unwrap();
+    assert!(gesture(&d, &whole, AROUND, alt, None).is_empty());
+    whole.set([group]);
+    assert!(gesture(&d, &whole, AROUND, alt, None).is_empty());
+    for selected in [vec![group, a], vec![outer, a], vec![outer, group, a]] {
+        whole.set(selected);
+        assert!(gesture(&d, &whole, AROUND, alt, None).is_empty(), "a selected member cannot open a selected live ancestor");
+    }
+    whole.set([a]);
+    assert_eq!(gesture(&d, &whole, AROUND, alt, None), vec![Action::Exec("select.remove".into(), json!({"ids": [a.0]}))]);
     d.node_mut(group).unwrap().kind = NodeKind::Compound { children, rule: FillRule::NonZero };
     assert_eq!(gesture(&d, &s, AROUND, Mods::default(), None), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
 }
@@ -209,12 +235,12 @@ fn enclosing_lasso_accepts_a_figure_eight_with_zero_signed_area() {
 #[test]
 fn enclosing_lasso_checks_nonpath_box_interiors_as_well_as_edges() {
     let (d, _) = doc_with_rect();
-    let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "missing".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "missing".into(), xf: craft_geom::Affine::IDENTITY });
     // Place the missing-symbol fallback box exactly inside the outer loop.
     let b = n.geometric_bounds().unwrap();
-    let xf = vectorcraft_geom::Affine::translate((2.0, 2.0))
-        * vectorcraft_geom::Affine::scale_non_uniform(6.0 / b.width(), 6.0 / b.height())
-        * vectorcraft_geom::Affine::translate((-b.x0, -b.y0));
+    let xf = craft_geom::Affine::translate((2.0, 2.0))
+        * craft_geom::Affine::scale_non_uniform(6.0 / b.width(), 6.0 / b.height())
+        * craft_geom::Affine::translate((-b.x0, -b.y0));
     n.kind = NodeKind::SymbolInstance { symbol: "missing".into(), xf };
     let region = Region::new(loop_with_hole()).unwrap();
     assert!(!node_inside(&n, &d.symbol_boxes(), &region));
