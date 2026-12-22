@@ -975,8 +975,10 @@ fn group_each(s: &mut Session, label: &str, roots: &[NodeId], sets: Vec<Vec<Node
             behind.extend_from_slice(rest);
             groups.push(gid);
         }
-        d.remove_many(&behind)?;
-        d.insert_beside(places, true)?;
+        d.keep_template_sources(&sets.concat(), |d| {
+            d.remove_many(&behind)?;
+            d.insert_beside(places, true)
+        })?;
         sel.set(groups.iter().copied().chain(roots.iter().copied().filter(|id| !grouped.contains(id))));
         Ok(groups)
     })?;

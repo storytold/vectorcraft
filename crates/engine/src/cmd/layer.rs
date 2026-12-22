@@ -814,11 +814,13 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
                 layer
             })?;
         } else {
-            let rows = d.remove_many(&ids)?;
-            if let Some(ch) = layer.children_mut() {
-                *ch = rows;
-            }
-            d.insert(holder, usize::MAX, layer)?;
+            d.keep_template_sources(&ids, |d| {
+                let rows = d.remove_many(&ids)?;
+                if let Some(ch) = layer.children_mut() {
+                    *ch = rows;
+                }
+                d.insert(holder, usize::MAX, layer)
+            })?;
         }
         sel.prune(d);
         sel.deselect_uneditable(d);

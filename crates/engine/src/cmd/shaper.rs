@@ -747,8 +747,10 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
         group.extras_mut().shaper = Some(Box::new(spec));
-        d.remove_many(&roots)?;
-        d.insert(parent, index.saturating_sub(earlier), group)?;
+        d.keep_template_sources(&roots, |d| {
+            d.remove_many(&roots)?;
+            d.insert(parent, index.saturating_sub(earlier), group)
+        })?;
         sel.set([id]);
         Ok(id)
     })?;

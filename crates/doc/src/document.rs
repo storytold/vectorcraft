@@ -861,8 +861,7 @@ impl Document {
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
-        let templates = self.templates_with_source(&places);
-        let before = (!templates.is_empty()).then(|| self.clone());
+        let before = self.before_losing_sources(places.keys().map(Vec::as_slice));
         let node = if needs_path {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
             let mut inputs = vec![None; ids.len()];
@@ -888,19 +887,45 @@ impl Document {
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
         self.index.clear();
-        if let Some(before) = before
+        self.refuse_lost_sources(before)?;
+        Ok(id)
+    }
+
+    /// Run `edit`, which takes the nodes `ids` names from where they are, under the rule of
+    /// [`Document::wrap`]: when that takes the last source a Template Repeater around them can place,
+    /// it fails and the document is as it was before `edit`. An error of `edit` is returned as it is,
+    /// with what `edit` changed left in place.
+    pub fn keep_template_sources<T, E: From<DocError>>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let paths = self.index_paths(ids.iter().copied());
+        let before = self.before_losing_sources(paths.values().filter_map(|path| path.split_last()).map(|(_, up)| up));
+        let made = edit(self)?;
+        self.refuse_lost_sources(before)?;
+        Ok(made)
+    }
+
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place, with
+    /// a copy of the document. `None` when there are none.
+    fn before_losing_sources<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Option<(Vec<NodeId>, Self)> {
+        let templates = self.templates_with_source(parents);
+        (!templates.is_empty()).then(|| (templates, self.clone()))
+    }
+
+    /// Fail and restore the document of `before` ([`Self::before_losing_sources`]) when one of its
+    /// Template Repeaters has no source to place now.
+    fn refuse_lost_sources(&mut self, before: Option<(Vec<NodeId>, Self)>) -> Result<(), DocError> {
+        if let Some((templates, before)) = before
             && !self.templates_keep_source(&templates)
         {
             *self = before;
             return Err(DocError::Invalid("the Template Repeater around these objects needs a named source with positive width and height".into()));
         }
-        Ok(id)
+        Ok(())
     }
 
-    /// The Template Repeaters that hold the nodes `places` lists and have a source to place.
-    fn templates_with_source(&self, places: &Places) -> Vec<NodeId> {
+    /// The Template Repeaters at or above the index paths `parents` that have a source to place.
+    fn templates_with_source<'a>(&self, parents: impl Iterator<Item = &'a [usize]>) -> Vec<NodeId> {
         let mut around = BTreeMap::new();
-        for up in places.keys() {
+        for up in parents {
             let mut nodes = &self.layers;
             for &i in up {
                 let Some(node) = nodes.get(i) else { break };

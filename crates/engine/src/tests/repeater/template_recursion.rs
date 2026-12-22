@@ -209,6 +209,37 @@ fn wrapping_a_templates_only_source_is_refused() {
 }
 
 #[test]
+fn commands_that_take_a_templates_only_source_into_a_new_object_are_refused() {
+    let mut s = session();
+    let [below, spare] = [60.0, 50.0].map(|side| rect(&mut s, 200.0, 0.0, side, side));
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let outer = tile_repeater(&mut s, &[below, spare, art]);
+
+    // The source is the top object, which leaves its place to become the mask or the envelope.
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [spare.0, art.0]}));
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, spare.0, art.0]}));
+    refused_by_template(&mut s, "object.envelope.makeWithTopObject", &json!({"ids": [spare.0, art.0]}));
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [art.0]}));
+    refused_by_template(&mut s, "livePaint.make", &json!({"ids": [art.0]}));
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    let paint = id_of(&s.execute("livePaint.make", &json!({"ids": [outside.0]})).unwrap());
+    for command in ["livePaint.make", "livePaint.merge"] {
+        refused_by_template(&mut s, command, &json!({"ids": [paint.0, art.0]}));
+    }
+    refused_by_template(&mut s, "shaper.scribble", &json!({"ids": [art.0], "points": [[195, 5], [215, 5]]}));
+    select(&mut s, &[spare, art]);
+    refused_by_template(&mut s, "addon.arrange.groupOverlapping", &json!({}));
+
+    // With another source for the area, the top object becomes the mask.
+    name(&mut s, spare, "Tile");
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [spare.0, art.0]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(spare).unwrap().extras().mask.is_some());
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
 fn grouping_checks_every_template_that_had_a_source() {
     let mut s = session();
     let sources = [0.0, 20.0, 40.0].map(|x| {
