@@ -827,6 +827,43 @@ fn a_transform_group_is_named_where_it_prints_when_there_is_no_room_to_decode_a_
     }
 }
 
+/// The blur of a type frame draws the pattern that fills the frame. If there is no room to decode
+/// the image in the pattern, the print notes the loss. The type itself has no raster effect.
+#[test]
+fn an_image_in_the_pattern_of_a_blurred_type_frame_is_named_when_there_is_no_room_to_decode_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let mut png = vec![];
+    image::RgbImage::from_pixel(18, 11, image::Rgb([142, 63, 29])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let r = s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Ab", "area": {"width": 50, "height": 40}})).unwrap();
+    let frame = NodeId(r["id"].as_u64().unwrap());
+    s.edit("Paint the type frame", |d, _| {
+        // Nothing has decoded the image yet.
+        let blob = vectorcraft_doc::ImageBlob::new("image/png", png);
+        let key = blob.content_key();
+        d.images.insert(key.clone(), blob);
+        let im = vectorcraft_doc::ImageObject {
+            key,
+            width: 18,
+            height: 11,
+            xf: Default::default(),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = vectorcraft_doc::Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::Image(Box::new(im)));
+        d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]));
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = d.node_mut(frame).map(|n| &mut n.kind) else { panic!("not type") };
+        let mut paint = vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), vectorcraft_color::Paint::None, 0.0);
+        paint.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        t.type_path_paint = Some(Box::new(paint));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(vectorcraft_render::with_decode_room(0, || live_print_notes(&mut s, "1")), 1, "without room");
+    assert_eq!(live_print_notes(&mut s, "1"), 0, "with room");
+}
+
 /// A staged image that a later effect cannot decode counts even when the document already stores
 /// the same pixels without showing them anywhere.
 #[test]
