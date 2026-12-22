@@ -419,3 +419,48 @@ fn a_value_typed_for_the_same_shape_is_kept_when_direct_selected_anchors_change(
     p.frame();
     assert_eq!(p.value_role("Angle", Role::SPIN_BUTTON).as_deref(), Some("10°"), "3+7 is committed to the same rectangle");
 }
+
+fn figures(cmd: &str) -> (VectorcraftApp, Value, Value) {
+    two(cmd, json!({"x": 0, "y": 0, "width": 80, "height": 60}), json!({"x": 100, "y": 0, "width": 80, "height": 60}))
+}
+
+#[test]
+fn an_unfinished_arrow_or_gear_value_does_not_reach_another_one() {
+    for (cmd, name, shown, seven) in [
+        ("shape.arrow", "Shaft", "40%", "7%"),
+        ("shape.arrow", "Head", "40%", "7%"),
+        ("shape.gear", "Teeth", "12", "7"),
+        ("shape.gear", "Depth", "20%", "7%"),
+    ] {
+        let (app, a, b) = figures(cmd);
+        check_field(app, crate::panels::transform::show, &a, &b, name, shown, seven);
+    }
+}
+
+/// #3865: a gear's Teeth typed in the Transform panel give the selected gear that many teeth, as one undo step, and a
+/// heart shows its corner radius under a heading of its own.
+#[test]
+fn a_gears_teeth_typed_in_the_transform_panel_change_the_gear() {
+    let (mut app, gear, _) = figures("shape.gear");
+    app.run("select.set", json!({"ids": [gear]})).unwrap();
+    let teeth = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.doc.node(vectorcraft_doc::NodeId(gear.as_u64().unwrap())).and_then(|n| n.live_shape()?.figure())
+    };
+    let steps = app.session.active().unwrap().history.undo.len();
+    let mut p = Panel::new(app, crate::panels::transform::show);
+    p.click_role("Teeth", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("20");
+    p.key(Key::Enter, Modifiers::NONE);
+    p.frame();
+    assert!(matches!(teeth(&p.app()), Some(Figure::Gear { teeth: 20, .. })), "{:?}", teeth(&p.app()));
+    assert_eq!(p.app().session.active().unwrap().history.undo.len(), steps + 1);
+    assert_eq!(p.value_role("Teeth", Role::SPIN_BUTTON).as_deref(), Some("20"));
+    let (mut app, heart, _) = figures("shape.heart");
+    app.run("select.set", json!({"ids": [heart]})).unwrap();
+    let mut p = Panel::new(app, crate::panels::transform::show);
+    p.frame();
+    let shown = p.read_out();
+    assert!(shown.iter().any(|t| t.ends_with(" Heart Properties:")) && shown.iter().any(|t| t.ends_with(" Single Corner Radius")), "{shown:?}");
+}
