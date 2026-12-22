@@ -107,8 +107,8 @@ struct PixelDraw<'a, 'f> {
     space: &'a effects::PixelSpace,
 }
 
-/// The work allowances that the live and coverage draws share.
-type BitmapWork = (u64, u64, u64, u64, u64, u32);
+/// The work allowances that draws of the same content share ([`Renderer::draw_work`]).
+type DrawWork = (u64, u64, u64, u64, u64, u32);
 
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
@@ -987,7 +987,7 @@ impl Renderer {
         if (f.neutral_editor_marks || f.editor_probe.is_some()) && crate::proof::raster_can_hold_editor_marks(f, n) {
             f.editor_reference.hash(&mut h);
             if let Some(probe) = f.editor_probe {
-                (probe, f.blending_editor_marks).hash(&mut h);
+                (probe, f.blending_editor_marks, f.neutral_editor_marks).hash(&mut h);
             }
         }
         // Cached effects can include dashed strokes drawn as solid lines.
@@ -1250,17 +1250,17 @@ impl Renderer {
     fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
-        let before = self.bitmap_work();
+        let before = self.draw_work();
         let band = self.rasterize_band;
         let live_opts = crate::RenderOptions { coverage_opacity: false, ..opts.clone() };
         draw(self, &live_opts);
-        let live_work = self.bitmap_work();
+        let live_work = self.draw_work();
         let live_band = self.rasterize_band;
-        self.set_bitmap_work(before);
+        self.set_draw_work(before);
         self.rasterize_band = band;
         let coverage = draw(self, opts);
-        let (symbols, stacks, band_symbols, band_stacks, band_pixels, twice_drawn) = self.bitmap_work();
-        self.set_bitmap_work((
+        let (symbols, stacks, band_symbols, band_stacks, band_pixels, twice_drawn) = self.draw_work();
+        self.set_draw_work((
             symbols.max(live_work.0),
             stacks.max(live_work.1),
             band_symbols.max(live_work.2),
@@ -1276,13 +1276,13 @@ impl Renderer {
         coverage
     }
 
-    /// Save the counters shared by the Bitmap's two passes.
-    fn bitmap_work(&self) -> BitmapWork {
+    /// Save the counters that two draws of the same content start from.
+    pub(crate) fn draw_work(&self) -> DrawWork {
         (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn)
     }
 
-    /// Restore the counters shared by the Bitmap's two passes.
-    fn set_bitmap_work(&mut self, work: BitmapWork) {
+    /// Restore the counters [`Self::draw_work`] saved.
+    pub(crate) fn set_draw_work(&mut self, work: DrawWork) {
         (self.symbol_nodes, self.stack_work, self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels, self.twice_drawn) = work;
     }
 
@@ -1849,25 +1849,17 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
-                let f = &*frame;
-                let layered = fl.opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal;
-                if layered {
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
-                }
-                ctx.set_transform(f.view);
-                if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                    && g.contour().is_some()
-                {
-                    self.draw_contour(ctx, f, g, ig, rule, true);
-                } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut self.stats.contour_fallbacks) {
-                    ctx.set_fill_rule(fill_rule(rule));
-                    Self::fill_effect_path(ctx, f, ig);
-                }
-                if layered {
-                    ctx.pop_layer();
-                }
+                self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || ig.bounding_box(), &mut |r, ctx, f| {
+                    ctx.set_transform(f.view);
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        r.draw_contour(ctx, f, g, ig, rule, true);
+                    } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut r.stats.contour_fallbacks) {
+                        ctx.set_fill_rule(fill_rule(rule));
+                        Self::fill_effect_path(ctx, f, ig);
+                    }
+                });
             }
             AppearanceItem::Stroke(st) => {
                 if st.width <= 0.0 {
