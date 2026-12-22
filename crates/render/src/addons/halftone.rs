@@ -116,6 +116,7 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     let brushes = BrushLookup::default();
     let rules = Rules {
         below: ht.clip || !ht.invert,
+        fills_clips: ht.invert,
         dot_reach: ht.dot_reach(),
         shadows: !ht.clip,
         whole: &|s| draws_whole(doc, &brushes, s),

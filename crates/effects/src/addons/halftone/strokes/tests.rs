@@ -31,7 +31,7 @@ fn group(id: u64, children: Vec<Node>) -> Node {
     Node::group(NodeId(id), children.into_iter().map(Arc::new).collect())
 }
 
-const RULES: Rules = Rules { below: true, dot_reach: 0.0, shadows: false, whole: &|_| true, brush_reach: &|_| 0.0 };
+const RULES: Rules = Rules { below: true, fills_clips: false, dot_reach: 0.0, shadows: false, whole: &|_| true, brush_reach: &|_| 0.0 };
 
 fn apart(nodes: Vec<Node>) -> Unstroked {
     without_white_strokes(&Document::new(100.0, 100.0), nodes, &RULES)

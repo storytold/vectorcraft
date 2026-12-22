@@ -323,6 +323,49 @@ fn inverted_dots_without_a_clip_outline_draw_white_strokes_above_them() {
 }
 
 #[test]
+fn inverted_dots_in_the_empty_part_of_a_clip_group_do_not_hide_a_white_stroke() {
+    let path = |id: u64, r: Rect, items| Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance { items, ..Default::default() }));
+    let mark = path(2, Rect::new(5.0, 5.0, 20.0, 20.0), vec![fill(Color::BLACK)]);
+    let stroke = path(4, Rect::new(50.0, 50.0, 80.0, 80.0), vec![white_stroke()]);
+    let away = path(5, Rect::new(150.0, 150.0, 180.0, 180.0), vec![white_stroke()]);
+    let clip = |frame, extra: &[Arc<Node>]| {
+        let children = [&[path(1, Rect::new(0.0, 0.0, 100.0, 100.0), frame), mark.clone()], extra].concat();
+        Node::new(NodeId(3), vectorcraft_doc::NodeKind::Group { children, clip: true })
+    };
+    let mut black = white_stroke();
+    if let AppearanceItem::Stroke(s) = &mut black {
+        s.paint = Paint::solid(Color::BLACK);
+    }
+    let mut d = Document::new(200.0, 200.0);
+    let art = clip(vec![], std::slice::from_ref(&stroke));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+    let symbol = Node::new(NodeId(6), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    for (invert, below, above) in [(true, 1, 1), (false, 2, 0)] {
+        let ht = Halftone::from_params(&json!({"clip": true, "invert": invert}));
+        let (region, scale) = ht.plan(Rect::new(0.0, 0.0, 100.0, 100.0)).unwrap();
+        // A filled mark with its black stroke moved out around the white one.
+        let mut moved = black.clone();
+        let out = vectorcraft_effects::new_effect("path.offsetPath", &json!({"offset": 80})).unwrap();
+        moved.effects_mut().push(out);
+        let ringed = path(8, Rect::new(5.0, 5.0, 20.0, 20.0), vec![fill(Color::BLACK), moved]);
+        let arts = [
+            vec![(*stroke).clone(), (*ringed).clone()],
+            vec![clip(vec![], &[]), (*stroke).clone()],
+            vec![(*stroke).clone(), clip(vec![], &[])],
+            vec![(*stroke).clone(), clip(vec![black.clone()], &[])],
+            vec![symbol.clone()],
+            vec![(*stroke).clone(), (*path(7, Rect::new(0.0, 0.0, 100.0, 100.0), vec![black.clone()])).clone()],
+        ];
+        for (case, mut nodes) in arts.into_iter().enumerate() {
+            nodes.push((*away).clone());
+            let read = super::read(&d, nodes, &ht, region, scale, false).unwrap();
+            assert_eq!((read.below.len(), read.above.len()), (below, above), "invert {invert}, art {case}");
+            assert!(!read.above.iter().any(|n| n.visual_bounds().unwrap().x1 > 100.0), "the stroke outside stays below, art {case}");
+        }
+    }
+}
+
+#[test]
 fn art_that_is_only_a_white_stroke_draws_that_stroke() {
     let d = Document::new(200.0, 200.0);
     for params in screens().into_iter().chain([json!({"frequency": 18, "invert": true, "clip": false})]) {
@@ -403,7 +446,8 @@ fn a_brushed_white_stroke_is_kept_when_the_brush_paints_in_its_color() {
 
     // Changing the brush invalidates the cached halftone.
     let n = halftoned_star(vec![fill(Color::BLACK), AppearanceItem::Stroke(brushed("Charcoal"))], json!({"frequency": 18}));
-    let stroked = |d: &Document| art(d, &n).unwrap().children().unwrap().iter().any(|c| c.appearance.stroke().is_some());
+    let brushed_stroke = |c: &Arc<Node>| c.appearance.stroke().is_some_and(|s| s.brush.is_some());
+    let stroked = |d: &Document| art(d, &n).unwrap().children().unwrap().iter().any(brushed_stroke);
     assert!(stroked(&d));
     assert!(!stroked(&gradient_doc));
     let mut library = vectorcraft_brush::library(&d);
