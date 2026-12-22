@@ -2123,6 +2123,7 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
                 None
             } else {
                 let mut recorded = report.clone();
+                sanitize_folder_failure(&mut recorded);
                 if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
                     sanitize_folder_failures(rows);
                 }
@@ -2137,13 +2138,18 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
 /// details of the automation or script scope that performed the load.
 fn sanitize_folder_failures(rows: &mut [Value]) {
     for row in rows {
-        if let Some(why) = row.get("error").and_then(Value::as_str) {
-            if why.starts_with("automation path rejected:") || why.starts_with("automation filesystem access is not granted:") {
-                row["error"] = json!("Automation file access denied.");
-            } else if why.starts_with("Script file access denied:") {
-                row["error"] = json!("Script file access denied.");
-            }
-        }
+        sanitize_folder_failure(row);
+    }
+}
+
+fn sanitize_folder_failure(row: &mut Value) {
+    let Some(why) = row.get("error").and_then(Value::as_str) else { return };
+    // The opened-file check can prefix a denial with its path when that file cannot be named.
+    let matches = |prefix: &str| why.starts_with(prefix) || why.contains(&format!(": {prefix}"));
+    if matches("automation path rejected:") || matches("automation filesystem access is not granted:") {
+        row["error"] = json!("Automation file access denied.");
+    } else if matches("Script file access denied:") {
+        row["error"] = json!("Script file access denied.");
     }
 }
 
