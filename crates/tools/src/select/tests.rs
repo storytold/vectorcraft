@@ -1127,6 +1127,27 @@ fn a_move_from_inside_lands_the_nearest_anchor_on_a_path() {
     assert_eq!(label, None);
 }
 
+/// Snap Moved Objects by Nearest Point: the slanted edge of a triangle lands on the corner of an image
+/// that is not turned, where no bounds line up.
+#[test]
+fn a_move_from_inside_lands_its_edge_on_the_corner_of_an_upright_image() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut d = with_lines(d, &[]);
+    let xf = craft_geom::Affine::translate((300.0, 165.0));
+    let image =
+        vectorcraft_doc::ImageObject { key: "k".into(), width: 160, height: 160, xf, link: None, placement: Default::default(), pixels: None };
+    let (l, n) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(n, vectorcraft_doc::NodeKind::Image(Box::new(image)))).unwrap();
+    // The middle (170, 165) of the edge from (200, 130) to (140, 200) comes to 1.5 pt from the corner.
+    let short = Vec2::new(70.0, 60.0).normalize() * 1.5;
+    let by = (130.0 - short.x, -short.y);
+    let (m, label) = moved_from_inside(&d, id, (140.0, 140.0), by, Mods::default(), true);
+    assert!(moved_by(m, (130.0, 0.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("corner"));
+    let (m, _) = moved_from_inside(&d, id, (140.0, 140.0), by, Mods::default(), false);
+    assert!(moved_by(m, by), "{m:?} with the option off");
+}
+
 /// Snap Moved Objects by Nearest Point: of the bounds lining up with other art and the art landing on
 /// it, the nearer happens, and the bounds line up when both are as near. With one axis in line, the
 /// art also slides along the other onto other art.

@@ -43,7 +43,8 @@ impl MovedArt {
         let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let symbols = doc.symbol_boxes();
         let mut art = Self::default();
-        each_selected(&doc.layers, &selected, &mut |n| art.push(n, &symbols));
+        let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+        each_selected(&doc.layers, &selected, &shown, &mut |n| art.push(n, &symbols));
         art.index()
     }
 
@@ -71,26 +72,26 @@ impl MovedArt {
     }
 }
 
-/// Pass each visible node of `nodes` that is `selected`, and everything the canvas shows inside it, to
-/// `f` once.
-fn each_selected<F: FnMut(&Node)>(nodes: &[Arc<Node>], selected: &HashSet<NodeId>, f: &mut F) {
-    for n in nodes.iter().filter(|n| n.visible) {
+/// Pass each node of `nodes` that is `selected`, and everything inside it, to `f` once: only what is
+/// `shown`, and not the contents of envelopes.
+fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Node)>(nodes: &[Arc<Node>], selected: &HashSet<NodeId>, shown: &S, f: &mut F) {
+    for n in nodes.iter().filter(|n| shown(n)) {
         if selected.contains(&n.id) {
-            each_shown(n, f);
+            each_shown(n, shown, f);
         } else if let Some(children) = n.children() {
-            each_selected(children, selected, f);
+            each_selected(children, selected, shown, f);
         }
     }
 }
 
-/// Pass `n` and everything visible inside it to `f`, but the contents of envelopes.
-fn each_shown<F: FnMut(&Node)>(n: &Node, f: &mut F) {
-    if !n.visible {
+/// Pass `n` and everything inside it that is `shown` to `f`, but the contents of envelopes.
+fn each_shown<S: Fn(&Node) -> bool, F: FnMut(&Node)>(n: &Node, shown: &S, f: &mut F) {
+    if !shown(n) {
         return;
     }
     f(n);
     if !matches!(n.kind, NodeKind::Envelope { .. }) {
-        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, f)));
+        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, shown, f)));
     }
 }
 
@@ -156,7 +157,10 @@ impl Nearby {
     fn of(t: &Targets, b: Rect, reach: f64) -> Option<Self> {
         let b = b.inflate(reach, reach);
         let points = within(&t.points, |p| p.0.x, b.center().x, b.width() / 2.0);
-        let points: Vec<_> = points.iter().filter(|(p, kind)| lands_on(*kind) && (b.y0..=b.y1).contains(&p.y)).copied().collect();
+        let mut points: Vec<_> = points.iter().filter(|(p, kind)| lands_on(*kind) && (b.y0..=b.y1).contains(&p.y)).copied().collect();
+        let corners = t.upright_corners.iter().filter(|p| (b.x0..=b.x1).contains(&p.x) && (b.y0..=b.y1).contains(&p.y));
+        points.extend(corners.map(|p| (*p, Kind::Corner)));
+        points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
         let meets = |s: &Rect| s.x0 <= b.x1 && b.x0 <= s.x1 && s.y0 <= b.y1 && b.y0 <= s.y1;
         let segments: Vec<_> = t.segments.iter().filter(|(s, _)| meets(s)).copied().collect();
         (!points.is_empty() || !segments.is_empty()).then_some(Self { points, segments })
@@ -367,8 +371,8 @@ mod tests {
     }
 
     /// The moved art is the anchors and edges of the visible paths in the selection, compound paths
-    /// and groups included, and the corners of an image. A hidden path in it, the bent contents of
-    /// an envelope and art that is not selected are left out.
+    /// and groups included, and the corners of an image. A hidden path in it, a guide object while the
+    /// guides are hidden, the bent contents of an envelope and art that is not selected are left out.
     #[test]
     fn moved_art_is_what_the_selection_shows() {
         use crate::testutil::{cx, paint};
@@ -402,7 +406,11 @@ mod tests {
         let xf = craft_geom::Affine::translate((300.0, 0.0));
         let image = ImageObject { key: "k".into(), width: 20, height: 10, xf, link: None, placement: Default::default(), pixels: None };
         let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
-        let group = Node::group(d.alloc_id(), [ring, hidden, bent, image].map(Arc::new).to_vec());
+        let mut guide = square(&mut d, 150.0);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let group = Node::group(d.alloc_id(), [ring, hidden, bent, image, guide].map(Arc::new).to_vec());
         let id = group.id;
         d.insert(Some(l), 0, group).unwrap();
         let other = square(&mut d, 400.0);
@@ -410,7 +418,9 @@ mod tests {
 
         let (mut s, p) = (Selection::default(), paint());
         s.add(id);
-        let art = MovedArt::of(&cx(&d, &s, &p));
+        let shown = MovedArt::of(&cx(&d, &s, &p));
+        assert_eq!((shown.points.len(), shown.segments.len()), (16, 12), "the guide object too");
+        let art = MovedArt::of(&ToolContext { guides_visible: false, ..cx(&d, &s, &p) });
         let mut points: Vec<_> = art.points.iter().map(|(p, k)| (p.x, p.y, k.label())).collect();
         points.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let (a, c) = ("anchor", "corner");

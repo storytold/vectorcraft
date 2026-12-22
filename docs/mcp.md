@@ -15306,10 +15306,13 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up
-  as described and its art does not land. A selection grabbed by an anchor or by its edge lands that point, with this on
-  or off. The contents of an envelope do not count as anchors or edges of the selection, and with View › Snap to Grid (unless Prioritize Snap Targets Over Grid is on) or Snap to Pixel on, the
-  move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
+  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
+  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. The
+  search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
+  of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  `moving` option on, the move snaps to the grid or to whole pixels instead. A value other than `true` or `false` (a
+  boolean or that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path

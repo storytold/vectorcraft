@@ -95,6 +95,9 @@ pub struct Targets {
     /// moved by an anchor or landing by their nearest one ([`Self::for_move_by_anchor`]) and a
     /// transform tool's reference point ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
+    /// The corners of boxes that are not turned ([`box_corners`]), which only moved art lands on
+    /// ([`Self::snap_moved_art`]), at most [`BUDGET`]: any other snap lines up with their edges.
+    pub(super) upright_corners: Vec<Point>,
     /// Segments whose middle alone is a target ([`Self::midpoint`]), with their control bounds: the
     /// sides of a turned box ([`box_corners`]), and the path segments for a measurement and a
     /// dragged direction handle ([`Gather::Midpoints`]).
@@ -1152,7 +1155,8 @@ impl Targets {
             }
             let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
             let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
-            let corners = boxes.then(|| box_corners(n, &symbols)).flatten().filter(|c| turned(*c));
+            let all_corners = boxes.then(|| box_corners(n, &symbols)).flatten();
+            let corners = all_corners.filter(|c| turned(*c));
             if let Some(v) = visible {
                 let reach = with_corners(b, corners);
                 if reach.intersect(v).area() <= 0.0 && !v.contains(reach.center()) {
@@ -1205,6 +1209,11 @@ impl Targets {
                 if matches!(gather, Gather::Midpoints | Gather::Segments | Gather::Drawing) {
                     t.push_box_sides(corners);
                 }
+            } else if let Some(corners) = all_corners
+                && gather == Gather::Segments
+                && t.upright_corners.len() < BUDGET
+            {
+                t.upright_corners.extend(corners);
             }
             add_rect(&mut t, b, Kind::Edge);
             if n.is_guide() {
