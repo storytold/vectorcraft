@@ -25,7 +25,11 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
-pub use fx::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use fx::{
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
+    without_rasterize_band_fallbacks,
+};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -368,6 +372,9 @@ pub struct Renderer {
     banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
+    /// Knockout elements drawn once per pass that hold what is being drawn (see
+    /// [`Self::draw_knockout`]).
+    knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by

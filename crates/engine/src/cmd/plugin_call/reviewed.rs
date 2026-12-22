@@ -794,6 +794,7 @@ pub(super) const ALLOWED: &[&str] = &[
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
+    "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",
     "addon.type.fontSheet",
     "addon.type.numbers",

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::hsb_to_rgb;
 
 use super::color_balance::{Adjust, percent_row};
+use super::color_context::OwnerProfiles;
 use super::color_picker::ColorDialogs;
 use crate::VectorcraftApp;
 
@@ -49,7 +50,8 @@ fn intensity_rail(x: f32) -> Srgba {
     Srgba::rgb(r, g, b)
 }
 
-fn rows() -> Vec<Param> {
+/// The Intensity row, whose rail is the same sRGB colors in every drawing.
+fn rows(_: &OwnerProfiles) -> Vec<Param> {
     vec![
         Param::custom("intensity", tl!("Intensity"), |ui, fields, _cx| {
             // The rail runs from grey to a fully saturated colour.

@@ -738,7 +738,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
-        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
+        warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
         warnings.extend(bitmap_notes);
@@ -812,7 +812,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
-    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
+    warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -830,16 +830,19 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
-/// came from preparing the raster effects of all of `art`, and count only when the art over the
-/// printed `areas` reports one too. Later fallbacks came from drawing what prints.
-fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64) -> Option<String> {
+/// come from preparing the raster effects of all of `art`, and count only when the art over the
+/// printed `areas`, extended by 1 pt on each side for vector printing only, reports one too.
+/// Later fallbacks come from drawing what prints.
+fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool) -> Option<String> {
     // The export helper interprets no regions as the whole document. An empty print layout
     // instead means that no artwork was printed.
     if areas.is_empty() {
         return None;
     }
-    let printed =
-        vectorcraft_render::rasterize_band_fallbacks() != flattened || flattened != before && super::fileio::rasterize_band_fallback_over(art, areas);
+    // Vector pages write objects within 1 pt of their area.
+    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
+    let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
