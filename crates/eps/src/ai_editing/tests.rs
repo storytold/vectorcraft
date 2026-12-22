@@ -5928,6 +5928,58 @@ fn insert_aki_comes_back() {
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
+/// Type with its kerning at 0 or optical comes back with it: such a run writes key 11 as 0 or 2, a
+/// run with the font's own kerning writes none, and nothing is reported. Any other kerning value is
+/// reported, and the run writes no key 11. A run with both a value of 0 and Optical is written as 0
+/// and reported.
+#[test]
+fn kerning_turned_off_or_optical_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let plain = style(40.0, Color::BLACK);
+    let off = CharStyle { kerning: Some(0.0), ..plain.clone() };
+    let optical = CharStyle { optical_kerning: true, ..plain.clone() };
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    for (y, runs) in [(50.0, vec![("AV", &off), ("AV", &plain)]), (120.0, vec![("AVA", &optical)])] {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, y), "", plain.clone());
+        t.runs = runs.into_iter().map(|(text, st)| TextRun::new(text, st.clone())).collect();
+        let n = text_node(&mut doc, t);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    let texts = |d: &Document| -> Vec<TextObject> {
+        d.layers[0].children().unwrap().iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((**t).clone()) } else { None }).collect()
+    };
+    let kernings: Vec<Vec<_>> =
+        texts(&back).iter().map(|t| t.runs.iter().map(|r| (r.text.clone(), r.style.kerning, r.style.optical_kerning)).collect()).collect();
+    let run = |text: &str, kerning: Option<f64>, optical: bool| (text.to_string(), kerning, optical);
+    assert_eq!(kernings, [vec![run("AV", Some(0.0), false), run("AV", None, false)], vec![run("AVA", None, true)]]);
+    let origins = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (r3(g.origin.x), r3(g.origin.y))).collect::<Vec<_>>()
+    };
+    for (written, read) in texts(&doc).iter().zip(&texts(&back)) {
+        assert_eq!(origins(read), origins(written), "{:?}", written.plain_text());
+    }
+    let decoded = text_document(&program(&doc));
+    assert_eq!((decoded.matches("/11 0 ").count(), decoded.matches("/11 2 ").count()), (1, 1), "{decoded}");
+    // A value other than 0 is left out, with Optical under it, and a 0 takes the place of Optical;
+    // each is reported.
+    for (kerning, optical, read) in [(-80.0, false, None), (-80.0, true, None), (0.0, true, Some(0.0))] {
+        let mut lossy = doc.clone();
+        let id = lossy.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.kerning = Some(kerning);
+            t.runs[0].style.optical_kerning = optical;
+        }
+        assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{kerning} {optical}");
+        let first = texts(&read_back(&lossy))[0].runs[0].style.clone();
+        assert_eq!((first.kerning, first.optical_kerning), (read, false), "{kerning} {optical}");
+    }
+}
+
 /// Character Rotation comes back on each run, either way, and a run without it stays upright, with
 /// nothing reported. A whole turn, or one eight decimals round to it, reads back as 0, and a turn
 /// of many revolutions as its remainder; both are reported.
