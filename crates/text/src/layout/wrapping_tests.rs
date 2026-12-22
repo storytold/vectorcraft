@@ -572,7 +572,9 @@ fn mojikumi_halves_the_em_along_the_line() {
         assert!(near(quarter, em * 0.25), "vertical {vertical}: {quarter}");
         let mut halved = glyphs.clone();
         assert_eq!(super::vertical::halve_punctuation(&mut halved, vertical), [true, false, true]);
-        assert!(halved.iter().all(|g| near(g.adv, 10.0 - em * 0.5)), "vertical {vertical}");
+        for g in &halved {
+            assert!(near(g.adv, 10.0 - em * 0.5), "vertical {vertical}, {}: {}", g.ch, g.adv);
+        }
         let mut shared = glyphs.clone();
         assert_eq!(super::vertical::compress_punctuation(&mut shared, vertical), [true, false, false]);
         assert!(near(shared[0].adv, 10.0 - em * 0.5), "」 before 「 loses its half: {}", shared[0].adv);

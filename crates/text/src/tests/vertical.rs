@@ -669,9 +669,9 @@ fn tracking_spaces_upright_marks_without_moving_them_off_the_centre_line() {
 }
 
 /// The distance from each upright letter of "HHHH" in style `st` to the next, down the column.
-fn upright_steps(db: &FontDb, st: CharStyle) -> Vec<f64> {
+fn upright_steps(db: &FontDb, st: CharStyle) -> [f64; 3] {
     let l = layout(db, &vertical_styled("HHHH", CharStyle { standard_vertical_roman: true, ..st }));
-    (0..3).map(|i| ink(&l, i + 1).center().y - ink(&l, i).center().y).collect()
+    [0, 1, 2].map(|i| ink(&l, i + 1).center().y - ink(&l, i).center().y)
 }
 
 /// Letters standing upright in vertical type follow each other by their height: an em at the
@@ -692,7 +692,9 @@ fn upright_letters_are_spaced_by_their_vertical_scale() {
         (100.0, 50.0, -800.0, 10.0),
     ] {
         let steps = upright_steps(FontDb::global(), CharStyle { size: 100.0, h_scale, v_scale, tracking, ..CharStyle::default() });
-        assert!(steps.iter().all(|s| (s - want).abs() < 1e-6), "{h_scale}% wide, {v_scale}% high, tracking {tracking}: {steps:?}, not {want}");
+        for step in steps {
+            assert!((step - want).abs() < 1e-6, "{h_scale}% wide, {v_scale}% high, tracking {tracking}: {steps:?}, not {want}");
+        }
     }
 }
 
@@ -702,9 +704,10 @@ fn upright_letters_are_spaced_by_their_vertical_scale() {
 #[test]
 fn a_scaled_upright_letter_keeps_its_place_in_its_cell() {
     use vectorcraft_doc::{CharPosition, ScriptMetrics};
-    let text = "Hg§Å";
+    let text = "Hx§Å";
     let lay = |st: CharStyle| layout(FontDb::global(), &vertical_styled(text, CharStyle { size: 20.0, standard_vertical_roman: true, ..st }));
     let plain = lay(CharStyle::default());
+    assert_eq!(plain.glyphs.len(), 4);
     assert_own_cells(&plain, text, 0.5);
     let below = |l: &TextLayout, i: usize| (ink(l, i).y0 - l.glyphs[i].origin.y, ink(l, i).y1 - l.glyphs[i].origin.y);
     for (h_scale, v_scale) in [(50.0, 100.0), (250.0, 100.0), (100.0, 50.0), (100.0, 250.0), (60.0, 150.0)] {
@@ -792,7 +795,9 @@ fn tracking_takes_the_vertical_scale_with_the_fonts_vertical_metrics() {
     db.add_font(vertical_font(true).unwrap());
     let st = CharStyle { size: 100.0, v_scale: 50.0, tracking: 100.0, font_family: VERTICAL_FAMILY.into(), ..CharStyle::default() };
     let steps = upright_steps(&db, st);
-    assert!(steps.iter().all(|s| (s - 55.0).abs() < 0.01), "one em and 100/1000 of it at 50%: {steps:?}");
+    for step in steps {
+        assert!((step - 55.0).abs() < 0.01, "one em and 100/1000 of it at 50%: {steps:?}");
+    }
 }
 
 /// A hyphen drawn at a break between upright letters stands in a cell of its own like them, at the
