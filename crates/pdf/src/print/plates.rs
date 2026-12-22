@@ -468,7 +468,7 @@ impl<'a> Separator<'a> {
 /// Retain original paints for live blends and brush colorization before separating them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
     if let NodeKind::Blend { children, spec } = &mut node.kind {
-        vectorcraft_doc::blend::retain_plate_colors(children, spec);
+        vectorcraft_doc::blend::retain_plate_sources(children, spec);
     }
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
     let is_color_paint = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::Gradient(_));
@@ -1761,6 +1761,44 @@ mod mask_tests {
             let actual = positions(children, spec);
             assert_eq!(actual.len(), expected.len(), "{ink} plate");
             assert!(actual.iter().zip(&expected).all(|(a, b)| a.distance(*b) < 0.001), "{ink} plate");
+        }
+    }
+
+    #[test]
+    fn smooth_color_plate_measures_composite_overprint_strokes_after_scaling() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec, LineJoin, StrokeLayer};
+
+        for (size, gap, weight, colors, expected) in [(0.1, 2.0, 3.0, [0.5, 0.575], 19), (1.0, 100.0, 10.0, [1.0, 1.0], 8)] {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut key = |x, magenta| {
+                let path = shapes::rectangle(Rect::new(x, 20.0, x + size, 20.0 + size));
+                let mut appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::cmyk(0.0, magenta, 0.0, 0.0)), weight);
+                stroke.overprint = true;
+                stroke.join = LineJoin::Round;
+                appearance.items.push(AppearanceItem::Stroke(stroke));
+                Arc::new(Node::path(doc.alloc_id(), path, appearance))
+            };
+            let children = vec![key(20.0, colors[0]), key(20.0 + gap, colors[1])];
+            let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+            let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+            let id = blend.id;
+            doc.insert(doc.default_layer(), 0, blend.clone()).unwrap();
+            let plate = crate::print::plate_document(&doc, &process_plate("Cyan"), "Cyan");
+            let mut separated = plate.node(id).unwrap().clone();
+            let steps = |node: &Node| {
+                let NodeKind::Blend { children, spec } = &node.kind else { panic!("live blend keys") };
+                blend_steps(children, spec)
+            };
+            assert_eq!(steps(&blend), vec![expected]);
+            assert_eq!(steps(&separated), steps(&blend));
+
+            for node in [&mut blend, &mut separated] {
+                node.transform(Affine::scale_non_uniform(0.4, 0.25), false);
+            }
+            assert_eq!(steps(&separated), steps(&blend));
         }
     }
 

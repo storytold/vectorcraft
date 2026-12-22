@@ -126,6 +126,9 @@ pub struct BlendSpec {
     /// Source color differences for a temporary separation plate. Set before the keys are recolored.
     #[serde(skip)]
     pub plate_color_distances: Vec<Option<f64>>,
+    /// Composite keys for measuring Smooth Color after separation changes strokes and fills.
+    #[serde(skip)]
+    pub plate_source_keys: Vec<Arc<Node>>,
 }
 
 impl BlendSpec {

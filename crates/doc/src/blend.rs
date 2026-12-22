@@ -5575,7 +5575,10 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
         .enumerate()
         .map(|(i, w)| match w {
             [a, b] => match spec.plate_color_distances.get(i) {
-                Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => smooth_steps(a, b, *distance),
+                Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => {
+                    let (source_a, source_b) = spec.plate_source_keys.get(i).zip(spec.plate_source_keys.get(i + 1)).unwrap_or((a, b));
+                    smooth_steps(source_a, source_b, *distance)
+                }
                 _ => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
             },
             _ => 0,
@@ -5583,10 +5586,11 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
         .collect()
 }
 
-/// Retain the composite's Smooth Color differences before turning the keys into plate grays.
-pub fn retain_plate_colors(keys: &[Arc<Node>], spec: &mut BlendSpec) {
+/// Retain the composite keys and Smooth Color differences before turning the keys into plate grays.
+pub fn retain_plate_sources(keys: &[Arc<Node>], spec: &mut BlendSpec) {
     if matches!(spec.spacing, BlendSpacing::SmoothColor) {
         spec.plate_color_distances = keys.iter().zip(keys.iter().skip(1)).map(|(a, b)| color_distance(a, b)).collect();
+        spec.plate_source_keys = keys.to_vec();
     }
 }
 
@@ -13221,7 +13225,7 @@ mod tests {
         let inner = |x: f64, size: f64, end: Color| blend_of(key(x, size, cyan), key(x + size * 2.0, size, end), BlendSpacing::SmoothColor);
         let separated = |mut inner: Node| {
             let NodeKind::Blend { children, spec } = &mut inner.kind else { unreachable!() };
-            retain_plate_colors(children, spec);
+            retain_plate_sources(children, spec);
             for child in children {
                 Arc::make_mut(child).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
             }
@@ -13233,11 +13237,7 @@ mod tests {
         let plate = blend_of(separated(small), separated(large), BlendSpacing::Steps(3));
         let requested = |node: &Node| {
             let (keys, spec) = blend_parts(node).unwrap();
-            blend_expand(keys, spec)
-                .iter()
-                .filter_map(|node| blend_parts(node))
-                .map(|(keys, spec)| blend_steps(keys, spec))
-                .collect::<Vec<_>>()
+            blend_expand(keys, spec).iter().filter_map(|node| blend_parts(node)).map(|(keys, spec)| blend_steps(keys, spec)).collect::<Vec<_>>()
         };
         let expected = requested(&composite);
         assert!(expected.iter().any(|steps| steps == &[254]));
