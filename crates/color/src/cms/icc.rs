@@ -261,6 +261,12 @@ fn cicp_curves(bytes: &[u8], p: &Profile) -> Option<[Curve; 3]> {
     craft_cms::builtin::cicp_rgb(1, u16::from(*tag.get(9)?), false)?.trc
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread compared a whole profile with a built-in press.
+    pub(super) static PRESS_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether two CMYK profiles have the same paper and convert through the same tables. Curves that
 /// change nothing don't count.
 fn same_tables(a: &Profile, b: &Profile) -> bool {
@@ -373,14 +379,22 @@ impl IccProfile {
 
     /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
     /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
-    /// tables differently.
+    /// tables differently. They are compared once for each profile.
     pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
         *self.generated_cmyk.get_or_init(|| {
             let own = description(&self.profile).filter(|_| self.kind == ProfileKind::Cmyk)?;
             let name = super::BUILTIN_CMYK.into_iter().find(|name| *name == own)?;
+            #[cfg(test)]
+            PRESS_COMPARISONS.with(|count| count.set(count.get() + 1));
             let generated = Profile::parse(&super::builtin_icc_bytes(name).ok()?).ok()?;
             same_tables(&self.profile, &generated).then_some(name)
         })
+    }
+
+    /// Whether this is the profile generated for the built-in CMYK space `name`. One with another
+    /// description isn't compared.
+    pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
+        description(&self.profile) == Some(name) && self.builtin_cmyk() == Some(name)
     }
 
     /// The generated perceptual and saturation tables already map zero to press black.

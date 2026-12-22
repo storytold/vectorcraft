@@ -2697,3 +2697,55 @@ fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
         assert_eq!(kept, Some(picked), "the row keeps the picked value for {key}");
     }
 }
+
+/// The raster options Export As shows draw their custom background as the chosen format writes it, not as the CMYK
+/// document prints it, and their colors belong to the drawing that opened Export As while another one is in front.
+#[test]
+fn export_as_raster_options_draw_colors_for_the_chosen_format_and_drawing() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::export_as_raster_options_draw_colors_for_the_chosen_format_and_drawing") {
+        return;
+    }
+    let (app, _) = app();
+    let mut panel = Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        pump(app, ui.ctx());
+    });
+    panel.room(egui::vec2(1280.0, 1100.0));
+    let ctx = panel.ctx().clone();
+    // What the front drawing's profiles make of the picked color in a CMYK file.
+    let in_inks = |panel: &Panel| {
+        let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+        Color::from_hex(&raster_background_preview(&profiles, srgba(&VIVID)).to_hex()).unwrap()
+    };
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.app().run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let source_inks = in_inks(&panel);
+    panel.app().run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    panel.app().run("file.exportAs", json!({"format": "png"})).unwrap();
+    let dialogs = panel.app().dialogs().unwrap();
+    let export_as = dialog_id(super::super::export_as::KIND);
+    let set = |field: &str, value: Value| dialogs.with(|h| h.set_json_field(&ctx, export_as, field, value)).unwrap();
+    // Whether the background row draws the color as picked, and whether it draws it in the source drawing's inks.
+    let drawn = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        [VIVID, source_inks].map(|color| previews_of(panel, color) > 0)
+    };
+
+    set("background", json!(VIVID.to_hex()));
+    assert_eq!(drawn(&mut panel), [true, false], "PNG writes screen colors, so the background draws as picked");
+    set("format", json!("jpg"));
+    set("background", json!(VIVID.to_hex()));
+    set("colorModel", json!("rgb"));
+    assert_eq!(drawn(&mut panel), [true, false], "an RGB JPEG draws the background as picked");
+    set("colorModel", json!("cmyk"));
+    assert_eq!(drawn(&mut panel), [false, true], "a CMYK JPEG draws the background in its inks");
+
+    panel.app().run("file.new", json!({"width": 50, "height": 50, "colorMode": "cmyk"})).unwrap();
+    assert_ne!(in_inks(&panel).to_hex(), source_inks.to_hex(), "the drawing now in front prints the color differently");
+    assert_eq!(drawn(&mut panel), [false, true], "the background keeps the inks of the drawing that opened Export As");
+}
