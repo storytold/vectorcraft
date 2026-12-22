@@ -184,11 +184,12 @@ fn save_selection(app: &VectorcraftApp) -> Item {
         .into_iter()
         .map(|(label, id)| command(id, json!({}), label, crate::menus::enabled(app, id)))
         .collect();
-    let names: Vec<String> = app.session.active().map(|d| d.doc.saved_selections.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
-    if !names.is_empty() {
+    if let Some(st) = app.session.active()
+        && !st.doc.saved_selections.is_empty()
+    {
         rows.push(Item::Separator);
+        rows.extend(st.doc.saved_selections.iter().map(|selection| command(RECALL, json!({ "name": selection.name }), &selection.name, true)));
     }
-    rows.extend(names.into_iter().map(|name| command(RECALL, json!({ "name": name }), &name, true)));
     Item::Submenu(tl!("Save Selection").to_string(), rows)
 }
 
