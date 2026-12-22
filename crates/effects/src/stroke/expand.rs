@@ -219,7 +219,7 @@ impl Expander<'_> {
         self.dir = t0.normalize();
         // A nearly straight fold can still make a tight turn. Classify it on the
         // original curve before replacing it with straight segments.
-        let parts = if self.trim && !is_collinear(&c) { tight_parts(&c, self.half, cutoff, self.tol) } else { Vec::new() };
+        let parts = if is_collinear(&c) { Vec::new() } else { tight_parts(&c, self.half, cutoff, self.tol) };
         if parts.is_empty()
             && let Some(turns) = folds(&c, self.tol.min(cutoff))
         {
@@ -228,10 +228,8 @@ impl Expander<'_> {
                 self.line_joined(Join::Round, p);
             }
             self.join(Join::Round, t1, 0.0);
-        } else if self.trim {
-            self.curve_parts(&c, &parts);
         } else {
-            self.curve_parts(&c, &tight_parts(&c, self.half, cutoff, self.tol));
+            self.curve_parts(&c, &parts);
         }
         self.dir = t1.normalize();
         self.at = c.p3;
@@ -361,10 +359,15 @@ impl Expander<'_> {
     }
 }
 
+/// Whether the control points of `c` lie on one line, up to the rounding of a line that is rotated.
 fn is_collinear(c: &CubicBez) -> bool {
-    let chord = c.p3 - c.p0;
-    let (a, b) = (c.p1 - c.p0, c.p2 - c.p0);
-    if chord == Vec2::ZERO { a.cross(b) == 0.0 } else { chord.cross(a) == 0.0 && chord.cross(b) == 0.0 }
+    /// How far off the line rounding can put a point, as a share of the largest coordinate: each
+    /// rotated coordinate rounds three times, and a point and the line each differ from the start.
+    const ROUNDING: f64 = 16.0 * f64::EPSILON;
+    let vs = [c.p3 - c.p0, c.p1 - c.p0, c.p2 - c.p0];
+    let along = vs.into_iter().fold(Vec2::ZERO, |a, b| if b.hypot2() > a.hypot2() { b } else { a });
+    let largest = [c.p0, c.p1, c.p2, c.p3].iter().fold(0.0, |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
+    vs.iter().all(|v| v.cross(along).abs() <= ROUNDING * largest * along.hypot())
 }
 
 /// The points curve `c` goes straight between, its end last, when it runs along a line (within
