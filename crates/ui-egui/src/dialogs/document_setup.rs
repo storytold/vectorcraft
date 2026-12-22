@@ -980,12 +980,14 @@ mod tests {
     #[test]
     fn a_grid_colors_picker_keeps_the_closed_drawings_profile() {
         use crate::tests::panel_harness::{behind_an_srgb_drawing, shows_hex};
+        use craft::color_ui::ui::ColorPickerDialog;
 
         if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_keeps_the_closed_drawings_profile") {
             return;
         }
         let mut panel = undrawn_wide_space_grid("#608090");
         let [own, _] = behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
+        panel.app().run("swatch.new", json!({"name": "Front blue", "color": "#336699"})).unwrap();
         panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
         assert_eq!(panel.app().session.documents().len(), 1, "only the front drawing is left");
         panel.frame();
@@ -996,6 +998,37 @@ mod tests {
         panel.frame();
         let channels = ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
         assert_eq!(channels, ["96", "128", "144"], "the grid color's numbers in the closed drawing's RGB space");
+
+        let picker = panel.app().dialogs().unwrap().with(|h| h.get::<ColorPickerDialog>().map(craft::ui::dialog::StackDialog::id));
+        let picker = picker.expect("the grid color opens the Color Picker");
+        let ctx = panel.ctx().clone();
+        panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Front blue"), "the picker omits the front drawing's swatches");
+    }
+
+    /// A Color Picker open on a grid color keeps its RGB numbers when another drawing comes in front, and once the
+    /// dialog's drawing has closed.
+    #[test]
+    fn an_open_grid_color_picker_keeps_its_own_drawings_numbers() {
+        use crate::tests::panel_harness::behind_an_srgb_drawing;
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::an_open_grid_color_picker_keeps_its_own_drawings_numbers") {
+            return;
+        }
+        let mut panel = wide_space_grid("#608090");
+        panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+        panel.frame();
+        let channels = |panel: &Panel| ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(channels(&panel), ["96", "128", "144"], "its drawing is in front");
+        behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
+        panel.frame();
+        panel.frame();
+        assert_eq!(channels(&panel), ["96", "128", "144"], "behind another drawing");
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(channels(&panel), ["96", "128", "144"], "once its drawing has closed");
     }
 
     /// A hex code typed into a grid color's field is the color the field then shows, also where the document's RGB space

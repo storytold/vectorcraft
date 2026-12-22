@@ -1552,7 +1552,8 @@ fn rows_show_through_their_own_drawings_profile() {
     assert_eq!(r.text_of("Color 1").trim_start_matches('#').to_lowercase(), own.to_hex().trim_start_matches('#'), "the row's hex field");
 }
 
-/// A row's Color Picker asked for just before another drawing came in front opens on the color the row shows.
+/// A request for a row's Color Picker that is answered while another drawing is in front opens it on the color the row
+/// shows.
 #[test]
 fn a_rows_picker_opens_on_the_rows_color_behind_another_drawing() {
     if !crate::testing::in_own_process("tests::recolor::a_rows_picker_opens_on_the_rows_color_behind_another_drawing") {
@@ -1565,6 +1566,24 @@ fn a_rows_picker_opens_on_the_rows_color_behind_another_drawing() {
     r.settled();
     let opened = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten();
     assert_eq!(opened.expect("the row's Color Picker is open").color.to_hex(), crate::panels::srgba(&own).to_hex());
+}
+
+/// A double-click on a row's new color opens no picker behind another drawing, where the row could not take its answer:
+/// the status bar says why, and the picker does not open later when the dialog's drawing comes back.
+#[test]
+fn a_double_click_behind_another_drawing_opens_no_picker() {
+    let mut app = app();
+    art(&mut app, &["#ff0000"]);
+    let mut r = assign(app, json!({}));
+    r.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    r.settled().double_click("New 1").settled();
+    assert!(picker(&r).is_none(), "no picker opens");
+    assert_eq!(r.app().ui.status, "Return to the document where Recolor Artwork opened.");
+    r.app().run("document.activate", json!({"index": 0})).unwrap();
+    r.settled();
+    assert!(picker(&r).is_none(), "nor once the drawing is back in front");
+    r.double_click("New 1").settled();
+    assert!(picker(&r).is_some(), "a double-click there opens it");
 }
 
 /// A hex code typed for a row is the color the field then shows, also where the document's RGB space gives those numbers

@@ -3,7 +3,11 @@
 
 use std::sync::{Arc, PoisonError, RwLock};
 
+use craft::color_ui::ui::Gamut;
+use craft::theme::{Channel, ColorModel, DefaultOn, MAX_CHANNELS, ModelValues, Srgba};
 use vectorcraft_color::cms;
+
+use crate::panels::color::{WorkingRgb, active_printable};
 
 /// The profiles a dialog bound to a drawing shows that drawing's colors through, whichever drawing is in front.
 /// The dialog's rows and the app hold clones of one handle: the app sets it as the owner's profiles change
@@ -14,9 +18,12 @@ pub(crate) struct OwnerProfiles(Arc<RwLock<Option<Arc<cms::Cms>>>>);
 impl OwnerProfiles {
     /// The profiles of the active drawing, for a dialog that opens on it.
     pub(super) fn of_active(app: &crate::VectorcraftApp) -> Self {
-        let profiles = Self::default();
-        profiles.follow(app.session.active().map(|st| st.doc.as_ref()));
-        profiles
+        Self::new(app.session.active().map(|st| vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc)))
+    }
+
+    /// Starts with the supplied profiles.
+    pub(super) fn new(profiles: Option<Arc<cms::Cms>>) -> Self {
+        Self(Arc::new(RwLock::new(profiles)))
     }
 
     /// Takes the profiles of `owner`. A closed owner (`None`) leaves the profiles it had.
@@ -38,6 +45,38 @@ impl OwnerProfiles {
     /// The owner's profiles as of its last change, also once it has closed. `None`: the dialog opened with no drawing.
     pub(super) fn last_known(&self) -> Option<Arc<cms::Cms>> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The printable test of [`crate::panels::color::gamut`] in the owner's CMYK space.
+    pub(super) fn gamut(&self) -> Gamut<'static> {
+        let profiles = self.clone();
+        Gamut::new(move |c| profiles.scoped(|| active_printable(c)))
+    }
+}
+
+/// RGB in the working space of the drawing a Color Picker opened on, 0 to 255: the numbers [`WorkingRgb`] gives while
+/// that drawing is in front.
+pub(super) struct OwnerRgb(pub(super) OwnerProfiles);
+
+impl ColorModel for OwnerRgb {
+    fn id(&self) -> &'static str {
+        WorkingRgb.id()
+    }
+    fn name(&self) -> &'static str {
+        WorkingRgb.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static RGB: WorkingRgb = WorkingRgb;
+        RGB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        self.0.scoped(|| WorkingRgb.from_srgb(c))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        self.0.scoped(|| WorkingRgb.to_srgb(v))
+    }
+    fn default_on(&self) -> DefaultOn {
+        WorkingRgb.default_on()
     }
 }
 

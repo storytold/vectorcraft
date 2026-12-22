@@ -1742,7 +1742,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             let group_action = d.fields.fields.remove(GROUP_ACTION).is_some();
             let save_group = d.fields.fields.remove(SAVE_GROUP).is_some();
             let library = std::mem::take(&mut d.filed.library).then(|| Arc::clone(&d.opening));
-            Some((library, group_action || save_group))
+            // A picker opened now could not give its color to the row, so its double-click is not kept for later either.
+            let picker = d.filed.picker.take().is_some();
+            Some((library, group_action || save_group || picker))
         });
         if let Some((library, action_refused)) = requests {
             if let Some(opening) = library {
@@ -2521,11 +2523,10 @@ fn assign_tab(
             }
             RowEdit::Hex(i, c) => {
                 if let Some(r) = rows.get_mut(i) {
-                    // The field shows and takes display colors.
+                    // The field shows and takes display colors, and the row keeps its color model.
                     let Rgba([red, green, blue, _]) = c;
-                    let new = Color::from_display_rgb([red, green, blue].map(|v| f32::from(v) / 255.0));
                     let to = to_color(r).unwrap_or_default();
-                    set_to(r, &keep_model(to, new));
+                    set_to(r, &to.showing([red, green, blue].map(|v| f32::from(v) / 255.0)));
                     changed = true;
                 }
             }
