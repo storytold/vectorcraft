@@ -230,6 +230,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "marqueeSelection",
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
+    ("selectBlendsAndEnvelopesByArt", "Select blends and envelopes by clicking the artwork they draw."),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
         "selectInsideUnfilledShapes",
@@ -376,6 +377,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
