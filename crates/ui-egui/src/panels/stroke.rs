@@ -1278,6 +1278,29 @@ mod tests {
         assert!(gesture.held.is_none());
     }
 
+    /// A floating panel that measures itself again in the pass that drew it shows no Scale field in that sizing run,
+    /// and the typing the field holds goes on (#11437).
+    #[test]
+    fn a_sizing_run_keeps_the_scale_gesture_the_shown_field_holds() {
+        /// The arrowhead rows shown, then measured again in the same pass with the same scope id.
+        fn shown_then_measured(app: &mut VectorcraftApp, ui: &mut Ui) {
+            let st = current_stroke(app);
+            let target = edit_target(app, ui.ctx());
+            arrow_rows(app, ui, st.as_ref(), target.clone());
+            let mut sizing = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).sizing_pass().invisible());
+            arrow_rows(app, &mut sizing, st.as_ref(), target);
+        }
+
+        let (mut app, _) = profiled_line(None);
+        app.run("stroke.set", json!({"startArrow": Arrowhead::ALL[0]})).unwrap();
+        let mut panel = Panel::new(app, shown_then_measured);
+        let target = edit_target(&panel.app(), panel.ctx());
+        let held = Some((target.clone(), target));
+        panel.app().ui.stroke_panel.scale_gesture.held = held.clone();
+        panel.frame();
+        assert_eq!(panel.app().ui.stroke_panel.scale_gesture.held, held, "the sizing run ends no gesture");
+    }
+
     /// The Profile and arrowhead selects name a current value that is none of their choices on the closed face, and
     /// the open list keeps only the choices.
     #[test]
