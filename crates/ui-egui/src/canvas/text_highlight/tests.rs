@@ -12,45 +12,11 @@ fn region(quads: &[[Point; 4]]) -> Region {
     Region::new(quads.iter().copied(), CANVAS).unwrap()
 }
 
+/// The tint covers the marks a tool lists before the selected text, such as the path that type runs along, and lies
+/// under the marks listed after it, with the preference off and for a selection whose outline exceeds the limit.
+/// Inverted text lies under all of them.
 #[test]
 fn inversion_keeps_the_tint_when_the_outline_exceeds_the_limit() {
-    use craft::ui::canvas::{CanvasSpace, with_canvas_space};
-    use craft::ui::contract::Show as _;
-    use craft::ui::testing::Frames;
-    use egui::{Color32, Shape};
-
-    const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
-    let invert: InvertTriangles = Arc::new(|_, triangles| Shape::rect_filled(ScreenRect::from_points(triangles.as_flattened()), 0.0, INVERTED));
-    let view = CanvasView::new(CANVAS, Point::new(100.0, 80.0), 1.0);
-    let quads: Vec<_> = (0..5100).map(|i| quad(2.0 + 2.0 * f64::from(i % 85), 2.0 + 2.0 * f64::from(i / 85), 1.0, 1.0)).collect();
-    assert!(region(&quads).rim.len() > MAX_OUTLINE_SEGMENTS);
-
-    let mut frames = Frames::new();
-    let mut paint_selection = |quads: &[[Point; 4]]| {
-        let overlays: Vec<_> = quads.iter().map(|&quad| Overlay::TextSelection { quad }).collect();
-        frames.frame_shapes(|ui| {
-            with_canvas_space(ui, CanvasSpace::new(view, 1.0), |ui| {
-                SelectedText::new(&overlays, &invert).show_at(ui, CANVAS);
-            });
-        })
-    };
-    let small = paint_selection(&quads[..3]);
-    assert!(small.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == INVERTED)));
-
-    let large = paint_selection(&quads);
-    let [r, g, b, a] = TINT;
-    let tint = Color32::from_rgba_unmultiplied(r, g, b, a);
-    assert!(!large.is_empty(), "the large selection still paints");
-    assert!(
-        large.iter().all(|shape| matches!(shape, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == tint))),
-        "the large selection paints only the tint"
-    );
-}
-
-/// The tint covers the marks a tool lists before the selected text, such as the path that type runs along, and lies
-/// under the marks listed after it. Inverted text lies under all of them.
-#[test]
-fn the_tint_keeps_its_place_among_the_tools_marks() {
     use craft::ui::canvas::{CanvasSpace, with_canvas_space};
     use craft::ui::primitives::PaintSlot;
     use craft::ui::testing::Frames;
@@ -64,7 +30,9 @@ fn the_tint_keeps_its_place_among_the_tools_marks() {
         let path = craft_geom::Line::new((20.0, 40.0), (120.0, 40.0)).to_path(0.1);
         Overlay::Path { path, color, width: 1.0, dashed: false }
     };
-    let overlays = [line(BEFORE), Overlay::TextSelection { quad: quad(30.0, 30.0, 60.0, 20.0) }, line(AFTER)];
+    let large: Vec<_> = (0..5100).map(|i| quad(2.0 + 2.0 * f64::from(i % 85), 2.0 + 2.0 * f64::from(i / 85), 1.0, 1.0)).collect();
+    assert!(region(&large).rim.len() > MAX_OUTLINE_SEGMENTS);
+    let small = &large[..3];
     let space = CanvasSpace::new(CanvasView::new(CANVAS, Point::new(100.0, 80.0), 1.0), 1.0);
     let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.services.invert_triangles =
@@ -72,8 +40,11 @@ fn the_tint_keeps_its_place_among_the_tools_marks() {
     let [r, g, b, a] = TINT;
     let tint = Color32::from_rgba_unmultiplied(r, g, b, a);
     let [before, after] = [BEFORE, AFTER].map(|[r, g, b]| Color32::from_rgb(r, g, b));
-    for (preference, expected) in [(false, [before, tint, after]), (true, [INVERTED, before, after])] {
+    let cases = [(false, small, [before, tint, after]), (true, small, [INVERTED, before, after]), (true, &large[..], [before, tint, after])];
+    for (preference, quads, expected) in cases {
         app.session.prefs.invert_text_selection = preference;
+        let selection = quads.iter().map(|&quad| Overlay::TextSelection { quad });
+        let overlays: Vec<_> = std::iter::once(line(BEFORE)).chain(selection).chain([line(AFTER)]).collect();
         let shapes = Frames::new().frame_shapes(|ui| {
             with_canvas_space(ui, space, |ui| {
                 let text_inversion = PaintSlot::reserve(ui.painter());
@@ -95,7 +66,7 @@ fn the_tint_keeps_its_place_among_the_tools_marks() {
             .filter(|color| [tint, INVERTED, before, after].contains(color))
             .collect();
         order.dedup();
-        assert_eq!(order, expected, "preference {preference}");
+        assert_eq!(order, expected, "preference {preference}, {} parts", quads.len());
     }
 }
 

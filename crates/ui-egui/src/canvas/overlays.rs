@@ -19,7 +19,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
 
 use super::artboards::names_an_artboard;
-use super::text_highlight::{SelectedText, tint};
+use super::text_highlight::{Region, SelectedText, tint};
 use super::{VectorcraftApp, tool_adapter};
 
 /// The part key of a hover tip's disc.
@@ -48,10 +48,10 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let mut marks = std::borrow::Cow::Borrowed(overlays);
     if app.session.prefs.invert_text_selection
         && let Some(invert) = &app.services.invert_triangles
-        && overlays.iter().any(|o| matches!(o, Overlay::TextSelection { .. }))
+        && let Some(region) = Region::to_invert(overlays, &space.view)
     {
         super::paint_into(ui, text_inversion, |ui| {
-            ui.push_id("selected-text", |ui| SelectedText::new(overlays, invert).show_at(ui, rect));
+            ui.push_id("selected-text", |ui| SelectedText::new(&region, invert).show_at(ui, rect));
         });
         marks = overlays.iter().filter(|o| !matches!(o, Overlay::TextSelection { .. })).cloned().collect();
     }

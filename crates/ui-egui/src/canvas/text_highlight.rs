@@ -60,14 +60,14 @@ pub struct SelectedTextStyle {
 pub(super) struct SelectedText<'a> {
     #[common]
     common: Common,
-    overlays: &'a [Overlay],
+    region: &'a Region,
     /// Inverts the colors under the text.
     invert: &'a InvertTriangles,
 }
 
 impl<'a> SelectedText<'a> {
-    pub(super) fn new(overlays: &'a [Overlay], invert: &'a InvertTriangles) -> Self {
-        Self { common: Common::new(), overlays, invert }
+    pub(super) fn new(region: &'a Region, invert: &'a InvertTriangles) -> Self {
+        Self { common: Common::new(), region, invert }
     }
 }
 
@@ -93,7 +93,7 @@ impl Component for SelectedText<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let content = ui.content_painter(cx);
-        paint(&content.painter, &ui.draw(), &space.view, self.overlays, self.invert, cx.style);
+        paint(&content.painter, &ui.draw(), space.view.rect, self.region, self.invert, cx.style);
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -106,30 +106,22 @@ pub(super) fn tint(draw: &Draw<'_>, view: &CanvasView, quad: &[Point; 4]) {
     draw.data_fill(&PaintShape::Polygon(quad.iter().map(|q| view.to_screen(*q)).collect()), super::overlays::data_rgba(TINT));
 }
 
-/// Paints the highlight of the selected text in `overlays`: inverted by `invert` with a two-tone outline, or
-/// tinted when the region exceeds the work or outline limit.
-fn paint(painter: &egui::Painter, draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], invert: &InvertTriangles, style: &SelectedTextStyle) {
-    let quads = overlays.iter().filter_map(|o| if let Overlay::TextSelection { quad } = o { Some(quad) } else { None });
-    let affine = view.affine();
-    let region = Region::new(quads.clone().map(|quad| quad.map(|p| affine * p)), view.rect);
-    let Some(region) = region.filter(|region| region.rim.len() <= MAX_OUTLINE_SEGMENTS) else {
-        quads.for_each(|quad| tint(draw, view, quad));
-        return;
-    };
+/// Paints `region` on the canvas of `canvas`: inverted by `invert`, with a two-tone outline.
+fn paint(painter: &egui::Painter, draw: &Draw<'_>, canvas: ScreenRect, region: &Region, invert: &InvertTriangles, style: &SelectedTextStyle) {
     if !region.triangles.is_empty() {
-        painter.add(invert(view.rect, &region.triangles));
+        painter.add(invert(canvas, &region.triangles));
     }
     for line in &region.rim {
         draw.stroke_path(line.to_vec(), StrokeWidth::Thick, style.halo);
     }
-    for line in region.rim {
+    for line in &region.rim {
         draw.stroke_path(line.to_vec(), StrokeWidth::Thin, style.line);
     }
 }
 
 /// What a highlight covers on the canvas.
 #[derive(Debug, Default)]
-struct Region {
+pub(super) struct Region {
     /// Triangles that cover it without overlapping.
     triangles: Vec<[Pos2; 3]>,
     /// The lines around it, without the edges its quads share or cover.
@@ -137,6 +129,15 @@ struct Region {
 }
 
 impl Region {
+    /// The region to invert for the selected text in `overlays`, shown in `view`; `None` without selected text, or when
+    /// the region exceeds the work or outline limit and the text keeps its tint.
+    pub(super) fn to_invert(overlays: &[Overlay], view: &CanvasView) -> Option<Self> {
+        let affine = view.affine();
+        let mut quads = overlays.iter().filter_map(|o| if let Overlay::TextSelection { quad } = o { Some(quad.map(|p| affine * p)) } else { None });
+        let first = quads.next()?;
+        Self::new(std::iter::once(first).chain(quads), view.rect).filter(|region| region.rim.len() <= MAX_OUTLINE_SEGMENTS)
+    }
+
     /// The region the input quads (convex, in screen points, in either direction) cover on `canvas`; `None` when finding it
     /// takes more than [`MAX_STEPS`].
     fn new(input: impl Iterator<Item = [Point; 4]>, canvas: ScreenRect) -> Option<Self> {
