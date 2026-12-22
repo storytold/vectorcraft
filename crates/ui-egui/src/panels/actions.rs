@@ -140,12 +140,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // The current set is where a recording goes and what Set Options renames: the set of the
     // selected row, and unchanged when nothing is selected.
     let current = match &app.ui.actions_panel.selected {
-        Some(ActionSelection::Set(name)) => Some(name.clone()),
-        Some(ActionSelection::Action(i) | ActionSelection::Step(i, _)) => app.ui.actions.set_of(*i).map(str::to_string),
+        Some(ActionSelection::Set(name)) => Some(name.as_str()),
+        Some(ActionSelection::Action(i) | ActionSelection::Step(i, _)) => app.ui.actions.set_of(*i),
         _ => None,
     };
-    if current.is_some() {
-        app.ui.action_set = current;
+    if let Some(current) = current
+        && app.ui.action_set.as_deref() != Some(current)
+    {
+        app.ui.action_set = Some(current.to_owned());
     }
     for event in output.events {
         apply(app, event);
