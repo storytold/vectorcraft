@@ -3376,8 +3376,10 @@ freeform one. Vector art that SVG, CSS and metafile exports, Expand and transpar
 colors evenly there. So does an image that SVG, PDF, EPS and metafile exports write for the gradient itself, such as an
 SVG export's image of a dithered fill. Raster exports in color show the overprint, and so does a color image a raster
 effect makes, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
-`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch library's spot color of such a name shows the overprint when it takes a numbered name in the
-document, such as `Black 2`, because another swatch or a color group has its name.
+`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
+library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
+`Black 2`, because another swatch or a color group has its name or because the document already holds the color under
+the numbered name.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
