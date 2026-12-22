@@ -182,6 +182,9 @@ impl PointSnap {
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
     /// guide objects while they are hidden (the ruler guides also while locked).
     fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
+        if !cx.smart_guides && !cx.snap_to_point {
+            return None;
+        }
         let (t, tol) = self.targets.as_ref()?;
         Some((t.of(cx), *tol))
     }
@@ -207,7 +210,8 @@ impl PointSnap {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, geometric);
+            let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, geometric);
         }
         snap
     }
@@ -781,7 +785,9 @@ fn snap_near(cx: &ToolContext, p: Point, locked: bool, segments: bool, add: impl
     let opt = HitOptions { tol, skip_guides, ..cx.hit_options() };
     roots.extend(hit_test(cx.doc, p, opt).map(|h| h.leaf));
     if locked {
-        let opt = HitOptions { hide_templates: cx.hide_templates, ..opt };
+        // For the reference point only, look inside an unfilled path for its center if no
+        // painted art was hit. The usual snapping distance still applies.
+        let opt = HitOptions { hide_templates: cx.hide_templates, unfilled_interiors: cx.smart_guides, ..opt };
         roots.extend(hit_test_visible(cx.doc, p, opt).map(|h| h.leaf));
     }
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);

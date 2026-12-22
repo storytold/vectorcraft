@@ -323,3 +323,18 @@ fn a_stretched_symbol_character_stroke_past_its_box_is_selectable() {
     assert_eq!(hit_test(doc, Point::new(105.0, 50.0), only).map(|hit| hit.leaf), Some(id), "nonuniform stroke with Path Only");
     assert_eq!(hit_test(doc, Point::new(130.0, 50.0), only).map(|hit| hit.leaf), None, "outside nonuniform stroke");
 }
+
+#[test]
+fn set_bounds_with_preview_bounds_fits_a_symbol_with_stroked_text() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "scaleSymbolArtStrokes": true}}));
+    let text = id_of(&run(&mut s, "text.create", json!({"x": 65, "y": 110, "text": "Stroke", "size": 48})));
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Type"})));
+    run(&mut s, "object.setBounds", json!({"width": 120, "height": 95, "strokes": true}));
+    let d = &s.doc().unwrap().doc;
+    let bounds = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!((bounds.width() - 120.0).abs() < 1e-6 && (bounds.height() - 95.0).abs() < 1e-6, "{bounds:?}");
+}

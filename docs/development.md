@@ -196,9 +196,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
 - The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
-  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS` in CI's build
-  job. The text library tests read the build's font folder, and the CLI test checks that a missing
-  folder is reported in JSON and on stderr.
+  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
+  `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
+  that a missing folder is reported in JSON and on stderr.
 - Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
@@ -271,9 +271,10 @@ context. It replaces the context's font definitions, so an embedder's own faces 
   configuration without them. `cargo xtask ci` runs it in its `no-bundled-fonts-tests` step, and its
   `no-bundled-fonts` step also lints `vectorcraft-ui-egui` without its default features. A test of
   `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
-  `vectorcraft-testkit` turns the fonts back on. In CI the gate's `build` job runs the test (`cargo xtask ci
-  after-archive`), skipping it on a pull request that selects only some tests and touches no fonts
-  code, and the `lint` leg runs the rest (`cargo xtask ci checks`).
+  `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
+  `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
+  request that selects no tests, or that selects only some and touches no fonts code. The gate's
+  `lint` leg runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 

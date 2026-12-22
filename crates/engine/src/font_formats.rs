@@ -7,6 +7,9 @@ use write_fonts::tables::glyf::Bbox;
 impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         self.plan.anchors.validate_export()?;
+        if matches!(format, "svg" | "ufoz") && !self.named_glyphs.is_empty() {
+            return Err("Use a binary font format to preserve named glyphs.".into());
+        }
         match format {
             "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
@@ -38,7 +41,7 @@ pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
         "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
-        "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
+        "otf" if letters.len() + letters.named_glyphs.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
@@ -172,7 +175,7 @@ fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn glyph_name(c: char) -> String {
+pub(crate) fn glyph_name(c: char) -> String {
     if c as u32 <= 65535 { format!("uni{:04X}", c as u32) } else { format!("u{:X}", c as u32) }
 }
 
@@ -226,15 +229,15 @@ pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox
     Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
 }
 
-pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
+pub(crate) fn cff_data(glyphs: Vec<(String, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), letters.plan.font_metrics.space_advance)?];
     let mut names = Vec::new();
     let mut charset = vec![0, 0, 1];
-    for (ch, program) in glyphs {
+    for (name, program) in glyphs {
         charset.extend((391 + names.len() as u16).to_be_bytes());
-        names.push(glyph_name(ch).into_bytes());
+        names.push(name.into_bytes());
         programs.push(program);
     }
     let strings = index(&names)?;

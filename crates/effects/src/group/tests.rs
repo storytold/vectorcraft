@@ -1961,6 +1961,46 @@ fn pathfinder_past_its_budget_draws_the_source_art() {
     }
 }
 
+/// Baking a Pathfinder or Trap effect past its budget would drop it, so an evaluation that requires
+/// whole effects fails there, and only there.
+#[test]
+fn an_effect_on_a_group_past_its_budget_is_incomplete() {
+    for effect in ["pathfinder.divide", crate::trap::TRAP] {
+        let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &crossing_bars(n, effect), None).is_some());
+        assert_eq!(evaluate(130), Err(crate::IncompleteEffect), "{effect}");
+        assert_eq!(evaluate(4), Ok(true), "{effect}");
+    }
+    let mut shape = crossing_bars(130, "pathfinder.divide");
+    shape.extras_mut().compound_shape = true;
+    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &shape, None).is_some()), Err(crate::IncompleteEffect), "compound shape");
+}
+
+/// A Trap effect has a limit of its own, on the pairs of shapes near each other, which shapes that
+/// don't overlap can pass: it then adds no traps and is incomplete.
+#[test]
+fn a_trap_effect_with_too_many_near_shapes_is_incomplete() {
+    let squares = |n: usize| {
+        let children = (0..n)
+            .map(|i| {
+                let (x, y) = (20.0 * (i % 40) as f64, 20.0 * (i / 40) as f64);
+                let paint = Paint::solid(Color::gray(if i % 2 == 0 { 0.2 } else { 0.8 }));
+                let square = shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+                Arc::new(Node::path(NodeId(100 + i as u64), square, Appearance::basic(paint, Paint::None, 0.0)))
+            })
+            .collect();
+        let mut g = Node::group(NodeId(10), children);
+        // Wide enough that every two of the squares are near each other.
+        let params = serde_json::json!({"thickness": 5000});
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+        g
+    };
+    let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &squares(n), None).map(|c| c.len()));
+    // 1,480 squares make 1,094,460 pairs, more than `MAX_NEAR_PAIRS`.
+    assert_eq!(evaluate(1_480), Err(crate::IncompleteEffect));
+    assert_eq!(pathfinder_children(None, &squares(1_480), None).map(|c| c.len()), Some(1_480));
+    assert!(evaluate(3).is_ok());
+}
+
 #[test]
 fn pathfinder_within_its_budget_still_divides() {
     // Each bar is cut into one piece per crossing plus the n pieces between and past them, so
@@ -2695,4 +2735,29 @@ fn review11_clipping_container_keeps_own_paint() {
     let mut found = false;
     art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
     assert!(found, "container fill survives the frame-first wrapper");
+}
+
+#[test]
+fn a_symbol_in_linked_mask_art_follows_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    let square = white_square(4);
+    let mut projected_square = square.clone();
+    crate::reshape::project_leaves(&mut projected_square, &h, None);
+    for (owner, linked) in [(white_square(1), true), (image_node(1), true), (white_square(1), false)] {
+        for inner_linked in [true, false] {
+            let symbol = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: craft_geom::Affine::IDENTITY });
+            let symbol = masked_by(symbol, square.clone(), inner_linked);
+            let art = masked_by(owner.clone(), symbol, linked);
+            let mut group = Node::group(NodeId(3), vec![Arc::new(art)]);
+            crate::reshape::project_leaves(&mut group, &h, None);
+            let [owner] = group.children().unwrap().as_slice() else { panic!("the projected group keeps its one member") };
+            let mask = owner.extras().mask.as_ref().expect("the opacity mask is retained");
+            assert_eq!(mask.art.projection().map(|p| p.to_array()), linked.then_some(projection));
+            let inner = mask.art.extras().mask.as_ref().expect("the symbol mask is retained");
+            let expected = if linked && inner_linked { &projected_square } else { &square };
+            assert_eq!(inner.art.path_data(), expected.path_data(), "outer link {linked}, inner link {inner_linked}");
+        }
+    }
 }
