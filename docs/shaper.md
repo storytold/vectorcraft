@@ -23,6 +23,8 @@ In ordinary isolation mode, without explicit ids or a selection of two or more o
 
 While an opacity mask or a pattern is edited, its editing layer stays isolated and the arrow widget does not show. A double-click with Shaper on a Shaper Group in the mask or pattern art selects the original shape under the pointer without isolating the group's original shapes, the Selection tool moves that selected shape, and a scribble, Release and Expand leave the editing layer isolated.
 
-Finer gesture heuristics remain to be implemented.
+To add art to a Shaper composition, edit its supported original sources. The commands that create a new group inside a Shaper Group or turn it into a clipping group are refused and leave its artwork intact (#10896). Release or Expand the Shaper Group first if you need ordinary groups or clipping masks.
+
+Finer gesture heuristics remain to be implemented. The current recognition and composition rules above define the supported gestures.
 
 Behavior reference: [public Shaper documentation](https://helpx.adobe.com/illustrator/using/building-new-shapes-using-shape.html). Rotation steps and independent fill/stroke cases follow the contributor’s supplied requirements. No reference images or product assets are included.
