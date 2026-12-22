@@ -2507,7 +2507,9 @@ fn asymmetric_art_profile_moves_both_painted_edges_of_flat_stroke_art() {
         Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
     );
     let grouped = Node::group(NodeId(0), vec![std::sync::Arc::new(art.clone())]);
-    for art in [art, grouped] {
+    let mut with_fill = art.clone();
+    with_fill.appearance.set_fill(Paint::solid(Color::BLACK));
+    for art in [art, grouped, with_fill] {
         let brush = art_brush(art, ArtScale::Stretch);
         let path = line(0.0, 0.0, 100.0, 0.0);
         let doc = Document::new(100.0, 100.0);

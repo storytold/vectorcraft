@@ -622,15 +622,12 @@ fn profile_height(art: &Node, bounds: Rect, profile: bool) -> f64 {
         if !node.visible || node.opacity <= 0.0 {
             return 0.0;
         }
-        let own = if node.appearance.has_drawn_fill() {
-            0.0
-        } else {
-            node.appearance
-                .painted_strokes()
-                .filter(|stroke| stroke.width.is_finite() && stroke.opacity > 0.0)
-                .map(|stroke| stroke.width)
-                .fold(0.0, f64::max)
-        };
+        let own = node
+            .appearance
+            .painted_strokes()
+            .filter(|stroke| stroke.width.is_finite() && stroke.opacity > 0.0)
+            .map(|stroke| stroke.width)
+            .fold(0.0, f64::max);
         match &node.kind {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 children.iter().map(|child| painted_width(child)).fold(own, f64::max)
@@ -674,10 +671,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
     let marks = if width.profile {
-        let from = width.marks.partition_point(|&s| s <= span.0);
-        let to = from + width.marks[from..].partition_point(|&s| s < span.1);
-        let marks = &width.marks[from..to];
-        marks.iter().step_by(marks.len().div_ceil(MAX_WIDTH_BREAKS).max(1)).copied().collect()
+        width_marks_in_span(width.marks, span).collect()
     } else {
         pen_breaks(width.marks, span, &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
     };
@@ -697,6 +691,13 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             source_origin: t.source_origin,
         },
     )
+}
+
+/// At most `MAX_WIDTH_BREAKS` authored marks strictly inside a span.
+fn width_marks_in_span(marks: &[f64], span: (f64, f64)) -> impl Iterator<Item = f64> + '_ {
+    let from = marks.partition_point(|&s| s <= span.0);
+    let marks = &marks[from..from + marks[from..].partition_point(|&s| s < span.1)];
+    marks.iter().step_by(marks.len().div_ceil(MAX_WIDTH_BREAKS).max(1)).copied()
 }
 
 /// The arc lengths among `marks` (in order) strictly within `(s0, s1)` at which the art is split:
@@ -1351,8 +1352,42 @@ fn auto_corner(
     }
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
-    let warp = |f: &dyn Fn(Point) -> Point| {
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k * mean, breaks: &[], source_origin: t.source_origin })
+    // The diagonal moves each transverse slice by a different amount. Track the width breaks
+    // at the source centerline and both edges, and let adaptive fitting follow the rest.
+    let warp = |f: &dyn Fn(Point) -> Point, track_span: (f64, f64), split: Option<f64>| {
+        let mut breaks = Vec::new();
+        if let Some(width) = width.filter(|w| w.profile) {
+            let (from, to) = track_span;
+            let (start, end) = if split.is_some() { (from - ahead, to + ahead) } else { (from, to) };
+            let span = (sc + start, sc + end);
+            let to_x = |u: f64| x0 + u * b.width() / len;
+            for mark in width_marks_in_span(width.marks, span) {
+                let u = mark - sc;
+                if let Some(half) = split {
+                    for (active, direction, edge, x_edge) in [(from < 0.0, a_dir, -half, 0.0), (to > 0.0, b_dir, half, len)] {
+                        if !active {
+                            continue;
+                        }
+                        for y in [-r, 0.0, r] {
+                            let reach = half.max(ahead);
+                            let diagonal = diag(direction, cross_at(sc, y)).clamp(-reach, reach);
+                            let t = (u - edge) / (diagonal - edge);
+                            if t > 0.0 && t < 1.0 {
+                                breaks.push(to_x(x_edge - edge * t));
+                            }
+                        }
+                    }
+                } else {
+                    breaks.push(to_x(u - from));
+                }
+            }
+            if let Some(half) = split.filter(|_| from < 0.0 && to > 0.0) {
+                breaks.push(to_x(half));
+            }
+            breaks.sort_by(f64::total_cmp);
+            breaks.dedup();
+        }
+        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k * mean, breaks: &breaks, source_origin: t.source_origin })
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1368,7 +1403,7 @@ fn auto_corner(
                 let u = x - half;
                 if u < 0.0 { into(u, y, half) } else { out_of(u, y, half) }
             };
-            (warp(&f).into_iter().collect(), half)
+            (warp(&f, (-half, half), Some(half)).into_iter().collect(), half)
         }
         CornerSource::AutoBetween => {
             let before = move |q: Point| {
@@ -1379,7 +1414,7 @@ fn auto_corner(
                 let (x, y) = along(q);
                 out_of(x, y, len)
             };
-            (warp(&before).into_iter().chain(warp(&after)).collect(), len)
+            (warp(&before, (-len, 0.0), Some(len)).into_iter().chain(warp(&after, (0.0, len), Some(len))).collect(), len)
         }
         CornerSource::AutoSliced | CornerSource::AutoOverlap => {
             // Each side's tile runs `ahead` past the corner.
@@ -1392,7 +1427,7 @@ fn auto_corner(
                 let (x, y) = along(q);
                 on_path(b_dir, x - ahead, y, 0.0, far)
             };
-            let (first, second) = (warp(&before), warp(&after));
+            let (first, second) = (warp(&before, (-far, ahead), None), warp(&after, (-ahead, far), None));
             if source == CornerSource::AutoOverlap {
                 return (first.into_iter().chain(second).collect(), far);
             }
