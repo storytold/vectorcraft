@@ -68,10 +68,12 @@ impl LivePreview {
         }
     }
 
-    /// Forgets the job in progress. The drawing it belongs to is no longer active.
+    /// Drops the job, picture and error when the drawing is no longer active.
     pub(super) fn leave(&mut self) {
         self.restart();
         self.running = None;
+        self.shown = None;
+        self.error = None;
     }
 }
 
@@ -181,6 +183,24 @@ mod tests {
         assert!(!panel.shows(PICTURE), "nothing is drawn before the job ends");
         draw(&mut panel);
         assert_eq!(error(&panel), None);
+        assert!(panel.shows(PICTURE));
+    }
+
+    /// The picture is dropped when another drawing becomes active and drawn again on return.
+    #[test]
+    fn an_inactive_drawing_keeps_no_picture() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE));
+        let uid = panel.app().session.active().unwrap().uid;
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.font_drafts.get(&uid).unwrap().live.shown.is_none());
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        assert!(!panel.shows(PICTURE));
+        draw(&mut panel);
         assert!(panel.shows(PICTURE));
     }
 
