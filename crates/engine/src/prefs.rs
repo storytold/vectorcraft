@@ -91,6 +91,12 @@ pub struct Prefs {
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
+    /// General › Repeat › Start New Repeaters From the Last Settings (off by default).
+    /// With this on, `object.repeater.make` starts from the last Repeater made, changed or
+    /// released in the session. Given `data` always takes precedence. Without `data`, saved
+    /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
+    /// with this off. Call options apply over any starting settings.
+    pub repeater_last_settings: bool,
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
@@ -359,6 +365,8 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    pub snap_active_artboard_only: bool,
+    pub snap_isolated_group_only: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -379,6 +387,9 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
+    /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
+    pub plugin_zip_archives: bool,
     pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
@@ -474,6 +485,8 @@ pub struct Prefs {
     // File Handling
     pub background_save: bool,
     pub background_export: bool,
+    /// File Handling › Show Raster Options in Export As. Off by default.
+    pub export_as_raster_options: bool,
     /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
@@ -832,6 +845,7 @@ impl Default for Prefs {
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
+            repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
@@ -958,6 +972,8 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_active_artboard_only: false,
+            snap_isolated_group_only: false,
             allow_snapping: true,
             snap_to_size_reference: false,
             force_snap_to_grid: true,
@@ -971,6 +987,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            plugin_zip_archives: false,
             show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
@@ -1009,6 +1026,7 @@ impl Default for Prefs {
             monitor_profile_display: true,
             background_save: true,
             background_export: true,
+            export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
             autosave_recovery: true,

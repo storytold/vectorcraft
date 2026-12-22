@@ -1145,6 +1145,22 @@ fn a_key_on_a_command_that_needs_values_without_a_dialog_says_why() {
     assert_eq!(app.ui.status, "command `object.align` needs values, which a shortcut does not give");
 }
 
+/// A key on Select Slices or Highlight Variable, which clear the choice when they run without a slice or a variable,
+/// leaves the selected slice and the highlighted variable as they are and says why.
+#[test]
+fn a_key_on_a_command_that_chooses_does_not_clear_the_choice() {
+    for id in ["object.slice.select", "variable.highlight"] {
+        let mut app = app_with_shortcut(id, "F");
+        app.session.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+        app.session.execute("variable.highlight", &json!({"variable": "Name"})).unwrap();
+        app.session.execute("object.slice.create", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+        frame(&mut app, press_f());
+        let st = app.session.active().unwrap();
+        assert_eq!((st.selection.slices.len(), st.variables_highlight.as_deref()), (1, Some("Name")), "{id}");
+        assert_eq!(app.ui.status, format!("command `{id}` needs values, which a shortcut does not give"));
+    }
+}
+
 /// A key on New Symbol, which a Command Palette pick also runs without values, makes a symbol of the selection.
 #[test]
 fn a_key_on_new_symbol_makes_a_symbol_of_the_selection() {

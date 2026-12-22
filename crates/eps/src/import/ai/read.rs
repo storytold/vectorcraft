@@ -89,6 +89,10 @@
 //! - Type in the legacy format (version 7 specification §15): `type To` … `TO`, read by
 //!   [`legacy_text`].
 //!
+//! - Text of an older format version that was never updated: `/ArtLegacyText :`, the old text in
+//!   `/Data`, and `X=`, the art that stands for it with its text objects, `X+`, `;`. The art takes
+//!   the object's place, read by [`legacy_object`].
+//!
 //! - Graphs (version 7 specification §17): `%_Gs`, the graph's data and settings on `%_` lines,
 //!   its drawn art as ordinary groups, paths and type (each object followed by `%_… Go`), `%_GS`.
 //!   The drawn art is read as it is. Its group keeps the data and settings when they read whole
@@ -153,6 +157,7 @@ mod containers;
 mod directives;
 mod document;
 mod graph;
+mod legacy_object;
 mod masks;
 mod on_path;
 mod ops;
@@ -167,6 +172,8 @@ pub use document::{
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
+#[cfg(test)]
+pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
@@ -766,6 +773,21 @@ struct Reader<'a> {
     /// The joined objects (groups and type) that were individually hidden before their visibility
     /// was combined, by the type's slot id ([`Self::ungrouped_type`]).
     ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
+    /// Groups made around one legacy text slot with its own state.
+    legacy_slot_groups: HashSet<NodeId>,
+    /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
+    legacy_slot_ids: HashMap<NodeId, NodeId>,
+    /// The empty groups that stand for legacy text with no art until the container they are in closes
+    /// ([`Reader::pop_frame`]), and the empty groups in them.
+    legacy_left_out: HashSet<NodeId>,
+    /// The lone clipping path that is the whole art of the legacy text read last: the transparency
+    /// written after the text is its.
+    legacy_clip: Option<NodeId>,
+    /// The last object of the legacy text read last, when its art stayed as several objects and no
+    /// other started since, and whether any of those objects draws something.
+    legacy_apart: Option<(NodeId, bool)>,
+    /// The XML ids of the objects in the legacy text being read, remembered when it ends.
+    legacy_xml_ids: Vec<(String, NodeId)>,
     /// [`Structure::xml_ids`].
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
@@ -1019,6 +1041,12 @@ impl<'a> Reader<'a> {
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),
+            legacy_slot_groups: HashSet::new(),
+            legacy_slot_ids: HashMap::new(),
+            legacy_left_out: HashSet::new(),
+            legacy_clip: None,
+            legacy_apart: None,
+            legacy_xml_ids: Vec::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
             story_slots: HashMap::new(),
