@@ -30,7 +30,9 @@ pub use fx::{
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
-pub use paint::{decode_failures, image_decodes, reduced_size};
+#[doc(hidden)]
+pub use paint::with_decode_room;
+pub use paint::{DecodeFailures, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
