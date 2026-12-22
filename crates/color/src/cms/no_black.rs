@@ -216,7 +216,9 @@ mod tests {
             })
         };
         let first = read([0.3, 0.6]);
-        assert!(first.iter().zip([0.3, 0.6, 0.9]).all(|(a, b)| (a - b).abs() < 1e-5), "{first:?}");
+        for (got, want) in first.into_iter().zip([0.3, 0.6, 0.9]) {
+            assert!((got - want).abs() < 1e-5, "{first:?}");
+        }
         assert_eq!(solved.get(), 4, "the four entries around it");
         assert_eq!(read([0.3, 0.6]), first);
         assert_eq!(solved.get(), 4, "nothing solved again");

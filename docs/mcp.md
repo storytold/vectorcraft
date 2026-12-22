@@ -10169,8 +10169,11 @@ VectorCraft's own:
   image shown with its embedded profile is matched in that profile, not in the document's CMYK space.
 * Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and the colors in
   effects, such as a shadow's, stay as they are and can still print with black.
-* A grayscale image with transparency that is colorized in black can't take the three-ink color, so with one in the
-  selection the command is an error that changes nothing.
+* A grayscale image with transparency that is colorized in black can't take the three-ink color. With one in the
+  selection the command is an error that changes nothing, unless `fill: false` leaves its color out.
+* The colors have no black in the document. A PDF export or print that converts them to another CMYK profile separates
+  them again and can add black. `preserveNumbers` keeps the inks, except those of an image whose own profile differs from
+  the destination.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
