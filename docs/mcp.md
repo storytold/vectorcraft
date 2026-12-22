@@ -215,8 +215,9 @@ filled area after rounding to font units.
 4. Enter optional kerning pairs such as `AV -60, To -30` on the **Kerning** tab.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
-   wait. When the font cannot be built, the preview keeps the last picture and
-   shows the error.
+   wait. A drag in progress is drawn when it ends. The preview works with an
+   empty family name, while **Check** and **Export** need one. When the font
+   cannot be built, the preview keeps the last picture and shows the error.
    **Suggest Kerning** estimates adjustments for adjacent glyphs in the first
    80 sample characters using **Target gap**. Suggestions require a
    left-to-right sample. An empty sample uses the mapped
@@ -603,7 +604,8 @@ WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
 To package a family in one file, open the drawings of two to four styles, save
-the settings in each one, and choose **TTC** or **OTC** under **Family collection**.
+the settings in each one, and choose **TTC collection** or **OTC collection** in
+**Export format**.
 TTC holds TrueType faces and OTC holds CFF faces, as described in the
 [OpenType font collections](https://learn.microsoft.com/en-us/typography/opentype/spec/otff#font-collections)
 specification. The collection holds every open drawing with the active drawing's family

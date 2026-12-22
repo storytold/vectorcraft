@@ -486,7 +486,7 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
-/// Keeps the open windows above a newly visible bar without changing their relative order.
+/// Raises every other visible layer of the bar's order above a newly visible bar in their relative order.
 pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appeared: bool) {
     let id = egui::Id::unique(("vectorcraft-task-bar-appeared", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();

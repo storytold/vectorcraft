@@ -154,6 +154,13 @@ impl PendingFontCoverage {
     }
 }
 
+/// The result to scroll into view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Results {
+    OutlineReport,
+    SpacingProof,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Studio {
@@ -196,6 +203,7 @@ pub(crate) struct Studio {
     /// The picture of the settings shown; `None` while they have not been drawn.
     #[serde(skip)]
     preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
+    /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
     /// The heights of the window's parts in its last frame.
@@ -204,9 +212,9 @@ pub(crate) struct Studio {
     /// The format Export saves; TTF while none was chosen.
     #[serde(skip)]
     export_format: Option<&'static str>,
-    /// Whether the next frame scrolls the outline check or the spacing proof into view.
+    /// Which result the next frame scrolls into view.
     #[serde(skip)]
-    show_results: bool,
+    show_results: Option<Results>,
     #[serde(skip)]
     spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
@@ -819,7 +827,7 @@ impl Studio {
             self.drop_preview();
             self.clear_specimen_notice();
         }
-        self.show_results = true;
+        self.show_results = Some(Results::OutlineReport);
         self.build(app, "validate").and(audited)
     }
 
@@ -1059,7 +1067,7 @@ impl Studio {
             let (bytes, picture) = self.proof_picture(&letters)?;
             if ext == "spacing" {
                 self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
-                self.show_results = true;
+                self.show_results = Some(Results::SpacingProof);
             }
             self.preview = Some(picture.rows.clone());
             self.live.settle(Ok(picture));
@@ -5727,7 +5735,8 @@ mod tests {
         let view = |window: &Panel| window.app().canvas_view().map(|view| (view.center, view.zoom, view.rotation));
         let row_y = |window: &Panel| window.rect("License text").center().y;
         let dialog = window.rect_role("Create Font", Role::DIALOG);
-        let at = dialog.center();
+        let at = egui::pos2(dialog.center().x, window.rect("Font metadata").center().y);
+        assert!(dialog.contains(at));
         assert!(at.y > window.rect("Sample").bottom(), "the wheel starts inside the body below the title");
         assert!(row_y(&window) > dialog.bottom(), "the tracked row starts below the viewport");
         // The same wheel over the canvas beside the dialog scrolls the canvas.

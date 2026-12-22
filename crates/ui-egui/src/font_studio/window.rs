@@ -41,6 +41,7 @@ const PREVIEW_LINES: usize = 2;
 /// active drawing changes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct View {
+    /// The tab shown.
     pub(crate) tab: Tab,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
@@ -88,26 +89,35 @@ pub(super) struct Scrolled {
 /// What the user asked for in a frame. The window does it once its layout ends.
 #[derive(Default)]
 pub(super) struct Asked {
+    /// The font action to run.
     pub(super) action: Option<&'static str>,
+    /// Whether to accept the collection choice.
     pub(super) collection: Option<bool>,
+    /// Whether to accept the character choice.
     pub(super) coverage: Option<bool>,
     /// The index of an artboard to go to.
     pub(super) jump: Option<usize>,
     /// A character to add an artboard for.
     pub(super) add: Option<char>,
+    /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
 }
 
 /// The Create Font window's contents for one frame.
 pub(super) struct Contents<'a> {
+    /// The active drawing's font settings.
     pub(super) s: &'a mut Studio,
+    /// The app's UI state.
     pub(super) state: &'a mut crate::state::UiState,
+    /// The active drawing, if any.
     pub(super) st: Option<&'a vectorcraft_engine::DocState>,
     /// How many artboards the Artboard tool has selected.
     pub(super) picked: usize,
     /// The view's active artboard.
     pub(super) active_board: Option<&'a vectorcraft_doc::Artboard>,
+    /// The language of the window.
     pub(super) lang: crate::i18n::Lang,
+    /// The actions requested in this frame.
     pub(super) asked: Asked,
 }
 
@@ -183,6 +193,7 @@ impl Contents<'_> {
         ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| add(self, ui)).response.rect.height()
     }
 
+    /// Translates the English text for the window.
     fn tr(&self, text: &'static str) -> &'static str {
         crate::i18n::tr(self.lang, text)
     }
@@ -227,8 +238,7 @@ impl Contents<'_> {
         }
     }
 
-    /// The last picture of the sample, in a view whose height stays while the picture is drawn again, and why the
-    /// settings shown build no font.
+    /// Shows the last picture in a view one to two lines tall, keeping its height while redrawing, and any build error.
     fn preview(&self, ui: &mut egui::Ui) {
         let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
         let live = &self.s.live;
@@ -254,6 +264,7 @@ impl Contents<'_> {
         }
     }
 
+    /// Shows the settings tabs and picks the active tab.
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let keys: [usize; TABS.len()] = std::array::from_fn(|index| index);
         let source = keyed(&keys, |key: &usize| *key);
@@ -348,6 +359,7 @@ impl Contents<'_> {
         }
     }
 
+    /// Shows the controls for assigning glyph artboards.
     fn assign_artboards(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
@@ -768,25 +780,30 @@ impl Contents<'_> {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let s = &mut *self.s;
-        let shown = ui.scope(|ui| {
+        let reveal = if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) { s.show_results.take() } else { None };
+        ui.scope(|ui| {
             if let Some((_, audit)) = &s.audit {
-                let jump = show_outline_audit(ui, audit, &mut s.audit_page, &mut s.audit_announce, lang);
-                self.asked.jump = self.asked.jump.or(jump);
+                let shown = ui.scope(|ui| {
+                    let jump = show_outline_audit(ui, audit, &mut s.audit_page, &mut s.audit_announce, lang);
+                    self.asked.jump = self.asked.jump.or(jump);
+                });
+                if reveal == Some(Results::OutlineReport) {
+                    shown.response.scroll_to_me(Some(egui::Align::Min));
+                }
             }
             if let Some(rows) = &s.spacing {
-                Notice::new(Tone::Good, tr("Spacing proof ready.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
-                show_spacing_table(ui, rows, lang);
-                if Button::new(tr("Save spacing CSV")).show(ui).clicked() {
-                    self.asked.action = Some("csv");
+                let shown = ui.scope(|ui| {
+                    Notice::new(Tone::Good, tr("Spacing proof ready.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                    show_spacing_table(ui, rows, lang);
+                    if Button::new(tr("Save spacing CSV")).show(ui).clicked() {
+                        self.asked.action = Some("csv");
+                    }
+                });
+                if reveal == Some(Results::SpacingProof) {
+                    shown.response.scroll_to_me(Some(egui::Align::Min));
                 }
             }
         });
-        if s.show_results && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-            s.show_results = false;
-            if s.audit.is_some() || s.spacing.is_some() {
-                shown.response.scroll_to_me(Some(egui::Align::Min));
-            }
-        }
     }
 
     /// The part below the settings: what the last action did, and the buttons that save, check and export.
@@ -863,7 +880,7 @@ impl Contents<'_> {
 mod tests {
     use craft::ui::contract::Role;
 
-    use super::super::tests::{open_tab, studio_with_a_clean_glyph};
+    use super::super::tests::{choose_export, open_tab, settle_preview, studio_with_a_clean_glyph};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -944,8 +961,7 @@ mod tests {
         assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.ttf"));
         picker.cancel();
         file_asks::poll(&mut panel.app());
-        panel.click_role("Export format", Role::COMBO_BOX);
-        panel.click("WOFF2 font");
+        choose_export(&mut panel, "WOFF2 font");
         panel.click("Export");
         assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.woff2"));
     }
@@ -967,6 +983,54 @@ mod tests {
         assert!(panel.shows("No outline issues found."), "the outline report stays beside the font's error");
         assert!(!panel.shows("TTF export is ready."));
         assert!(panel.app().ui.font_studio.as_ref().is_some_and(|studio| !studio.error.is_empty()));
+    }
+
+    /// A new spacing proof scrolls into view below a long outline report.
+    #[test]
+    fn a_spacing_proof_scrolls_into_view_below_the_outline_report() {
+        let mut panel = studio_with_a_clean_glyph();
+        open_tab(&mut panel, "Spacing");
+        settle_preview(&mut panel);
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
+        panel.exact_window(egui::vec2(1200., 700.)).frame();
+        panel.frame();
+        panel.click("Check");
+        panel.frame();
+        // Supply a long report while keeping the glyph usable for the spacing proof.
+        {
+            let mut app = panel.app();
+            let (_, audit) = app.ui.font_studio.as_mut().unwrap().audit.as_mut().unwrap();
+            audit.issues = ('A'..='Z')
+                .map(|character| vectorcraft_engine::font_export::OutlineIssue {
+                    character,
+                    index: 0,
+                    message: "The outline extends outside its artboard.".into(),
+                    detail: String::new(),
+                })
+                .collect();
+        }
+        panel.frame();
+        panel.frame();
+        let visible = |panel: &Panel, text| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect));
+        let report = "Glyphs with outline issues 26. Outline issues 26.";
+        let tab = panel.rect_role("Spacing", Role::TAB);
+        let button = panel.rect("Spacing proof");
+        assert!(dialog(&panel).contains_rect(button));
+        let at = egui::pos2(dialog(&panel).center().x, (tab.bottom() + button.top()) / 2.);
+        if !visible(&panel, report) {
+            panel.scroll_at(at, at.y - panel.rect(report).center().y);
+            panel.end_wheel();
+            panel.frame();
+        }
+        assert!(visible(&panel, report));
+        panel.click("Spacing proof");
+        panel.advance(1.);
+        panel.frame();
+        panel.frame();
+        assert!(visible(&panel, "Spacing proof ready."), "the new proof is inside the settings' view");
     }
 
     /// Without a drawing, the window shows the font import and what to do, and no tab, sample or export.

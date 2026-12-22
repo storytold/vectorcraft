@@ -14,13 +14,16 @@ const UNNAMED: &str = "Preview";
 /// A drawn preview: a picture for each line of the sample, and the line it shows.
 #[derive(Clone, Debug)]
 pub(super) struct Picture {
+    /// The picture of each sample line.
     pub(super) rows: Vec<Arc<egui::ColorImage>>,
+    /// The text shown in each picture.
     pub(super) lines: Vec<String>,
 }
 
 /// A preview job that has not reported.
 #[derive(Clone, Debug)]
 struct Running {
+    /// The identity of the job.
     ticket: Arc<()>,
     /// The revision of the drawing the job reads.
     revision: u64,
@@ -35,6 +38,7 @@ pub(super) struct LivePreview {
     settled: bool,
     /// When the next job starts, on the clock of egui's input.
     due: Option<f64>,
+    /// The job still to report, if any.
     running: Option<Running>,
     /// The color settings and the state of the color profiles the picture was last asked for with.
     colors: Option<(vectorcraft_color::cms::ColorSettings, u64)>,
@@ -101,7 +105,7 @@ impl Studio {
     }
 }
 
-/// Starts a job for the settings `studio` shows once they have not changed for [`DELAY`], one job at a time.
+/// Starts a job for the settings `studio` shows once they have not changed for [`DELAY`], one job at a time for each drawing.
 pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context) {
     // Color layers and gradients show in the color settings of the last drawing.
     let colors = Some((vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation()));
@@ -184,6 +188,57 @@ mod tests {
         draw(&mut panel);
         assert_eq!(error(&panel), None);
         assert!(panel.shows(PICTURE));
+    }
+
+    /// A change starts no job until the wait after it ends.
+    #[test]
+    fn a_change_waits_before_starting_a_job() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        edit(&mut panel, |studio| studio.sample = "AA".into());
+        panel.frame();
+        panel.advance(super::DELAY / 2.);
+        panel.frame();
+        assert!(!panel.app().background.looking_up());
+        panel.advance(super::DELAY);
+        panel.frame();
+        assert!(panel.app().background.looking_up());
+    }
+
+    /// Switching drawings while a job runs drops its result, and the first drawing is drawn again on return.
+    #[test]
+    fn switching_drawings_drops_the_running_jobs_result() {
+        let mut panel = studio_with_a_clean_glyph();
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(panel.app().background.looking_up(), "the job started");
+        let uid = panel.app().session.active().unwrap().uid;
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        crate::background::wait_lookups(&mut panel.app());
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.is_none(), "the result is dropped before the next frame");
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.font_drafts.get(&uid).unwrap().live.shown.is_none());
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.is_none());
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        assert!(!panel.shows(PICTURE));
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE));
+    }
+
+    /// Editing the Sample field draws the new text.
+    #[test]
+    fn typing_in_the_sample_draws_the_new_text() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE));
+        panel.set_text("Sample", "AA");
+        draw(&mut panel);
+        assert!(panel.shows("Font preview AA"));
+        assert!(!panel.shows(PICTURE));
     }
 
     /// The picture is dropped when another drawing becomes active and drawn again on return.
