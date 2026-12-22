@@ -354,7 +354,7 @@ fn a_search_announces_its_progress_and_the_number_of_fonts_found() {
 
     assert!(!panel.shows(looking));
     assert!(panel.is_live("2 similar fonts to download were found"));
-    assert!(panel.shows("Shapes past the similar font search limits were not compared."));
+    assert!(panel.is_live("Shapes past the similar font search limits were not compared."));
     assert_eq!(similar(&mut panel.app())["truncated"], true);
 }
 

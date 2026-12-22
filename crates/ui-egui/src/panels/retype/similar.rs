@@ -470,7 +470,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     if similar.truncated {
-        Text::new(tl!("Shapes past the similar font search limits were not compared.")).shade(Shade::Muted).show(ui);
+        Notice::new(Tone::Neutral, tl!("Shapes past the similar font search limits were not compared."))
+            .layout(NoticeLayout::Inline)
+            .announce(Politeness::Polite)
+            .show(ui);
     }
     if let Some(progress) = own
         && download::running(ui, progress)

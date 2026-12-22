@@ -935,8 +935,8 @@ its PostScript name, and offers no similar family. The lookup makes no network r
 lists `[{family, style, source, license, size}]`, with `size` in bytes. `downloadAccess` is `on`, `notChosen` or `off`.
 It is empty only where there is no font store. `downloadState` is empty, `reading`, `downloading` or `stopping`.
 `downloadProgress` reports `{done, total}` in bytes while a download runs. `downloadErrors` lists the fonts the last
-download failed for as `[{family, style, error}]`. `downloadError` says why the dialog's last Download or Turn On Font and Language Pack
-Downloads was refused, or else why the font list could not be read. When `ui.dialog.confirm` returns an error, only its
+download failed for as `[{family, style, error}]`. `downloadError` says why the dialog's last Download or Turn
+On Font and Language Pack Downloads was refused, or else why the font list could not be read. When `ui.dialog.confirm` returns an error, only its
 reply gives the reason, and `downloadError` stays as it was. A confirm that succeeds starts the download in the next
 frame. When it can't start then, for example because font downloads were turned off meanwhile, `downloadError` says why.
 Fonts that became available meanwhile are not downloaded: when that is all of those asked for, no download starts and
