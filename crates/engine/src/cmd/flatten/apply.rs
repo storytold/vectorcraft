@@ -2872,8 +2872,9 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, or a stroke with a
-/// brush that can paint see-through art ([`can_paint_see_through`]).
+/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, a stroke with a
+/// brush that can paint see-through art ([`can_paint_see_through`]), or transparency of its own
+/// ([`baked_art_shows_transparency`]).
 fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let may = |item: &AppearanceItem| {
         item.visible()
@@ -2884,11 +2885,21 @@ fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes
             }
     };
     let paint = clip.clip_paint();
-    let mut found = false;
-    for part in [paint.background, paint.fill, paint.stroke].iter().flatten() {
+    [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| {
+        let mut found = false;
         part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
+        found || baked_art_shows_transparency(d, part, o)
+    })
+}
+
+/// Whether `n`, art of `d`, still shows transparency that `o` flattens once the effects that become
+/// plain art when the flattening is planned are applied. Those count as transparency while they
+/// are live.
+fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
+    if !o.shows_transparency(d, n) || !effects::needs_bake(n) {
+        return o.shows_transparency(d, n);
     }
-    found
+    effects::bake_document(&isolated_doc(d, vec![n.clone()])).is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l)))
 }
 
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
@@ -2905,7 +2916,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     }
 
     // The clipping path of a layer is not among the objects flattened, so paint of it that can need
-    // flattening, a pattern or a see-through brush, moves into a group with the art it clips.
+    // flattening, such as a pattern or a see-through stroke, moves into a group with the art it clips.
     let clips_with_paint = clips
         && n.visible
         && !n.is_template()
