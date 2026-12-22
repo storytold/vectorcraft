@@ -244,7 +244,9 @@ impl<'a> Writer<'a> {
         own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
         // A reader may fall back an entire story if any frame needs an unsupported feature.
-        if matches!(mode, Mode::Full) && own.is_empty() && !self.clip.text_threads.is_empty()
+        if matches!(mode, Mode::Full)
+            && own.is_empty()
+            && !self.clip.text_threads.is_empty()
             && let CoKind::Text(text) = &node.kind
         {
             self.text_frames.insert(n.id, (node.id, text.story));
