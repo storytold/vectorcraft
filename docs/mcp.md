@@ -2740,8 +2740,9 @@ Omitted options use the dialog defaults. Nonpositive resolutions are rejected wh
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
-its effects paint, the effects of groups, type and images included. `artboard.fitToArt` measures the art the same
-way. `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
+its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included.
+`artboard.fitToArt` measures the art the same way, except that it measures a brushed stroke by the stroke's width.
+`document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
@@ -2752,7 +2753,9 @@ else is left out. In the art of a dynamic symbol, an object that an instance's f
 the plot draw is measured. The art of an instance that goes through 9-slice guides is placed through them first, and
 such objects are then left out of the placed art.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
-dialog. A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
+dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin
+and omit objects wholly outside it. All three measure the art or selection by its plain paths and strokes.
+A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
@@ -14458,7 +14461,8 @@ With Use Preview Bounds off, these commands measure the paths. The three Align c
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
-inner lobes, so a crop can have empty space where a lobe was left out.
+inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
+of a brushed stroke, except in HP-GL, DXF and DWG. Fit to Artwork Bounds measures that stroke by its width.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -17517,7 +17521,7 @@ Batch exports (#1935):
 
 `document.exportEps` (also `document.export` / `export` with format `eps`) writes Encapsulated PostScript: a DSC header
 (`%!PS-Adobe-3.0 EPSF-3.0`, `%%BoundingBox`, `%%HiResBoundingBox`, `%%LanguageLevel`, spot colours as
-`%%DocumentCustomColors`), then the page. Without `useArtboards` the file covers the visible art, its bounding box y up
+`%%DocumentCustomColors`), then the page. Without `useArtboards` the file covers the visible art, brush art included, its bounding box y up
 from the first artboard's bottom-left corner; `useArtboards: true` (or `range`, `artboards`, `artboard`) writes one file
 per artboard, `{stem}_{artboard}.eps`, each bounded by its artboard. When it writes two or more artboards, it also
 writes a central file first under the path's own name, `{stem}.eps`: the whole document, bounded by the visible art as

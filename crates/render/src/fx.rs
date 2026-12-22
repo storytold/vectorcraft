@@ -62,6 +62,7 @@ use crate::ink::Ink;
 use crate::{Frame, Renderer, blend_mode, fill_rule, paint};
 
 mod bounds;
+mod brush_reach;
 mod entries;
 mod overlays;
 mod pixels;
@@ -81,6 +82,7 @@ pub(crate) use bounds::{
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
+pub(crate) use brush_reach::brush_art_bounds;
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};

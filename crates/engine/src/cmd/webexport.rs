@@ -652,7 +652,7 @@ pub fn region(doc: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64
         let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout() };
         slices
             .iter()
-            .fold(vectorcraft_render::encode::art_bounds(doc), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
+            .fold(vectorcraft_render::encode::output_bounds(doc), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
             .ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {

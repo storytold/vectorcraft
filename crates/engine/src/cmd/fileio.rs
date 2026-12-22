@@ -233,6 +233,8 @@ mod tests_affinity;
 #[cfg(test)]
 mod tests_artboard_fill;
 #[cfg(test)]
+mod tests_brushpage;
+#[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;

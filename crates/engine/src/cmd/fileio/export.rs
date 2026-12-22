@@ -11,7 +11,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use crate::DocState;
 
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
-use super::encode::single_artboard;
+use super::encode::{page_uses_paths, single_artboard};
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -124,7 +124,7 @@ pub fn export_doc<'a>(st: &'a DocState, f: &Format, p: &Value, cmd: &str) -> Res
         super::eps::check_scoped_export(p, cmd)?;
     }
     if switch_or(p, "selectionOnly", false, cmd)? && f.id == "txt" {
-        return selection_doc(st, cmd, true).map(|(doc, _)| Cow::Owned(doc));
+        return selection_doc(st, cmd, f.id).map(|(doc, _)| Cow::Owned(doc));
     }
     let mut doc = export_source(st, p)?;
     if let Some(id) = super::save::moved_active_artboard(st, &doc, f) {
@@ -635,14 +635,20 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
-/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
+/// artboard sized to its crop. The output excludes template layers. For `format` `txt`, the output
+/// holds the selected objects on one layer and omits enclosing clipping paths. HP-GL, DXF and DWG
+/// measure the selection by its plain paths and strokes ([`page_uses_paths`]). `cmd` names the command
 /// in the error when the selection contains no exportable artwork.
-pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
+pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
-    let (mut d, bounds) = isolated(doc, &ids, "Selection").ok_or_else(|| bad(cmd, "select something to export"))?;
-    if text {
+    let (mut d, bounds) = if page_uses_paths(format) {
+        isolated_with_measure(doc, &ids, "Selection", vectorcraft_render::effect_bounds)
+    } else {
+        isolated(doc, &ids, "Selection")
+    }
+    .ok_or_else(|| bad(cmd, "select something to export"))?;
+    if format == "txt" {
         let mut layer = Node::layer(d.alloc_id(), "Selection", vectorcraft_doc::LayerColor::Preset(0));
         if let Some(ch) = layer.children_mut() {
             *ch = ids.iter().filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
@@ -669,26 +675,41 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 }
 
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
-/// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
-/// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// measures for what it draws for them, their effects and brush art included
+/// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art), with what
+/// the layers and groups that hold them apply (a clipping group or layer is measured by its clip),
+/// `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
-    isolated_art(doc, ids).1
+    isolated_art(doc, ids, vectorcraft_render::output_bounds).1
 }
 
-/// The layers of [`isolated`] and their crop.
-fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
+/// The layers of [`isolated`] and their crop according to `measure`.
+fn isolated_art(
+    doc: &Document,
+    ids: &[NodeId],
+    measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
+) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
     let symbols = doc.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let bounds = layers.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    let (layers, bounds) = isolated_art(doc, ids);
+    isolated_with_measure(doc, ids, name, vectorcraft_render::output_bounds)
+}
+
+/// Builds the isolated document with one artboard sized to the bounds from `measure`.
+fn isolated_with_measure(
+    doc: &Document,
+    ids: &[NodeId],
+    name: &str,
+    measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
+) -> Option<(Document, craft_geom::Rect)> {
+    let (layers, bounds) = isolated_art(doc, ids, measure);
     let bounds = bounds?;
     let mut d = single_artboard(doc, bounds, name);
     d.layers = layers;
@@ -714,7 +735,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection is written on one artboard of its own: every artboard, whatever `p` picks.
     check_linked_scripts(C, f.id, s.doc()?, &without_artboards(&p))?;
     let st = s.doc()?;
-    let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id == "txt"));
+    let (selection, fallback) = with_lobe_fallback(|| selection_doc(st, C, f.id));
     let (d, bounds) = selection?;
     // The selected objects' links are looked for from the document they are in.
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
