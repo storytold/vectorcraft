@@ -3446,6 +3446,55 @@ mod tests {
     }
 
     #[test]
+    fn pattern_preflight_finds_instance_and_group_transparency_on_opaque_symbol_tiles() {
+        let region = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(region.width(), region.height());
+        let tile_art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        d.symbols.push(Symbol { name: "Opaque tile art".into(), art: Arc::new(tile_art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Opaque tile art".into(), xf: Affine::IDENTITY });
+        let mut tile = PatternDef::new("Tile", vec![Arc::new(instance.clone())]);
+        tile.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
+        d.patterns.push(tile);
+        let options = FlattenOptions::default();
+
+        Arc::make_mut(&mut d.patterns[0].art[0]).opacity = 0.5;
+        assert!(!symbol_art_shows_transparency(&d, &options), "an unused translucent instance tile counts for nothing");
+
+        let painted = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(region),
+            Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, painted).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "opacity on the tile instance needs flattening");
+        assert!(flatten_document(&d, &options).unwrap().is_some(), "the visible translucent instance changes the flattened output");
+
+        let mut blended_instance = instance.clone();
+        blended_instance.blend = BlendMode::Multiply;
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(instance.clone())], clip: false });
+        let mut translucent_group = group.clone();
+        translucent_group.opacity = 0.5;
+        let mut blended_group = group.clone();
+        blended_group.blend = BlendMode::Multiply;
+        for (case, art, expected) in [
+            ("instance blending", blended_instance, true),
+            ("opaque instance", instance, false),
+            ("group opacity", translucent_group, true),
+            ("group blending", blended_group, true),
+            ("opaque group", group, false),
+        ] {
+            d.patterns[0].art[0] = Arc::new(art);
+            assert_eq!(symbol_art_shows_transparency(&d, &options), expected, "{case}");
+            assert_eq!(flatten_document(&d, &options).unwrap().is_some(), expected, "{case}: flattening changes the drawing");
+        }
+    }
+
+    #[test]
     fn pattern_preflight_distinguishes_ordinary_fills_and_painted_clips() {
         let region = Rect::new(0.0, 0.0, 20.0, 20.0);
         let mut d = Document::new(region.width(), region.height());
