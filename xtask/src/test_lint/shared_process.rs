@@ -26,10 +26,11 @@
 //! it names. If they do not lead to one, the path stands for the mutex as it is written, and a bare
 //! `TURN` in a file with two of that name counts as two, unless a `*` can bring it in. The rule does
 //! not read a `cfg` on a `use`, an item that a macro writes, what a `*` brings in from another file,
-//! or a `*` of a module that another `*` brings in. In `src/bin/NAME.rs` and `src/bin/NAME/`, a
-//! mutex in `crate` and one of the same name in `crate::bin::NAME` count as one, because a binary and
-//! a module of a library can have the same file name. Changed-lines mode checks every line of the
-//! test, and of the function that makes its folder.
+//! or a `*` of a module that another `*` brings in. Two tests that reach one mutex by two paths, one
+//! of them through any of these, can be reported: write the same path in both. In `src/bin/NAME.rs`
+//! and `src/bin/NAME/`, a mutex in `crate` and one of the same name in `crate::bin::NAME` count as
+//! one, because a binary and a module of a library can have the same file name. Changed-lines mode
+//! checks every line of the test, and of the function that makes its folder.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
