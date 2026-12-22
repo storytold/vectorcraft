@@ -6825,7 +6825,8 @@ is no such object, the selection stays as it is.
 `select.parentGroup {}` selects the single selected object's immediate parent when that parent is a selectable
 ordinary group. Both commands move one level, leave the isolation scope in place and keep the selection when no
 target is available. They pass over hidden and locked art and guides, and do not navigate inside clipping groups,
-compound paths or live containers. These selection changes do not make undo steps. The Select menu exposes both
+compound paths or live containers. They also do nothing on a locked artboard, even in isolation, because the
+session deselects art on a locked artboard. These selection changes do not make undo steps. The Select menu exposes both
 commands, and Keyboard Shortcuts can assign a key to either.
 
 `select.magicWand` compares fill and stroke colors by the active document's color mode. In an RGB document
