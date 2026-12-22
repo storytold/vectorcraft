@@ -778,6 +778,68 @@ fn nine_slice_instances_keep_their_placed_art_between_frames() {
     assert!(placed.len() == 1 && !Arc::ptr_eq(&placed[0], &kept[0]), "under the moved guides");
 }
 
+/// The art of a scaled 9-slice instance is a bar across the guides, painted with pattern `Tile`: it
+/// is placed as one piece while the tile holds a symbol instance, and in clip groups for the cells
+/// while it does not. After a frame, the next one draws as a new renderer does when the tile gains
+/// or loses the instance, and when `Tile` swaps names with a pattern that differs in it. A frame
+/// that changes no pattern draws the art kept from the one before.
+#[test]
+fn nine_slice_instances_follow_the_symbols_in_their_pattern_tiles() {
+    let _fonts = fonts_steady();
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // A green square, with an instance of `Dot` (a blue square) over it when `dotted`.
+    let tile = |d: &mut Document, dotted: bool| {
+        let mut art = vec![Arc::new(filled(d, rectangle(Rect::new(-6.0, -6.0, 6.0, 6.0)), Paint::solid(Color::rgb(0.0, 0.6, 0.0)), vec![]))];
+        if dotted {
+            art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+        }
+        art
+    };
+    let doc = |dotted: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        let dot = filled(&mut d, rectangle(Rect::new(-3.0, -3.0, 3.0, 3.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), vec![]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        for (name, dotted) in [("Tile", dotted), ("Spare", !dotted)] {
+            let mut def = PatternDef::new(name, tile(&mut d, dotted));
+            def.tile = Rect::new(-6.0, -6.0, 6.0, 6.0);
+            d.patterns.push(def);
+        }
+        let bar = filled(&mut d, rectangle(Rect::new(-40.0, -10.0, 40.0, 10.0)), pattern_paint("Tile"), vec![]);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(bar)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("S", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        // The cells place the bar between x = 20 and x = 180. As one piece it takes the center
+        // cell's scale, 3, and reaches past both sides of the page.
+        let xf = Affine::translate((100.0, 50.0)) * Affine::scale_non_uniform(2.0, 1.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "S".into(), xf })).unwrap();
+        d
+    };
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for dotted in [false, true] {
+        let edit_art = |d: &mut Document| {
+            let art = tile(d, !dotted);
+            d.pattern_mut("Tile").unwrap().art = art;
+        };
+        let swap_names = |d: &mut Document| {
+            d.patterns[0].name = "Spare".into();
+            d.patterns[1].name = "Tile".into();
+        };
+        for edit in [&edit_art as &dyn Fn(&mut Document), &swap_names] {
+            let mut d = doc(dotted);
+            let mut r = draws_as_new(&mut d, &opts, &opts, edit);
+            let kept = sliced_copies(&r);
+            assert_eq!(kept.len(), 1, "the instance's sliced art is kept");
+            let one_piece = matches!(kept[0].children().unwrap()[0].kind, NodeKind::Path { .. });
+            assert_eq!(one_piece, !dotted, "one piece only with an instance in the tile");
+            r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            let again = sliced_copies(&r);
+            assert!(again.len() == 1 && Arc::ptr_eq(&again[0], &kept[0]), "the next frame draws the art kept from this one");
+        }
+    }
+}
+
 /// A scaled 9-slice instance of a dynamic symbol with appearance changes of its own draws them
 /// after a frame without them: its sliced art is not taken from the art kept for the same symbol
 /// and transform.
