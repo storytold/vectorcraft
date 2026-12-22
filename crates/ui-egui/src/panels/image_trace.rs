@@ -208,6 +208,16 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// Counts belong to the trace result, even when another object has the same settings.
+    /// Traces saved before counts were recorded have no row until traced again.
+    fn counts(&self) -> Option<(u64, u64, u64)> {
+        if !self.is_trace {
+            return None;
+        }
+        let info = self.stored.as_ref()?.get("info")?;
+        Some((info["paths"].as_u64()?, info["anchors"].as_u64()?, info["colors"].as_u64()?))
+    }
+
     fn object_key(&self) -> Option<ObjectKey> {
         let (uid, node) = self.object?;
         let (_, reverts) = self.document?;
@@ -655,27 +665,27 @@ fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
     match crate::trace_runs::start(app, "imageTrace.make", p, true) {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
-        Ok(r) => adopt(st, &target(app), &r),
+        Ok(_) => adopt(st, &target(app)),
         Err(e) => app.ui.status = e,
     }
 }
 
-/// The panel takes trace `r`'s counts and the traced object's stored settings `target` at once: Undo before
+/// The panel takes the traced object's counts and settings at once: Undo before
 /// the next panel frame must still be recognized as a change, even when it returns to the previous
 /// settings.
-fn adopt(st: &mut TraceUi, target: &Target, r: &Value) {
+fn adopt(st: &mut TraceUi, target: &Target) {
     discard_retired_drafts(st, target.document);
-    st.info = Some((r["paths"].as_u64().unwrap_or(0), r["anchors"].as_u64().unwrap_or(0), r["colors"].as_u64().unwrap_or(0)));
+    st.info = target.counts();
     if let Some(stored) = &target.stored {
         st.synced = stored.clone();
         st.object = target.object_key();
     }
 }
 
-/// A trace the panel started off the UI thread was applied with result `r` ([`crate::trace_runs`]).
-pub(crate) fn traced(app: &mut VectorcraftApp, r: &Value) {
+/// A trace the panel started off the UI thread was applied ([`crate::trace_runs`]).
+pub(crate) fn traced(app: &mut VectorcraftApp) {
     let t = target(app);
-    adopt(&mut app.ui.image_trace_panel.shown, &t, r);
+    adopt(&mut app.ui.image_trace_panel.shown, &t);
 }
 
 /// The preset `name` an object was traced with, or, when no preset in `all` has that name, the name that the saved
@@ -734,6 +744,7 @@ fn discard_retired_drafts(st: &mut TraceUi, document: Option<(u64, u64)>) {
 /// came back with the settings that waited for it.
 fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: &[&TracePresetChange]) -> bool {
     discard_retired_drafts(st, target.document);
+    st.info = target.counts();
     let (stored, object) = (target.stored.clone(), target.object_key());
     let same = |a: &Value, b: &Value| a["preset"] == b["preset"] && a["params"] == b["params"];
     let mut restored = false;

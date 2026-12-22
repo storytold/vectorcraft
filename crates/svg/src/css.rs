@@ -150,13 +150,15 @@ pub(crate) fn font_stretch(st: &CharStyle) -> Option<f64> {
 
 /// The generic family to list after `family`, with its leading comma, so a viewer without the font draws
 /// the kind of face it was (the font's class, as the font menu's filters know it) rather than its default
-/// serif. Nothing when `family` is a generic family itself.
-fn generic_fallback(family: &str) -> &'static str {
+/// serif. Nothing when `family` is a generic family itself. `own` is the installed font's name when
+/// `family` is another spelling of it, which a composite font of that name does not change.
+fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     const GENERIC: [&str; 5] = ["serif", "sans-serif", "monospace", "cursive", "fantasy"];
     if GENERIC.iter().any(|g| family.trim().eq_ignore_ascii_case(g)) {
         return "";
     }
-    match vectorcraft_text::FontDb::global().family_traits(family).class {
+    let db = vectorcraft_text::FontDb::global();
+    match own.map_or_else(|| db.family_traits(family), |own| db.installed_family_traits(own)).class {
         vectorcraft_text::FontClass::Serif => ", serif",
         vectorcraft_text::FontClass::Monospaced => ", monospace",
         vectorcraft_text::FontClass::Script => ", cursive",
@@ -186,8 +188,14 @@ fn family_css(family: &str, generic: bool) -> String {
 pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     let generic = vectorcraft_text::is_generic_family(&st.font_family);
-    let families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
-    p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family))));
+    let mut families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
+    // A viewer compares a family's name as written: another spelling of an installed font's name is
+    // followed by the font's own.
+    let own = vectorcraft_text::FontDb::global().respelled_family(&st.font_family);
+    if let Some(own) = own.as_deref().filter(|own| !face.families.iter().any(|f| f.eq_ignore_ascii_case(own))) {
+        families.push(family_css(own, generic));
+    }
+    p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family, own.as_deref()))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
     match face.weight {
         400 => {}
@@ -940,6 +948,21 @@ mod tests {
         assert_eq!(family_css("Revert-Layer", false), "'Revert-Layer'");
         assert_eq!(family("monospace"), "monospace");
         assert!(family("Initial").starts_with("'Initial',"), "{}", family("Initial"));
+    }
+
+    /// A viewer does not know an installed font by another spelling of its name: the font's own
+    /// name follows it, and the generic family is that font's, also when a composite font has the
+    /// name. A name that is the font's own, or no installed font's, is written alone.
+    #[test]
+    fn another_spelling_of_a_font_is_followed_by_its_own_name() {
+        assert_eq!(family("SourceSans3"), "SourceSans3, 'Source Sans 3', sans-serif");
+        assert_eq!(family("Inter-"), "Inter-, Inter, sans-serif");
+        let hides = vectorcraft_doc::CompositeFont::new("JetBrains Mono", "Inter", "Regular");
+        let lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&hides));
+        assert_eq!(family("JetBrainsMono"), "JetBrainsMono, 'JetBrains Mono', monospace");
+        drop(lent);
+        assert_eq!(family("Source Sans 3"), "'Source Sans 3', sans-serif");
+        assert_eq!(family("NoSuchFamilyCss"), "NoSuchFamilyCss, sans-serif");
     }
 
     #[test]

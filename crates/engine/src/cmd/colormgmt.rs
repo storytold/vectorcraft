@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Proof Setup",
             ["View", "Proof Setup"],
             None,
-            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"rgb:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\" (cmyk: and rgb: name a CMYK or RGB profile of color.loadProfile or the built-in ones: the device to simulate), intent? (used while preserveNumbers is off), simulatePaper?: bool, preserveNumbers?: bool (Preserve CMYK or RGB Numbers: the colors' numbers in the document's space go to the device unchanged), simulateBlack?: bool (Simulate Black Ink: the device's black shows as the dark gray it prints; simulatePaper does this too; CMYK devices only, as simulatePaper), proof?: bool (also turn Proof Colors on)} → proof state",
+            "{target?: \"workingCmyk\"|\"cmyk:<profile>\"|\"rgb:<profile>\"|\"legacyMacRgb\"|\"srgb\"|\"monitorRgb\"|\"protanopia\"|\"deuteranopia\"|\"tritanopia\" (cmyk: and rgb: name a CMYK or RGB profile of color.loadProfile or the built-in ones, not one only an open document carries: the device to simulate), intent? (used while preserveNumbers is off), simulatePaper?: bool, preserveNumbers?: bool (Preserve CMYK or RGB Numbers: the colors' numbers in the document's space go to the device unchanged), simulateBlack?: bool (Simulate Black Ink: the device's black shows as the dark gray it prints; simulatePaper does this too; CMYK devices only, as simulatePaper), proof?: bool (also turn Proof Colors on)} → proof state",
             always,
             proof_setup
         ),
@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Proof Setup…",
             [],
             None,
-            "{path?: file | name?: a setup in the Proof Setups folder (exactly one of the two)} read a proof setup file of at most 64 KiB that view.proofSetup.save wrote, make it the proof setup and turn Proof Colors on → {path} and the proof state. A file whose device names a profile that is not loaded is refused and nothing changes",
+            "{path?: file | name?: a setup in the Proof Setups folder (exactly one of the two)} read a proof setup file of at most 64 KiB that view.proofSetup.save wrote, make it the proof setup and turn Proof Colors on → {path} and the proof state. A file whose device names a profile that is not loaded, or that only an open document carries, is refused and nothing changes",
             always,
             proof_file::load
         ),
@@ -305,6 +305,11 @@ fn color_settings(s: &mut Session, p: &Value) -> Result<Value> {
     st.ask_mismatch_open = switch_or(p, "askMismatchOpen", st.ask_mismatch_open, C)?;
     st.ask_mismatch_paste = switch_or(p, "askMismatchPaste", st.ask_mismatch_paste, C)?;
     st.ask_missing_open = switch_or(p, "askMissingOpen", st.ask_missing_open, C)?;
+    // The settings outlive the document whose file carries the profile, and are saved by name.
+    let mut chosen = [(&st.rgb, &before.rgb), (&st.cmyk, &before.cmyk)].into_iter().filter(|(now, was)| now != was).map(|(now, _)| now);
+    if let Some(name) = chosen.find(|name| cms::profile_is_document_scoped(name)) {
+        return Err(bad(C, format!("`{name}` is carried by an open document: load its file with color.loadProfile to use it as a working space")));
+    }
     if st != before {
         cms::set_active(&st).map_err(|e| bad(C, e.to_string()))?;
         // Saved for the next start when the app attached a settings file (#6335).
@@ -410,6 +415,12 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
     cms::for_document(rgb.as_deref(), cmyk.as_deref())
 }
 
+/// Handles on the carried profiles among `names`, so a document assigned a profile another
+/// document brought in keeps its bytes after that document closes.
+pub(super) fn carried_owners<'a>(names: impl IntoIterator<Item = Option<&'a str>>) -> Vec<cms::DocumentProfile> {
+    names.into_iter().flatten().filter(|n| cms::profile_is_document_scoped(n)).filter_map(cms::carried_profile).collect()
+}
+
 fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.assignProfile";
     let (mut rgb, mut cmyk) = doc_profiles(&s.doc()?.doc);
@@ -431,8 +442,10 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = pick("rgb", &mut rgb, cms::ProfileKind::Rgb)? | pick("cmyk", &mut cmyk, cms::ProfileKind::Cmyk)?;
     if changed {
         let profiles = vectorcraft_doc::ColorProfiles { rgb: rgb.clone(), cmyk: cmyk.clone() };
+        let owners = carried_owners([rgb.as_deref(), cmyk.as_deref()]);
         s.edit("Assign Profile", |d, _| {
             d.color_profiles = profiles;
+            d.profile_owners.extend(owners);
             Ok(())
         })?;
         // The document draws through its profiles now, and a Document Color Mode later in the same
@@ -1042,6 +1055,7 @@ pub(crate) fn apply_open_policies_choosing(
     if let (Some(name), Some(q)) = (assign, &question) {
         let label = q.model_label();
         notes.push(format!("the document was assigned the {label} profile “{name}”, as chosen when it was opened"));
+        d.profile_owners.extend(carried_owners([Some(name.as_str())]));
         match q.model {
             ColorMode::Rgb => d.color_profiles.rgb = Some(name),
             ColorMode::Cmyk => d.color_profiles.cmyk = Some(name),
@@ -1666,7 +1680,7 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Take the proof setup settings `p` gives (`target`, `intent`, `simulatePaper`, `preserveNumbers`
 /// and `simulateBlack`, as `view.proofSetup` reads them) into `setup`. A `cmyk:` or `rgb:` target
-/// must name a CMYK or RGB profile that is loaded.
+/// must name a CMYK or RGB profile that is loaded, not one only an open document carries.
 fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()> {
     if let Some(t) = text_param(p, "target", cmd)? {
         let t = ProofTarget::parse(t).ok_or_else(|| bad(cmd, format!("unknown proof target `{t}`")))?;
@@ -1680,6 +1694,9 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
         {
             return Err(bad(cmd, format!("unknown RGB profile `{name}`")));
         }
+        if let Some(name) = carried_target(&t) {
+            return Err(bad(cmd, format!("`{name}` is carried by an open document: load its file with color.loadProfile to proof with it")));
+        }
         setup.target = t;
     }
     if let Some(i) = intent_param(p, cmd)? {
@@ -1689,6 +1706,15 @@ fn setup_params(p: &Value, setup: &mut cms::ProofSetup, cmd: &str) -> Result<()>
     setup.preserve_numbers = switch_or(p, "preserveNumbers", setup.preserve_numbers, cmd)?;
     setup.simulate_black = switch_or(p, "simulateBlack", setup.simulate_black, cmd)?;
     Ok(())
+}
+
+/// The profile proof target `t` names when only an open document carries it: the proof view and a
+/// proof setup file keep its name, and outlive the document.
+fn carried_target(t: &ProofTarget) -> Option<&str> {
+    match t {
+        ProofTarget::Cmyk(name) | ProofTarget::Rgb(name) => Some(name.as_str()).filter(|name| cms::profile_is_document_scoped(name)),
+        _ => None,
+    }
 }
 
 /// Make `v` the proof view and redraw every document. When `v` equals the current view, the view

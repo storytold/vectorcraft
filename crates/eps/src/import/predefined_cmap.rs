@@ -118,6 +118,57 @@ impl CMapCodes {
     }
 }
 
+/// Is `c` a variation selector (U+FE00 to U+FE0F, U+E0100 to U+E01EF)?
+pub(super) fn variation_selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// The characters of `text`, each with the variation selector after it. A selector with no
+/// character before it is a character of its own.
+pub(crate) fn with_selectors(text: &str) -> impl Iterator<Item = (char, Option<char>)> {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || Some((chars.next()?, chars.next_if(|&c| variation_selector(c)))))
+}
+
+/// The predefined CMap that legacy `.ai` files name for horizontal Japanese type (version 7
+/// specification, §15.4.12): Shift-JIS with the Macintosh extensions.
+pub(crate) const JAPANESE: &str = "83pv-RKSJ-H";
+
+/// The code in [`JAPANESE`] of character `c` with the variation selector `selector` after it, one
+/// byte or two (the high byte first): the first code that [`CMapCodes::codes`] reads as those
+/// characters. `None` when no code does. A kanji that decodes only with a selector, which names the
+/// form of its glyph (鍵 and U+E0100), has that code without one too: Shift-JIS has one code for the
+/// kanji. The one-byte codes 0xFD to 0xFF (©, ™, …) are left out: Shift-JIS without the Macintosh
+/// extensions doesn't have them.
+pub(crate) fn japanese_code(c: char, selector: Option<char>) -> Option<u16> {
+    type Codes = std::collections::HashMap<(char, Option<char>), u16>;
+    static CODES: std::sync::LazyLock<Codes> = std::sync::LazyLock::new(|| {
+        let mut table = Codes::new();
+        let mut forms = Vec::new();
+        let Some(map) = codes(JAPANESE) else { return table };
+        let one_byte = [0x09].into_iter().chain(0x20..=0x80).chain(0xa0..=0xdf);
+        for code in one_byte.chain(0x8140..=0x9ffc).chain(0xe040..=0xfcfc) {
+            let [high, low] = u16::to_be_bytes(code);
+            let Decoded { text, codes } = if high == 0 { map.codes(&[low]) } else { map.codes(&[high, low]) };
+            if !matches!(codes.as_slice(), [(value, _)] if *value == u32::from(code)) {
+                continue;
+            }
+            let mut chars = with_selectors(&text);
+            if let (Some((c, selector)), None) = (chars.next(), chars.next()) {
+                table.entry((c, selector)).or_insert(code);
+                if selector.is_some() {
+                    forms.push((c, code));
+                }
+            }
+        }
+        for (c, code) in forms {
+            table.entry((c, None)).or_insert(code);
+        }
+        table
+    });
+    CODES.get(&(c, selector)).copied()
+}
+
 /// A string's characters, and its codes: each code's value and how many of the characters it
 /// stands for, in order.
 #[derive(Debug, Default)]
@@ -359,7 +410,7 @@ pub(super) fn vertical(cmap: &str) -> bool {
 /// predefined CMap ([`known`]). A name ending in an Identity CMap is not read as one, nor is one
 /// that ends in an unknown CMap name with an encoding part (`UniFoo-UTF8-H`), which would otherwise
 /// end in `H`.
-pub(super) fn composite_font(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn composite_font(name: &str) -> Option<(&str, &str)> {
     if !(name.ends_with("-H") || name.ends_with("-V")) {
         return None;
     }

@@ -30,6 +30,7 @@ mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
+mod kern_order;
 mod lookup;
 mod names;
 mod opened;
@@ -48,7 +49,7 @@ pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
-pub use composite::{CompositeCoverage, LentCompositeFonts};
+pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
 pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{

@@ -6981,6 +6981,23 @@ fn cmd_enter_while_composing_keeps_the_composition_and_editing() {
     assert_eq!(plain(&app, id), "aか", "a later frame keeps the marked text and types no line break");
 }
 
+#[test]
+fn compare_fonts_refuses_active_composition() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("a".into())]);
+    typing_frame(&mut app, &ctx, vec![preedit("か", 1)]);
+    assert!(app.session.tool_composing());
+    let params = json!({"id": id, "fonts": [{"font": "Inter"}, {"font": "JetBrains Mono"}]});
+    let error = app.run("type.compareFonts", params).unwrap_err();
+    assert_eq!(error, "Finish typing the text before you compare fonts");
+    assert!(app.session.tool_composing());
+    assert_eq!(plain(&app, id), "aか");
+    assert!(!font_comparison::active(&app));
+}
+
 /// #4711: Shift pressed and released while a corner handle is held still scales proportionally and
 /// then freely again at once, without waiting for the pointer to move.
 #[test]

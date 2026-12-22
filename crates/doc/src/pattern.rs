@@ -449,9 +449,9 @@ pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scalin
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included, after [`Node::transform`] moved `n`. Masks that it moved stay
-/// ([`MaskScope`]).
-fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+/// inside mask art included. `n` is in the scope `outer`. The masks that [`Node::transform`] moves
+/// with `n` stay ([`MaskScope::moves`]): whatever moves `n` moves them.
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
     let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let moved = scope.moves(mask);
@@ -626,19 +626,31 @@ pub fn pattern_paint(name: &str) -> Paint {
 }
 
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
-/// Type's type path counts with its own fills and strokes.
+/// Type counts with the fills and strokes of its characters and of its type path.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
         _ => &[],
     };
-    n.appearance.items.iter().chain(type_path).any(|it| {
+    let items = n.appearance.items.iter().chain(type_path).any(|it| {
         let p = match it {
             AppearanceItem::Fill(f) => &f.paint,
             AppearanceItem::Stroke(s) => &s.paint,
         };
-        matches!(p, Paint::Pattern { pattern, .. } if name.is_none_or(|nm| nm == pattern))
-    })
+        paints_with(p, name)
+    });
+    items || characters_use_pattern(n, name)
+}
+
+/// Whether `p` is pattern `name` (any pattern for `None`).
+fn paints_with(p: &Paint, name: Option<&str>) -> bool {
+    matches!(p, Paint::Pattern { pattern, .. } if name.is_none_or(|nm| nm == pattern))
+}
+
+/// Whether the characters of type `n` have a fill or stroke of pattern `name` (any pattern for
+/// `None`). False for every other object.
+pub fn characters_use_pattern(n: &Node, name: Option<&str>) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| paints_with(&r.style.fill, name) || paints_with(&r.style.stroke, name)))
 }
 
 /// Whether the node, its descendants or the art of the opacity masks that move with them
@@ -653,10 +665,24 @@ pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
     uses(n, MaskScope::default())
 }
 
+/// The number of objects at and under `n`, and in the art of the opacity masks that move with them
+/// ([`MaskScope`]), with a pattern fill or stroke: those whose tiles [`transform_patterns_only`] and
+/// [`transform_character_patterns`] move.
+pub fn count_patterned_with_linked_masks(n: &Node) -> usize {
+    fn count(n: &Node, outer: MaskScope) -> usize {
+        let scope = outer.at(n);
+        usize::from(uses_pattern(n, None))
+            + n.extras().mask.as_deref().filter(|m| scope.moves(m)).map_or(0, |m| count(&m.art, scope.mask_art()))
+            + n.children().into_iter().flatten().map(|c| count(c, scope)).sum::<usize>()
+    }
+    count(n, MaskScope::default())
+}
+
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
 /// everything inside it, the art of the opacity masks that move with it ([`MaskScope`]) included,
 /// and the art stays where it is. A generated art object keeps the move, so its art drawn again has
-/// its tiles moved too.
+/// its tiles moved too. The tiles on the characters of type stay on them:
+/// [`transform_character_patterns`] moves those.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     fn transform(n: &mut Node, m: Affine, outer: MaskScope) {
         let scope = outer.at(n);
@@ -677,7 +703,8 @@ pub fn transform_patterns_only(n: &mut Node, m: Affine) {
 }
 
 /// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
-/// type's type path included.
+/// type's type path included. The pattern paints of type's characters are placed in the type's own
+/// space, so they follow its transform and are left out ([`transform_character_patterns`]).
 pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     // Without pattern paints there is nothing to change: don't copy the shared appearance.
     let patterned = |it: &AppearanceItem| {
@@ -692,6 +719,29 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
         && let Some(ap) = t.type_path_paint.as_deref_mut()
     {
         move_pattern_tiles(ap.items.iter_mut(), m);
+    }
+}
+
+/// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
+/// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
+/// space, so it takes `m` through the type's transform; one that would not be finite (the type is
+/// flattened to a line or a point) stays as it is. Other objects have nothing to change.
+pub fn transform_character_patterns(n: &mut Node, m: Affine) {
+    if !characters_use_pattern(n, None) {
+        return;
+    }
+    let NodeKind::Text(t) = &mut n.kind else { return };
+    let in_type = t.xf.inverse() * m * t.xf;
+    for style in t.runs.iter_mut().map(|r| &mut r.style) {
+        let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
+        for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
+            if let Paint::Pattern { xf, .. } = p {
+                let moved = in_type * *xf;
+                if moved.is_finite() {
+                    *xf = moved;
+                }
+            }
+        }
     }
 }
 
@@ -1058,16 +1108,17 @@ impl Placing {
     /// How a Repeater places its copies, each scaled by up to `stretch`. The grid's angle alone
     /// moves the cells, not the artwork in them. In a turned grid a flip reflects the artwork
     /// across a turned line. Only a Grid layout flips its copies, and only a layout along guides
-    /// turns them with the guide.
+    /// turns them with the guide. Any layout turns them by a tone turn or a copy rotation.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        let even = !tone_shears(grid);
+        // A tone or copy turn in stretched grid axes stretches the copy unevenly.
+        let even = !turns_copies(grid) || grid.backdrop.tone_aspect == 1.0;
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
-            return if tone_turns(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
+            return if turns_copies(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
         }
         let (flips_x, flips_y) = (f.rows_horizontal || f.columns_horizontal, f.rows_vertical || f.columns_vertical);
-        if tone_turns(grid) || ((flips_x || flips_y) && grid.angle.rem_euclid(360.0) != 0.0) {
+        if turns_copies(grid) || ((flips_x || flips_y) && grid.angle.rem_euclid(360.0) != 0.0) {
             scaled.turned(1.0)
         } else {
             scaled.flipped(flips_x, flips_y)
@@ -1086,6 +1137,14 @@ impl Placing {
     fn half(&self, w: f64, h: f64) -> (f64, f64) {
         let [a, b, c, d] = self.most;
         ((a * w + c * h) / 2.0, (b * w + d * h) / 2.0)
+    }
+
+    /// How far across and down a placed reach of `x` across and `y` down goes.
+    fn reach(&self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d] = self.most;
+        // An axis that adds nothing adds nothing of an infinite reach either.
+        let times = |k: f64, reach: f64| if k == 0.0 { 0.0 } else { k * reach };
+        (times(a, x) + times(c, y), times(b, x) + times(d, y))
     }
 
     /// The most a placement moves a point one unit from another, across or down.
@@ -1110,8 +1169,8 @@ impl Placing {
 /// Symbol instances are followed into their symbol's art when `count` has symbol boxes. Boxes are
 /// measured with `count`, which also gives the tiles each Grid keeps.
 ///
-/// Limitation: the named sources of a Template layout, and art that an instance draws through
-/// 9-slice guides scaled more than the instance, add no reach of their own.
+/// Limitation: art that an instance draws through 9-slice guides scaled more than the instance adds
+/// no reach of its own.
 fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> (f64, f64) {
     let measure = |nodes: &[Arc<Node>]| {
         let interrupted = Cell::new(false);
@@ -1136,7 +1195,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                     RepeatKind::Radial { .. } => Some(placing.turned(1.0)),
                     RepeatKind::Repeater(g) => r.fitted_copies(g, count).map(|(stretch, _)| Placing::of_copies(g, stretch * placing.stretch())),
                 };
-                copies.map_or((0.0, 0.0), |copies| turned_grid_excess(r.repeated(), copies, count))
+                copies.map_or((0.0, 0.0), |copies| turned_grid_excess(&r.drawn_art(), copies, count))
             }
             NodeKind::Repeat(r) => match &r.kind {
                 RepeatKind::Grid { h_spacing, v_spacing, cols, grid_type, flip_rows, flip_cols, .. } => {
@@ -1197,7 +1256,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                 // `radius` of its cell's center, and each copy lays its own Grids out again.
                 RepeatKind::Repeater(g) => match r.fitted_copies(g, count) {
                     Some((stretch, radius)) => {
-                        let (x, y) = turned_grid_excess(r.repeated(), placing.turned(stretch.max(1.0)), count);
+                        let (x, y) = turned_grid_excess(&r.drawn_art(), placing.turned(stretch.max(1.0)), count);
                         let source = (1.0 + stretch) * x.hypot(y);
                         // An uneven stretch lays the centers out again inside the boundary, and the
                         // layouts other than Grid also space their guides by the source's size.
@@ -1234,16 +1293,61 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             }
             _ => (0.0, 0.0),
         };
+        // A product of zero and a reach that overflows is not a number, and `max` would drop it.
+        let [x, y] = [x, y].map(|reach| if reach.is_nan() { f64::INFINITY } else { reach });
         count.turned_excess.borrow_mut().insert(key, (x, y));
         (across, down) = (across.max(x), down.max(y));
     }
     (across, down)
 }
 
-/// [`turned_grid_excess`], or none when it overflows.
-fn finite_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> (f64, f64) {
-    let (x, y) = turned_grid_excess(nodes, placing, count);
-    if x.is_finite() && y.is_finite() { (x, y) } else { (0.0, 0.0) }
+/// How far the copy of `nodes` at each of `transforms` can draw past its placed box, across and down
+/// ([`turned_grid_excess`], measured with `count`), infinitely far when that overflows. Copies that
+/// turn or flip the source are bounded apart from those that only move and scale it.
+fn excess_of_copies(nodes: &[Arc<Node>], transforms: &[Affine], count: &NestedCount) -> impl Fn(Affine) -> (f64, f64) + use<> {
+    let excess = |keeps: bool| {
+        let placing = transforms.iter().map(|m| Placing::of(*m)).filter(|p| p.keeps_layout() == keeps).reduce(Placing::or);
+        placing.map_or((0.0, 0.0), |placing| turned_grid_excess(nodes, placing, count))
+    };
+    let (kept, turned) = (excess(true), excess(false));
+    move |m| if Placing::of(m).keeps_layout() { kept } else { turned }
+}
+
+/// The box in `to_frame` of `placed` grown by `x` across and `y` down. A reach that overflows along
+/// one axis leaves the sides that it does not move finite.
+fn grown_in_frame(to_frame: Affine, placed: Rect, x: f64, y: f64) -> Rect {
+    let (x, y) = Placing::of(to_frame).reach(x, y);
+    to_frame.transform_rect_bbox(placed).inflate(x, y)
+}
+
+/// `estimate`, which is `placed` grown by how far the copies can draw past it, with finite
+/// coordinates. The copies can still draw at finite coordinates when that reach overflows, so a side
+/// that overflows goes to the largest finite number. An axis whose size overflows, also between
+/// finite sides, while `placed` has a finite size along it, holds `placed` and as much of the
+/// estimate as leaves a finite size: a length just under the largest number, centered on `placed`
+/// and then moved to lie inside the estimate. `None` when both rectangles overflow.
+fn finite_estimate(estimate: Rect, placed: Rect) -> Option<Rect> {
+    // Less than the largest number by a few units in the last place, so rounding cannot overflow
+    // the size.
+    const SPAN: f64 = (1.0 - 2.0 * f64::EPSILON) * f64::MAX;
+    let axis = |lo: f64, hi: f64, from: f64, to: f64| {
+        let lo = if lo.is_finite() { lo } else { -f64::MAX };
+        let hi = if hi.is_finite() { hi } else { f64::MAX };
+        if (hi - lo).is_finite() || !(to - from).is_finite() {
+            return (lo, hi);
+        }
+        let center = 0.5 * from + 0.5 * to;
+        let start = (center - 0.5 * SPAN).max(lo).min(hi - SPAN);
+        (start.min(from), (start + SPAN).min(hi).max(to))
+    };
+    let (x0, x1) = axis(estimate.x0, estimate.x1, placed.x0, placed.x1);
+    let (y0, y1) = axis(estimate.y0, estimate.y1, placed.y0, placed.y1);
+    placed.is_finite().then(|| Rect::new(x0, y0, x1, y1))
+}
+
+/// Whether a Repeater's copy rotation or its backdrop can turn its copies.
+fn turns_copies(grid: &RepeaterGrid) -> bool {
+    grid.copy_turns() || tone_turns(grid)
 }
 
 /// Whether a Repeater's backdrop can turn its copies. Without a sample every cell reads as white,
@@ -1253,10 +1357,10 @@ fn tone_turns(grid: &RepeaterGrid) -> bool {
     backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 && backdrop.sample.is_some()
 }
 
-/// Whether a Repeater's backdrop can shear its copies: a tone turn in stretched grid axes stretches
-/// the copy unevenly.
-fn tone_shears(grid: &RepeaterGrid) -> bool {
-    tone_turns(grid) && grid.backdrop.tone_aspect != 1.0
+/// Whether a Repeater can shear its copies: a tone or copy turn in stretched grid axes stretches the
+/// copy unevenly. A copy rotation of a half turn does not.
+fn turns_shear(grid: &RepeaterGrid) -> bool {
+    (tone_turns(grid) && grid.backdrop.tone_aspect != 1.0) || grid.copy_stretch() > 1.0 + 1e-9
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.
@@ -1505,8 +1609,11 @@ impl<'a> SourceChoices<'a> {
             return (instance.transform, instance.source);
         }
         let grid = self.grid;
-        let tone =
-            if grid.source_selection == SourceSelection::Backdrop { grid.backdrop_luminance_at(instance.transform * self.anchor) } else { None };
+        let tone = if grid.source_selection == SourceSelection::Backdrop {
+            grid.backdrop_luminance_at(instance.center.unwrap_or_else(|| instance.transform * self.anchor))
+        } else {
+            None
+        };
         let source = grid.source_selection.index(self.boxes.len(), instance.ordinal, u64::from(grid.source_seed), tone);
         let centered = source
             .and_then(|index| self.center(index))
@@ -1523,13 +1630,28 @@ impl<'a> SourceChoices<'a> {
     }
 }
 
-/// The union of the copies' fitted boxes in `to_frame`, each grown by `pad` on every side.
-fn fitted_boxes(sources: &TemplateSources<'_>, instances: &[RepeatInstance], to_frame: Affine, pad: f64) -> Option<Rect> {
+/// The union of the copies' fitted boxes in `to_frame`, each grown across and down by what `pad`
+/// gives for the copy.
+fn fitted_boxes<F>(sources: &TemplateSources<'_>, instances: &[RepeatInstance], to_frame: Affine, pad: F) -> Option<Rect>
+where
+    F: Fn(&RepeatInstance) -> (f64, f64),
+{
     instances
         .iter()
-        .filter_map(|instance| sources.footprint(instance))
-        .map(|(m, bounds)| (to_frame * m).transform_rect_bbox(bounds).inflate(pad, pad))
+        .filter_map(|instance| Some((sources.footprint(instance)?, pad(instance))))
+        .map(|((m, bounds), (x, y))| {
+            let fitted = (to_frame * m).transform_rect_bbox(bounds);
+            // A source far from its copy can overflow in the frame although the copy does not.
+            let fitted = if fitted.is_finite() { fitted } else { to_frame.transform_rect_bbox(m.transform_rect_bbox(bounds)) };
+            fitted.inflate(x, y)
+        })
         .reduce(|a, b| a.union(b))
+}
+
+/// The least and the most that `transforms` scale art, by area.
+fn scale_range(transforms: &[Affine]) -> (f64, f64) {
+    let scales = transforms.iter().map(|m| m.determinant().abs().sqrt());
+    (scales.clone().fold(f64::INFINITY, f64::min), scales.fold(0.0, f64::max))
 }
 
 fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
@@ -1694,6 +1816,20 @@ impl RepeatSpec {
         }
     }
 
+    /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
+    /// no name with an area. Of several sources with one name a Template draws the first that
+    /// measures an area, which only a measurement tells, so all of them count.
+    fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
+        match &self.kind {
+            RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template => {
+                let areas = grid.template.as_deref().map_or(&[][..], |template| template.areas());
+                let names: HashSet<_> = areas.iter().map(|area| area.name.as_str()).collect();
+                Cow::Owned(self.repeated().iter().filter(|node| template_name(node).is_some_and(|name| names.contains(name))).cloned().collect())
+            }
+            _ => Cow::Borrowed(self.repeated()),
+        }
+    }
+
     /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
     /// visible paint.
     fn samples_colors(&self) -> bool {
@@ -1704,7 +1840,7 @@ impl RepeatSpec {
 
     /// Whether the copies can be scaled unevenly or sheared.
     pub fn shears_copies(&self) -> bool {
-        matches!(&self.kind, RepeatKind::Repeater(g) if tone_shears(g))
+        matches!(&self.kind, RepeatKind::Repeater(g) if turns_shear(g))
     }
 
     /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
@@ -1777,7 +1913,7 @@ impl RepeatSpec {
     /// reach past the copies that draw that source, stretched as [`Self::transforms`] places them.
     /// The named symbols of Templates are measured by `symbols`, so nested symbols keep the boxes it
     /// has made.
-    pub(crate) fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
+    pub fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
         let most = reach.iter().copied().fold(0.0, f64::max);
         // Only a Repeater scales its copies, and paint that reaches nowhere needs no layout. A
         // clipped Repeater measures as its boundary, which its copies do not paint past.
@@ -2000,7 +2136,7 @@ impl RepeatSpec {
                 let kept = copies
                     .into_iter()
                     .enumerate()
-                    .map(|(ordinal, transform)| RepeatInstance { transform, color: None, ordinal: ordinal as u64, source: None })
+                    .map(|(ordinal, transform)| RepeatInstance { transform, center: None, color: None, ordinal: ordinal as u64, source: None })
                     .collect();
                 Some(RepeatPlacements { kept, generated: total, grid_source: None })
             }
@@ -2307,7 +2443,7 @@ impl RepeatSpec {
         {
             return self.clipping_bounds_in(grid, symbols, to_frame);
         }
-        fitted_boxes(&sources, &instances, to_frame, pad)
+        fitted_boxes(&sources, &instances, to_frame, |_| (pad, pad))
     }
 
     /// A Template's copies measured by the artwork each one draws, in `to_frame`. A clipped
@@ -2315,9 +2451,10 @@ impl RepeatSpec {
     /// only by translation (and, for `visual`, share a sampled color) are measured once. The copies
     /// are laid out with the symbol boxes [`Self::expand`] uses, so they are the copies it draws.
     /// Nested layouts and copies are charged to the shared measurement allowance. When it runs
-    /// out, the fitted boxes of [`Self::template_bounds`] are the estimate, or before the layout
-    /// finishes, the boundary grown by how far a copy reaches from its area's center. Symbol boxes
-    /// that do not measure exact geometry measure the fitted boxes.
+    /// out, the fitted boxes of [`Self::template_bounds`], grown by how far the layouts nested in the
+    /// sources can reach past them, are the estimate, or before the layout finishes,
+    /// [`Self::interrupted_repeater_bounds`]. Symbol boxes that do not measure exact geometry
+    /// measure the fitted boxes.
     fn template_bounds_in_frame(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine, visual: bool) -> Option<Rect> {
         let pad = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
         if !symbols.measures_exact_geometry() {
@@ -2332,16 +2469,16 @@ impl RepeatSpec {
             .iter()
             .filter(|node| template_name(node).is_some_and(|name| names.contains(name)))
             .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)));
-        if symbols.charge_repeat_measurement(fitting).is_none() {
-            return self.interrupted_template_bounds(to_frame, pad);
-        }
         // The kept boxes share the symbol art measured for layout with the other Templates measured
         // on this thread.
         let layout = symbols.document().kept_symbol_boxes();
         let charge = |work| symbols.charge_repeat_measurement(work);
         let count = NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout));
+        if symbols.charge_repeat_measurement(fitting).is_none() {
+            return self.interrupted_repeater_bounds(to_frame, pad, &count);
+        }
         let Some((sources, instances)) = self.template_copies_in(&count) else {
-            return if symbols.geometric_work_limit_hit() { self.interrupted_template_bounds(to_frame, pad) } else { None };
+            return if symbols.geometric_work_limit_hit() { self.interrupted_repeater_bounds(to_frame, pad, &count) } else { None };
         };
         if instances.is_empty() {
             return None;
@@ -2349,7 +2486,34 @@ impl RepeatSpec {
         if grid.clipped {
             return self.clipping_bounds_in(grid, symbols, to_frame);
         }
-        let estimate = || fitted_boxes(&sources, &instances, to_frame, pad());
+        let estimate = || {
+            let mut placed: HashMap<_, Vec<Affine>> = HashMap::new();
+            for instance in &instances {
+                placed.entry(instance.source).or_default().push(instance.transform);
+            }
+            // Each copy grows by the reach of the one source it draws.
+            let mut memo = ReachMemo::default();
+            let reaches: HashMap<_, _> = placed
+                .into_iter()
+                .map(|(source, transforms)| {
+                    let art = self.instance_art(source);
+                    let (least, most) = scale_range(&transforms);
+                    let reach = clamped_grid_reach(art, least, most, &count, &mut memo);
+                    (source, (excess_of_copies(art, &transforms, count.geometry()), reach))
+                })
+                .collect();
+            let (frame, pad) = (Placing::of(to_frame), pad());
+            let grown = |instance: &RepeatInstance| {
+                let (x, y) = reaches.get(&instance.source).map_or((0.0, 0.0), |(excess, reach)| {
+                    let (x, y) = excess(instance.transform);
+                    frame.reach(x + reach, y + reach)
+                });
+                (x + pad, y + pad)
+            };
+            // The nested layouts' reach can overflow while the copies draw at finite coordinates.
+            let placed = fitted_boxes(&sources, &instances, to_frame, |_| (pad, pad))?;
+            fitted_boxes(&sources, &instances, to_frame, grown).and_then(|estimate| finite_estimate(estimate, placed)).or(Some(placed))
+        };
         if symbols.geometric_work_limit_hit() {
             return estimate();
         }
@@ -2373,9 +2537,27 @@ impl RepeatSpec {
                 return estimate();
             }
             let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
-            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+            let mut copy = copy.map(|b| b + offset);
+            if copy.is_some_and(|b| !b.is_finite()) {
+                copy = self.placed_copy_bounds(RepeatInstance { color, ..*instance }, symbols, to_frame, visual);
+                if symbols.geometric_work_limit_hit() {
+                    return estimate();
+                }
+            }
+            bounds = craft_geom::union_opt(bounds, copy);
         }
         bounds
+    }
+
+    /// The bounds in `to_frame` of the copy at `instance`, measured where it draws. Measuring one
+    /// source or copy and moving its box to the others can overflow on the way, although the
+    /// copies draw at finite coordinates. Charged to the shared measurement allowance: `None` when
+    /// it runs out.
+    fn placed_copy_bounds(&self, instance: RepeatInstance, symbols: &SymbolBoxes<'_>, to_frame: Affine, visual: bool) -> Option<Rect> {
+        let art = self.instance_art(instance.source);
+        let work = art.iter().fold(0_u64, |work, node| work.saturating_add(crate::symbols::copy_measurement_cost(node, true)));
+        symbols.charge_repeat_measurement(work)?;
+        self.copy(instance, false).bounds_in_frame(symbols, to_frame, visual)
     }
 
     /// The bounds of all instances of a source measuring `source`, each placed by its transform
@@ -2461,25 +2643,22 @@ impl RepeatSpec {
         bounds
     }
 
-    /// The bounds of unclipped `copies`, each a placement and the box of the art it places, for an
-    /// estimate: a copy that turns or flips the source lays its nested Grids out again, and so do
-    /// the flips and turns inside the source, so each box grows by how far they can reach
-    /// ([`turned_grid_excess`], measured with `count`). Copies that turn or flip the source are
-    /// bounded apart from those that only move and scale it.
-    fn estimated_boxes(&self, copies: &[(Affine, Rect)], count: &NestedCount) -> Option<Rect> {
-        let excess = |keeps: bool| {
-            let placing = copies.iter().map(|(m, _)| Placing::of(*m)).filter(|p| p.keeps_layout() == keeps).reduce(Placing::or);
-            placing.map_or((0.0, 0.0), |placing| finite_excess(self.repeated(), placing, count))
-        };
-        let (kept, turned) = (excess(true), excess(false));
+    /// The bounds in `to_frame` of unclipped `copies`, each a placement and the box of the art it
+    /// places, for an estimate: a copy that turns or flips the source lays its nested Grids out
+    /// again, and so do the flips and turns inside the source, so each box grows by `reach` and by
+    /// how far they can reach ([`excess_of_copies`]).
+    fn estimated_boxes(&self, copies: &[(Affine, Rect)], to_frame: Affine, reach: f64, count: &NestedCount) -> Option<Rect> {
+        let transforms: Vec<Affine> = copies.iter().map(|(m, _)| *m).collect();
+        let excess = excess_of_copies(self.repeated(), &transforms, count);
         copies
             .iter()
             .map(|(m, source)| {
-                let (x, y) = if Placing::of(*m).keeps_layout() { kept } else { turned };
-                m.transform_rect_bbox(*source).inflate(x, y)
+                let (x, y) = excess(*m);
+                grown_in_frame(to_frame, m.transform_rect_bbox(*source), x + reach, y + reach)
             })
             .reduce(|a, b| a.union(b))
     }
+
     /// Measure copies in a rotated frame after laying them out in document space.
     pub(crate) fn bounds_in_frame(&self, symbols: &crate::SymbolBoxes, to_frame: Affine, visual: bool) -> Option<Rect> {
         if self.template_layout() {
@@ -2512,18 +2691,18 @@ impl RepeatSpec {
             let pad = outset();
             // Copies placed at a small scale keep their nested Grids' minimum pitch, and flipped
             // or turned copies lay them out again ([`Self::estimated_boxes`]).
-            let scales = transforms.iter().map(|m| m.determinant().abs().sqrt());
-            let (least, most) = (scales.clone().fold(f64::INFINITY, f64::min), scales.fold(0.0, f64::max));
+            let (least, most) = scale_range(&transforms);
             let reach = if clipped { 0.0 } else { clamped_grid_reach(self.repeated(), least, most, &count, &mut ReachMemo::default()) };
-            let in_frame = |b: Rect| to_frame.transform_rect_bbox(b.inflate(reach, reach)).inflate(pad, pad);
+            let in_frame = |b: Rect| to_frame.transform_rect_bbox(b).inflate(pad, pad);
             if clipped {
                 return self.placed_boxes(Rect::ZERO, &transforms).map(in_frame);
             }
-            // Coordinates that overflow with the nested Grids' reach keep the estimate without it.
-            self.estimated_boxes(&copies, count.geometry())
-                .map(in_frame)
-                .filter(Rect::is_finite)
-                .or_else(|| copies.iter().map(|(m, source)| m.transform_rect_bbox(*source)).reduce(|a, b| a.union(b)).map(in_frame))
+            // The nested Grids' reach can overflow while the copies draw at finite coordinates. Each
+            // box goes into the frame on its own, as the estimate's do, so the estimate holds them.
+            let placed = copies.iter().map(|(m, source)| in_frame(m.transform_rect_bbox(*source))).reduce(|a, b| a.union(b))?;
+            self.estimated_boxes(&copies, to_frame, reach, count.geometry())
+                .and_then(|estimate| finite_estimate(estimate.inflate(pad, pad), placed))
+                .or(Some(placed))
         };
         let kept = self.kept(&count, count.nodes(self.repeated()));
         let Some(RepeatPlacements { kept: mut instances, grid_source, .. }) = self.placed_in(source, interrupted, count.geometry(), kept) else {
@@ -2591,51 +2770,68 @@ impl RepeatSpec {
                 return estimate(&instances, choices.as_ref());
             }
             let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
-            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+            let mut copy = copy.map(|b| b + offset);
+            if copy.is_some_and(|b| !b.is_finite()) {
+                // Only an exact measurement has an allowance that limits measuring copies one at a time.
+                if !exact {
+                    return estimate(&instances, choices.as_ref());
+                }
+                copy = self.placed_copy_bounds(RepeatInstance { color: None, ..*instance }, symbols, to_frame, visual);
+                if symbols.geometric_work_limit_hit() {
+                    return estimate(&instances, choices.as_ref());
+                }
+            }
+            bounds = craft_geom::union_opt(bounds, copy);
         }
         bounds
     }
 
-    /// Enclose possible copies without restarting a boundary scan. Unclipped centers lie inside
-    /// the boundary and their artwork can extend by half a cell diagonal, or by the radius that
-    /// [`Self::fitted_copies`] gives when that is more, plus the reach of nested Grids held at
-    /// their minimum pitch and of those that flipped or turned copies lay out again.
+    /// Enclose possible copies without restarting a boundary scan. A clipped Repeater measures as
+    /// its boundary. Unclipped centers lie inside the boundary and their artwork can extend by half
+    /// a cell diagonal, or by the radius that [`Self::fitted_copies`] gives when that is more, plus
+    /// the reach of nested Grids held at their minimum pitch and of those that flipped or turned
+    /// copies lay out again. A Template has no cells: its artwork lies within a radius of
+    /// [`crate::repeater::template_copy_reach`] times the copy turn's largest stretch.
     fn interrupted_repeater_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64, count: &NestedCount) -> Option<Rect> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
-        let (x, y) = self.turned_copy_excess(grid, count.geometry());
         let bounds = self.clipping_bounds(grid)?;
-        let (pad, grown) = if grid.clipped {
-            (0.0, 0.0)
+        if grid.clipped {
+            return Some(to_frame.transform_rect_bbox(bounds)).filter(Rect::is_finite);
+        }
+        let radius = if grid.geometry == RepeaterGeometry::Template {
+            crate::repeater::template_copy_reach(grid)? * grid.copy_stretch()
         } else {
             let cell = grid.extent_w.hypot(grid.extent_h) * (grid.content / 200.0);
-            let reach = clamped_grid_reach(self.repeated(), 0.0, 1.0, count, &mut ReachMemo::default()) + outset();
-            let radius = self.fitted_copies(grid, count.geometry()).map_or(0.0, |(_, radius)| radius);
-            (cell + reach, cell.max(radius) + reach)
+            self.fitted_copies(grid, count.geometry()).map_or(cell, |(_, radius)| cell.max(radius))
         };
-        // Coordinates that overflow with the nested Grids' reach or the copies' radius keep the
-        // estimate without it.
-        [(bounds.inflate(x, y), grown), (bounds, grown), (bounds, pad)]
-            .into_iter()
-            .map(|(b, pad)| to_frame.transform_rect_bbox(b.inflate(pad, pad)))
-            .find(|estimate| estimate.is_finite())
+        let art = self.drawn_art();
+        let (x, y) = self.turned_copy_excess(grid, &art, count.geometry());
+        let pad = radius + clamped_grid_reach(&art, 0.0, 1.0, count, &mut ReachMemo::default()) + outset();
+        finite_estimate(grown_in_frame(to_frame, bounds, x + pad, y + pad), to_frame.transform_rect_bbox(bounds))
     }
 
-    /// How far the copies of an unclipped Repeater can draw past their placed source boxes
-    /// ([`turned_grid_excess`], measured with `count`).
-    fn turned_copy_excess(&self, grid: &RepeaterGrid, count: &NestedCount) -> (f64, f64) {
-        self.fitted_copies(grid, count).map_or((0.0, 0.0), |(stretch, _)| finite_excess(self.repeated(), Placing::of_copies(grid, stretch), count))
+    /// How far the copies of an unclipped Repeater, which draw `art`, can draw past their placed
+    /// source boxes ([`turned_grid_excess`], measured with `count`), infinitely far when that
+    /// overflows.
+    fn turned_copy_excess(&self, grid: &RepeaterGrid, art: &[Arc<Node>], count: &NestedCount) -> (f64, f64) {
+        let excess = |stretch| turned_grid_excess(art, Placing::of_copies(grid, stretch), count);
+        // Art that draws inside its box at its own size does so at any size, so its fit is not measured.
+        if excess(1.0) == (0.0, 0.0) {
+            return (0.0, 0.0);
+        }
+        self.fitted_copies(grid, count).map_or((0.0, 0.0), |(stretch, _)| excess(stretch))
     }
 
     /// For an unclipped Repeater, the most a copy stretches its source and how far a copy can
-    /// reach from its center, with the source measured with `count`. `None` for a Template layout,
-    /// which fits each named source to its own areas.
+    /// reach from its center, with the source measured with `count`.
     ///
     /// In a Grid layout a copy's source frame fits its cell, and in a Recursion layout a tile no
     /// larger than the largest one. Before the backdrop's tone scale and stretch no length of the
     /// copy is then more than twice the larger cell extent times the content share over the source
     /// box's diagonal, and the copy lies within the content share of half the cell's diagonal. The
     /// other layouts scale every copy by the same share, about the center of a box turned with the
-    /// source frame, whose diagonal is at most √2 times the source box's.
+    /// source frame, whose diagonal is at most √2 times the source box's. A Template fits each
+    /// named source whole into its areas, so the bound of a Grid cell holds for each of them.
     fn fitted_copies(&self, grid: &RepeaterGrid, count: &NestedCount) -> Option<(f64, f64)> {
         use crate::repeater::BackdropMode;
         if grid.clipped {
@@ -2644,17 +2840,39 @@ impl RepeatSpec {
         let (cell, content) = match grid.geometry {
             RepeaterGeometry::Grid => (Some((grid.extent_w, grid.extent_h)), grid.content),
             RepeaterGeometry::Recursion => (Some((grid.recursion_options.max_size, grid.recursion_options.max_size)), grid.path_options.scaling),
-            RepeaterGeometry::Template => return None,
+            RepeaterGeometry::Template => (None, 100.0),
             _ => (None, grid.path_options.scaling),
         };
         let backdrop = &grid.backdrop;
         let interrupted = Cell::new(false);
+        let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
+        if grid.geometry == RepeaterGeometry::Template {
+            let radius = crate::repeater::template_copy_reach(grid)? * grid.copy_stretch();
+            let mut extents = HashMap::new();
+            for area in grid.template.as_deref()?.areas() {
+                let extent: &mut f64 = extents.entry(area.name.as_str()).or_default();
+                *extent = extent.max(area.bounds.width()).max(area.bounds.height());
+            }
+            let fit = |node: &Arc<Node>| {
+                let extent = extents.get(template_name(node)?)?;
+                let source = template_node_bounds(node, Affine::IDENTITY, count, &interrupted)?;
+                let diagonal = source.width().hypot(source.height());
+                (diagonal > 0.0).then(|| 2.0 * extent / diagonal)
+            };
+            let fit = self.repeated().iter().filter_map(fit).reduce(f64::max)?;
+            return Some((tone_scale * grid.copy_stretch() * fit, radius));
+        }
         let source =
             self.repeated().iter().filter_map(|n| measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)).reduce(|a, b| a.union(b));
         let diagonal = source.map(|b| b.width().hypot(b.height())).filter(|d| *d > 0.0)?;
-        let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
-        let tone_stretch = if tone_turns(grid) { backdrop.tone_aspect.max(backdrop.tone_aspect.recip()) } else { 1.0 };
-        let share = content / 100.0 * tone_scale * tone_stretch;
+        // The stretch ratio bounds any tone turn in stretched axes. The tone turns of Recursion and
+        // Template are plain rotations, so only the copy turn stretches their copies.
+        let stretch = if grid.geometry != RepeaterGeometry::Recursion && tone_turns(grid) {
+            backdrop.tone_aspect.max(backdrop.tone_aspect.recip())
+        } else {
+            grid.copy_stretch()
+        };
+        let share = content / 100.0 * tone_scale * stretch;
         Some(match cell {
             Some((w, h)) => (2.0 * share * w.max(h) / diagonal, share * 0.5 * w.hypot(h)),
             None => (share, share * diagonal * std::f64::consts::FRAC_1_SQRT_2),
@@ -2673,17 +2891,6 @@ impl RepeatSpec {
             frame_bounds = craft_geom::union_opt(frame_bounds, source.framed.map(|b| (frame * m * to_doc).transform_rect_bbox(b)));
         }
         (bounds, frame_bounds, to_doc)
-    }
-
-    /// Enclose a Template's possible copies without laying them out again. A clipped Template
-    /// measures as its boundary. Unclipped copies are centered inside the boundary, and each one's
-    /// art lies within [`crate::repeater::template_copy_reach`] of its center.
-    fn interrupted_template_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64) -> Option<Rect> {
-        let RepeatKind::Repeater(grid) = &self.kind else { return None };
-        let bounds = self.clipping_bounds(grid)?;
-        let pad = if grid.clipped { 0.0 } else { crate::repeater::template_copy_reach(grid)? + outset() };
-        let estimate = to_frame.transform_rect_bbox(bounds.inflate(pad, pad));
-        estimate.is_finite().then_some(estimate)
     }
 
     /// Measure each immutable nested source once. The same walk supplies geometry to frame
@@ -2882,6 +3089,79 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// The tiles on characters take a transform of the document through the type's own transform;
+    /// type flattened to a line keeps them as they are, with finite placements.
+    #[test]
+    fn character_tiles_take_a_transform_through_the_types_own() {
+        let pattern = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+            let Paint::Pattern { xf, .. } = &t.runs[0].style.fill else { panic!("not a pattern") };
+            *xf
+        };
+        let typed = |xf: Affine| {
+            let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle { fill: pattern_paint("Dots"), ..Default::default() });
+            t.xf = xf;
+            Node::new(crate::NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let mut n = typed(Affine::scale(2.0));
+        assert!(uses_pattern(&n, None) && uses_pattern(&n, Some("Dots")) && !uses_pattern(&n, Some("Lines")));
+        transform_character_patterns(&mut n, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&n), Affine::translate((5.0, 2.0)));
+        // The object's own paints are none, so this has nothing to move.
+        transform_pattern_paints(&mut n, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&n), Affine::translate((5.0, 2.0)));
+        let mut flat = typed(Affine::scale_non_uniform(1.0, 0.0));
+        transform_character_patterns(&mut flat, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&flat), Affine::IDENTITY);
+    }
+
+    #[test]
+    fn repeater_backdrop_source_selection_stays_fixed_under_copy_rotation() {
+        let mut first = sq(105.2, -10.0, 20.0);
+        let mut second = sq(110.2, -5.0, 10.0);
+        Arc::make_mut(&mut first).name = Some("First".into());
+        Arc::make_mut(&mut second).name = Some("Second".into());
+        let mut spec = RepeatSpec::repeater(vec![first, second], sq(0.0, 0.0, 100.0));
+        let source = spec.source_bounds().expect("source bounds");
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("missing Repeater") };
+        grid.clipped = false;
+        grid.source_selection = SourceSelection::Backdrop;
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (20.0, 20.0, 20.0, 20.0);
+        // The middle cell is at (50, 50), on the left edge of the black pixel.
+        let to_document = Affine::translate((-14.0, 0.0)) * Affine::scale_non_uniform(64.0, 128.0);
+        grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(2, 1, to_document, vec![[255; 3], [0; 3]]).unwrap()));
+
+        let edge = Point::new(50.0, 50.0);
+        let instances = spec.instances_from(None, Some(source));
+        let middle = instances.iter().position(|copy| copy.center == Some(edge)).expect("a copy on the pixel edge");
+        let names = |spec: &RepeatSpec| {
+            spec.expand(None)
+                .iter()
+                .map(|copy| {
+                    let [art] = copy.children().expect("a copy group").as_slice() else { panic!("one source per copy") };
+                    art.name.clone().expect("a named source")
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = names(&spec);
+        assert_eq!(expected[middle], "First");
+        assert!(expected.iter().any(|name| name == "Second"));
+
+        let mut rounded_into_white = false;
+        for degrees in 1..360 {
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("missing Repeater") };
+            grid.copy_rotation = f64::from(degrees);
+            let instances = spec.instances_from(None, Some(source));
+            let copy = &instances[middle];
+            assert_eq!(copy.center, Some(edge), "{degrees} degrees");
+            let reconstructed = copy.transform * source.center();
+            let RepeatKind::Repeater(grid) = &spec.kind else { panic!("missing Repeater") };
+            rounded_into_white |= reconstructed.x < edge.x && grid.backdrop_luminance_at(reconstructed) > grid.backdrop_luminance_at(edge);
+            assert_eq!(names(&spec), expected, "{degrees} degrees");
+        }
+        assert!(rounded_into_white, "reconstructing the center from a turned copy must sample the white pixel at some angle");
     }
 
     #[test]
@@ -3718,7 +3998,7 @@ mod tests {
 
     #[test]
     fn estimates_cover_mirrors_and_radials_in_unevenly_stretched_copies() {
-        // A tone turn in stretched grid axes scales each copy unevenly along slanted axes, so the
+        // A tone or copy turn in stretched grid axes scales each copy unevenly along slanted axes, so the
         // upright axis of a nested Mirror no longer lies along the copy's axes.
         let doc = Document::new(200.0, 200.0);
         let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 4.0), 5, false))));
@@ -3734,6 +4014,12 @@ mod tests {
                 (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, turn, aspect);
                 grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
                 assert_estimates_hold_the_copies(&doc, &outer, &case);
+
+                let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
+                grid.backdrop.rotate_by_tone = false;
+                grid.backdrop.sample = None;
+                grid.copy_rotation = turn;
+                assert_estimates_hold_the_copies(&doc, &outer, &format!("{case} with copy rotation"));
             }
         }
     }
@@ -3749,6 +4035,35 @@ mod tests {
         assert_estimates_hold_the_copies(&doc, &row_of(arc, 2, true), "an open arc");
     }
 
+    /// Whether both the coordinates and the size of `r` are finite.
+    fn has_finite_size(r: &Rect) -> bool {
+        r.is_finite() && r.width().is_finite() && r.height().is_finite()
+    }
+
+    #[test]
+    fn an_estimate_whose_size_overflows_is_cut_to_a_finite_size() {
+        let transposed = |r: Rect| Rect::new(r.y0, r.x0, r.y1, r.x1);
+        for (estimate, placed) in [
+            // Both sides are finite, but not the distance between them.
+            (Rect::new(-1.1e308, 0.0, 1.2e308, 1.0), Rect::new(-1e307, 0.0, 2e307, 1.0)),
+            // The placed boxes are nearly as long as the largest number.
+            (Rect::new(-1.5e308, 0.0, 1.5e308, 1.0), Rect::new(-8.9e307, 0.0, 8.9e307, 1.0)),
+            (Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 1.0), Rect::new(1e308, 0.0, 1.1e308, 1.0)),
+        ] {
+            for (estimate, placed) in [(estimate, placed), (transposed(estimate), transposed(placed))] {
+                let cut = finite_estimate(estimate, placed).unwrap();
+                assert!(has_finite_size(&cut) && cut.contains_rect(placed) && estimate.contains_rect(cut), "{estimate:?} {placed:?}: {cut:?}");
+                assert!(cut.width().max(cut.height()) > 1.79e308, "{estimate:?} {placed:?}: {cut:?}");
+            }
+        }
+        // A side that the reach does not move stays, which leaves more of the other side.
+        let cut = finite_estimate(Rect::new(-1e307, 0.0, f64::INFINITY, 1.0), Rect::new(-1e307, 0.0, 1e308, 1.0)).unwrap();
+        assert!(has_finite_size(&cut) && cut.x0 == -1e307 && cut.x1 > 1.69e308, "{cut:?}");
+        // An estimate of a finite size stays as it is.
+        let estimate = Rect::new(-8e307, -1.0, 8e307, 2.0);
+        assert_eq!(finite_estimate(estimate, Rect::new(0.0, 0.0, 1.0, 1.0)), Some(estimate));
+    }
+
     #[test]
     fn estimates_whose_grid_reach_overflows_keep_the_placed_boxes() {
         let doc = Document::new(200.0, 200.0);
@@ -3762,6 +4077,40 @@ mod tests {
         let estimate = mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
         assert!(estimate.is_finite() && estimate.x0 <= -1e308 && estimate.x1 >= 1e308, "{estimate:?}");
 
+        // A mirrored row lays its tiles out to the right again, past the mirrored box of the row.
+        // The estimate holds them and leaves the row's height alone.
+        let mirrored_row = |spacing: f64| {
+            let mut row = row_of(sq(0.0, 0.0, 1.0), 3, false);
+            let RepeatKind::Grid { h_spacing, .. } = &mut row.kind else { panic!("expected a grid") };
+            *h_spacing = spacing;
+            let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row)));
+            let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(5e306, 0.0) }, source: vec![row] };
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let copies = mirror.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+            (mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap(), drawn)
+        };
+        let (estimate, drawn) = mirrored_row(8e307);
+        assert!(drawn.is_finite() && drawn.x1 > 1.65e308, "{drawn:?}");
+        assert!(estimate.is_finite() && estimate.x1 >= drawn.x1 && estimate.height() < 1e300, "{estimate:?} {drawn:?}");
+        // With closer tiles both sides of the estimate are finite, but not the distance between
+        // them. Coordinates this large round to about 1e292.
+        let (estimate, drawn) = mirrored_row(3.2e307);
+        assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{estimate:?} {drawn:?}");
+        // In a turned frame the box around both copies overflows at a corner that neither reaches.
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 45.0, center: Point::ZERO }, source: vec![sq(1.5e308, 9e307, 1e300)] };
+        let to_frame = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let copies = mirror.expand(Some(&doc));
+        let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(has_finite_size(&drawn), "{drawn:?}");
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+        let estimate = mirror.bounds_in_frame(&limited, to_frame, false).unwrap();
+        assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{estimate:?} {drawn:?}");
+
         // The estimate made before a Repeater's copies are laid out.
         let boundary = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), Appearance::default_art());
         let mut repeat = RepeatSpec::repeater(vec![wide], Arc::new(boundary));
@@ -3770,13 +4119,163 @@ mod tests {
         let interrupted = repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
         assert!(interrupted.x0 <= 0.0 && interrupted.x1 >= 1e308, "{interrupted:?}");
 
-        // Copies whose possible radius overflows keep the half cell around the boundary.
+        // Copies whose possible radius overflows get a finite estimate around the boundary.
         let mut stretched = laid_out_as(RepeaterGeometry::Grid, sq(0.0, 0.0, 10.0));
         let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("expected a Repeater") };
         (grid.backdrop.rotate_by_tone, grid.backdrop.tone_aspect) = (true, 1e308);
         grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         let interrupted = stretched.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
         assert!(interrupted.is_finite() && interrupted.contains_rect(Rect::new(0.0, 0.0, 100.0, 100.0)), "{interrupted:?}");
+
+        // A tiny copy turn in extremely stretched axes shears the copies by a finite amount, and the estimate holds them.
+        for (geometry, rotate_by_tone) in [(RepeaterGeometry::Recursion, false), (RepeaterGeometry::Grid, false), (RepeaterGeometry::Recursion, true)]
+        {
+            let mut stretched = laid_out_as(geometry, sq(0.0, 0.0, 10.0));
+            let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("expected a Repeater") };
+            grid.copy_rotation = 1e-305;
+            grid.backdrop.tone_aspect = 1e308;
+            grid.backdrop.rotate_by_tone = rotate_by_tone;
+            if rotate_by_tone {
+                grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+            }
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let copies = stretched.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            let interrupted = stretched.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+            assert!(
+                interrupted.is_finite() && interrupted.inflate(1e-9, 1e-9).contains_rect(drawn),
+                "{geometry:?}, rotate_by_tone={rotate_by_tone}: {interrupted:?} {drawn:?}"
+            );
+        }
+
+        // A thin source's copies stay finite when the possible radius overflows, and the estimate holds them.
+        let thin = Arc::new(Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 0.1)), Appearance::default_art()));
+        for (geometry, copy_rotation) in [(RepeaterGeometry::Grid, 90.0), (RepeaterGeometry::Recursion, 90.0), (RepeaterGeometry::Grid, 0.0)] {
+            let mut stretched = laid_out_as(geometry, thin.clone());
+            let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("expected a Repeater") };
+            grid.copy_rotation = copy_rotation;
+            grid.backdrop.tone_aspect = 1e308;
+            if copy_rotation == 0.0 {
+                (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation) = (true, 90.0);
+                grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+            }
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let copies = stretched.expand(Some(&doc));
+            for to_frame in [Affine::IDENTITY, Affine::translate((1e308, 0.0)), Affine::translate((-1e308, 0.0))] {
+                let case = format!("{geometry:?}, copy_rotation={copy_rotation}, {to_frame:?}");
+                let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+                assert!(drawn.is_finite() && drawn.width() > 1e305, "{case}: {drawn:?}");
+                let interrupted = stretched.interrupted_repeater_bounds(to_frame, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+                assert!(has_finite_size(&interrupted) && interrupted.contains_rect(drawn), "{case}: {interrupted:?} {drawn:?}");
+            }
+        }
+    }
+
+    /// An unclipped Template of `source` whose one area measures `w` × `h`, with one copy, at the
+    /// middle of an 8-unit square boundary around the origin.
+    fn template_of(source: &Arc<Node>, w: f64, h: f64) -> RepeatSpec {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut source = source.clone();
+        Arc::make_mut(&mut source).name = Some("Tile".into());
+        let mut repeat = RepeatSpec::repeater(vec![source], sq(-4.0, -4.0, 8.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        (grid.geometry, grid.clipped) = (RepeaterGeometry::Template, false);
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, w, h) }]).map(Box::new);
+        repeat
+    }
+
+    #[test]
+    fn template_estimates_cover_nested_grids_in_turned_copies() {
+        let doc = Document::new(200.0, 200.0);
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        let mut template = template_of(&row, 30.0, 10.0);
+        let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("expected a Repeater") };
+        grid.copy_rotation = 90.0;
+        assert_eq!(template.instances(Some(&doc)), 1);
+        assert_estimates_hold_the_copies(&doc, &template, "a copy turn");
+        // So do those in a frame where the row's possible reach overflows on one side only.
+        let to_frame = Affine::translate((-1.5e308, 0.0)) * Affine::scale(3e306);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let copies = template.expand(Some(&doc));
+        let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(has_finite_size(&drawn), "{drawn:?}");
+        let mut left = 0;
+        loop {
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - left).unwrap();
+            let estimate = template.bounds_in_frame(&limited, to_frame, false).unwrap();
+            // Coordinates this large round to about 1e292.
+            assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{left} left: {estimate:?} {drawn:?}");
+            if !limited.geometric_work_limit_hit() {
+                break;
+            }
+            left += 1;
+        }
+        assert!(left > 1, "the allowance ran out at more than one stage");
+        // A nested layout in a source that no area names adds no reach.
+        let mut unnamed = template_of(&sq(0.0, 0.0, 10.0), 10.0, 10.0);
+        let RepeatKind::Repeater(grid) = &mut unnamed.kind else { panic!("expected a Repeater") };
+        grid.copy_rotation = 90.0;
+        let estimate = |repeat: &RepeatSpec| repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+        let alone = estimate(&unnamed);
+        unnamed.source.insert(1, row.clone());
+        assert_eq!(estimate(&unnamed), alone);
+        let nested = [Arc::new(Node::new(NodeId(4), NodeKind::Repeat(unnamed)))];
+        let excess = turned_grid_excess(&nested, Placing::of(Affine::rotate(0.5)), NestedCount::new(Some(&doc)).geometry());
+        assert_eq!(excess, (0.0, 0.0));
+        // Copies of the whole Template that move or flip it lay the turned row out again.
+        let nested = Arc::new(Node::new(NodeId(4), NodeKind::Repeat(template.clone())));
+        for flip in [false, true] {
+            assert_estimates_hold_the_copies(&doc, &row_of(nested.clone(), 2, flip), &format!("a Template in a row, flip={flip}"));
+        }
+
+        let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("expected a Repeater") };
+        (grid.copy_rotation, grid.backdrop.tone_aspect) = (30.0, 4.0);
+        assert_estimates_hold_the_copies(&doc, &template, "a copy turn in stretched axes");
+        let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("expected a Repeater") };
+        (grid.copy_rotation, grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation) = (0.0, true, 90.0);
+        grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        assert_estimates_hold_the_copies(&doc, &template, "a tone turn");
+    }
+
+    #[test]
+    fn measured_copies_stay_finite_in_a_frame_where_their_source_overflows() {
+        let doc = Document::new(200.0, 200.0);
+        let far = sq(1000.0, 0.0, 10.0);
+        let to_frame = Affine::scale(1e306);
+        for (case, mut repeat) in [("a Template", template_of(&far, 10.0, 10.0)), ("a Grid layout", laid_out_as(RepeaterGeometry::Grid, far))] {
+            for turn in [0.0, 90.0] {
+                let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+                grid.copy_rotation = turn;
+                let exact = doc.symbol_boxes().with_exact_geometry();
+                let copies = repeat.expand(Some(&doc));
+                let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+                assert!(has_finite_size(&drawn), "{case}, turned {turn}: {drawn:?}");
+                let measured = repeat.bounds_in_frame(&exact, to_frame, false).unwrap();
+                assert!(!exact.geometric_work_limit_hit());
+                // Coordinates this large round to about 1e290.
+                let near = |a: Rect, b: Rect| a.inflate(1e294, 1e294).contains_rect(b);
+                assert!(
+                    has_finite_size(&measured) && near(measured, drawn) && near(drawn, measured),
+                    "{case}, turned {turn}: {measured:?} {drawn:?}"
+                );
+                // A quick measurement has no allowance to measure each copy, so it gives the placed boxes.
+                let quick = repeat.bounds_in_frame(&doc.symbol_boxes(), to_frame, false).unwrap();
+                assert!(has_finite_size(&quick) && near(quick, drawn), "{case}, turned {turn}: {quick:?} {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn template_estimates_cover_a_nested_grid_scaled_below_the_minimum_pitch() {
+        // The fitted pitch of 0.0005 is below MIN_GRID_PITCH, so the drawn copy reaches past its area.
+        let doc = Document::new(200.0, 200.0);
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 20, false))));
+        let mut template = template_of(&row, 0.01, 0.01);
+        // One copy, so the areas next to it have no centers inside the boundary.
+        *template.source.last_mut().unwrap() = sq(-0.004, -0.004, 0.008);
+        assert_eq!(template.instances(Some(&doc)), 1);
+        assert_estimates_hold_the_copies(&doc, &template, "a small row");
     }
 
     #[test]
@@ -4654,8 +5153,40 @@ mod tests {
         let estimate = node.geometric_bounds_with(&limited).unwrap();
         assert!(limited.geometric_work_limit_hit());
         assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{estimate:?} {drawn:?}");
-        let interrupted = repeat.interrupted_template_bounds(Affine::IDENTITY, || 0.0).unwrap();
+        let count = NestedCount::new(Some(&doc));
+        let interrupted = repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &count).unwrap();
         assert!(interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "{interrupted:?} {drawn:?}");
+
+        // Copy turns can reach past the area's half diagonal, even with finite bounds at extreme stretches.
+        for (copy_rotation, tone_aspect) in [(90.0, 4.0), (1e-308, 1e308), (90.0, 1e80)] {
+            let mut repeat = repeat.clone();
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+            grid.copy_rotation = copy_rotation;
+            grid.backdrop.tone_aspect = tone_aspect;
+            let copies = repeat.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b)).unwrap();
+            let interrupted = repeat.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+            assert!(interrupted.is_finite() && interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "{interrupted:?} {drawn:?}");
+        }
+
+        // A thin source's copies stay finite when the area's stretched reach overflows, and the estimate holds them.
+        let mut thin = Node::path(NodeId(1), shapes::rectangle(Rect::new(-5.0, -0.05, 5.0, 0.05)), Appearance::default_art());
+        thin.name = Some("Tile".into());
+        let mut stretched = RepeatSpec::repeater(vec![Arc::new(thin)], sq(-4.0, -4.0, 8.0));
+        let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.clipped = false;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(-5.0, -5.0, 5.0, 5.0) }]).map(Box::new);
+        grid.copy_rotation = 90.0;
+        grid.backdrop.tone_aspect = 1e308;
+        let copies = stretched.expand(Some(&doc));
+        // A frame can also move them far from its origin.
+        for to_frame in [Affine::IDENTITY, frame, Affine::translate((1e308, 0.0)), Affine::translate((-1e308, 0.0))] {
+            let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&symbols, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+            assert!(drawn.is_finite() && drawn.width() > 1e306, "{drawn:?}");
+            let interrupted = stretched.interrupted_repeater_bounds(to_frame, || 2.0, &NestedCount::new(Some(&doc))).unwrap();
+            assert!(has_finite_size(&interrupted) && interrupted.contains_rect(drawn), "{to_frame:?}: {interrupted:?} {drawn:?}");
+        }
 
         // A clipped Template still measures as its boundary.
         let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
@@ -5784,6 +6315,47 @@ mod tests {
         for (a, b) in actual.iter().zip(expected) {
             let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
             assert!(a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn copy_rotation_follows_a_turn_mirror_or_uneven_scale_of_the_whole_repeater() {
+        // The turned triangle's bounds track the whole Repeater's turn, mirror or uneven scale.
+        let triangle = craft_geom::kurbo::BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(20.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 10.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        let source = Arc::new(Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&triangle), Appearance::default()));
+        let boundary = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+        for xf in
+            [Affine::scale_non_uniform(-1.0, 1.0), Affine::scale_non_uniform(1.0, -1.0), Affine::rotate(0.7), Affine::scale_non_uniform(2.0, 1.0)]
+        {
+            let mut r = RepeatSpec::repeater(vec![source.clone()], boundary.clone());
+            if let RepeatKind::Repeater(g) = &mut r.kind {
+                g.clipped = false;
+                g.copy_rotation = 30.0;
+            }
+            let mut expected = r.expand(None);
+            assert!(expected.len() > 1, "{xf:?}");
+            for copy in &mut expected {
+                copy.transform(xf, false);
+            }
+            r.transform(xf, false);
+            r = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            let actual = r.expand(None);
+            assert_eq!(actual.len(), expected.len(), "{xf:?}");
+            let bounds = |nodes: &[Node]| nodes.iter().map(|n| n.geometric_bounds().unwrap()).collect::<Vec<_>>();
+            let (mut actual, expected) = (bounds(&actual), bounds(&expected));
+            // A mirror reverses the order in which the rows are drawn, so each expected copy is matched
+            // with a copy at the same place.
+            for b in &expected {
+                let same = |a: &Rect| a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6;
+                let found = actual.iter().position(same);
+                assert!(found.is_some(), "{xf:?}: no copy matches {b:?} in {actual:?}");
+                actual.swap_remove(found.unwrap_or_default());
+            }
         }
     }
 }
