@@ -9,6 +9,7 @@
 //! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
 //! Repeater into a clip group when clipped, otherwise a group of whole copies.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -286,7 +287,16 @@ impl<'a> BackdropSampler<'a> {
         let view =
             Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
-        let sampled_doc = self.isolated.get_or_insert_with(|| self.source.clone());
+        // Symbol and pattern art leaves out the template sublayers that an appearance would read.
+        let sampled_doc = self.isolated.get_or_insert_with(|| {
+            let mut art = self.source.clone();
+            art.layers.clear();
+            let filtered = match art.without_template_sublayers() {
+                Cow::Owned(filtered) => Some(filtered),
+                Cow::Borrowed(_) => None,
+            };
+            filtered.unwrap_or(art)
+        });
         let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
         layer.children_mut()?.push(Arc::new(boundary.clone()));
         sampled_doc.layers = vec![Arc::new(layer)];
