@@ -45,6 +45,40 @@ fn a_selected_graph_offers_data() {
     assert!(data_entry(&app).is_none());
 }
 
+/// The context menu uses the same mutually exclusive Expand actions as the Object menu.
+#[test]
+fn the_context_menu_offers_the_applicable_expand_action() {
+    let mut app = crate::testing::windowed(app());
+    assert!(!has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let rectangle = rect(&mut app, 10.0, 10.0);
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    assert!(has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    app.run("path.create", json!({"d": "M 20 100 L 180 100"})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+    app.run("effect.apply", json!({"effect": "distort.zigZag", "params": {"size": 10, "ridges": 6, "relative": false}})).unwrap();
+    assert!(!has_command(&app, "ui.expandDialog"));
+    let appearance = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("effect.expandAppearance"))
+        .expect("the applied effect can be expanded");
+    assert!(appearance.enabled);
+    menus::invoke(&mut app, appearance.command.as_deref().unwrap(), appearance.params);
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let expand = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("ui.expandDialog"))
+        .expect("the remaining stroke can be expanded");
+    assert!(expand.enabled);
+    menus::invoke(&mut app, expand.command.as_deref().unwrap(), expand.params);
+    assert!(app.any_dialog_open());
+}
+
 /// One headless frame of the canvas on an 800 × 600 window.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) {
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
