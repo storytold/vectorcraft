@@ -18206,8 +18206,10 @@ Without `path` the files come back as `{name, dataBase64}`. As in the raster exp
 couldn't be decoded and is missing from the image; the files are written all the same.
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
-`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
-key and keeps the remembered value (`webExport.settings`).
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no checkbox for
+the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
+the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
+`webExport.settings` and open the dialog again.
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
