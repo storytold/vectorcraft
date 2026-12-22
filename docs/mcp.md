@@ -18735,8 +18735,9 @@ character), and that has no inline graphics, ruby, System Layout, Optical Margin
 own or opacity mask as a type layer; other type, area type and type on a path stay pixels. Without `maxEditability`, a
 layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
 between them. Objects that blend with the art below them are layers of their own there too. A layer holding blending that
-PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one with
-a blend mode of its own is still a group of its type layers: it blends in that mode as a whole, with the same warning.
+PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one
+that can't hold it only because the layer has a blend mode of its own is still a group of its type layers: it blends in
+that mode as a whole, with the same warning.
 Hidden type counts only with `hiddenLayers`. With `maxEditability`, every object is a layer as above. The PSD Options
 dialog has the option as Preserve Text Editability
 (<https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/export-file-format-options-in-illustrator.html>).

@@ -906,6 +906,21 @@ fn blending_that_cant_be_split_out_is_reported() {
         let n = grey(b, "Shade");
         b.group(vec![clip, multiply(n)], true);
     });
+    // Over members in normal blending.
+    let mut layer_fill = shaded(|b| {
+        let n = grey(b, "Plain");
+        b.add(n);
+    });
+    let layer = Arc::make_mut(&mut layer_fill.layers[1]);
+    layer.appearance.items = layer.children().unwrap()[0].appearance.items.clone();
+    if let Some(AppearanceItem::Fill(f)) = layer.appearance.items.first_mut() {
+        f.blend = BlendMode::Multiply;
+    }
+    let mut unpainted = layer_fill.clone();
+    if let Some(item) = Arc::make_mut(&mut unpainted.layers[1]).appearance.items.first_mut() {
+        *item.paint_mut() = vectorcraft_color::Paint::None;
+    }
+    assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a fill of None blends nothing");
     let mut clip_layer = shaded(|b| {
         let clip = b.rect_node(Rect::new(0.0, 0.0, 20.0, 60.0), Color::rgb8(255, 255, 255));
         b.add(clip);
@@ -957,6 +972,7 @@ fn blending_that_cant_be_split_out_is_reported() {
         ("knockout", with(&|l| l.knockout = Knockout::On)),
         ("a Pathfinder effect", with(&|l| l.appearance.effects.push(effect.clone()))),
         ("the layer's own blend mode", with(&|l| l.blend = BlendMode::Screen)),
+        ("the layer's own fill", layer_fill),
         ("a clip layer", clip_layer),
         ("a clip group", clipped),
         ("a fill's blend mode", filled),
