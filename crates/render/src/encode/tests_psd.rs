@@ -10,7 +10,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeId, Slice, SliceKind, Slic
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::jpeg::ColorModel;
-use super::psd::{MAX_SIDE, MAX_SLICE_TEXT, MAX_SLICES, PsdOptions, room};
+use super::psd::{MAX_APART, MAX_SIDE, MAX_SLICE_TEXT, MAX_SLICES, PsdOptions, room};
 use super::*;
 
 /// A 100 × 60 pt document: a red square on Layer 1, and on "Top" a half-opaque blue multiply
@@ -168,7 +168,12 @@ fn pixel(px: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
 
 #[test]
 fn layers_are_the_top_level_layers_and_the_merged_image_is_the_render() {
-    let doc = doc();
+    // The blend mode and opacity on the layer instead of the square.
+    let mut doc = doc();
+    let top = Arc::make_mut(&mut doc.layers[1]);
+    (top.opacity, top.blend) = (0.5, BlendMode::Multiply);
+    let square = Arc::make_mut(&mut top.children_mut().unwrap()[0]);
+    (square.opacity, square.blend) = (1.0, BlendMode::Normal);
     let file = export(&doc, &opts(PsdOptions::default()));
     let p = parse(&file);
     assert_eq!((p.channels, p.mode), (4, 3), "RGB with the merged image's transparency");
@@ -178,7 +183,9 @@ fn layers_are_the_top_level_layers_and_the_merged_image_is_the_render() {
     let red = &p.records[0];
     assert_eq!(red.rect, [10, 10, 40, 40], "cropped to what the layer paints");
     assert_eq!((red.channels, red.blend, red.opacity, red.hidden, red.divider), (4, *b"norm", 255, false, None));
-    assert_eq!(p.records[1].rect, [0, 0, 50, 60], "the blue square and the corner");
+    let top = &p.records[1];
+    assert_eq!(top.rect, [0, 0, 50, 60], "the blue square and the corner");
+    assert_eq!((top.blend, top.opacity), (*b"mul ", 128), "the layer's own blend mode and opacity");
 
     // A reader decodes it: the layers, in place, and the merged image.
     let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
@@ -266,7 +273,10 @@ fn hidden_top_level_layers_are_optional() {
     Arc::make_mut(&mut doc.layers[1]).visible = false;
     let names = |o: PsdOptions| parse(&export(&doc, &opts(o))).records.iter().map(|r| (r.name.clone(), r.hidden)).collect::<Vec<_>>();
     assert_eq!(names(PsdOptions::default()), [("Layer 1".to_string(), false)]);
-    assert_eq!(names(PsdOptions { hidden_layers: true, ..PsdOptions::default() }), [("Layer 1".to_string(), false), ("Top".to_string(), true)]);
+    // Hidden as a group: its multiply square blends with the red one when the layer is shown.
+    let shown = names(PsdOptions { hidden_layers: true, ..PsdOptions::default() });
+    assert_eq!((shown.first(), shown.last()), (Some(&("Layer 1".to_string(), false)), Some(&("Top".to_string(), true))));
+    assert_eq!(shown.iter().filter(|(_, hidden)| *hidden).count(), 1, "the group alone is hidden: {shown:?}");
 
     // Nothing left to write as a layer: no transparency plane either (it would read as a channel).
     Arc::make_mut(&mut doc.layers[0]).visible = false;
@@ -315,7 +325,7 @@ fn a_background_colour_is_the_bottom_layer() {
     let doc = doc();
     let file = export(&doc, &RasterExportOptions { background: Some([0, 0, 255]), ..opts(PsdOptions::default()) });
     let p = parse(&file);
-    assert_eq!((p.channels, p.count), (3, 3), "opaque: no merged alpha");
+    assert_eq!((p.channels, p.count), (3, 8), "opaque: no merged alpha");
     assert_eq!((p.records[0].name.as_str(), p.records[0].rect), ("Background", [0, 0, 60, 100]));
     let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
     assert!(psd.iter_layers().find(|l| l.name() == "Background").unwrap().rgba8().unwrap().data.chunks(4).all(|p| p == [0, 0, 255, 255]));
@@ -327,7 +337,8 @@ fn cmyk_planes_hold_the_inks_inverted_and_gray_is_one_plane() {
     let doc = doc();
     let cmyk = export(&doc, &opts(PsdOptions { color_model: ColorModel::Cmyk, ..PsdOptions::default() }));
     let p = parse(&cmyk);
-    assert_eq!((p.channels, p.mode, p.count, p.records[0].channels), (5, 4, -2, 5));
+    assert_eq!((p.channels, p.mode, p.count, p.records[0].channels), (5, 4, -5, 5));
+    assert!(p.records.iter().any(|r| r.blend == *b"mul " && r.opacity == 128), "the multiply square is a layer of its own in CMYK too");
 
     let gray = export(&doc, &opts(PsdOptions { color_model: ColorModel::Gray, layers: false, ..PsdOptions::default() }));
     let p = parse(&gray);
@@ -717,9 +728,315 @@ fn hidden_type_left_out_keeps_its_layer_whole() {
     assert_eq!(shown, 1, "with hidden layers: a hidden type layer");
 }
 
+/// The records of `file` as `(name, blend mode, divider)`, bottom first.
+fn rows(file: &[u8]) -> Vec<(String, [u8; 4], Option<usize>)> {
+    parse(file).records.into_iter().map(|r| (r.name, r.blend, r.divider)).collect()
+}
+
+/// The PSD of `doc`'s first artboard, and the names of the objects whose blending it lost.
+fn export_lost(doc: &Document, psd: PsdOptions) -> (Vec<u8>, Vec<String>) {
+    let (file, lost) = Renderer::new().export_psd(doc, doc.artboards[0].rect, &opts(psd)).unwrap();
+    (file, lost.into_iter().map(|l| l.name).collect())
+}
+
+fn named(n: Node, name: &str) -> Node {
+    Node { name: Some(name.into()), ..n }
+}
+
+fn multiply(n: Node) -> Node {
+    Node { blend: BlendMode::Multiply, ..n }
+}
+
+/// Orange over the left half of the page on Layer 1, and on "Shading" what `f` adds.
+fn shaded(f: impl FnOnce(&mut DocBuilder)) -> Document {
+    let mut b = DocBuilder::new(100.0, 60.0);
+    b.rect(Rect::new(0.0, 0.0, 50.0, 60.0), Color::rgb8(255, 128, 0), |_| {});
+    b.layer("Shading");
+    f(&mut b);
+    b.build()
+}
+
+/// A grey square over the orange.
+fn grey(b: &mut DocBuilder, name: &str) -> Node {
+    named(b.rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb8(200, 200, 200)), name)
+}
+
 #[test]
-fn blending_art_keeps_its_layer_whole() {
-    use vectorcraft_color::BlendMode;
+fn art_that_blends_with_the_layers_below_is_a_layer_of_its_own() {
+    let doc = shaded(|b| {
+        for (name, blend) in [("Under", BlendMode::Normal), ("Shade", BlendMode::Multiply), ("Over", BlendMode::Normal)] {
+            let n = grey(b, name);
+            b.add(Node { blend, ..n });
+        }
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    let want = [
+        ("Layer 1", *b"norm", None),
+        ("</Layer group>", *b"norm", Some(3)),
+        ("Shading", *b"norm", None),
+        ("Shade", *b"mul ", None),
+        ("Shading", *b"norm", None),
+        ("Shading", *b"pass", Some(1)),
+    ];
+    assert_eq!(rows(&file), want.map(|(n, b, d)| (n.to_string(), b, d)), "the art under it, the square, the art over it");
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(merged(&file), merged(&export(&doc, &opts(PsdOptions { max_editability: true, ..PsdOptions::default() }))));
+}
+
+#[test]
+fn blending_art_in_a_sublayer_or_a_group_is_split_out_of_it() {
+    let doc = shaded(|b| {
+        let (deep, plain) = (grey(b, "Deep"), grey(b, "Plain"));
+        let group = named(Node::group(b.alloc(), vec![Arc::new(multiply(deep)), Arc::new(plain)]), "Group");
+        let (shading, inner) = (b.layer, b.alloc());
+        let inner = b.doc.insert(Some(shading), usize::MAX, Node::layer(inner, "Inner", LayerColor::Preset(2))).unwrap();
+        b.doc.insert(Some(inner), usize::MAX, group).unwrap();
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    let groups: Vec<_> = rows(&file).into_iter().filter(|r| r.2 != Some(3)).map(|(n, b, d)| (n, b, d.is_some())).collect();
+    let want = [
+        ("Layer 1", *b"norm", false),
+        ("Deep", *b"mul ", false),
+        ("Group", *b"norm", false),
+        ("Group", *b"pass", true),
+        ("Inner", *b"pass", true),
+        ("Shading", *b"pass", true),
+    ];
+    assert_eq!(groups, want.map(|(n, b, d)| (n.to_string(), b, d)));
+    assert!(lost.is_empty(), "{lost:?}");
+
+    // Maximum Editability writes a group as one layer, and splits it for the same reason.
+    let (file, lost) = export_lost(&doc, PsdOptions { max_editability: true, ..PsdOptions::default() });
+    assert!(rows(&file).contains(&("Deep".to_string(), *b"mul ", None)) && lost.is_empty(), "{lost:?}");
+}
+
+/// A layer stays one pixel layer, without a warning, when its blending art meets no layer below.
+#[test]
+fn a_layer_that_blends_with_nothing_below_stays_whole() {
+    let whole = |doc: &Document| {
+        let (file, lost) = export_lost(doc, PsdOptions::default());
+        assert!(lost.is_empty(), "{lost:?}");
+        assert!(parse(&file).records.iter().all(|r| r.divider.is_none()), "{:?}", rows(&file));
+    };
+    // The bottom layer: the squares blend with each other alone.
+    let mut b = DocBuilder::new(100.0, 60.0);
+    for name in ["Under", "Shade"] {
+        let n = grey(&mut b, name);
+        b.add(multiply(n));
+    }
+    whole(&b.build());
+    // Beside the orange, and off the artboard.
+    for x in [70.0, 400.0] {
+        whole(&shaded(|b| _ = b.rect(Rect::new(x, 10.0, x + 20.0, 30.0), Color::rgb8(9, 9, 9), |n| n.blend = BlendMode::Multiply)));
+    }
+    // Isolated blending, a hidden object, a template sublayer.
+    let mut isolated = shaded(|b| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    let blending = isolated.clone();
+    Arc::make_mut(&mut isolated.layers[1]).isolate = true;
+    whole(&isolated);
+    let mut hidden = blending.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut hidden.layers[1]).children_mut().unwrap()[0]).visible = false;
+    whole(&hidden);
+    whole(&shaded(|b| {
+        let n = grey(b, "Traced");
+        let mut template = Node::layer(b.alloc(), "Template", LayerColor::Preset(2));
+        if let vectorcraft_doc::NodeKind::Layer { template, children, .. } = &mut template.kind {
+            *template = true;
+            children.push(Arc::new(multiply(n)));
+        }
+        b.add(template);
+    }));
+    // Fully transparent, or over a layer that is.
+    let mut clear = blending.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut clear.layers[1]).children_mut().unwrap()[0]).opacity = 0.0;
+    whole(&clear);
+    let mut over_clear = blending.clone();
+    Arc::make_mut(&mut over_clear.layers[0]).opacity = 0.0;
+    whole(&over_clear);
+    // Over a hidden layer, and on a page that is a knockout group.
+    let mut over_hidden = blending.clone();
+    Arc::make_mut(&mut over_hidden.layers[0]).visible = false;
+    let (file, _) = export_lost(&over_hidden, PsdOptions { hidden_layers: true, ..PsdOptions::default() });
+    assert_eq!(parse(&file).records.len(), 2);
+    let mut knockout = blending;
+    knockout.page_knockout = true;
+    whole(&knockout);
+}
+
+/// The render puts the background color under the finished art: layers with blend modes go in a
+/// group of their own over it, in normal blending, and other layers stay as they are.
+#[test]
+fn a_background_color_does_not_blend_with_the_art() {
+    let o = RasterExportOptions { background: Some([0, 128, 255]), ..opts(PsdOptions::default()) };
+    let mut doc = shaded(|b| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    let got = rows(&export(&doc, &o));
+    let want = [("Background", *b"norm", None), ("</Layer group>", *b"norm", Some(3)), ("Layer 1", *b"norm", None)];
+    assert_eq!(got[..3], want.map(|(n, b, d)| (n.to_string(), b, d)));
+    assert!(got.contains(&("Shade".to_string(), *b"mul ", None)), "{got:?}");
+    assert_eq!(got.last(), Some(&("Artwork".to_string(), *b"norm", Some(1))));
+    // Alone on the page, the square blends with nothing.
+    doc.layers.remove(0);
+    let names: Vec<String> = rows(&export(&doc, &o)).into_iter().map(|r| r.0).collect();
+    assert_eq!(names, ["Background", "Shading"]);
+}
+
+/// Blending that no PSD layer can hold: the layer stays one pixel layer, as it is drawn alone, and
+/// the export names it.
+#[test]
+fn blending_that_cant_be_split_out_is_reported() {
+    use vectorcraft_doc::{AppearanceItem, Effect, Knockout, OpacityMask};
+    let shade = |b: &mut DocBuilder| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    };
+    let with = |f: &dyn Fn(&mut Node)| {
+        let mut doc = shaded(shade);
+        f(Arc::make_mut(&mut doc.layers[1]));
+        doc
+    };
+    let mask = DocBuilder::new(100.0, 60.0).rect_node(Rect::new(0.0, 0.0, 60.0, 60.0), Color::rgb8(255, 255, 255));
+    let clipped = shaded(|b| {
+        let clip = b.rect_node(Rect::new(0.0, 0.0, 20.0, 60.0), Color::rgb8(255, 255, 255));
+        let n = grey(b, "Shade");
+        b.group(vec![clip, multiply(n)], true);
+    });
+    let mut clip_layer = shaded(|b| {
+        let clip = b.rect_node(Rect::new(0.0, 0.0, 20.0, 60.0), Color::rgb8(255, 255, 255));
+        b.add(clip);
+        shade(b);
+    });
+    if let vectorcraft_doc::NodeKind::Layer { clip, children, .. } = &mut Arc::make_mut(&mut clip_layer.layers[1]).kind {
+        *clip = true;
+        if let vectorcraft_doc::NodeKind::Path { clipping, .. } = &mut Arc::make_mut(&mut children[0]).kind {
+            *clipping = true;
+        }
+    }
+    let filled = shaded(|b| {
+        let mut n = grey(b, "Shade");
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+            f.blend = BlendMode::Multiply;
+        }
+        b.add(n);
+    });
+    // An instance of a symbol that holds an instance of the one with the multiply square.
+    let mut symbols = shaded(|b| {
+        let square = grey(b, "Shade");
+        let instance = |b: &mut DocBuilder, symbol: &str| {
+            let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY };
+            Node::new(b.alloc(), kind)
+        };
+        for (name, art) in [("Outer", instance(b, "Inner")), ("Inner", multiply(square))] {
+            let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(art)]));
+            b.doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art, dynamic: false });
+        }
+        let placed = instance(b, "Outer");
+        b.add(placed);
+    });
+    assert_eq!(export_lost(&symbols, PsdOptions::default()).1, ["Shading"]);
+    Arc::make_mut(&mut symbols.symbols[0].art).isolate = true;
+    assert!(export_lost(&symbols, PsdOptions::default()).1.is_empty(), "an isolated symbol blends with nothing below");
+    // The instance's own blend mode for an object of its symbol's art.
+    let mut dynamic = symbols.clone();
+    Arc::make_mut(&mut dynamic.symbols[0].art).isolate = false;
+    let inner = Arc::make_mut(&mut dynamic.symbols[1].art);
+    Arc::make_mut(&mut inner.children_mut().unwrap()[0]).blend = BlendMode::Normal;
+    assert!(export_lost(&dynamic, PsdOptions::default()).1.is_empty(), "no blend mode is left");
+    let placed = Arc::make_mut(&mut Arc::make_mut(&mut dynamic.layers[1]).children_mut().unwrap()[0]);
+    let over = vectorcraft_doc::SymbolOverride { path: vec![0], blend: Some(BlendMode::Multiply), ..Default::default() };
+    placed.extras_mut().symbol_overrides.push(over);
+    assert_eq!(export_lost(&dynamic, PsdOptions::default()).1, ["Shading"]);
+    let effect = Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
+    for (what, doc) in [
+        ("an opacity mask", with(&|l| l.extras_mut().mask = Some(Box::new(OpacityMask::new(mask.clone(), true))))),
+        ("knockout", with(&|l| l.knockout = Knockout::On)),
+        ("a Pathfinder effect", with(&|l| l.appearance.effects.push(effect.clone()))),
+        ("the layer's own blend mode", with(&|l| l.blend = BlendMode::Screen)),
+        ("a clip layer", clip_layer),
+        ("a clip group", clipped),
+        ("a fill's blend mode", filled),
+    ] {
+        let (file, lost) = export_lost(&doc, PsdOptions::default());
+        assert_eq!(lost, ["Shading"], "{what}");
+        assert_eq!(parse(&file).records.len(), 2, "{what}: one pixel layer");
+        // Nothing is lost while the layer is hidden.
+        let mut hidden = doc;
+        Arc::make_mut(&mut hidden.layers[1]).visible = false;
+        assert!(export_lost(&hidden, PsdOptions { hidden_layers: true, ..PsdOptions::default() }).1.is_empty(), "{what}, hidden");
+    }
+}
+
+/// Maximum Editability names the object that can't blend, and a layer with a blend mode of its own
+/// (a group that blends only what is in it).
+#[test]
+fn maximum_editability_reports_the_blending_it_loses() {
+    let max = || PsdOptions { max_editability: true, ..PsdOptions::default() };
+    let clipped = shaded(|b| {
+        let clip = b.rect_node(Rect::new(0.0, 0.0, 20.0, 60.0), Color::rgb8(255, 255, 255));
+        let n = grey(b, "Shade");
+        let id = b.group(vec![clip, multiply(n)], true);
+        b.doc.node_mut(id).unwrap().name = Some("Clipped".into());
+    });
+    assert_eq!(export_lost(&clipped, max()).1, ["Clipped"]);
+    let mut screened = shaded(|b| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    assert!(export_lost(&screened, max()).1.is_empty());
+    Arc::make_mut(&mut screened.layers[1]).blend = BlendMode::Screen;
+    assert_eq!(export_lost(&screened, max()).1, ["Shading"]);
+}
+
+/// A layer with a blend mode of its own blends as a whole, one pixel layer or a group: its type
+/// stays editable, and the export names it either way.
+#[test]
+fn preserved_type_in_a_layer_with_a_blend_mode_is_a_type_layer() {
+    let build = |typed: bool| {
+        let mut doc = shaded(|b| {
+            let n = grey(b, "Shade");
+            b.add(multiply(n));
+            if typed {
+                let t = type_node(b, (10.0, 30.0), "Type", |_| {});
+                b.add(t);
+            }
+        });
+        Arc::make_mut(&mut doc.layers[1]).blend = BlendMode::Screen;
+        doc
+    };
+    let o = || PsdOptions { preserve_text: true, ..PsdOptions::default() };
+    let (file, lost) = export_lost(&build(true), o());
+    assert_eq!(lost, ["Shading"]);
+    let records = parse(&file).records;
+    assert_eq!(records.iter().filter(|r| r.type_tool.is_some()).count(), 1);
+    let group = records.last().unwrap();
+    assert_eq!((group.blend, group.divider), (*b"scrn", Some(1)));
+    let (file, lost) = export_lost(&build(false), o());
+    assert_eq!((parse(&file).records.len(), lost), (2, vec!["Shading".to_string()]));
+}
+
+/// Past [`MAX_APART`] blending objects a layer stays whole, so the file can still be written.
+#[test]
+fn a_layer_with_too_many_blending_objects_stays_whole() {
+    let build = |count: usize| {
+        shaded(|b| {
+            for _ in 0..count {
+                b.rect(Rect::new(1.0, 1.0, 3.0, 3.0), Color::rgb8(250, 250, 250), |n| n.blend = BlendMode::Multiply);
+            }
+        })
+    };
+    let (file, lost) = export_lost(&build(MAX_APART + 1), PsdOptions::default());
+    assert_eq!((parse(&file).records.len(), lost), (2, vec!["Shading".to_string()]));
+    let (file, lost) = export_lost(&build(MAX_APART), PsdOptions::default());
+    assert_eq!((parse(&file).records.len(), lost.len()), (MAX_APART + 3, 0), "Layer 1, the group's two records and each object");
+}
+
+#[test]
+fn preserved_type_and_blending_art_share_a_layer() {
     use vectorcraft_doc::AppearanceItem;
     // The square's blend mode, on the object (`fill`: false) or on its fill.
     let build = |blend: BlendMode, above: bool, fill: bool| {
@@ -749,8 +1066,19 @@ fn blending_art_keeps_its_layer_whole() {
         assert_eq!(parse(&normal).records.iter().filter(|r| r.type_tool.is_some()).count(), 1, "normal art (above: {above}): a type layer");
         let doc = build(BlendMode::Multiply, above, fill);
         let file = export(&doc, &o);
-        assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()), "multiplied art (above: {above}, fill: {fill}): one pixel layer");
-        assert_eq!(file, export(&doc, &opts(PsdOptions::default())));
+        let records = parse(&file).records;
+        if fill {
+            assert!(records.iter().all(|r| r.type_tool.is_none()), "a multiplied fill (above: {above}): one pixel layer");
+            assert_eq!(file, export(&doc, &opts(PsdOptions::default())));
+        } else {
+            assert_eq!(records.iter().filter(|r| r.type_tool.is_some()).count(), 1, "a multiplied square (above: {above}): a type layer");
+            // Below the type nothing is under the square; above it, it blends with the type.
+            assert_eq!(records.iter().any(|r| r.blend == *b"mul "), above);
+            // On a knockout page the layer keeps its blending by staying whole.
+            let mut doc = doc;
+            doc.page_knockout = true;
+            assert_eq!(parse(&export(&doc, &o)).records.len(), 1, "above: {above}");
+        }
     }
 }
 

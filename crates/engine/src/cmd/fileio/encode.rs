@@ -25,6 +25,9 @@ use super::screens::ScreenSize;
 
 const C: &str = "document.export";
 
+/// The most characters of an object's name that a PSD export's warning quotes.
+const MAX_NOTE_NAME: usize = 40;
+
 /// The params that pick artboards (the fields of [`ArtboardPick`]).
 pub const ARTBOARD_PARAMS: [&str; 3] = ["artboard", "artboards", "range"];
 
@@ -1342,6 +1345,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let doc = &*filled;
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
+            // The objects whose blending with the art below the PSD layers don't keep, once each.
+            let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
             let total = chosen.len() as u64;
             for (done, b) in chosen.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
@@ -1372,7 +1377,13 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                     }
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
+                let bytes = if format == RasterFormat::Psd {
+                    let (bytes, lost) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                    lost_blends.extend(lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                    bytes
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
+                };
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
                     vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
@@ -1389,6 +1400,21 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if !lost_blends.is_empty() {
+                // On one line, whatever the names hold.
+                let names: Vec<String> = lost_blends
+                    .iter()
+                    .map(|n| {
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
+                            short.push('…');
+                        }
+                        short
+                    })
+                    .collect();
+                let what = super::losses_summary(&names);
+                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
+            }
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),
