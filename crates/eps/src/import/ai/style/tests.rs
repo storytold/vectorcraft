@@ -1610,7 +1610,7 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
     let [
         StyleItem::Fill(fill),
-        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _ },
+        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _, pattern: None },
     ] = items.as_slice()
     else {
         panic!("{items:?}")
@@ -1640,11 +1640,21 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = &gradient_stroke else { panic!("{gradient_stroke:?}") };
     let [StyleItem::Stroke { paint: Paint::Gradient(g), width, .. }] = items.as_slice() else { panic!("{items:?}") };
     assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 90.0, None, 2.0));
+    // A pattern stroke names its swatch, as a stroke filter's does; the stroke's last paint counts.
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let ramp = "1 Bb\n2 (Ramp) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    for (paint, patterned) in [(dots.to_string(), true), (format!("{ramp}\n{dots}"), true), (format!("{dots}\n{ramp}"), false)] {
+        let stroke = one(&format!("{paint}\n1 0 Xd\n"));
+        let Some(Ok(items)) = &stroke else { panic!("{paint}: {stroke:?}") };
+        let [StyleItem::Stroke { paint: p, pattern, .. }] = items.as_slice() else { panic!("{paint}: {items:?}") };
+        assert_eq!(pattern.as_ref().map(|(name, ..)| name.as_str()), patterned.then_some("Dots"), "{paint}");
+        assert_eq!(matches!(p, Paint::Pattern { .. }), patterned, "{paint}");
+    }
     // Reject incomplete or unsupported paint operations.
     for paint in [
         format!("0 0 1 0 k\n{stroke}"),
         "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n".to_string(),
-        "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
+        "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n1 0 Xd\n".to_string(),
         "2 (Sky) 0 0 0 100 1 0 0 1 0 0 Bg\n0 1 Xd\n".to_string(),
         "0 0 1 0 k\n1 1 Xd\n".to_string(),
     ] {

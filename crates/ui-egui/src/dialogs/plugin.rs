@@ -441,6 +441,7 @@ pub(crate) enum Opened {
     Export {
         plugin: String,
         export: Value,
+        export_as_scope: Option<super::export_as::Scope>,
         /// The drawing the dialog opened on and its revert count then: Export writes that drawing.
         document: Option<(u64, u64)>,
         params: Arc<[Param]>,
@@ -1111,7 +1112,10 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     match open_hosted(app, EXPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
         Ok((id, params)) => {
-            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Export { plugin: plugin.id().to_string(), export, document, params } })
+            app.plugin_dialog = Some(PluginDialog {
+                id,
+                kind: Opened::Export { plugin: plugin.id().to_string(), export, export_as_scope: app.export_as_scope, document, params },
+            })
         }
         Err(e) => app.status(e),
     }
@@ -1327,7 +1331,9 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let values = still_taken(&plugin, serial, saved, values);
             generate_with(app, plugin, edit, values)
         }
-        Opened::Export { export, document, .. } => export_with(app, export, document, values),
+        Opened::Export { export, export_as_scope, document, .. } => {
+            super::export_as::scoped(app, export_as_scope, |app| export_with(app, export, document, values))
+        }
         Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
         Opened::Tool { plugin, serial, tool, .. } => {
             let values = Value::Object(still_taken(&plugin, serial, Map::new(), values));

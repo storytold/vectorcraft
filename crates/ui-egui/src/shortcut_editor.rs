@@ -1211,7 +1211,8 @@ pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
 /// The file `format` writes for the set `name` of `keymap`: the sheet on `page`, the text in the
 /// words of `ui`.
 fn export_text_file(format: TextFormat, keymap: &Keymap, name: &str, page: PageSize, host: &Arc<Host>) -> Result<Vec<u8>, String> {
-    let title = format!("{} · {name}", tl!("Keyboard Shortcuts"));
+    let set = if PRESETS.contains(&name) { crate::i18n::t(name) } else { name };
+    let title = format!("{} · {set}", tl!("Keyboard Shortcuts"));
     match format {
         TextFormat::Text => Ok(summary::text_for(keymap, host, &title).into_bytes()),
         TextFormat::Sheet => crate::shortcut_sheet::sheet_pdf(&title, &export_sections(keymap), page),
@@ -1311,6 +1312,7 @@ fn options() -> Options {
         // Keep room for the set actions and the three editable binding rows when the dialog first opens.
         o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
+        o.builtin_set_labels = PRESETS.iter().map(|name| ((*name).to_owned(), crate::i18n::t(name).to_owned())).collect();
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
         o.export_formats = TextFormat::ALL.map(TextFormat::format).to_vec();
@@ -3598,5 +3600,24 @@ mod tests {
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
         assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
+    }
+
+    #[test]
+    fn builtin_shortcut_set_labels_follow_the_interface_language() {
+        let (app, _) = app();
+        let keymap = current_keymap(&app).unwrap();
+        let previous = crate::i18n::current();
+        let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+        crate::i18n::set_current(japanese);
+        let labels = options().builtin_set_labels;
+        let text = |name| String::from_utf8(export_text_file(TextFormat::Text, &keymap, name, PageSize::A4, &app.host).unwrap()).unwrap();
+        let built_in = text(PRESETS[0]);
+        let custom = text("Studio Set");
+        crate::i18n::set_current(previous);
+        assert_eq!(labels.get(PRESETS[0]).map(String::as_str), Some("VectorCraft の初期設定"));
+        assert_eq!(labels.get(PRESETS[1]).map(String::as_str), Some("クラシックの初期設定"));
+        assert_eq!(labels.len(), PRESETS.len(), "only built-in names are translated");
+        assert!(built_in.lines().next().is_some_and(|title| title.contains("VectorCraft の初期設定")));
+        assert!(custom.lines().next().is_some_and(|title| title.contains("Studio Set")));
     }
 }

@@ -200,7 +200,7 @@ pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
 /// queries that only read, and view commands, go ahead while the plug-ins load.
 pub fn waits_for_plugin_loads(id: &str) -> bool {
-    id.starts_with(vectorcraft_plugins::PREFIX) || waits_for_tool_edit(id)
+    (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a

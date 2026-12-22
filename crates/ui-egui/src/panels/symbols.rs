@@ -328,16 +328,14 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
 
 /// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
 fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
-    let mut names: Vec<String> = ids
+    let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.as_str()),
             _ => None,
         })
         .collect();
-    names.sort();
-    names.dedup();
-    names
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// The names of the symbols the selected instances are instances of, each once, looked up once per

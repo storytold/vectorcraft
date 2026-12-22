@@ -344,6 +344,9 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
+    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
+    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -440,6 +443,11 @@ pub struct ToolContext<'a> {
     /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Level Guides While Rotating: with Smart Guides on, a rotation drag of art (the
+    /// bounding box, the Rotate tool, Free Transform) snaps its turn to one that lines two of the
+    /// selection's anchors up horizontally or vertically, within Snapping Tolerance, and shows a
+    /// line through them ([`guides::level::LevelSnap`]).
+    pub rotation_level_guides: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
