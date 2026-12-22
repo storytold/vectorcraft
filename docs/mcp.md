@@ -16514,10 +16514,12 @@ and Package warns when one is copied under another name: the copy then shows the
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
-take the size and place of the placed art. A symbol whose art changes for that joins as a definition of its own: the
-file placed at two sizes can bring `Star` and `Star 2`. Art scaled by different amounts in width and height can
-bring several definitions of a symbol with 9-slice guides, and of the symbols that show it, for instances turned or
-sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
+take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
+widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
+that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
+for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
+different amounts in width and height can bring several definitions of a symbol with 9-slice guides, and of the
+symbols that show it, for instances turned or sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
