@@ -131,6 +131,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
+    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -143,7 +144,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{folder?} Type › Find Font's Find in Folder…: asks for a folder (or takes folder), then opens Missing Fonts looking there for the files of the fonts the active document misses (text.findFontFiles). Disabled where there is no folder picker (the web)",
     ),
-    ("file.recentFiles", "Recent Files", "", "{} → [path…] most recent first; under an automation read root, only the files inside it"),
+    (
+        "file.recentFiles",
+        "Recent Files",
+        "",
+        "{} The toolbar and Command Palette open the Home screen's Recent Files list. Direct calls return [path…], most recent first. Under an automation read root, the response includes only files inside it.",
+    ),
     (
         "file.export.svg",
         "Export As SVG…",
@@ -1257,7 +1263,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.swatchOptions",
         "Swatch Options…",
         "",
-        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with `name` only; it shows the gradient), pattern editing for a pattern",
+        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with editable stops or freeform color points and a local gradient draft), pattern editing for a pattern",
     ),
     (
         "ui.newSwatch",

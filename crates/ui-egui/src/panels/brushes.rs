@@ -420,6 +420,8 @@ struct BrushSource<'a> {
     doc: Option<&'a Document>,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
     shown: &'a [Shown],
+    #[memo_props(covered_by = "revision", reason = "the name index points into the shown brushes of this document version")]
+    first: &'a HashMap<&'a str, &'a Shown>,
     hidden: Vec<String>,
 }
 
@@ -430,12 +432,11 @@ fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
             if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
                 return false;
             }
-            let first = by_name(s.shown);
-            over.and_then(|over| type_of(&first, over)).is_some_and(|ty| type_of(&first, &drag.grabbed) == Some(ty))
+            over.and_then(|over| type_of(s.first, over)).is_some_and(|ty| type_of(s.first, &drag.grabbed) == Some(ty))
         })
         .thumb(|s, cx, rect, info| {
             // The first brush of a name is the one its row stands for, as `by_name` keeps it.
-            if let (Some(doc), false, Some(b)) = (s.doc, info.key.group, s.shown.iter().find(|b| b.name == info.key.name)) {
+            if let (Some(doc), false, Some(b)) = (s.doc, info.key.group, s.first.get(info.key.name.as_str()).copied()) {
                 paint_brush(cx, rect, doc, b);
             }
         });
@@ -647,7 +648,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, hidden: hidden.clone() });
+    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() });
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         let ctx = ctx.clone();

@@ -207,7 +207,7 @@ impl PartialEq for Metric {
 /// `f` of each character style in the selection, with its text object, the paragraph the
 /// characters are in (a run that spans paragraphs counts once for each) and whether the run is an
 /// inline graphic.
-fn shared_styles<T: PartialEq>(
+pub(super) fn shared_styles<T: PartialEq>(
     app: &VectorcraftApp,
     f: impl Fn(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool) -> Option<T>,
 ) -> Option<T> {
@@ -217,7 +217,8 @@ fn shared_styles<T: PartialEq>(
 }
 
 /// Whether `f` holds for any of the character styles [`shared`] reads.
-pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
+#[cfg(test)]
+fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
     let mut any = false;
     each_style(app, |_, _, style, _| any = any || f(style));
     any
@@ -226,7 +227,7 @@ pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) ->
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
 /// covers, else of every run of every frame of the selected stories.
-fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
+pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
     };

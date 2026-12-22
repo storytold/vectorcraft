@@ -506,6 +506,23 @@ fn outline_view_draws_area_type_frames() {
     assert!(filled > 500, "the character stays filled: {filled} dark pixels");
 }
 
+/// An unpainted frame uses the same visible-band outline path as ordinary shapes at a deep zoom.
+#[test]
+fn outline_view_cuts_area_type_frames_to_the_visible_band() {
+    let mut d = Document::new(5000.0, 5000.0);
+    let zoom = 512.0;
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5 / zoom, 10.5 / zoom, 4000.0, 4000.0));
+    let n = typed(&mut d, "", vectorcraft_doc::TextKind::Area { frame });
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() };
+    let before = crate::renderer::SHAPES_CUT.with(std::cell::Cell::get);
+    let img = Renderer::new().render(&d, SIDE, SIDE, Affine::scale(zoom), &opts);
+    assert!(crate::renderer::SHAPES_CUT.with(std::cell::Cell::get) > before);
+    assert!(dark(img.pixel(10, 80)));
+    assert!(dark(img.pixel(80, 10)));
+    assert!(white(img.pixel(80, 80)));
+}
+
 /// Area type whose object has effects of its own (a geometry effect, a raster effect) still shows
 /// its unpainted frame in Outline view, where the frame is.
 #[test]

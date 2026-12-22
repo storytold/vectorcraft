@@ -359,7 +359,7 @@ impl PageFonts {
         let mut out = vec![];
         for (name, candidates, chars, has_text) in groups {
             if (!require_text || has_text)
-                && let Some(font) = candidates.iter().find(|(_, face)| chars.iter().all(|&ch| face.covers(ch)))
+                && let Some(font) = candidates.iter().find(|(_, face)| can_draw_editable_text(face, name, &chars, t))
             {
                 out.push((name, font));
             }
@@ -414,6 +414,33 @@ impl PageFonts {
         vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key));
         true
     }
+}
+
+/// A ligature component has a mapping but may have no ink or advance unless it joins its neighbors.
+fn can_draw_editable_text(face: &FontFace, name: &FontStyle, chars: &HashSet<char>, text: &TextObject) -> bool {
+    if !chars.iter().all(|&ch| face.covers(ch)) {
+        return false;
+    }
+    let Some(components) = face.file_ligature_components() else { return true };
+    let matching = |run: &vectorcraft_doc::TextRun| run.style.font_family == name.0 && run.style.font_style == name.1;
+    let whitespace = text.runs.iter().filter(|r| r.inline.is_none() && matching(r)).flat_map(|r| r.text.chars()).filter(|c| c.is_whitespace());
+    if !chars.iter().copied().chain(whitespace).any(|ch| components.contains(&face.glyph_for(ch))) {
+        return true;
+    }
+    let matches = |run: &vectorcraft_doc::TextRun| run.inline.is_none() && matching(run);
+    text.runs.chunk_by(|a, b| matches(a) == matches(b)).filter(|runs| runs.first().is_some_and(matches)).all(|runs| {
+        let mut probe = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+        probe.para = text.para.clone();
+        probe.vertical = text.vertical;
+        probe.runs = runs.to_vec();
+        for run in &mut probe.runs {
+            run.style.file_font_id = Some(face.id());
+            run.style.font_style = face.style.clone();
+            run.style.font_version = None;
+            run.style.font_axes.clear();
+        }
+        !vectorcraft_text::layout(FontDb::global(), &probe).glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid))
+    })
 }
 
 /// Measure `t` again in the fonts just bound to it: its layout bounds, baselines and ink.
@@ -546,6 +573,27 @@ mod tests {
 
     fn glyph(ch: char) -> FileGlyph {
         FileGlyph { ch, outline: kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1), advance: 600.0 }
+    }
+
+    #[test]
+    fn a_ligature_component_cannot_supply_a_standalone_glyph() {
+        use vectorcraft_text::{FileLigature, build_merged_file_font};
+
+        let name = ("Page Font".to_owned(), "Regular".to_owned());
+        let info = FileFontInfo { family: name.0.clone(), style: name.1.clone(), ..Default::default() };
+        let ligatures = [
+            FileLigature { text: "fi".to_owned(), outline: glyph('f').outline, advance: 850.0 },
+            FileLigature { text: "a b".to_owned(), outline: glyph('a').outline, advance: 900.0 },
+        ];
+        let bytes = build_merged_file_font(&info, &[], &[glyph('a'), glyph('c'), glyph('i')], &ligatures).unwrap();
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        let face = FontDb::global().keep_file_font(&blob).unwrap();
+        assert!(face.covers('f'), "the font maps f for its ligature");
+        let page = PageFonts { fonts: HashMap::from([(name.clone(), vec![(blob, face)])]) };
+        let style = CharStyle { font_family: name.0, font_style: name.1, ..Default::default() };
+        assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "f", style.clone()), false).is_empty());
+        assert!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "a c", style.clone()), false).is_empty());
+        assert_eq!(page.taken(&TextObject::point(kurbo::Point::ORIGIN, "fi", style), false).len(), 1);
     }
 
     /// A font full of glyphs takes no new character, so a string that needs one doesn't fit (it

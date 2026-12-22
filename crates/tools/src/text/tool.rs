@@ -28,6 +28,11 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() {
+            self.snap.clear();
+        }
+    }
     fn edits_on_release(&self) -> bool {
         self.press.is_some()
     }

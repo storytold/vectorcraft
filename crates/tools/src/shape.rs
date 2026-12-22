@@ -108,7 +108,8 @@ pub struct ShapeTool {
     began: bool,
     pub sides: u32,
     pub points: u32,
-    /// The anchors an ellipse has (the Ellipse dialog opens on it); 4 is a live ellipse.
+    /// The anchors an ellipse has (the Ellipse dialog opens on it). 4 is a live ellipse; another
+    /// count is one while the `keepEllipseAnchorsLive` preference is on, which the engine reads.
     pub anchors: u32,
     pub corner_radius: f64,
     /// Star inner radius as a fraction of the outer radius.

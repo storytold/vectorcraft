@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 
+use craft::behavior::NumberCodec;
 use craft::theme::variant::Tone;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
@@ -28,7 +29,7 @@ use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, Preset
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::edit::watch_gestures;
-use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
@@ -36,7 +37,7 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, NumberValue, TextField};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_tools::distort::perspective::define::is_builtin;
+use vectorcraft_tools::distort::perspective::define::{first_artboard, is_builtin};
 use vectorcraft_tools::distort::perspective::{GridDefinition, Rgb};
 
 use crate::VectorcraftApp;
@@ -65,7 +66,12 @@ const SCALES: [(&str, [f64; 2]); 9] = [
 const TYPES: [&str; 3] = ["One Point Perspective", "Two Point Perspective", "Three Point Perspective"];
 
 /// The least and greatest custom scale part, as `GridDefinition::validate` takes them.
-const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0e6;
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = f64::from_bits(1)..=1.0e6;
+
+/// Add decimal places only where the ordinary precision would hide a small positive part.
+fn scale_decimals(value: f64) -> usize {
+    if value < 0.001 { value.to_string().split_once('.').map_or(3, |(_, fraction)| fraction.len().max(3)) } else { 3 }
+}
 
 /// The translated English string `s` as a label.
 pub(super) fn word(s: &str) -> Label {
@@ -224,14 +230,7 @@ fn grid_fields(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Opens the dialog on `def` as `mode`.
 fn open_on(app: &mut VectorcraftApp, def: GridDefinition, mode: GridMode) -> Result<Value, String> {
-    let dialog = GridDialog::new(
-        def,
-        mode,
-        app.session.active().map(|st| (st.uid, st.reverts)),
-        (general_lengths(app).pixels_per_inch, app.session.prefs.numbers_without_units_are_points),
-        app.session.perspective_presets(),
-        app.session.new_perspective_preset_name(),
-    );
+    let dialog = GridDialog::new(def, mode, app);
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
@@ -272,6 +271,8 @@ pub(super) struct GridDialog {
     presets: Vec<GridDefinition>,
     /// The Preset row's rows, for `presets`.
     rows: Vec<PresetRow<String>>,
+    /// The first artboard, UI language and saved presets that the last list and proposed name came from.
+    preset_inputs: Option<(Option<craft_geom::Rect>, crate::i18n::Lang, Vec<GridDefinition>)>,
     /// The name Save Preset… starts from.
     new_name: String,
     /// The document's pixels per inch, which sizes lengths shown in pixels.
@@ -287,41 +288,40 @@ pub(super) struct GridDialog {
 }
 
 impl GridDialog {
-    fn new(
-        def: GridDefinition,
-        mode: GridMode,
-        source_document: Option<(u64, u64)>,
-        (ppi, bare_points): (f64, bool),
-        presets: Vec<GridDefinition>,
-        new_name: String,
-    ) -> Self {
+    fn new(def: GridDefinition, mode: GridMode, app: &VectorcraftApp) -> Self {
         let mut dialog = GridDialog {
             id: dialog_id(KIND),
             mode,
-            source_document,
+            source_document: app.session.active().map(|st| (st.uid, st.reverts)),
             draft: GridDraft { def, scale_row: ScaleRow::AtOtherRatios, write: 0, writes: [0; 2] },
             presets: Vec::new(),
             rows: Vec::new(),
-            new_name,
-            ppi,
-            bare_points,
+            preset_inputs: None,
+            new_name: String::new(),
+            ppi: general_lengths(app).pixels_per_inch,
+            bare_points: app.session.prefs.numbers_without_units_are_points,
             picker: PresetState::default(),
             scale_fields: ScaleFields::default(),
             held: HeldAnswer::new(),
             refused_at: None,
             open: true,
         };
-        dialog.set_presets(presets, dialog.new_name.clone());
+        dialog.refresh_presets(app);
         dialog
     }
 
     /// The presets and the name a new preset starts from, as the app has them now.
-    fn set_presets(&mut self, presets: Vec<GridDefinition>, new_name: String) {
-        self.new_name = new_name;
-        if self.presets != presets {
-            self.rows = presets.iter().map(|p| PresetRow::item(p.name.clone(), label_or_name(&p.name, is_builtin(&p.name)).to_owned(), 0)).collect();
-            self.presets = presets;
+    fn refresh_presets(&mut self, app: &VectorcraftApp) {
+        let artboard = app.session.active().map(|st| first_artboard(&st.doc));
+        let language = crate::i18n::current();
+        let saved = &app.session.prefs.perspective_presets;
+        if self.preset_inputs.as_ref().is_some_and(|(board, lang, presets)| *board == artboard && *lang == language && presets == saved) {
+            return;
         }
+        self.new_name = app.session.new_perspective_preset_name();
+        self.presets = app.session.perspective_presets();
+        self.rows = self.presets.iter().map(|p| PresetRow::item(p.name.clone(), label_or_name(&p.name, is_builtin(&p.name)).to_owned(), 0)).collect();
+        self.preset_inputs = Some((artboard, language, saved.clone()));
     }
 
     /// Save Preset…: the fields under a new name, back to Define Grid once saved.
@@ -487,7 +487,8 @@ impl Pass<'_> {
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
-                    let field = NumberField::named(label, Bind::given(value)).range(SCALE_RANGE);
+                    let codec = NumberCodec::new(Env::of(ui).units().reader(None), scale_decimals(scale[i]));
+                    let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
                     let ctx = ui.ctx().clone();
                     let (shown, proposing) = watch_gestures(&ctx, || field.show(ui));
                     let edit = shown.edit;
@@ -742,13 +743,9 @@ fn file(app: &mut VectorcraftApp, mode: &GridMode, source_document: Option<(u64,
 /// and on the status line; the dialog stays.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    if dialogs.with(|host| host.get::<GridDialog>().is_none()) {
-        return;
-    }
-    let (presets, new_name) = (app.session.perspective_presets(), app.session.new_perspective_preset_name());
     let filed = dialogs.with(|host| {
         let dialog = host.get_mut::<GridDialog>()?;
-        dialog.set_presets(presets, new_name);
+        dialog.refresh_presets(app);
         dialog.held.take().map(|def| (dialog.mode.clone(), dialog.source_document, def))
     });
     let Some((mode, source_document, def)) = filed else { return };
@@ -757,10 +754,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.status(why.clone());
     }
     // The new preset is in the list the dialog reads next.
-    let (presets, new_name) = (app.session.perspective_presets(), app.session.new_perspective_preset_name());
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut::<GridDialog>() else { return };
-        dialog.set_presets(presets, new_name);
+        dialog.refresh_presets(app);
         match &next {
             Ok(Next::Define(name)) => dialog.back_to_define(name.clone()),
             Ok(_) => {

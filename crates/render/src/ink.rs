@@ -533,6 +533,11 @@ pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
 pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+    compose_as(cmy, k, rich, opts, threads)
+}
+
+/// Compose the ink planes straight into the requested frame pixel storage.
+pub(crate) fn compose_as<P: crate::renderer::FramePixels>(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (P, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
     let lut = match crate::proof::preserving(opts) {
@@ -548,13 +553,13 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
     let bg = opts
         .background
         .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
-    let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
-    let pixels = out.len() / 4;
+    let pixels = cmy.len().min(k.len()) / 4;
+    let mut out = P::blank(pixels);
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
     let rich_black = needs_black_coverage(opts);
     let size = pixels.div_ceil(bands).max(1) * 4;
-    let used = write_bands(&mut out, size, |at, part| {
+    let used = write_bands(out.bytes_mut(), size, |at, part| {
         let end = at + part.len();
         let coverage = if rich_black { rich.get(at / 4..).unwrap_or_default() } else { &[] };
         compose_band(part, &cmy[at..end], &k[at..end], &lut, bg, coverage);

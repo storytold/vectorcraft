@@ -98,6 +98,13 @@ impl Tool for SliceTool {
         self.start.is_some()
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.start.is_none() {
+            self.guides.clear();
+            self.snap.clear();
+        }
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => {
@@ -422,6 +429,22 @@ mod tests {
             Action::Preview(c, v) if c == "object.slice.create" => Some(v.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn idle_slice_hover_guides_clear_when_leaving_canvas() {
+        let (doc, _) = doc_with_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = SliceTool::default();
+        let hover = ev(PointerKind::Move, 98.0, 102.0);
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
     }
 
     #[test]

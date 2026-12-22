@@ -16,10 +16,10 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind};
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
 
-use super::character::{any_style, command_text_doc, shared, text_editing, text_editing_kept, text_style};
+use super::character::{command_text_doc, each_style, shared, shared_styles, text_editing, text_editing_kept, text_style};
 use crate::VectorcraftApp;
 
 /// The panel menu's Reset OpenType Features command.
@@ -144,36 +144,52 @@ fn shown_figure(app: &VectorcraftApp) -> Option<usize> {
 /// counts, as in [`edit`]. There, and with the Selection tool, a run with no text (an empty
 /// frame's) counts only when no run has text.
 fn shown_flag(app: &VectorcraftApp, flag: Flag) -> Option<bool> {
-    shown(app, |s| flag.get(&OtFeatures::from_tags(s.features.iter().map(String::as_str))))
+    let features = feature_reader();
+    shown(app, |t, s| flag.get(&features(t, s).0))
+}
+
+fn feature_reader() -> impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool) {
+    let file_fonts = std::cell::RefCell::new(std::collections::HashMap::<*const TextObject, Vec<vectorcraft_doc::FileFont>>::new());
+    move |text, style| {
+        let retained = OtFeatures::has_file_ligature_override(style)
+            && file_fonts.borrow_mut().entry(std::ptr::from_ref(text)).or_insert_with(|| text.file_fonts_in_use().to_vec()).iter().any(|font| {
+                font.family == style.font_family
+                    && font.style == style.font_style
+                    && text.file_fonts.as_ref().and_then(|f| f.face(&font.key)).is_some()
+            })
+            && FontDb::global().resolve(&style.font_family, &style.font_style).is_none_or(|(_, m)| m != vectorcraft_text::FontMatch::Exact);
+        OtFeatures::for_style(style, retained)
+    }
 }
 
 /// Whether `on` holds for every character a menu item changes (`Some(true)`), for none of them
 /// (`Some(false)`), or only for some (`None`), read as [`shown_flag`] reads a feature.
-fn shown(app: &VectorcraftApp, on: impl Fn(&CharStyle) -> bool) -> Option<bool> {
+fn shown(app: &VectorcraftApp, on: impl Fn(&TextObject, &CharStyle) -> bool) -> Option<bool> {
     let runs = match whole_text_runs(app) {
         Some(runs) => Some(runs),
         // With the Selection tool: every run of every frame of the selected stories.
-        None if text_editing(app).is_none() => Some(super::character::selected_story_texts(app).into_iter().flat_map(|t| t.runs.iter()).collect()),
+        None if text_editing(app).is_none() => {
+            Some(super::character::selected_story_texts(app).into_iter().flat_map(|t| t.runs.iter().map(move |r| (t, r))).collect())
+        }
         None => None,
     };
     if let Some(mut runs) = runs {
         // A run with no text, such as an empty frame's, counts only when no run has text.
-        if runs.iter().any(|r| !r.text.is_empty()) {
-            runs.retain(|r| !r.text.is_empty());
+        if runs.iter().any(|(_, r)| !r.text.is_empty()) {
+            runs.retain(|(_, r)| !r.text.is_empty());
         }
-        let Some(first) = runs.first() else {
-            return shared(app, &on);
-        };
-        let v = on(&first.style);
-        return runs.iter().all(|r| on(&r.style) == v).then_some(v);
+        if let Some((t, first)) = runs.first() {
+            let v = on(t, &first.style);
+            return runs.iter().all(|(t, r)| on(t, &r.style) == v).then_some(v);
+        }
     }
-    shared(app, &on)
+    shared_styles(app, |t, _, style, _| Some(on(t, style)))
 }
 
 /// The runs the panel's commands style as a whole while the Type tool edits text: those of every
 /// frame of the story after Select All in threaded text, else at a caret (an empty selection)
 /// those of the text object. `None` for a range in one text object, or with no Type tool editing.
-fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextRun>> {
+fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<(&TextObject, &TextRun)>> {
     let (id, a, b) = text_editing(app)?;
     let st = app.session.active()?;
     let ids = match super::character::text_story(app) {
@@ -182,7 +198,7 @@ fn whole_text_runs(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextRun
         None => return None,
     };
     let runs = ids.into_iter().filter_map(|id| match &st.doc.node(id)?.kind {
-        NodeKind::Text(t) => Some(t.runs.iter()),
+        NodeKind::Text(t) => Some(t.runs.iter().map(move |r| (t.as_ref(), r))),
         _ => None,
     });
     Some(runs.flatten().collect())
@@ -218,8 +234,9 @@ impl Change {
 /// so every character of it is checked.
 fn edit(app: &mut VectorcraftApp, change: Change) -> Result<(), String> {
     let editing = text_editing_kept(app)?;
-    let same = |s: &CharStyle| {
-        let before = OtFeatures::from_tags(s.features.iter().map(String::as_str));
+    let features = feature_reader();
+    let same = |t: &TextObject, s: &CharStyle| {
+        let before = features(t, s).0;
         let mut after = before;
         change.apply(&mut after);
         after == before
@@ -232,10 +249,14 @@ fn edit(app: &mut VectorcraftApp, change: Change) -> Result<(), String> {
         };
         let story = super::character::text_story(app).and_then(|story| story.first().copied());
         match story {
-            None if end > start => text(id).is_some_and(|t| vectorcraft_text::edit::slice_runs(&t.runs, start, end).iter().all(|r| same(&r.style))),
-            _ => {
-                story.map_or_else(|| vec![id], |first| doc.story_of(first)).into_iter().filter_map(text).flat_map(|t| &t.runs).all(|r| same(&r.style))
+            None if end > start => {
+                text(id).is_some_and(|t| vectorcraft_text::edit::slice_runs(&t.runs, start, end).iter().all(|r| same(t, &r.style)))
             }
+            _ => story
+                .map_or_else(|| vec![id], |first| doc.story_of(first))
+                .into_iter()
+                .filter_map(text)
+                .all(|t| t.runs.iter().all(|r| same(t, &r.style))),
         }
     } else {
         let mut runs = app
@@ -249,8 +270,8 @@ fn edit(app: &mut VectorcraftApp, change: Change) -> Result<(), String> {
                     _ => None,
                 })
             })
-            .flat_map(|t| &t.runs);
-        runs.next().is_some_and(|first| same(&first.style) && runs.all(|r| same(&r.style)))
+            .flat_map(|t| t.runs.iter().map(move |r| (t, r)));
+        runs.next().is_some_and(|(t, first)| same(t, &first.style) && runs.all(|(t, r)| same(t, &r.style)))
     };
     if !unchanged {
         run_features(app, editing, "featureChanges", OtFeatures::changes(|f| change.apply(f)))?;
@@ -370,11 +391,15 @@ fn feature_row_menu(app: &VectorcraftApp, ui: &mut Ui, flag: Flag, shown: Option
 /// Standard Ligatures on, tracked past [`vectorcraft_text::ligatures_suppressed_by`]'s limit and
 /// without an explicit `liga` or `clig` tag ([`vectorcraft_text::explicit_ligatures`]).
 fn tracking_drops_ligatures(app: &VectorcraftApp) -> bool {
-    any_style(app, |s| {
-        OtFeatures::from_tags(s.features.iter().map(String::as_str)).ligatures
-            && vectorcraft_text::ligatures_suppressed_by(s.tracking)
-            && !vectorcraft_text::explicit_ligatures(&s.features)
-    })
+    let features = feature_reader();
+    let mut drops = false;
+    each_style(app, |t, _, s, _| {
+        if !drops && vectorcraft_text::ligatures_suppressed_by(s.tracking) {
+            let (settings, explicit) = features(t, s);
+            drops = settings.ligatures && !explicit;
+        }
+    });
+    drops
 }
 
 /// The feature tag stylistic set `set` turns on.
@@ -485,7 +510,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     if app.session.prefs.show_east_asian_options {
         // Proportional Metrics: full-width glyphs on the font's proportional widths (`palt`, `vpal`),
         // the character attribute the Character panel menu's item sets.
-        let on = shown(app, |s| s.proportional_metrics) == Some(true);
+        let on = shown(app, |_, s| s.proportional_metrics) == Some(true);
         states.set(CommandRef::new(METRICS), CommandState::new().title(tl!("Proportional Metrics")).checked(on).enabled(has));
         for (label, flag) in east_asian_items() {
             if let Some(tag) = flag.tag() {
@@ -517,7 +542,7 @@ fn proportional_metrics(app: &mut VectorcraftApp) -> Result<Value, String> {
     if text_style(app).is_none() {
         return Err(format!("{METRICS} is not available now"));
     }
-    let on = shown(app, |s| s.proportional_metrics) == Some(true);
+    let on = shown(app, |_, s| s.proportional_metrics) == Some(true);
     super::character::run_format(app, json!({ "proportionalMetrics": !on }))?;
     Ok(json!({ "on": !on }))
 }
