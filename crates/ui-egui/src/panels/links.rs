@@ -278,11 +278,16 @@ fn canvas_selection(app: &VectorcraftApp) -> Option<(u64, Vec<u64>)> {
     app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
 }
 
+/// Whether the active document and ordered selection still match the saved panel pick.
+fn same_canvas_selection(app: &VectorcraftApp, at: &(u64, Vec<u64>)) -> bool {
+    app.session.active().is_some_and(|st| st.uid == at.0 && st.selection.objects.iter().map(|id| id.0).eq(at.1.iter().copied()))
+}
+
 /// The rows outside the layer tree picked in the panel, in the active document. A change of the
 /// canvas selection, or another document, drops them.
 fn nested_picks(app: &VectorcraftApp) -> Vec<u64> {
     match &app.ui.links.nested {
-        Some((at, ids)) if Some(at) == canvas_selection(app).as_ref() => ids.clone(),
+        Some((at, ids)) if same_canvas_selection(app, at) => ids.clone(),
         _ => vec![],
     }
 }
@@ -290,7 +295,7 @@ fn nested_picks(app: &VectorcraftApp) -> Vec<u64> {
 /// Forgets the rows picked in the panel once the canvas selection or the document has changed (the panel looks every
 /// frame), so a later return to the same selection does not bring them back.
 fn drop_stale_picks(app: &mut VectorcraftApp) {
-    if app.ui.links.nested.as_ref().is_some_and(|(at, _)| Some(at) != canvas_selection(app).as_ref()) {
+    if app.ui.links.nested.as_ref().is_some_and(|(at, _)| !same_canvas_selection(app, at)) {
         app.ui.links.nested = None;
     }
 }
@@ -319,7 +324,12 @@ pub(crate) fn selected_rows_of_app(app: &VectorcraftApp) -> Vec<u64> {
 
 /// The rows of `list` whose image is selected.
 fn selected_rows<'a>(list: &'a Value, selected: &[u64]) -> Vec<&'a Value> {
-    list["links"].as_array().into_iter().flatten().filter(|r| r["id"].as_u64().is_some_and(|id| selected.contains(&id))).collect()
+    if selected.is_empty() {
+        return vec![];
+    }
+    let set = (selected.len() > 1).then(|| selected.iter().copied().collect::<std::collections::HashSet<_>>());
+    let contains = |id| set.as_ref().map_or_else(|| selected.contains(&id), |set| set.contains(&id));
+    list["links"].as_array().into_iter().flatten().filter(|r| r["id"].as_u64().is_some_and(contains)).collect()
 }
 
 /// The ids of `rows` that `keep` accepts.
