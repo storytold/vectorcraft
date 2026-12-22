@@ -2381,7 +2381,7 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     }
     let shown = doc.with_placed_art().into_owned();
     let mut sc = Scratch::new(shown.clone(), o.clone());
-    let plain: Vec<Node> = shown.layers.iter().map(|l| sc.prepared_art(l, false)).collect();
+    let plain: Vec<Node> = shown.layers.iter().map(|l| sc.inspected_art(l)).collect();
     sc.prepare_patterns();
     sc.refresh_image_alpha();
     plain

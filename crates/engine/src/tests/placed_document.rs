@@ -4913,6 +4913,100 @@ fn flattening_regression_pattern_symbols_and_brushes_count_as_tile_art() {
     }
 }
 
+/// A document at `path` whose art brush `Pale`, a red rectangle of `opacity`, paints a line across
+/// the 100×50 artboard; in an envelope that bends nothing when `enveloped`.
+fn pale_brush_source(path: &str, opacity: f32, enveloped: bool) {
+    let mut d = Document::new(100.0, 50.0);
+    let mut stroke = pale_brushed(&mut d, opacity, shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()));
+    if enveloped {
+        let kind = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arch".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        stroke = Node::new(
+            d.alloc_id(),
+            NodeKind::Envelope {
+                content: vec![Arc::new(stroke)],
+                kind: Box::new(kind),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+    }
+    d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// `path` with a 1 pt stroke in art brush `Pale`, a red 100×50 rectangle of `opacity`, which `d` gets.
+fn pale_brushed(d: &mut Document, opacity: f32, path: craft_geom::PathData) -> Node {
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+    art.opacity = opacity;
+    let brush = vectorcraft_brush::ArtBrush { art, colorization: vectorcraft_brush::Colorization::None, ..Default::default() };
+    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Pale".into(), kind: vectorcraft_brush::BrushKind::Art(brush) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Pale".into());
+    Node::path(d.alloc_id(), path, appearance)
+}
+
+/// See-through brush art of a placed document counts as transparency when the placed document, or
+/// the stroke in its file, is in an envelope: files without transparency get it flattened.
+#[test]
+fn see_through_brushes_of_an_enveloped_placed_document_flatten_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-enveloped-brush");
+    let note =
+        |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("transparency is flattened"))));
+    for (in_file, pale) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("envelope in the file {in_file}, see-through {pale}");
+        let src = dir.file(&format!("stroke-{in_file}-{pale}.vectorcraft"));
+        pale_brush_source(&src, if pale { 0.5 } else { 1.0 }, in_file);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        if !in_file {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 0})).unwrap();
+        }
+        assert_eq!(cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &Default::default()), pale, "{case}");
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+        let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+        assert!(!page.layers.iter().any(|l| l.shows_transparency()), "{case}");
+        // Clear of the 1 pt line that the stroke draws without its brush.
+        let pixel = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixel(200, 140);
+        let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+        assert!(near([pixel[0], pixel[1], pixel[2]], expected), "{case}: {pixel:?}");
+        let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+    }
+}
+
+/// See-through brush art counts in the copies of a Repeat, but not on the boundary of a Repeater,
+/// which is not painted.
+#[test]
+fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-repeated-brush");
+    for (repeater, pale_copies, pale_boundary) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
+        let src = dir.file(&format!("stroke-{repeater}-{pale_copies}.vectorcraft"));
+        pale_brush_source(&src, if pale_copies { 0.5 } else { 1.0 }, false);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let copied = Arc::new(d.node(id).unwrap().clone());
+        let spec = if repeater {
+            let area = shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 250.0));
+            let boundary = pale_brushed(d, if pale_boundary { 0.5 } else { 1.0 }, area);
+            vectorcraft_doc::RepeatSpec::repeater(vec![copied], Arc::new(boundary))
+        } else {
+            vectorcraft_doc::RepeatSpec::grid(vec![copied], 2.0, 2.0)
+        };
+        d.node_mut(id).unwrap().visible = false;
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+        let shows = cmd::flatten::placed_art_shows_transparency(d, &Default::default());
+        assert_eq!(shows, pale_copies, "repeater {repeater}, see-through boundary {pale_boundary}");
+    }
+}
+
 /// Opaque frame paint must not hide source transparency from export and print detection.
 #[test]
 fn flattening_regression_decorated_placed_transparency_detection() {

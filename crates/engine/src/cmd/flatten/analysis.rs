@@ -123,6 +123,9 @@ pub(super) struct Scratch {
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
+    /// The prepared art is only inspected, never drawn: brush strokes under live parents become
+    /// their art too.
+    inspecting: bool,
     /// Prepared placed art has live effects under a placement that turns, reflects or unevenly scales
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
@@ -191,6 +194,7 @@ impl Scratch {
             symbol_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
             depth: 0,
             preparing: false,
+            inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
             clipping: false,
@@ -216,6 +220,15 @@ impl Scratch {
         (self.preparing, self.preserve_strokes) = (true, preserve_strokes);
         let art = self.plain(n);
         (self.preparing, self.preserve_strokes) = previous;
+        art
+    }
+
+    /// [`Self::prepared_art`] to look for transparency in: strokes under live parents show the art
+    /// of their brushes too, unevaluated by those parents, so the result is not what they draw.
+    pub(super) fn inspected_art(&mut self, n: &Node) -> Node {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        let art = self.prepared_art(n, false);
+        self.inspecting = previous;
         art
     }
 
@@ -388,7 +401,9 @@ impl Scratch {
             None => n.clone(),
         };
         let previous = self.preserve_strokes;
-        let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
+        let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
+        // A Repeater does not paint its boundary, its last source node.
+        let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -406,7 +421,7 @@ impl Scratch {
                     if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                         return c.clone();
                     }
-                    self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                    self.preserve_strokes = preserve_strokes || (clips && i == 0) || (boundary && i + 1 == ch.len());
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     Arc::new(self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o })))
