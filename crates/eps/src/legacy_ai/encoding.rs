@@ -164,23 +164,33 @@ fn several_paths(kind: &TextKind) -> bool {
 }
 
 /// The font type in style `st` is set in: its PostScript name, whether it's TrueType, and its
-/// ascent and descent (ems). A font that isn't installed is named after its family and style.
+/// ascent and descent (ems). A font that isn't available is named after its family and style, as
+/// not TrueType, with the metrics of the face that draws it; one whose family has no ASCII letters
+/// or digits is written as that face.
 pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
     let db = vectorcraft_text::FontDb::global();
-    match db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()) {
+    let version = st.font_version.as_deref();
+    let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
+    let own_name = || {
+        let (family, style) = (squeeze(&st.font_family), squeeze(&st.font_style));
+        match style.as_str() {
+            _ if family.is_empty() => None,
+            "" | "Regular" => Some(family),
+            _ => Some(format!("{family}-{style}")),
+        }
+    };
+    match db.face_version(&st.font_family, &st.font_style, version) {
         Some(face) => {
             let (ascent, descent) = face.vertical_metrics();
             let em = face.units_per_em().max(1.0);
-            let name = face.postscript_name();
-            (name, face.is_truetype(), ascent / em, descent / em)
+            let available = db.own_face_version(&st.font_family, &st.font_style, version).is_some();
+            let (name, truetype) = match own_name().filter(|_| !available) {
+                Some(name) => (name, false),
+                None => (face.postscript_name(), face.is_truetype()),
+            };
+            (name, truetype, ascent / em, descent / em)
         }
-        None => {
-            let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
-            let style = squeeze(&st.font_style);
-            let name =
-                if style.is_empty() || style == "Regular" { squeeze(&st.font_family) } else { format!("{}-{style}", squeeze(&st.font_family)) };
-            (if name.is_empty() { "Helvetica".into() } else { name }, false, 0.75, 0.25)
-        }
+        None => (own_name().unwrap_or_else(|| "Helvetica".into()), false, 0.75, 0.25),
     }
 }
 
