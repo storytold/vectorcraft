@@ -242,6 +242,41 @@ fn a_profile_an_open_document_carries_is_not_a_working_space() {
 }
 
 #[test]
+fn a_profile_an_open_document_carries_is_not_a_proof_target() {
+    // GUARDS: the proof setup and its files keep a profile's name and outlive the document, so
+    // they don't take a profile only an open document's file has; the setup stays as it was.
+    if !super::in_own_process("tests::saveoptions::a_profile_an_open_document_carries_is_not_a_proof_target") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&made_up_cmyk_profile("Not Proofed"))], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    let before = s.execute("view.proofSetup", &json!({})).unwrap();
+    let dir = Folder::new("carried-proof");
+    let (saved, target) = (dir.file("saved.vcproof"), format!("cmyk:{name}"));
+    let other = dir.file("other.vcproof");
+    s.execute("view.proofSetup.save", &json!({"path": other, "target": format!("cmyk:{}", cms::working_settings().cmyk)})).unwrap();
+    let text = std::fs::read_to_string(&other).unwrap();
+    std::fs::write(&other, text.replace(&cms::working_settings().cmyk, &name)).unwrap();
+    for (command, params) in [
+        ("view.proofSetup", json!({"target": target})),
+        ("view.proofSetup.save", json!({"path": saved, "target": target})),
+        ("view.proofSetup.load", json!({"path": other})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(&name) && e.contains("color.loadProfile"), "{command}: {e}");
+        assert_eq!(s.execute("view.proofSetup", &json!({})).unwrap(), before, "{command}");
+    }
+    assert!(!std::path::Path::new(&saved).exists());
+}
+
+#[test]
 fn pdf_compatible_files_carry_a_pdf() {
     let mut s = three_boards();
     let file = bytes_of(&s.execute("file.saveCopy", &json!({"pdfCompatible": true})).unwrap()["dataBase64"]);

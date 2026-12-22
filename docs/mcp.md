@@ -2575,7 +2575,7 @@ styles and brushes.
 `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
-simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
+simulate (a profile that is not loaded, or that only an open document carries, is an error), `preserveNumbers` sends the colors' numbers in the document's
 space to the device unchanged instead of converting them with `intent` (each color as it is painted, and a placed
 CMYK image's own inks; an RGB image's pixels go through their numbers in the document's space, and transparency mixes
 the proofed colors on the device's paper), and
@@ -2595,7 +2595,7 @@ there, at most 100, which View › Proof Setup shows below Customize…. The lis
 `<name>.vcproof` whose name `name` accepts, the first 100 by name; `truncated` is true when more are there or an entry
 could not be read or has a file name that is not valid Unicode, and a folder that cannot be read is an error. A name is
 at most 100 characters without path characters. These are VectorCraft's own choices: the file is VectorCraft's own JSON format (extension `.vcproof`) of
-at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded is refused
+at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded, or that only an open document carries, is refused
 with an error naming the profile, and nothing changes.
 Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
 `view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
