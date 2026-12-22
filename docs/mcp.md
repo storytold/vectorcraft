@@ -582,15 +582,16 @@ names, as in `{"500":"Medium","700":"Bold","900":"Black"}`.
 Use `features.intermediateMasters` to assign additional compatible drawings
 at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
 sets C as the 650-weight drawing for A. A also needs a heavy master at
-900. All drawings for A require matching converted TrueType points.
+900. TTF, WOFF and WOFF2 require matching converted TrueType points in
+all drawings for A. Variable OTF requires matching cubic commands.
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
 -12 degrees. The slant axis requires the Regular or Bold style. Italic and
 Bold Italic styles cannot use it. Both axes can accompany variable weight.
 They adjust the interpolated weight outlines. Kerning adjustments keep their
-font-unit values across all axis positions. Export these fonts as TTF, WOFF
-or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
+font-unit values across all axis positions. Export these fonts as TTF, OTF,
+WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
 To package a family in one file, open the drawings of two to four styles, save
@@ -755,8 +756,13 @@ and no custom metrics in the family, each of those drawings exports its own
 combined fill instead of its drawn contours.
 Initial metrics for a glyph in such a family measure the contours export uses
 once those metrics are saved. Unpaired glyphs stay
-fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
-ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
+CFF2 cubic outlines and requires matching cubic commands in its weight masters.
+Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
+font units and reports detected changes in fill or winding. Rounding can
+change small gaps and overlaps. Ligature carets follow changes in advance
+across the weight and width axes.
+All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
 to the solid colors from the layer rules and the stop colors of `C@gradient` sources.
