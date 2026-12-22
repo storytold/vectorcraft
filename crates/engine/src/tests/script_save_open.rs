@@ -1017,13 +1017,14 @@ fn autocad_open_rejects_wrong_input_and_unusable_scale() {
     let dir = data_folder(&mut s, &base);
     let input = dir.join("drawing.svg");
     std::fs::write(&input, b"<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'/>").unwrap();
+    assert!(s.documents().is_empty());
     let f = format!("new File({})", quoted(&input));
     let script = |options: &str| format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o);");
     let error = failure(&mut s, &base, &script(""));
     assert!(error.contains("AutoCAD open options require a DXF or DWG file"), "{error}");
     let error = failure(&mut s, &base, &script("o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.globalScalePercent = 0;"));
     assert!(error.contains("positive range"), "{error}");
-    assert_eq!(s.documents().len(), 1);
+    assert!(s.documents().is_empty(), "a rejected AutoCAD open adds no document");
 }
 
 /// `unitScaleRatio` is a percentage: 100 writes the drawing at the size an option left out gives,
