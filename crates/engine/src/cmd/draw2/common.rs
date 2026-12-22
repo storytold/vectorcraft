@@ -131,6 +131,35 @@ fn stroke_pressure(samples: &[Sample]) -> Option<PressureProfile> {
     PressureProfile::from_samples(along(samples).into_iter().zip(samples).map(|(t, s)| (t, s.pressure.unwrap_or(1.0))))
 }
 
+/// Smooth Blob Brush pressure over the same document-space distance as its Fidelity setting.
+/// Do it before the tip's coordinate transform so changing tip roundness does not change
+/// how much pen jitter the tool removes.
+pub(super) fn smooth_blob_pressure(samples: &[Sample], mapped: &[Sample], fidelity: f64) -> Option<PressureProfile> {
+    let length: f64 = samples.windows(2).map(|pair| pair[0].pt.distance(pair[1].pt)).sum();
+    if length <= 1e-9 {
+        return None;
+    }
+    let profile = stroke_pressure(samples)?;
+    let smooth = profile.smoothed(fidelity / length);
+    let positions = along(samples);
+    let mapped_positions = along(mapped);
+    let mut knots: Vec<f64> = smooth.points.iter().map(|&(t, _)| t).chain(positions.iter().copied()).collect();
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    PressureProfile::from_samples(knots.into_iter().map(|t| {
+        let i = positions.partition_point(|at| *at <= t);
+        let at = if i == 0 {
+            0.0
+        } else if i == positions.len() {
+            1.0
+        } else {
+            let fraction = (t - positions[i - 1]) / (positions[i] - positions[i - 1]);
+            mapped_positions[i - 1] + fraction * (mapped_positions[i] - mapped_positions[i - 1])
+        };
+        (at, smooth.at(t))
+    }))
+}
+
 /// Where an airbrush pen's finger wheel was set along a freehand stroke, when any of its samples
 /// has it; samples without it count as the middle of its travel, which draws a brush's own value.
 fn stroke_wheel(samples: &[Sample]) -> Option<PressureProfile> {

@@ -25,7 +25,7 @@ use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
-use craft::ui::text::{NumberLook, NumberPrecision};
+use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
 
@@ -572,7 +572,8 @@ impl VectorcraftApp {
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
-    /// frame fired run first, so the input reflects them; then the theme, the scale, the zoom
+    /// frame fired that did not run in its passes ([`Self::run_key_fired_in_pass`]) run first, so
+    /// the input reflects them; then the theme, the scale, the zoom
     /// stops and the scrub choice from the preferences, the command states and the host with
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
@@ -935,8 +936,13 @@ impl VectorcraftApp {
                 if cfg!(target_arch = "wasm32") {
                     crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
                 }
-                self.ui_frame(ui);
+                let pass = self.ui_frame(ui);
                 self.window_keys(&ctx);
+                // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
+                // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
+                self.run_key_fired_in_pass(&ctx);
+                self.flush_clipboard_out();
+                self.note_presented(&ctx, pass);
                 self.note_paste_origin(&ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
@@ -983,8 +989,9 @@ impl VectorcraftApp {
     }
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
-    /// canvas, then the windows, dialogs and messages over them.
-    fn ui_frame(&mut self, ui: &mut egui::Ui) {
+    /// canvas, then the windows, dialogs and messages over them → the pass's start time and whether
+    /// it draws the last step of an action playing at Step by Step, for [`Self::note_presented`].
+    fn ui_frame(&mut self, ui: &mut egui::Ui) -> (f64, bool) {
         let ctx = ui.ctx().clone();
         // A copy made by injected input is not the user's: the clipboard keeps it inside the app.
         self.clipboard.set_synthetic(WindowHost::of(&ctx).injected_pass());
@@ -1092,18 +1099,23 @@ impl VectorcraftApp {
         self.flush_clipboard_out();
         crate::cursors::request_busy(self, &ctx);
         crate::cursors::trim_window_images(&ctx);
-        // A pass egui will discard and rerun is not a presented frame: it must not become the
-        // frame-time sample, and it must not issue a capture of what it drew.
+        // Last, over everything: the screen colour picker's loupe and capture windows.
+        screen_color::show(self, ui);
+        (t0, step_held)
+    }
+
+    /// After [`Self::ui_frame`] and the commands the pass's keys fired, `pass` being the pass's start time and
+    /// whether it draws the last step of an action playing at Step by Step: a pass egui will discard and rerun is not
+    /// a presented frame, so it does not become the frame-time sample and does not issue a capture of what it drew.
+    fn note_presented(&mut self, ctx: &egui::Context, (t0, step_held): (f64, bool)) {
         if !ctx.will_discard() {
             self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
-            self.issue_captures(&ctx);
+            self.issue_captures(ctx);
             // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
-            if step_held && !self.viewport_hidden(&ctx) {
+            if step_held && !self.viewport_hidden(ctx) {
                 crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr());
             }
         }
-        // Last, over everything: the screen colour picker's loupe and capture windows.
-        screen_color::show(self, ui);
     }
 }
 
@@ -1152,6 +1164,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // Ordinary number fields land on their step grid when wheeled. Explicit precision and custom steppers keep their own rules.
+    root.values.set(NumberWheelSteps::Grid);
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for

@@ -39,7 +39,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use vectorcraft_doc::dimension::{ArrowStyle, DimensionOptions};
+use vectorcraft_doc::dimension::{ArrowStyle, DimensionInk, DimensionInks, DimensionOptions};
 use vectorcraft_doc::{Arrowhead, ColorMode, NodeId};
 use vectorcraft_engine::cmd::dimension_option_paint;
 use vectorcraft_text::FontDb;
@@ -131,10 +131,12 @@ struct Tint {
     name: &'static str,
     key: &'static str,
     slot: fn(&mut DimensionOptions) -> &mut [u8; 3],
+    ink: fn(&DimensionInks) -> Option<DimensionInk>,
 }
-const LINE_TINT: Tint = Tint { name: "Line Color", key: "lineColor", slot: |o| &mut o.line_color };
-const EXTENSION_TINT: Tint = Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color };
-const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color };
+const LINE_TINT: Tint = Tint { name: "Line Color", key: "lineColor", slot: |o| &mut o.line_color, ink: |inks| inks.line };
+const EXTENSION_TINT: Tint =
+    Tint { name: "Extension Line Color", key: "extensionColor", slot: |o| &mut o.extension_color, ink: |inks| inks.extension };
+const TEXT_TINT: Tint = Tint { name: "Text Color", key: "textColor", slot: |o| &mut o.text_color, ink: |inks| inks.text };
 const TINTS: [Tint; 3] = [LINE_TINT, EXTENSION_TINT, TEXT_TINT];
 
 /// Which of the two kinds of line a row edits.
@@ -149,6 +151,7 @@ enum Line {
 struct Edited {
     /// The active document is in CMYK mode, so the swatches draw the colors the dimension paints with.
     cmyk: bool,
+    inks: DimensionInks,
     /// A control other than a number field changed a value.
     set: bool,
     /// The number fields' edits of the pass, with the number each one edits.
@@ -538,7 +541,12 @@ thread_local! {
 fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) {
     let rgb @ [r, g, b] = *(tint.slot)(o);
     let stored = Srgba::from(Rgba::rgb(r, g, b));
-    let drawn = if e.cmyk {
+    let ink = (tint.ink)(&e.inks).filter(|ink| ink.option == rgb);
+    let drawn = if !e.cmyk {
+        stored
+    } else if let Some(ink) = ink {
+        srgba(&ink.color)
+    } else {
         let settings = color_key();
         CMYK_SWATCHES.with_borrow_mut(|(cached_settings, colors)| {
             if *cached_settings != settings || colors.len() >= CMYK_SWATCH_CACHE_MAX {
@@ -547,8 +555,6 @@ fn color_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, tint: Tint) 
             }
             *colors.entry(rgb).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(stored, |color| srgba(&color)))
         })
-    } else {
-        stored
     };
     let swatch = Swatch::new(tl!(tint.name), stored).drawn(drawn).picker(tint.key).show(ui);
     if let Some(request) = swatch.pick_color {
@@ -776,7 +782,13 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((id, o)) = selected(app) else { return };
     let mut next = o.clone();
     let cmyk = crate::panels::color::cmyk_document(app);
-    let mut edited = Edited { cmyk, ..Edited::default() };
+    let inks = app
+        .session
+        .active()
+        .and_then(|state| state.doc.node(NodeId(id)))
+        .and_then(|node| node.extras().dimension.as_deref())
+        .map_or_else(DimensionInks::default, |dimension| dimension.inks);
+    let mut edited = Edited { cmyk, inks, ..Edited::default() };
     let e = &mut edited;
     crate::panels::section(tl!("Dimension")).show(ui, |ui, _| {
         units_row(ui, &mut next, e);
@@ -1107,6 +1119,17 @@ mod tests {
         assert_ne!(relative.to_rgba8(1.0), perceptual.to_rgba8(1.0));
         assert_eq!(previews_of(&mut panel, perceptual), 1);
         assert_eq!(previews_of(&mut panel, relative), 0);
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("edit.colorSettings", json!({"rgb": SRGB, "cmyk": GENERIC_CMYK, "intent": "relative", "bpc": true})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0], "options": style})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [made]})).unwrap();
+        let mut properties = Panel::new(app, properties_section);
+        assert_eq!(previews_of(&mut properties, relative), 1);
+        properties.app().run("edit.colorSettings", json!({"intent": "perceptual"})).unwrap();
+        assert_eq!(previews_of(&mut properties, relative), 1, "the selected dimension keeps its saved ink");
+        assert_eq!(previews_of(&mut properties, perceptual), 0);
     }
 
     /// A CMYK document's black swatches draw the dimension's K-only paint. The test runs in its own process to

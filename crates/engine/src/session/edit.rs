@@ -2263,19 +2263,28 @@ impl Session {
     pub(crate) fn restore_interaction_mesh_picks(&mut self, uid: u64) {
         let Some(it) = self.active_mut().filter(|st| st.uid == uid).and_then(|st| st.interaction.as_mut()) else { return };
         let picks = std::mem::take(&mut it.mesh_picks_before_drop).map(|snapshot| {
-            let (before, picked) = snapshot?;
-            let renumbered = super::execute::renumbered_mesh_picks(&before, &it.doc, &picked);
-            let valid = picked
+            let snapshot = snapshot?;
+            let renumbered = super::execute::renumbered_mesh_picks(&snapshot.doc, &it.doc, &snapshot.picks);
+            let valid: std::collections::BTreeSet<_> = snapshot
+                .picks
                 .iter()
                 .copied()
                 .filter(|(id, _)| !renumbered.contains(id))
                 .filter(|(id, index)| it.doc.node(*id).and_then(EditPoints::of).is_some_and(|points| *index < points.count()))
                 .collect();
-            Some(Arc::new(valid))
+            Some((Arc::new(valid), snapshot.cleared))
         });
-        for (tool, picked) in std::iter::once(&mut self.tool).chain(self.lender.as_mut()).zip(picks) {
-            if let Some(picked) = picked {
-                tool.keep_mesh_points(picked);
+        let lender = self.lender.as_mut().or(self.returning_lender.as_mut());
+        for (slot, tool) in std::iter::once(&mut self.tool).chain(lender).enumerate() {
+            // A cleared selection can have moved back to the active slot with a returned tool.
+            let cleared_slot = tool.held_mesh_points().and_then(|current| {
+                picks
+                    .iter()
+                    .position(|entry| entry.as_ref().and_then(|(_, cleared)| cleared.as_ref()).is_some_and(|cleared| Arc::ptr_eq(current, cleared)))
+            });
+            let original_slot = picks[slot].as_ref().is_some_and(|(_, cleared)| cleared.is_none()).then_some(slot);
+            if let Some((picked, _)) = cleared_slot.or(original_slot).and_then(|slot| picks[slot].as_ref()) {
+                tool.keep_mesh_points(picked.clone());
             }
         }
     }
