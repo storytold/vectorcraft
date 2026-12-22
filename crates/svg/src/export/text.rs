@@ -857,9 +857,9 @@ fn direction_props(st: &CharStyle) -> Props {
 fn run_diff(base: &Props, run: Props) -> Props {
     let reset: Props =
         base.iter().filter(|(k, _)| !run.iter().any(|(r, _)| r == k)).filter_map(|(k, _)| initial_value(k).map(|v| (*k, v.to_string()))).collect();
-    // An element that lists families of its own says which face they name, though its base says the same.
-    let families = run.iter().any(|kv| kv.0 == "font-family" && !base.contains(kv));
-    run.into_iter().filter(|kv| !base.contains(kv) || (families && kv.0 == FACE)).chain(reset).collect()
+    // Keep the family list and face attribute together when either changes.
+    let names_changed = run.iter().any(|kv| matches!(kv.0, "font-family" | FACE) && !base.contains(kv));
+    run.into_iter().filter(|kv| !base.contains(kv) || (names_changed && matches!(kv.0, "font-family" | FACE))).chain(reset).collect()
 }
 
 /// The initial value of an inherited property a run may leave unset (decorations can't be undone

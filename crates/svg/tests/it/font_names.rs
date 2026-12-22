@@ -3,6 +3,7 @@
 //! in CSS and in embedded fonts' rules, and SVG import reads those names back to the face.
 
 use craft_geom::Point;
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{CssOptions, ExportOptions, Profile, Styling, css_rules, export_full, import};
 use vectorcraft_text::FontDb;
@@ -155,6 +156,48 @@ fn a_missing_face_keeps_the_family_and_style_it_was_exported_with() {
             });
             assert_eq!(found, styles.map(|s| (format!("{start} Sans"), s.to_string())), "{svg}");
         }
+    }
+}
+
+#[test]
+fn missing_runs_with_shared_face_names_keep_their_styles() {
+    const FAMILY: &str = "Runsharetest Sans";
+    const LEGACY: &str = "Runsharetest Sans Cut";
+    let face = |style, legacy, postscript, weight| FamilyStyle { style, legacy, postscript, weight, italic: false };
+    install(
+        FAMILY,
+        &[
+            face("Regular", (LEGACY, "Regular"), "RunsharetestSans-Cut", 400),
+            face("Bold", (LEGACY, "Bold"), "RunsharetestSans-Cut", 700),
+            face("Alternate Regular", ("Runsharetest Sans Alternate", "Regular"), "RunsharetestSans-Alternate", 400),
+            face("Alternate Bold", ("Runsharetest Sans Alternate", "Bold"), "RunsharetestSans-AlternateBold", 700),
+        ],
+    );
+    // Each rival ties in CSS matching, and the shared PostScript name is omitted.
+    let names = format!("'{LEGACY}', '{FAMILY}', sans-serif");
+    for style in ["Regular", "Bold"] {
+        assert_eq!(css(FAMILY, style).0, names);
+    }
+    let (mut d, ids) = doc(FAMILY, &["Regular"]);
+    let NodeKind::Text(t) = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("text") };
+    let mut run = t.runs[0].clone();
+    run.style.font_style = "Bold".into();
+    t.runs.push(run);
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        let svg = export_full(&d, &ExportOptions { styling, ..Default::default() }, None).svg;
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        for style in ["Regular", "Bold"] {
+            let face = format!("\"{LEGACY}\", \"{FAMILY}\", \"{style}\"");
+            assert!(xml.descendants().any(|n| n.attribute("data-vc-face") == Some(face.as_str())), "{svg}");
+        }
+        let svg = svg.replace("Runsharetest", "Missingrunsharetest");
+        let mut found = vec![];
+        import(&svg).unwrap().walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())));
+            }
+        });
+        assert_eq!(found, ["Regular", "Bold"].map(|s| ("Missingrunsharetest Sans".to_string(), s.to_string())), "{svg}");
     }
 }
 
