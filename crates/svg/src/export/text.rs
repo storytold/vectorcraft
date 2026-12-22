@@ -682,20 +682,29 @@ impl Writer<'_> {
         // Type on an open path may start before the path: a negative `startOffset`, and a reader
         // does not draw the characters before the path's start, as the layout does not.
         let from = t.kind.path_text_start().unwrap_or(from);
-        // The anchor sits where the layout aligns the line within its span.
+        // The anchor sits where the layout aligns the line within its span. A reader anchors the
+        // line's whole advance, the tracking after its last character too, which the layout leaves
+        // out: the anchor of a line that fits is the middle or the end of that advance from where
+        // the layout starts it. Type that overflows keeps the middle or the end of its span.
+        let len = craft_geom::ArcPath::new(path).len();
+        let laid = |share: f64, span: f64| match (lay.path_start, lay.path_fill) {
+            (Some(s), Some((w, _))) if !lay.overflow && len > 0.0 && (s + share * w).is_finite() => (s + share * w) / len,
+            _ => span,
+        };
         let at = match t.para_at(0).justify {
             Justify::Center | Justify::JustifyCenter => {
                 props.push(("text-anchor", "middle".into()));
-                (from + to) / 2.0
+                laid(0.5, (from + to) / 2.0)
             }
             Justify::Right | Justify::JustifyRight => {
                 props.push(("text-anchor", "end".into()));
-                to
+                laid(1.0, to)
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it.
-        let at = if at > 1.0 { at - 1.0 } else { at };
+        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
+        // open path the tracking can take the anchor past the path's end.
+        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);

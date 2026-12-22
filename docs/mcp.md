@@ -2629,7 +2629,7 @@ styles and brushes.
 `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
-simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
+simulate (a profile that is not loaded, or that only an open document carries, is an error), `preserveNumbers` sends the colors' numbers in the document's
 space to the device unchanged instead of converting them with `intent` (each color as it is painted, and a placed
 CMYK image's own inks; an RGB image's pixels go through their numbers in the document's space, and transparency mixes
 the proofed colors on the device's paper), and
@@ -2649,7 +2649,7 @@ there, at most 100, which View › Proof Setup shows below Customize…. The lis
 `<name>.vcproof` whose name `name` accepts, the first 100 by name; `truncated` is true when more are there or an entry
 could not be read or has a file name that is not valid Unicode, and a folder that cannot be read is an error. A name is
 at most 100 characters without path characters. These are VectorCraft's own choices: the file is VectorCraft's own JSON format (extension `.vcproof`) of
-at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded is refused
+at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded, or that only an open document carries, is refused
 with an error naming the profile, and nothing changes.
 Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
 `view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
@@ -14938,6 +14938,9 @@ the view), `panWithSpaceWithoutClick` (off by default: hold Space and drag to pa
 `showToolCards` (off by default: with `showToolTips` on, resting the pointer on a tool button shows a card with what
 the tool does and the keys its hint-bar text lists, for the tools that have a description; a press, drag, key,
 modifier key, scroll or pinch puts the card away),
+`searchFindsSettings` (off by default: Help › Search Commands… also lists settings of the Preferences pages,
+main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window; a search
+lists each window or Preferences page once, as the window itself or as the setting that matches best),
 `anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
 nearest point a click could cut is highlighted even while the pointer is not on it), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
 default: in View › Pixel Preview at 600% zoom and above, a line at every document pixel over the art),
@@ -21870,7 +21873,9 @@ in the art of the opacity masks that move with an object, and generated art keep
 `plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects with a pattern in that
 mask art. When neither the objects, the objects inside them nor that mask art has a pattern, or with the identity
 matrix, `pattern.transform` changes nothing and records no undo step; generated art without a pattern still keeps the
-move for the art it draws next, as one undo step when that changes the transform it keeps. With
+move for the art it draws next, as one undo step when that changes the transform it keeps. A command that
+would give a pattern placement a number too large to store (`[1e200,0,0,1e200,0,0]` twice, say) is refused with
+`result would exceed the canvas (coordinates out of range)`, and the document stays as it was. With
 `objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
 Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
@@ -23765,20 +23770,21 @@ lands where it was drawn.
   stays one piece). Spaces between the pieces go. A paragraph keeps its lines: where the layout wrapped one, the piece
   has a forced line break. Justified lines close up, and a paragraph broken out whole keeps its bullet (not its
   number; the other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are and are
-  listed in `skipped`.
+  listed in `skipped`. The pattern tiles and placed gradients of the characters stay where they were, here and in
+  `addon.cleanup.splitText`.
 - `addon.cleanup.combineText {ids?}` merges one-line horizontal point type into as few objects as it can, every glyph
   staying where it was (within 0.01 pt). Pieces turned and sheared alike whose baselines lie within 0.4 em of each
   other join left to right (a baseline a little off becomes baseline shift); a space goes between pieces at least half
   a space apart, and tracking on the character before each piece keeps its place. A gap wider than 10 em, an overlap of
   more than 1 em, another look (paint, opacity, effects), another visibility or lock state, or a piece that can't keep
   its place once joined (a ligature forming across the join) starts another object. Each object made takes the place
-  and paint of its leftmost piece. The main use is type from a PDF that arrives one glyph per object.
+  and paint of its leftmost piece. The pattern tiles and placed gradients of the characters stay where they were. The main use is type from a PDF that arrives one glyph per object.
 - `addon.cleanup.joinText {ids?}` (Join Point Text) joins one-line horizontal point type into one point type object,
   for text that arrives one line or fragment per object. Pieces turned and sheared like the top-left one, and as visible
   and as locked as it is, are read as lines (baselines within 0.4 em), top to bottom; a line's pieces join left to
   right with a space between them. Each line becomes a left-aligned paragraph whose leading is the distance from the
   baseline above, so the lines stay where they were. Character styles stay; the object takes the top-left piece's
-  place and paint. Returns `{id, joined, lines}`.
+  place and paint. The pattern tiles and placed gradients of each piece move with its characters. Returns `{id, joined, lines}`.
   Both point text commands skip pieces whose character contour would change when baking their scale. A partial
   result includes `warning` and `skipped: [{id, reason}]`. If no pieces can be merged after a contour refusal, the
   command returns the contour error.
