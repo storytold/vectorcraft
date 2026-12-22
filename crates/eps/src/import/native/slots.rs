@@ -367,11 +367,15 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
     true
 }
 
-/// Gives the attributes (`attrs`: its URL and data) of a text slot to the first type of `parts`, which
-/// fill the slot, or to the first part when none is type (a group of them), in place of its own. They don't change how the parts draw, so
-/// they are no reason to nest several parts deeper in a group.
+/// Gives the attributes (`attrs`: its URL and data) of a text slot to the first of `parts`, which fill
+/// the slot, that is type or a group that holds type, or to the first part when there is none, in place
+/// of its own. They don't change how the parts draw, so they are no reason to nest several parts deeper
+/// in a group.
 fn attrs_to_type(parts: &mut [Arc<Node>], attrs: Option<Box<vectorcraft_doc::ObjectAttributes>>) {
-    let at = parts.iter().position(|p| matches!(p.kind, NodeKind::Text(_))).unwrap_or(0);
+    fn holds_type(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Text(_)) || n.children().into_iter().flatten().any(|c| holds_type(c))
+    }
+    let at = parts.iter().position(|p| holds_type(p)).unwrap_or(0);
     if let (Some(p), Some(attrs)) = (parts.get_mut(at), attrs) {
         Arc::make_mut(p).extras_mut().attrs = Some(attrs);
     }
@@ -1125,6 +1129,10 @@ mod tests {
         assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone(), None], "{nodes:?}");
         let nodes = fill(&mut doc, Content::Page(parts.clone()), false);
         assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, None, None], "{nodes:?}");
+        // The page's type is in a group of its own after the stroke.
+        let group = Node::group(doc.alloc_id(), vec![parts[1].clone()]);
+        let nodes = fill(&mut doc, Content::Page(vec![parts[0].clone(), Arc::new(group)]), true);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone()], "{nodes:?}");
         // A wrap object's parts are in a group, which takes them.
         let wrap = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
         let nodes = fill_slot(&mut doc, Content::Page(parts), true, Some(wrap));

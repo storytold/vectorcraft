@@ -5167,6 +5167,11 @@ fn clipping_type_keeps_what_its_group_had() {
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\n{}U\n/Kind (group) XT\n{}Q\n", url("type"), url("group"))));
     let slot = clipped(&r);
     assert_eq!(tags(&slot), ("https://example.com/type".to_string(), vec![tag("Kind", "group"), tag("Role", "type")]));
+    // One object has at most 64: the type's all stay, and the group's last ones go.
+    let many: String = (0..64).map(|i| format!("/t{i} ({i}) XT\n")).collect();
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\nU\n{many}Q\n")));
+    let (_, data) = tags(&clipped(&r));
+    assert_eq!((data.len(), data.get(62), data.last()), (64, Some(&tag("t62", "62")), Some(&tag("Role", "type"))));
     let wrap = "%_/ArtDictionary :\n%_6 /Real (AI11TextWrapOffset) ,\n%_;\n";
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}U\n{wrap}Q\n")));
     assert_eq!(clipped(&r).extras().wrap.map(|w| w.offset), Some(6.0));

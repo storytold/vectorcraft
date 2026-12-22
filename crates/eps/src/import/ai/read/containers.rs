@@ -1,6 +1,6 @@
 use super::document::slot_of;
 use super::ops::{paints_apart, path_rule, take_attributes};
-use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
+use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
@@ -282,10 +282,13 @@ impl<'a> Reader<'a> {
             if let Some(wrap) = of.wrap {
                 slot.extras_mut().wrap = Some(wrap);
             }
-            // The type's URL stays, and both objects' tags.
+            // The type's URL stays, and both objects' tags: the type's all, and as many of the group's
+            // first ones as one object can have beside them.
             if of.attrs.is_some() {
                 let own = slot.clone();
+                let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
                 slot.extras_mut().attrs = of.attrs.clone();
+                slot.edit_attrs(|a| a.data.truncate(room));
                 take_attributes(&mut slot, &own);
             }
             if let Some(name) = &g.name {
