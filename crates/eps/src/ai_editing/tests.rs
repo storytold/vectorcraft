@@ -14053,7 +14053,23 @@ fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page
     let (reconciled, notes, layered) = crate::layered_ai(&private.data, page, vec![], false, false, 1.0).unwrap();
     assert!(layered, "{notes:?}");
 
-    for document in [standalone, reconciled] {
+    // EPS printing approximates opacity masks. Explicitly request the editing copy so its
+    // placement can be checked even when it differs from the ordinary printing program.
+    let region = doc.artboards[0].rect;
+    let (editing, _) = crate::eps_editing_data(&doc, &opts(), region).unwrap();
+    let eps_options = crate::EpsOptions {
+        region,
+        origin: craft_geom::Point::new(region.x0, region.y1),
+        preview: crate::Preview::None,
+        editing: Some(editing),
+        ..crate::EpsOptions::default()
+    };
+    let eps = crate::export(&doc, &eps_options, None, None).unwrap();
+    assert!(crate::native(&eps.bytes).is_none());
+    let imported = crate::import_trusting(&eps.bytes, true, true).unwrap();
+    assert!(!imported.preview);
+
+    for (route, document) in [("editing data", standalone), ("PDF reconciliation", reconciled), ("editable EPS", imported.document)] {
         let mut boxes = vec![];
         document.layers[0].walk(&mut |node| {
             assert!(!node.extras().compact_unlinked_mask);
@@ -14063,14 +14079,14 @@ fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page
                 boxes.push(mask.art.geometric_bounds().unwrap());
             }
         });
-        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes.len(), 2, "{route}");
         for (got, expected) in boxes.into_iter().zip([ordinary, symbol_mask]) {
             assert!(
                 got.contains_rect(expected.inflate(-0.001, -0.001)) && expected.inflate(0.001, 0.001).contains_rect(got),
-                "{got:?} vs {expected:?}"
+                "{route}: {got:?} vs {expected:?}"
             );
         }
-        assert_eq!(document.symbols[0].art.extras().mask.as_ref().unwrap().art.geometric_bounds(), Some(symbol_mask + origin));
+        assert_eq!(document.symbols[0].art.extras().mask.as_ref().unwrap().art.geometric_bounds(), Some(symbol_mask + origin), "{route}");
     }
 }
 
