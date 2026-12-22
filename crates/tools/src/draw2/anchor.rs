@@ -674,14 +674,12 @@ impl AnchorTool {
         drawn::anchor(cx.interaction_doc.unwrap_or(cx.doc), id, si, ai).map(|a| a.p)
     }
 
-    /// Where a blend's spine point `ai` is in the spine a spine edit changes: the spine pinned
-    /// from the document as the interaction began (otherwise the document `cx` shows), as
-    /// `object.blend.spine.*` pins it.
+    /// The displayed spine point from before the gesture changed the spine's topology.
     fn spine_pos(cx: &ToolContext, id: NodeId, ai: usize) -> Option<Point> {
         let d = cx.interaction_doc.unwrap_or(cx.doc);
         match d.node(id).map(|n| &n.kind) {
             Some(vectorcraft_doc::NodeKind::Blend { children, spec }) => {
-                let (path, _) = vectorcraft_doc::live::pin_spine(children, spec)?;
+                let (path, _) = vectorcraft_doc::live::blend_spine(children, spec)?;
                 path.subpaths.first()?.anchors.get(ai).map(|a| a.p)
             }
             _ => None,
@@ -843,26 +841,14 @@ impl AnchorTool {
                 Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Handle { id, si, ai, out })),
                 None => (st, None),
             },
-            State::SpineConvert { id, ai, .. } => {
-                match crate::direct::spines(cx)
-                    .into_iter()
-                    .find(|(blend, _)| *blend == id)
-                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
-                {
-                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
-                    None => (st, None),
-                }
-            }
-            State::SpineHandle { id, ai, out, .. } => {
-                match crate::direct::spines(cx)
-                    .into_iter()
-                    .find(|(blend, _)| *blend == id)
-                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
-                {
-                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
-                    None => (st, None),
-                }
-            }
+            State::SpineConvert { id, ai, .. } => match Self::spine_pos(cx, id, ai) {
+                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
+                None => (st, None),
+            },
+            State::SpineHandle { id, ai, out, .. } => match Self::spine_pos(cx, id, ai) {
+                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
+                None => (st, None),
+            },
             other => (other, None),
         }
     }
@@ -1058,21 +1044,7 @@ impl Tool for AnchorTool {
                         )
                     }
                     State::SpineHandle { id, ai, out, .. } => {
-                        // Shift keeps the handle at 45-degree steps round its anchor, as for
-                        // ordinary Anchor Point handles. The spine anchor is a blend point, not
-                        // a path node, so constrain it directly instead of HandleSnap::snap.
-                        let q = if ev.mods.shift {
-                            match crate::direct::spines(cx)
-                                .into_iter()
-                                .find(|(blend, _)| *blend == id)
-                                .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).copied())
-                            {
-                                Some(a) => a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle),
-                                None => p,
-                            }
-                        } else {
-                            p
-                        };
+                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::spine_pos(cx, id, ai));
                         Action::Preview(
                             "object.blend.spine.moveAnchor".into(),
                             self.handle_mode(
