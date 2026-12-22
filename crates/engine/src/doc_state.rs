@@ -47,15 +47,23 @@ pub struct WindowView {
     /// View › Screen Mode: 0 Normal, 1 Full Screen Mode with Menu Bar, 2 Full Screen Mode, 3
     /// Presentation Mode (`view.screenMode`).
     pub screen_mode: u8,
+    /// The document's canvas, whose kind sets the zoom range ([`Self::camera_range`]).
+    pub canvas: vectorcraft_doc::CanvasKind,
 }
 
 impl WindowView {
-    /// The physical camera scale stays within these limits.
-    pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+    /// The physical camera scale of a standard canvas stays within these limits.
+    pub const ZOOM_RANGE: (f64, f64) = vectorcraft_doc::canvas::ZOOM_STANDARD;
+
+    /// The physical camera scale's limits for this window's canvas: [`Self::ZOOM_RANGE`] for a
+    /// standard canvas, wider for an infinite one.
+    pub fn camera_range(&self) -> (f64, f64) {
+        self.canvas.zoom_range()
+    }
 
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
-        let (min, max) = Self::ZOOM_RANGE;
+        let (min, max) = self.camera_range();
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -147,6 +155,8 @@ pub struct DocState {
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
+    /// Marked dimensions for resize snapping in this open document.
+    pub(crate) snap_size_reference: Option<[f64; 2]>,
     /// Process-unique id of this open document (tab indices shift when tabs close).
     pub uid: u64,
     /// When the document last became the current one: a larger value is more recent
@@ -669,6 +679,7 @@ impl DocState {
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
+            snap_size_reference: None,
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,

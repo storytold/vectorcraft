@@ -188,7 +188,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
 }
 
 /// The note for an image that couldn't be decoded and drew nothing.
-pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+pub const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
@@ -216,23 +216,41 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
     (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
 }
 
-/// What `draw` returns when it draws `doc`'s artboard rectangle `region` as a PNG export does, with
-/// that export's notes in its order. `draw` is given `doc` with its linked images and placed
-/// documents read from their files (`place::document::full_documents`). The notes are type
-/// on `region` that doesn't fit its frame, then a stroke outline drawn with its inner lobes
+/// What a PNG export of `s`'s document on `background` renders with when it is given no other
+/// options: [`RasterExportOptions`]' own, with pure CMYK black as Appearance of Black › Printing /
+/// Exporting sets it.
+///
+/// [`RasterExportOptions`]: vectorcraft_render::encode::RasterExportOptions
+pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOptions {
+    use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
+
+    let rich_black = s.prefs.black_output == "rich";
+    RasterExportOptions { background: Some(background), rich_black, ..Default::default() }.render_options(RasterFormat::Png)
+}
+
+/// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
+/// with that export's notes in its order. `draw` is given `doc` with its linked images and placed
+/// documents read from their files (`place::document::full_documents`), without the opacity-mask or
+/// symbol editing layer ([`Document::without_edit_modes`]) and with the artboard's background color
+/// behind its art ([`Document::with_artboard_fills`]). The notes are type on the artboard that
+/// doesn't fit its frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
 /// no notes.
-pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
-    let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(&full)));
+    let art = full.without_edit_modes();
+    let filled = art.with_artboard_fills([artboard]);
+    let shown = filled.as_ref().unwrap_or(&art);
+    let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(shown)));
     if vectorcraft_doc::cancel::is_cancelled() {
         return (drawn, Vec::new());
     }
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
+    let regions: Vec<Rect> = shown.artboards.get(artboard).map(|a| a.rect).into_iter().collect();
+    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(shown, &shown.layers, Some(&regions)).into_iter().collect();
     if lobes {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
@@ -491,6 +509,34 @@ fn raster_image_with_compression(
     use effects::stroke::{record_raster_lobe_fallback, tracks_raster_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
 
     let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache, report);
+    let make = |d: &mut Document| {
+        if !vectorcraft_render::tracks_band_fallback_images() {
+            return make(d);
+        }
+        // The image holds the fallbacks drawn while it was made, those of the images made inside
+        // it included: the ones given to those images move to it.
+        let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+        let image = make(d);
+        let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+        // Without an image the fallbacks stay with nothing, and the export counts them as written.
+        if drawn > 0
+            && let Some(image) = &image
+        {
+            let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+            let mut bytes = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(image, &mut |n| {
+                if let NodeKind::Image(im) = &n.kind
+                    && let Some(blob) = d.image_blob(im)
+                {
+                    bytes.push(blob.bytes.clone());
+                }
+            });
+            if !bytes.is_empty() {
+                vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), &bytes);
+            }
+        }
+        image
+    };
     if !tracks_raster_lobe_fallbacks() {
         return make(d);
     }
@@ -762,8 +808,8 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
 /// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
-/// is grouped with the image under its id, name and transparency, and the clip group's clipping
-/// path does not clip the image.
+/// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
+/// the group shown and unlocked, and the clip group's clipping path does not clip the image.
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
@@ -772,6 +818,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             let mut inner = m.clone();
             inner.id = d.alloc_id();
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
+            (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
             // Knockout is between the object's own parts (a blend's steps): it stays with them,
             // so the image doesn't knock out the art over it.

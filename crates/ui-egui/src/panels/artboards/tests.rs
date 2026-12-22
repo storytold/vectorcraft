@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::artboard_options::ArtboardOptionsDialog;
 use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
+use crate::i18n::LangExt;
 
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
@@ -55,6 +56,35 @@ fn enabled_state(app: &VectorcraftApp, id: &'static str) -> bool {
     let mut states = CommandStates::new();
     menu_states(app, &mut states);
     states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled)
+}
+
+#[test]
+fn cached_artboard_rows_show_the_guide_label_and_refresh_its_name() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        artboard_rows(&st.doc, st.revision)
+    };
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(rows(&app)[0].color_label.is_none(), "an artboard with No Label has no marker");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "Light Blue"})).unwrap();
+    let english = rows(&app);
+    assert_eq!(english[0].color_label.as_ref().unwrap().name, "Light Blue");
+    assert_eq!(english[0].color_label.as_ref().unwrap().rgb, vectorcraft_doc::LAYER_COLORS[0].1);
+    assert!(Rc::ptr_eq(&english, &rows(&app)), "ordinary passes keep the cached rows");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("ja").unwrap());
+    let japanese = rows(&app);
+    assert_eq!(japanese[0].color_label.as_ref().unwrap().name, "ライトブルー");
+    assert!(!Rc::ptr_eq(&english, &japanese), "changing language refreshes accessible labels");
+    crate::i18n::set_current(previous);
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "#123456"})).unwrap();
+    let custom = rows(&app);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().rgb, [0x12, 0x34, 0x56]);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().name, "#123456");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": null})).unwrap();
+    assert!(rows(&app)[0].color_label.is_none());
 }
 
 /// Every event the list reports and every row of the panel menu reaches the artboard commands: the
@@ -315,6 +345,22 @@ fn the_panel_menus_rename_opens_on_a_selected_artboard() {
     assert_eq!(app.ui.artboards_ui.rename, Some(2), "the field opens on Artboard 3's row");
     apply(&mut app, vec![PageListEvent::rename(2, "Pasted")]);
     assert_eq!(board_names(&app), ["Artboard 1", "Artboard 2", "Pasted"]);
+}
+
+/// Rename opens the name field in the list where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_opens_the_name_field() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": 2})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    run(&mut panel.app(), "ui.artboards.rename", &json!({})).unwrap().unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.value_role("Artboard 1", Role::TEXT_INPUT).as_deref(), Some("Artboard 1"), "the name field is open on the row");
+    assert_eq!(panel.app().ui.artboards_ui.rename, None, "the request is taken");
 }
 
 /// With the Artboard tool, Paste and Paste in Place make the pasted artboard the active one

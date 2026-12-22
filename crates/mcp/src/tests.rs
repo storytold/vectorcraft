@@ -361,6 +361,9 @@ fn headless_command_list_includes_ui_commands() {
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
+    let r = call(&mut s, 41, "command_run", json!({"id": "type.addSessionFonts", "params": {}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
 }
 
 /// Desktop commands that the app refuses for every automated request are not offered through
@@ -1840,6 +1843,66 @@ fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     png
 }
 
+/// `ui.render` draws the artboard's background color behind its art, without the color of another
+/// artboard that overlaps it, and leaves out the temporary layer of symbol editing: every pixel is
+/// a PNG export's.
+#[test]
+fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let mut h = Headless::new();
+    for (command, params) in [
+        ("file.new", json!({"width": 60, "height": 40, "artboards": 2})),
+        ("artboard.setProps", json!({"index": 0, "color": "#ff0000"})),
+        ("artboard.setProps", json!({"index": 1, "x": 30, "y": 0, "width": 60, "height": 40, "color": "#0000ff"})),
+        ("paint.setFill", json!({"color": "#000000"})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})),
+        ("symbol.new", json!({"name": "Box"})),
+        // The editing layer holds a copy of the symbol's art around (45, 30), where no instance is.
+        ("symbol.edit", json!({"name": "Box", "x": 45, "y": 30})),
+    ] {
+        h.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    let render = |h: &mut Headless, board: u32| pixels(&h.call("ui.render", json!({"artboard": board})).unwrap()["pngBase64"]);
+    let first = render(&mut h, 0);
+    assert_eq!(first.get_pixel(2, 2).0, RED, "the first artboard's color");
+    assert_eq!(first.get_pixel(10, 10).0, [0, 0, 0], "the instance over it");
+    assert_eq!(first.get_pixel(45, 30).0, RED, "neither the editing layer nor the second artboard's color");
+    let second = render(&mut h, 1);
+    assert_eq!(second.get_pixel(2, 2).0, BLUE, "the second artboard's color");
+    for (board, drawn) in [(0, &first), (1, &second)] {
+        let p = json!({"format": "png", "background": "white", "artboard": board});
+        let exported = pixels(&h.session.execute("document.export", &p).unwrap()["dataBase64"]);
+        assert!(*drawn == exported, "artboard {board}: the pixels of a PNG export");
+    }
+}
+
+/// `ui.render` draws pure CMYK black as Appearance of Black › Printing / Exporting (`blackOutput`)
+/// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
+#[test]
+fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    let mut h = Headless::new();
+    for (command, params) in [
+        ("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})),
+        ("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 20})),
+    ] {
+        h.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
+        h.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
+        h.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
+        let drawn = pixels(&h.call("ui.render", json!({})).unwrap()["pngBase64"]);
+        assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
+        let exported = pixels(&h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);
+        assert!(drawn == exported, "{output}: the pixels of a PNG export");
+    }
+}
+
 /// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
 /// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
 /// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
@@ -2112,7 +2175,8 @@ fn selection_preferences_apply_to_pointer_gestures() {
 
 /// A Selection tool click inside a closed shape with no fill selects nothing by default; with
 /// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
-/// Only is on too.
+/// Only is on too. A click on the rectangle's center point, which it shows by default, selects it
+/// with the preference off (#13042).
 #[test]
 fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
     let mut s = server();
@@ -2123,15 +2187,18 @@ fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
         json!({"shape": "rectangle", "x": 100, "y": 100, "width": 100, "height": 100, "fill": "none", "stroke": "#000000"}),
     );
     let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].as_u64().unwrap();
-    let click = |s: &mut Server, n: u64| {
+    let click_at = |s: &mut Server, n: u64, at: f64| {
         let r = call(s, n, "run_command", json!({"command": "select.none", "params": {}}));
         assert_eq!(r["isError"], false, "{r}");
-        let events = json!([{"kind": "down", "x": 150, "y": 150}, {"kind": "up", "x": 150, "y": 150}]);
+        let events = json!([{"kind": "down", "x": at, "y": at}, {"kind": "up", "x": at, "y": at}]);
         let r = call(s, n + 1, "pointer_gesture", json!({"tool": "selection", "events": events}));
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
+    // Away from the center point, which takes a press of its own.
+    let click = |s: &mut Server, n: u64| click_at(s, n, 125.0);
     assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    assert_eq!(click_at(&mut s, 10, 150.0), json!([id]), "the center point takes the press");
     let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(click(&mut s, 5), json!([id]));

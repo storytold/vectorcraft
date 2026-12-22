@@ -70,9 +70,11 @@ pub(super) fn is_relative(fields: &DialogFields) -> bool {
 pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
     vec![
-        Param::custom("transform", lbl!("Transform"), move |ui, fields, _| transform_each::rows(ui, fields, lengths, ScaleLink::None))
-            .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
-            .full_width(),
+        Param::custom("transform", lbl!("Transform"), move |ui, fields, _| {
+            transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
+        })
+        .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
+        .full_width(),
         Param::section(lbl!("Options")),
         Param::new("objects", lbl!("Transform Objects"), ParamKind::bool(true)),
         Param::new("patterns", lbl!("Transform Patterns"), ParamKind::bool(false)),

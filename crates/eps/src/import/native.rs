@@ -118,6 +118,182 @@ mod tests {
         assert!(!differ(&px(dark), &px(red)) && differ_in_colour(&px(dark), &px(red)));
     }
 
+    /// Small made type whose lines the page draws in one text object of its own, several of the
+    /// layers' objects in one (a column of figures, #13055), differs from the page in too few of the
+    /// compared pixels to weigh: it isn't taken out as unseen. Made type the page has no line of
+    /// still is.
+    #[test]
+    fn small_type_the_page_draws_in_one_of_its_text_objects_is_not_taken_for_unseen() {
+        let figures = |at: Point, text: &str| {
+            let mut t = TextObject::point(at, text, CharStyle { size: 6.0, ..CharStyle::default() });
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+            t
+        };
+        let mut page = Document::new(2000.0, 2000.0);
+        let column = figures(Point::new(100.0, 100.0), "12 mm\n34 mm");
+        let (id, layer) = (page.alloc_id(), page.layers[0].id);
+        page.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(column.clone())))).unwrap();
+        let mut layers = Document::new(2000.0, 2000.0);
+        let lines = vectorcraft_text::layout(&vectorcraft_text::FontDb::with_font_dirs(vec![]), &column).lines;
+        let mut made = vec![];
+        for (line, text) in lines.iter().zip(["12 mm", "34 mm"]).chain([(&lines[0], "56 mm")]) {
+            let at = if text == "56 mm" { Point::new(1500.0, 1500.0) } else { Point::new(100.0, 100.0 + line.baseline) };
+            let (id, layer) = (layers.alloc_id(), layers.layers[0].id);
+            let mut n = Node::new(id, NodeKind::Text(Box::new(figures(at, text))));
+            n.name = Some(MADE.into());
+            made.push(n.id);
+            layers.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let rect = page.artboards[0].rect;
+        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let mut view = PageView::new(&frame);
+        assert_eq!(prune_unseen(&frame, &mut view, &mut layers, false), 1, "only the figure the page doesn't draw");
+        assert!(layers.node(made[0]).is_some() && layers.node(made[1]).is_some() && layers.node(made[2]).is_none());
+    }
+
+    /// The page's lines spare made type only where they lie and once each, and only lines that draw
+    /// (#13055): made type that repeats a line of the page between its lines, a second made copy of
+    /// a line the page draws once, and made type under a page line nothing paints or whose glyphs a
+    /// clipping path hides are taken out as unseen.
+    #[test]
+    fn made_type_the_page_has_no_drawn_line_for_is_taken_for_unseen() {
+        // How the page's type is drawn: only stroked (`stroked`, as thick as it says), and in a
+        // clipping layer instead of a clip group (`in_layer`).
+        let (stroked, in_layer) = (std::cell::Cell::new(None::<f64>), std::cell::Cell::new(false));
+        let figures = |at: Point, text: &str| {
+            let style = CharStyle { size: 6.0, leading: Some(40.0), ..CharStyle::default() };
+            let mut t = TextObject::point(at, text, style);
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+            t
+        };
+        // How many of the made objects at `made` (text and baseline) stay, over a page that draws
+        // `drawn` at (100, 100) with opacity `opacity`.
+        // `clip`: a clipping path the page's text is in, if any.
+        let kept_in = |drawn: &str, opacity: f32, clip: Option<&[&[(f64, f64)]]>, made: &[(&str, f64)]| {
+            let mut page = Document::new(2000.0, 2000.0);
+            let (id, layer) = (page.alloc_id(), page.layers[0].id);
+            let mut shown = figures(Point::new(100.0, 100.0), drawn);
+            if let Some(width) = stroked.get() {
+                for r in &mut shown.runs {
+                    r.style.stroke = std::mem::replace(&mut r.style.fill, vectorcraft_color::Paint::None);
+                    r.style.stroke_width = width;
+                }
+            }
+            let mut n = Node::new(id, NodeKind::Text(Box::new(shown)));
+            n.opacity = opacity;
+            if let Some(shapes) = clip {
+                let mut outline = kurbo::BezPath::new();
+                for corners in shapes {
+                    for (k, &(x, y)) in corners.iter().enumerate() {
+                        if k == 0 { outline.move_to((x, y)) } else { outline.line_to((x, y)) }
+                    }
+                    outline.close_path();
+                }
+                let path = NodeKind::Path {
+                    path: PathData::from_bezpath(&outline),
+                    rule: craft_geom::FillRule::NonZero,
+                    live: None,
+                    clipping: true,
+                    guide: false,
+                };
+                let path = Node::new(page.alloc_id(), path);
+                if in_layer.get() {
+                    page.insert(Some(layer), 0, path).unwrap();
+                    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut page.layers[0]).kind {
+                        *clip = true;
+                    }
+                } else {
+                    let children = vec![Arc::new(path), Arc::new(n)];
+                    n = Node::new(page.alloc_id(), NodeKind::Group { children, clip: true });
+                }
+            }
+            page.insert(Some(layer), usize::MAX, n).unwrap();
+            let mut layers = Document::new(2000.0, 2000.0);
+            for (text, y) in made {
+                let (id, layer) = (layers.alloc_id(), layers.layers[0].id);
+                let mut n = Node::new(id, NodeKind::Text(Box::new(figures(Point::new(100.0, *y), text))));
+                n.name = Some(MADE.into());
+                layers.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let rect = page.artboards[0].rect;
+            let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+            let mut view = PageView::new(&frame);
+            made.len() - prune_unseen(&frame, &mut view, &mut layers, false)
+        };
+        let kept = |drawn: &str, opacity: f32, made: &[(&str, f64)]| kept_in(drawn, opacity, None, made);
+        // Drawn where they lie, the page's lines keep the made ones.
+        assert_eq!(kept("12 mm\n34 mm", 1.0, &[("12 mm", 100.0), ("34 mm", 140.0)]), 2);
+        // A line the page draws doesn't keep a made copy between its lines.
+        assert_eq!(kept("12 mm\n34 mm", 1.0, &[("12 mm", 120.0)]), 0);
+        // A line the page draws once keeps one made copy.
+        assert_eq!(kept("12 mm", 1.0, &[("12 mm", 100.0), ("12 mm", 100.0)]), 1);
+        // A line nothing paints keeps none.
+        assert_eq!(kept("12 mm", 0.0, &[("12 mm", 100.0)]), 0);
+        // Inside a clipping path's box but outside its shape, a line isn't drawn and keeps none;
+        // inside the shape, it keeps its copy.
+        let wedge = [(90.0, 40.0), (300.0, 40.0), (300.0, 130.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&wedge]), &[("12 mm", 100.0)]), 0);
+        let square = [(90.0, 40.0), (300.0, 40.0), (300.0, 130.0), (90.0, 130.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&square]), &[("12 mm", 100.0)]), 1);
+        // A clip that shows the tops and feet of the letters but not the middle of the line still
+        // lets the line draw; one that shows only the gap between its words doesn't.
+        let tops = [(90.0, 90.0), (300.0, 90.0), (300.0, 96.5), (90.0, 96.5)];
+        let feet = [(90.0, 99.5), (300.0, 99.5), (300.0, 105.0), (90.0, 105.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&tops, &feet]), &[("12 mm", 100.0)]), 1);
+        let column = figures(Point::new(100.0, 100.0), "12 mm");
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &column);
+        let at = |byte: usize| {
+            lay.glyphs.iter().find(|g| g.byte == byte).map(|g| ((column.xf * g.origin).x, (column.xf * g.origin).x + g.advance)).unwrap()
+        };
+        let (gap_from, gap_to) = (at(1).1 + 0.05, at(3).0 - 0.05);
+        assert!(gap_from < gap_to, "{gap_from} {gap_to}");
+        let gap = [(gap_from, 90.0), (gap_to, 90.0), (gap_to, 105.0), (gap_from, 105.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&gap]), &[("12 mm", 100.0)]), 0);
+        // A clip small enough to lie inside one glyph, holding none of its outline's points, still
+        // shows it.
+        let one = lay.glyphs.iter().find(|g| g.byte == 0).map(|g| column.xf * &g.outline).unwrap();
+        let bounds = kurbo::Shape::bounding_box(&one);
+        let inside = |p: kurbo::Point| kurbo::Shape::winding(&one, p) != 0;
+        let speck = (0..400)
+            .map(|k| {
+                kurbo::Point::new(
+                    bounds.x0 + bounds.width() * ((k % 20) as f64 + 0.5) / 20.0,
+                    bounds.y0 + bounds.height() * ((k / 20) as f64 + 0.5) / 20.0,
+                )
+            })
+            .find(|p| [(-0.04, -0.04), (0.04, -0.04), (0.04, 0.04), (-0.04, 0.04)].iter().all(|(dx, dy)| inside(*p + kurbo::Vec2::new(*dx, *dy))))
+            .unwrap();
+        let speck =
+            [(speck.x - 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y + 0.03), (speck.x - 0.03, speck.y + 0.03)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&speck]), &[("12 mm", 100.0)]), 1);
+        // A clipping layer hides what lies outside its clipping path as a clip group does.
+        in_layer.set(true);
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&wedge]), &[("12 mm", 100.0)]), 0);
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&square]), &[("12 mm", 100.0)]), 1);
+        in_layer.set(false);
+        // Type that is only stroked paints a band along its outlines: a clip inside a glyph, clear of
+        // that band, shows none of it, while one over the band does.
+        let clear = 0.12;
+        let deep = (0..400)
+            .map(|k| {
+                kurbo::Point::new(
+                    bounds.x0 + bounds.width() * ((k % 20) as f64 + 0.5) / 20.0,
+                    bounds.y0 + bounds.height() * ((k / 20) as f64 + 0.5) / 20.0,
+                )
+            })
+            .find(|p| (0..8).all(|k| inside(*p + kurbo::Vec2::from_angle(k as f64 * std::f64::consts::FRAC_PI_4) * clear)))
+            .unwrap();
+        let deep = [(deep.x - 0.03, deep.y - 0.03), (deep.x + 0.03, deep.y - 0.03), (deep.x + 0.03, deep.y + 0.03), (deep.x - 0.03, deep.y + 0.03)];
+        stroked.set(Some(0.05));
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&deep]), &[("12 mm", 100.0)]), 0);
+        stroked.set(Some(0.5));
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&deep]), &[("12 mm", 100.0)]), 1);
+    }
+
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one
     /// that only shares their edge, lies off the drawing or isn't a number.
     #[test]
@@ -158,6 +334,36 @@ mod tests {
         join_pieces(&mut parts, &lines);
         let texts: Vec<String> = parts.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None }).collect();
         assert_eq!(texts, ["Hello", "abcd"]);
+    }
+
+    #[test]
+    fn joined_page_text_keeps_the_fonts_of_its_fragments() {
+        use vectorcraft_doc::text::{FileFont, FileFonts};
+
+        let fragment = |text: &str, x, family: &str, key: &str| {
+            let mut node = piece(text, x, 0.0);
+            let NodeKind::Text(t) = &mut Arc::make_mut(&mut node).kind else { panic!("piece makes a text node") };
+            t.runs[0].style.font_family = family.into();
+            let font = FileFont { family: family.into(), style: t.runs[0].style.font_style.clone(), key: key.into() };
+            t.file_fonts = Some(Box::new(FileFonts::new(vec![font], text)));
+            node
+        };
+        let lines = [("Hello world".to_owned(), Point::new(0.0, 0.0))];
+        let first = fragment("Hello", 0.0, "First", "first-font");
+        let second = fragment("world", 30.0, "Second", "second-font");
+        let mut parts = vec![first.clone(), second];
+        join_pieces(&mut parts, &lines);
+        assert_eq!(parts.len(), 1);
+        let NodeKind::Text(t) = &parts[0].kind else { panic!("the joined fragments make a text node") };
+        assert_eq!(t.plain_text(), "Hello world");
+        assert_eq!(t.file_fonts_in_use().iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["first-font", "second-font"]);
+        let mut edited = (**t).clone();
+        edited.runs[0].text.push('!');
+        assert!(edited.file_fonts_in_use().is_empty(), "a later user edit still drops the file's font association");
+
+        let mut conflicting = vec![first, fragment("world", 30.0, "First", "different-font")];
+        join_pieces(&mut conflicting, &lines);
+        assert_eq!(conflicting.len(), 2, "distinct subsets of the same named font cannot share one mapping");
     }
     /// A flattened page samples a fine stripe pattern once per comparison pixel; that
     /// aliases to white although vector coverage is gray. Shared minification avoids the

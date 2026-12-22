@@ -325,6 +325,94 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A live object can hold a distorted Repeater in art that a writer bakes first, leaves out, cuts off
+/// or paints over: that Repeater is not written without its distortion, so the export doesn't warn.
+/// Where the same art is written, it does.
+#[test]
+fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
+    use vectorcraft_doc::repeater::{BackdropMode, BoundaryDistortion};
+    use vectorcraft_doc::{Appearance, Effect, RepeatSpec, Symbol, TextObject};
+    use vectorcraft_render::effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+    let square = |side| Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let repeater = |art: Node, distorted: bool, colorizer| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(square(60.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.backdrop.colorizer = colorizer;
+        let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        grid.boundary_distortion = distorted.then(|| Box::new(BoundaryDistortion { outline: None, effects }));
+        Node::new(NodeId(0), NodeKind::Repeat(spec))
+    };
+    let shows = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let grid = |art: Node| Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0)));
+    let mut tiled = square(20.0);
+    tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "A", Default::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Copies"), Default::default()));
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    let plain = || repeater(square(10.0), true, BackdropMode::None);
+    // A distorted Repeater in `levels` intertwined objects, one in another.
+    let nest = |levels| (0..levels).fold(plain(), |art, _| Node::new(NodeId(0), NodeKind::Intertwine { children: vec![Arc::new(art)] }));
+    let doc = |art: Node| {
+        let mut d = Document::new(100.0, 100.0);
+        // Link 0 shows Link 1, and so on to Link 9, which shows Copies.
+        let links = (0..10).map(|i| (format!("Link {i}"), shows(&if i < 9 { format!("Link {}", i + 1) } else { "Copies".into() })));
+        for (name, art) in links.chain([("Copies".into(), plain())]) {
+            d.symbols.push(Symbol { name, dynamic: false, art: Arc::new(art) });
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(plain())]));
+        let art = Node { id: d.alloc_id(), ..art };
+        let layer = d.default_layer();
+        d.insert(layer, 0, art).unwrap();
+        d
+    };
+    let mut wrong = vec![];
+    // `fits`: whether a distorted Repeater that is baked fits in the export's allowance.
+    for (what, art, format, fits, live) in [
+        // HP-GL bakes the art of each symbol instance that it places.
+        ("a symbol", grid(shows("Copies")), "hpgl", true, false),
+        ("a symbol", grid(shows("Copies")), "hpgl", false, true),
+        // It expands live objects 8 levels deep.
+        ("a Repeater at the deepest level", nest(7), "hpgl", false, true),
+        ("a Repeater past the deepest level", nest(8), "hpgl", false, false),
+        // It leaves the graphics in type out.
+        ("a graphic in type", grid(text.clone()), "hpgl", false, false),
+        ("a graphic in type", grid(text), "svg", false, true),
+        // The sampled color of a copy replaces its pattern.
+        ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "svg", false, false),
+        ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "pdf", false, false),
+        ("a pattern in copies", repeater(tiled.clone(), false, BackdropMode::None), "svg", false, true),
+        ("a pattern in copies", repeater(tiled, false, BackdropMode::None), "pdf", false, true),
+        // A legacy .ai file holds symbols as their art, 8 levels deep.
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, false),
+        ("the end of a chain of symbols", grid(shows("Link 8")), "ai7", false, true),
+        // The writers that place a symbol's art still find the Repeater in it, through other symbols too.
+        ("a symbol in a symbol", grid(shows("Link 9")), "svg", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "pdf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "ai", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "dxf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "emf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "wmf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "pict", false, true),
+    ] {
+        let params = match format {
+            "ai7" => json!({ "format": "ai", "aiVersion": "7" }),
+            // The editing data holds the pattern swatch too, whether or not the art shows it.
+            "pdf" => json!({ "format": "pdf", "preserveEditing": false }),
+            _ => json!({ "format": format }),
+        };
+        let mut s = Session::new();
+        s.add_document(doc(art), None);
+        let mut export = || s.execute("document.export", &params).unwrap();
+        let out = if fits { export() } else { with_repeater_allowance(0, export) };
+        let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+        if warnings.iter().any(|w| w == REPEATER_UNDISTORTED) != live {
+            wrong.push(format!("{format}, {what}, fits: {fits}: {warnings:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn pasting_geometry_keeps_the_distortion_a_plain_boundary_stored() {
     let mut s = session();

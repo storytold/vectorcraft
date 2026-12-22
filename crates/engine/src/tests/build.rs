@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData, Point, Rect};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{Effect, FillLayer, StrokeLayer};
@@ -98,6 +98,107 @@ fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
             assert!(r.get("warning").is_none());
         }
     }
+}
+
+#[test]
+fn shape_builder_keeps_mixed_open_pieces_outside_the_merge() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.edit("Add divider", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        let mut outline = path.to_bezpath();
+        outline.move_to((50.0, -20.0));
+        outline.line_to((50.0, 120.0));
+        *path = PathData::from_bezpath(&outline);
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[25, 50], [75, 50]]})).unwrap();
+    assert_eq!(result["regions"], 2);
+    let mut open: Vec<_> = ids(&result)
+        .iter()
+        .flat_map(|id| outline(&node(&s, *id)).0.subpaths)
+        .filter(|part| !part.closed)
+        .map(|part| {
+            let p = part.anchors[0].p.y;
+            let q = part.anchors.last().unwrap().p.y;
+            (p.min(q), p.max(q))
+        })
+        .collect();
+    open.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(open.len(), 2, "{open:?}");
+    for ((lo, hi), (expected_lo, expected_hi)) in open.into_iter().zip([(-20.0, 0.0), (100.0, 120.0)]) {
+        assert!((lo - expected_lo).abs() < 1e-6 && (hi - expected_hi).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_capped_shape_builder_merge_preserves_the_open_contours_fill_rule() {
+    use craft_geom::{SubPath, shapes};
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    set_fill(&mut s, id, Color::rgb(1.0, 0.0, 0.0));
+    let loop_points = [Point::new(150.0, 0.0), Point::new(250.0, 0.0), Point::new(250.0, 100.0), Point::new(150.0, 100.0)];
+    let double_loop = SubPath::polyline(&[loop_points, loop_points].concat(), false);
+    s.edit("Set mixed contours", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, rule, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        *rule = FillRule::EvenOdd;
+        path.subpaths.extend(shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)).subpaths);
+        path.subpaths.push(double_loop.clone());
+        let cap = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let points: Vec<_> = (0..=cap).map(|i| Point::new(i as f64, 200.0)).collect();
+        path.subpaths.push(SubPath::polyline(&points, false));
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[50, 50]], "openFilledAsClosed": false})).unwrap();
+    let merged = NodeId(result["merged"].as_u64().unwrap());
+    let remnants: Vec<_> = ids(&result).into_iter().filter(|&id| id != merged).map(|id| outline(&node(&s, id))).collect();
+    assert_eq!(remnants.len(), 2, "the united faces and open contours keep separate fill rules");
+    let (open, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().any(|sp| !sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::EvenOdd);
+    assert_eq!(open.subpaths[0], double_loop);
+    let mut filled = PathData::single(double_loop);
+    filled.subpaths[0].closed = true;
+    let center = Point::new(200.0, 50.0);
+    assert!(!vectorcraft_tools::builder::path_contains(&filled, *rule, center));
+    assert!(vectorcraft_tools::builder::path_contains(&filled, FillRule::NonZero, center));
+    let (closed, rule) = remnants.iter().find(|(p, _)| p.subpaths.iter().all(|sp| sp.closed)).unwrap();
+    assert_eq!(*rule, FillRule::NonZero);
+    assert!(vectorcraft_tools::builder::path_contains(closed, *rule, Point::new(350.0, 50.0)));
+}
+
+#[test]
+fn erasing_a_separate_line_keeps_a_filled_contours_drawn_open_outline() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    set_fill(&mut s, id, Color::rgb(1.0, 0.0, 0.0));
+    s.edit("Set open contours", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("rectangle path") };
+        *live = None;
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 0.0));
+        outline.line_to((100.0, 0.0));
+        outline.line_to((100.0, 100.0));
+        outline.line_to((0.0, 100.0));
+        outline.move_to((150.0, 0.0));
+        outline.line_to((150.0, 100.0));
+        *path = PathData::from_bezpath(&outline);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [id.0], "points": [[150, 50]], "erase": true, "openFilledAsClosed": true})).unwrap();
+    let kept = ids(&r);
+    assert_eq!(kept.len(), 1);
+    let path = outline(&node(&s, kept[0])).0;
+    assert_eq!(path.subpaths.len(), 1);
+    assert!(!path.subpaths[0].closed, "the filled path keeps its drawn open outline");
+    assert_eq!(path.subpaths[0].anchors.len(), 4);
 }
 
 #[test]
@@ -589,6 +690,41 @@ fn shape_builder_merges_the_gap_touching_circles_enclose() {
     let r = s.execute("shapeBuilder.merge", &json!({"points": [[100, 100]]})).unwrap();
     assert_eq!(ids(&r).len(), 5);
     assert!((area(&s, NodeId(r["merged"].as_u64().unwrap())) - 2146.0).abs() < 10.0);
+}
+
+/// #13050: four kites meet at the middle of a square, each tip 1 pt from the middle of a side.
+/// With Gap Detection the four corners are pockets of their own. Merging one leaves the rest of
+/// the square touching every kite at the middle, and the other three corners stay apart.
+#[test]
+fn shape_builder_gap_pockets_stay_apart_after_one_is_merged() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    for tip in [[100.0, 1.0], [199.0, 100.0], [100.0, 199.0], [1.0, 100.0]] {
+        // The kite's side points sit 60 pt toward the tip and 20 pt to either side.
+        let (dx, dy) = ((tip[0] - 100.0) / 99.0, (tip[1] - 100.0) / 99.0);
+        let side = |k: f64| json!({"x": 100.0 + dx * 60.0 - dy * k, "y": 100.0 + dy * 60.0 + dx * k});
+        let anchors = json!([{"x": 100, "y": 100}, side(-20.0), {"x": tip[0], "y": tip[1]}, side(20.0)]);
+        s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let corner_area = |s: &mut Session, at: [f64; 2]| {
+        let r = s.execute("shapeBuilder.merge", &json!({"points": [at], "gap": 3})).unwrap();
+        let merged = area(s, NodeId(r["merged"].as_u64().unwrap()));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        merged
+    };
+    // The square (40,000) less four kites of 1,980 each, in four corners of 8,020.
+    for at in [[20.0, 20.0], [180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} before a merge: {merged}");
+    }
+    s.execute("shapeBuilder.merge", &json!({"points": [[20, 20]], "gap": 3})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for at in [[180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} after the first merge: {merged}");
+    }
 }
 
 #[test]

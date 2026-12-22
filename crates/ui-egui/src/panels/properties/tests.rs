@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -150,6 +186,28 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 /// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
+#[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
 #[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
@@ -828,6 +886,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
 }
 
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
+}
+
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100, "artboards": count})).unwrap();
@@ -1367,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1598,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
@@ -3532,6 +3620,26 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
 }
 
 #[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
 fn scallop_tool_options_show_in_properties_with_nothing_selected() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -4133,6 +4241,35 @@ fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     assert!(panel.shows("Twirl Rate") && !panel.shows("Complexity"));
     panel.type_into("Twirl Rate", "-90");
     assert_eq!(panel.app().session.tool_options_of("twirl")["rate"].as_f64(), Some(-90.0));
+}
+
+#[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
 }
 
 #[test]

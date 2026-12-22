@@ -1,7 +1,7 @@
 use super::{
-    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, b, bad, check_numbers,
-    f64_or, fill_param, finite, gap_param, ids_json, json, marquee_param, named_ids, number_or, outermost, paint_param, po, point_param,
-    points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
+    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, as_one_key, b, bad,
+    check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or, outermost, paint_param,
+    po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
 };
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -74,15 +74,35 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         {
             // The path keeps the rest of it, and a copy of it with the run under the click goes
             // directly above it; the other objects stay as they are. Gradients fitted to the
-            // path's bounds keep that fit on both.
+            // path's bounds keep that fit on both. A key of a blend stays one object: a path
+            // with both, or a group of them when the run takes paint of its own.
             if let Some(n) = d.node_mut(leaf.id) {
                 n.pin_gradients();
             }
-            let pieces = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
+            let pieces: Vec<PathData> = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
             let mut replaced = Beside::replacing(d, &[leaf.id]);
-            let new_ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
+            let paint = d.node(leaf.id).map(|n| n.appearance.stroke_paint());
+            let own_paint = fill.is_some() && fill != paint;
+            let (new_ids, split) = if own_paint && is_blend_key(d, leaf.id) {
+                let mut nodes: Vec<Node> = pieces.into_iter().map(|pd| remnant(d, leaf, pd, None)).collect();
+                if let Some(rest) = nodes.first_mut() {
+                    rest.id = leaf.id;
+                }
+                if let (Some(f), Some(run)) = (&fill, nodes.last_mut()) {
+                    run.appearance.set_stroke(f.clone());
+                }
+                let nodes = as_one_key(d, leaf.id, nodes);
+                let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+                let split = nodes.last().map(|n| n.children().and_then(|c| c.last()).map_or(n.id, |c| c.id));
+                replaced.put(d, leaf.id, nodes)?;
+                (ids, split)
+            } else {
+                let ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
+                let split = ids.last().copied();
+                (ids, split)
+            };
             replaced.finish(d)?;
-            let split = *new_ids.last().ok_or(EngineError::NoNode(leaf.id))?;
+            let split = split.ok_or(EngineError::NoNode(leaf.id))?;
             // Pick Color From Color Swatches (or `fill`): the stroke takes that paint.
             if let Some(f) = &fill
                 && let Some(n) = d.node_mut(split)
@@ -137,28 +157,34 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         for (i, leaf) in leaves.iter().take(map.shapes.len()).enumerate() {
             let mut out = None;
             let pieces: Vec<usize> = map.lines.iter().enumerate().filter(|(_, (l, _))| l.key == i as u64).map(|(k, _)| k).collect();
-            if !pieces.is_empty() {
-                // An open path loses the pieces deleted and those between two merged (or deleted) regions.
-                let keep: Vec<usize> =
-                    pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
-                if keep.len() != pieces.len() {
-                    let mut kept = vec![];
-                    for k in keep {
-                        if let Some((l, _)) = map.lines.get(k) {
-                            kept.push(remnant(d, leaf, l.path.clone(), None));
+            let rest = geometry.rests.get(i).and_then(Option::as_ref);
+            let keep: Vec<usize> = pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
+            if rest.is_some() || keep.len() != pieces.len() {
+                let mut kept = Vec::new();
+                if let Some(rest) = rest {
+                    if !rest.path.is_empty() {
+                        kept.push(remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero)));
+                    }
+                    if !rest.fallback_open.is_empty() {
+                        kept.push(remnant(d, leaf, rest.fallback_open.clone(), None));
+                    }
+                } else if !pieces.is_empty() {
+                    // The regions are unchanged, but some open pieces were removed.
+                    if let Some(input) = inputs.get(i) {
+                        let outline = input.outline.as_ref().unwrap_or(&map.shapes[i].path);
+                        let retained: Vec<_> =
+                            outline.subpaths.iter().filter(|sp| sp.closed || input.fill_closes && po::encloses_area(sp)).cloned().collect();
+                        if !retained.is_empty() {
+                            kept.push(remnant(d, leaf, PathData::new(retained), None));
                         }
                     }
-                    out = Some(kept);
                 }
-            } else if let Some(Some(rest)) = geometry.rests.get(i) {
-                // A shape loses the regions deleted or merged, then the edges deleted (each one on
-                // its outline, shared edges from every shape along them). What is left of its own
-                // outline keeps its fill rule; united faces fill with non-zero.
-                out = Some(if rest.path.is_empty() {
-                    vec![]
-                } else {
-                    vec![remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero))]
-                });
+                for k in keep {
+                    if let Some((line, _)) = map.lines.get(k) {
+                        kept.push(remnant(d, leaf, line.path.clone(), None));
+                    }
+                }
+                out = Some(kept);
             }
             // The merged shape goes in place of the object it takes its look from, so it stays in
             // that object's group (a clip group too).
@@ -173,6 +199,11 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             outs.push(out);
         }
         let new_ids = replace_leaves(d, &roots, &leaves, outs)?;
+        // A key of a blend that stays whole takes the merged shape in as part of it.
+        let merged_id = merged_id.map(|m| match style_src.and_then(|i| leaves.get(i)) {
+            Some(leaf) if d.node(m).is_none() => leaf.id,
+            _ => m,
+        });
         sel.set(new_ids.iter().copied());
         Ok((new_ids, merged_id, touched, None, geometry.winding_limited))
     })?;

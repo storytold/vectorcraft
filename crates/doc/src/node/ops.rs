@@ -810,7 +810,7 @@ impl Node {
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
-        for c in children.iter_mut() {
+        for c in children.iter_mut().chain(&mut spec.plate_source_keys) {
             Arc::make_mut(c).transform_scaled(a, sc);
         }
         if let Some(s) = &mut spec.spine {
@@ -942,6 +942,11 @@ impl Node {
             && m.linked
         {
             Arc::make_mut(&mut m.art).transform_scaled(a, sc);
+        }
+        if self.extras().graph.is_some() {
+            for c in self.children_mut().into_iter().flatten() {
+                crate::pattern::place_design_masks(Arc::make_mut(c), a, *sc);
+            }
         }
         // The area where an Intertwine member is drawn over the others moves with it, and so do a
         // distorted image's corners.
@@ -1268,10 +1273,20 @@ impl Node {
         }
     }
 
+    /// The separated clipping paint this group or layer excludes from its effect bounds.
+    pub fn clip_paint_bounds(&self) -> Option<&crate::ClipPaintBounds> {
+        if !matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) {
+            return None;
+        }
+        let bounds = self.extras().clip_paint_bounds.as_deref()?;
+        self.children()?.iter().any(|child| child.id == bounds.clip && child.clips()).then_some(bounds)
+    }
+
     /// Clear the marks that only another kind of node holds: [`crate::NodeExtras::clip_intersect`]
     /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
-    /// a clip group, and [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`]
-    /// off one that is not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
+    /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
+    /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
+    /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
     /// not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
@@ -1280,14 +1295,19 @@ impl Node {
         let image = matches!(self.kind, NodeKind::Image(_));
         let instance = matches!(self.kind, NodeKind::SymbolInstance { .. });
         let e = self.extras();
+        let valid_clip_bounds = self.clip_paint_bounds().is_some();
         let stray = (e.clip_intersect && !plain_group)
             || (e.clip_wrapper && !clip_group)
+            || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            if !valid_clip_bounds {
+                e.clip_paint_bounds = None;
+            }
             if !image {
                 e.image_quad = None;
                 e.embedded_profile = false;

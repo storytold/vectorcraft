@@ -15,6 +15,7 @@ use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
     FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
+    symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -419,24 +420,30 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l)) || placed_art_shows_transparency(source, &set.flatten);
+    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
+        || placed_art_shows_transparency(source, &set.flatten)
+        || symbol_art_shows_transparency(source, &set.flatten);
+    let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
+    // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
+    let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
+        regions.iter().map(|r| r.inflate(1.0, 1.0)).collect()
+    } else {
+        regions.clone()
+    };
     // The flattener prepares the raster effects of all the art; the band warning covers the art
     // over the pages.
     let (flat, band) = super::export::with_band_warning_over(
         source,
         source,
-        &regions,
+        &shown,
         super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
         |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
-        |art| {
-            let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
-        },
+        |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
-    let drawn =
-        super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
+    let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());

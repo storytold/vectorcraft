@@ -60,7 +60,10 @@ impl<'a> Reader<'a> {
             // a string that swallows the rest of the layer.
             let key = o.entries.last().and_then(|(k, _)| k.as_deref());
             if ascii85_follows(&o.ty, key) {
-                let data = self.lex.skip_past(b"~>");
+                // The end may be split across two lines: skip past its first copy, as it is written.
+                let rest = self.lex.rest();
+                let end = crate::import::lex::ascii85_end(rest).and_then(|e| rest.get(e)).unwrap_or(&b"~>"[..]);
+                let data = self.lex.skip_past(end);
                 if o.ty == "ForeignObject" {
                     self.foreign_data = Some(data.to_vec());
                 }
@@ -83,7 +86,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if !matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(o), .. }) if o.ty == "Mask") {
-            // `X=` also introduces legacy text frame art, read by `text_frames`.
+            // `X=` also introduces a text object's frame, whose shape `text_frames` reads.
+            self.begin_text_frame();
             return Ok(());
         }
         self.end_path_quietly();
@@ -92,11 +96,7 @@ impl<'a> Reader<'a> {
         // of its own takes the white of the art before it, not a fresh state's black, which hides
         // what it masks. Lock, visibility and transparency start afresh, as a dictionary's art does.
         if let Some(f) = self.frames.iter().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
-            let before = &f.gs;
-            let gs = &mut self.gs;
-            (gs.fill, gs.stroke, gs.dash) = (before.fill.clone(), before.stroke.clone(), before.dash.clone());
-            (gs.width, gs.cap, gs.join, gs.miter, gs.rule) = (before.width, before.cap, before.join, before.miter, before.rule);
-            (gs.overprint_fill, gs.overprint_stroke) = (before.overprint_fill, before.overprint_stroke);
+            self.gs.take_paint(&f.gs);
             (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
         }
         self.open(Kind::Mask, hidden)
@@ -110,6 +110,7 @@ impl<'a> Reader<'a> {
             if self.envelope_blocks.last() == Some(&self.frames.len()) {
                 self.envelope_blocks.pop();
             }
+            self.end_text_frame();
             return Ok(());
         }
         if self.frames.iter().any(|f| matches!(f.kind, Kind::Mask)) {
@@ -187,6 +188,18 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
+        self.apply_op(w, hidden)?;
+        // Ending a placed file can read the EPS file it includes, whose own placed files are read
+        // the same way: only this small frame is on the stack for each.
+        if std::mem::take(&mut self.place_ended) {
+            self.end_place(hidden)?;
+        }
+        Ok(())
+    }
+
+    /// The operator `w`, but for the placed file it ends ([`Self::op`]).
+    #[inline(never)]
+    fn apply_op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
         if self.blend_record.is_some() {
             self.end_blend();
         }
@@ -302,6 +315,10 @@ impl<'a> Reader<'a> {
             "Mb" | "Mv" | "Md" | "ME" | "MB" | "Mi" => self.multi_mask_op(w)?,
             // A text object's frame or path.
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" if self.in_text_path() => self.text_path(Some(w)),
+            "N" if self.mask_tail => {
+                self.uncolorized_mask();
+                self.paint(w, hidden, false)?
+            }
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -438,7 +455,7 @@ impl<'a> Reader<'a> {
             // newer files: the version 7 form has no `%AI5_BeginPlace` before it. Before the art,
             // the setup's procedures run.
             "`" if self.place.is_some() || !self.frames.is_empty() => self.place_tick(&vals, hidden),
-            "~" if self.place.is_some() => self.end_place(hidden)?,
+            "~" if self.place.is_some() => self.place_ended = true,
             // Type in the legacy format.
             "To" => self.begin_text(&vals, hidden),
             "Tp" => self.begin_text_path(&vals),
@@ -627,6 +644,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.image_tail = false;
+        self.mask_tail = false;
         // An object's tags (`XT`, and a graph's `Go`) and samples of the pen (`Xt`, `XD`) follow it
         // one after another, and an image's tags follow the `XH` that ends its data.
         if matches!(w, "Xy" | "Xd" | "XW" | "BB" | "LB" | "XT" | "XH" | "Go" | "Xt" | "XD") {
@@ -1434,6 +1452,13 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             return None;
         }
     }
+    // A pattern placed as the drawn look has it, else as the style places it.
+    let place_pattern = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| match placed
+        .get(&format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name)))
+    {
+        Some(p) => Some(p.clone()),
+        None => style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space),
+    };
     let mut items = vec![];
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
@@ -1456,19 +1481,8 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 };
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
-            StyleItem::Pattern { name, matrix, controls } => match placed.get(&format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name))) {
-                Some(p) => AppearanceItem::Fill(FillLayer::new(p.clone())),
-                None => AppearanceItem::Fill(FillLayer::new(style_pattern(
-                    name,
-                    *matrix,
-                    controls,
-                    paints.patterns,
-                    paints.v7_patterns,
-                    paints.names,
-                    paints.space,
-                )?)),
-            },
-            StyleItem::Stroke { brush, .. } => {
+            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place_pattern(name, *matrix, controls)?)),
+            StyleItem::Stroke { brush, pattern, .. } => {
                 // A brushed stroke draws as its look only with the brush the Brushes panel keeps
                 // under its name, at the object's settings, on a path, a compound path or type (an
                 // image draws no stroke). An Art brush is read on a path or a compound path with
@@ -1487,7 +1501,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                         return None;
                     }
                 }
-                stroke_layer(item, paints.arrowheads)?
+                let mut layer = stroke_layer(item, paints.arrowheads)?;
+                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
+                    s.paint = place_pattern(name, *matrix, controls)?;
+                }
+                layer
             }
         };
         if let Some(look) = st.looks.get(n) {
@@ -1743,7 +1761,13 @@ pub(super) fn appearance_from_art_style(
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             // A graphic style's brush isn't checked against the file's brushes: it is left out.
             StyleItem::Stroke { brush: Some(_), .. } => return None,
-            StyleItem::Stroke { .. } => stroke_layer(item, arrowheads)?,
+            StyleItem::Stroke { pattern: stroke_pattern, .. } => {
+                let mut layer = stroke_layer(item, arrowheads)?;
+                if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, stroke_pattern) {
+                    s.paint = pattern(name, *matrix, controls)?;
+                }
+                layer
+            }
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
@@ -1777,6 +1801,8 @@ pub(crate) struct StyleRead {
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
+    /// A path or compound path can read this stack with its paints placed.
+    pub stacked: bool,
     /// An image without an opacity mask is read with it where its live warp draws as its drawn
     /// look ([`crate::import::ai::style::ArtStyle::image_warp`]).
     pub image_warp: bool,
@@ -1848,7 +1874,14 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
             s.brush = Some(brush);
         }
     }
-    Some(StyleRead { appearance, simple: st.simple, image_warp: st.image_warp, pathfinder: st.pathfinder, transparency: st.transparency })
+    Some(StyleRead {
+        appearance,
+        simple: st.simple,
+        stacked: st.stacked,
+        image_warp: st.image_warp,
+        pathfinder: st.pathfinder,
+        transparency: st.transparency,
+    })
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style
@@ -1863,7 +1896,7 @@ pub(crate) fn parsed_moves_with(parsed: &ParsedStyle, object: &Node) -> bool {
 /// whose arrowhead symbol has no head there or whose head's weight would be under the least one
 /// draws at ([`StrokeLayer::arrow_weight`]), so the head would draw larger than in the file.
 fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>) -> Option<AppearanceItem> {
-    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush, arrows } = item else {
+    let crate::import::ai::style::StyleItem::Stroke { paint, width, cap, join, miter, dash, profile, align, brush, arrows, .. } = item else {
         return None;
     };
     let mut layer = StrokeLayer::new(paint.clone(), line_width(*width));
@@ -1954,7 +1987,8 @@ pub(super) struct Dictionaries<'s> {
     no_end: Vec<Option<String>>,
 }
 
-/// Where the ASCII85 data at the start of `rest` stops: just past its `~>`, or at the comment that
+/// Where the ASCII85 data at the start of `rest` stops: just past its `~>` (on one line or split
+/// across two, [`crate::import::lex::ascii85_end`]), or at the comment that
 /// comes first with a marker of `section`, the begin and end markers of the section being scanned
 /// (no begin marker when it's empty). A line of the data that reads as one of them counts as the
 /// marker. `None` when `rest` has neither.
@@ -1971,8 +2005,10 @@ fn data_end(rest: &[u8], section: Option<(&str, &str)>) -> Option<usize> {
                 return Some(at);
             }
         }
-        if let Some(i) = line.windows(2).position(|w| w == b"~>") {
-            return Some(at + i + 2);
+        // The `~>` may be split: `~` ends this line and the next starts with `%>`.
+        let window = rest.get(at..(at + line.len() + 4).min(rest.len())).unwrap_or_default();
+        if let Some(stop) = crate::import::lex::ascii85_end(window).filter(|e| e.start < line.len()) {
+            return Some(at + stop.end);
         }
         at += line.len() + 1;
     }
@@ -2251,6 +2287,9 @@ mod tests {
     fn data_stops_at_its_end_or_a_marker_of_the_section() {
         let section = Some(("BeginTextDocument", "EndTextDocument"));
         assert_eq!(data_end(b"\n%_(a~>\n%AI11_EndTextDocument\n", section), Some(7));
+        // The end split across two lines, LF or CR LF.
+        assert_eq!(data_end(b"\n%_(a~\n%>\n%AI11_EndTextDocument\n", section), Some(9));
+        assert_eq!(data_end(b"\r\n%_(a~\r\n%>\r\n%AI11_EndTextDocument\r\n", section), Some(11));
         assert_eq!(data_end(b"\n%_(a\n%AI11_EndTextDocument\n", section), Some(6));
         assert_eq!(data_end(b"\n%_(a\n%AI11_BeginTextDocument\n", section), Some(6));
         // Bytes that aren't UTF-8 after the marker, as the scan reads a comment.

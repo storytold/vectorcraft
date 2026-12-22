@@ -127,6 +127,14 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     // Left edge 3 pt right of artboard 1's right edge (500) → lands on it.
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -100.0);
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { color, .. } if *color == crate::guides::MAGENTA)));
+    let drag = ev(PointerKind::Drag, 603.0, 100.0);
+    c.smart_guides = false;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -97.0);
+    let shift_drag = ev(PointerKind::Drag, 603.0, 100.0).with_mods(Mods { shift: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &shift_drag))["dx"], -97.0);
+    assert!(t.guides.is_empty());
+    c.smart_guides = true;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -100.0);
     t.pointer(&c, &ev(PointerKind::Up, 603.0, 100.0));
     assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { .. })), "guides go away on release");
     c.smart_guides = false;
@@ -246,6 +254,28 @@ fn moving_snaps_to_grid_and_pixels() {
     c.snap_to_pixel = true;
     let v = drag_board2(&c, &mut t, 10.4, 3.6);
     assert_eq!((v["dx"].as_f64(), v["dy"].as_f64()), (Some(10.0), Some(4.0)));
+}
+
+/// With snap targets taking priority over the grid, a drawn artboard still goes to the grid, inside
+/// an artboard (with Shift) and outside every one.
+#[test]
+fn a_drawn_artboard_goes_to_the_grid_when_snap_targets_take_priority() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    // Grid step 72 / 8 = 9. The first press is beside the rectangle's corner and its release beside
+    // artboard 1's; the second press is beside artboard 2's corner.
+    for (mods, from, to, want) in [
+        (shift, (201.0, 199.0), (499.0, 499.0), Rect::new(198.0, 198.0, 495.0, 495.0)),
+        (Mods::default(), (802.0, 202.0), (998.0, 398.0), Rect::new(801.0, 198.0, 999.0, 396.0)),
+    ] {
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from.0, from.1).with_mods(mods));
+        t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(mods));
+        let Some(Drag::Create { start, cur, .. }) = t.drag else { panic!("a new artboard is being drawn") };
+        assert_eq!(Rect::from_points(start, cur), want);
+    }
 }
 
 #[test]

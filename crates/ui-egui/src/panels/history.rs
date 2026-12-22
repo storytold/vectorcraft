@@ -163,10 +163,16 @@ pub(crate) fn shown(h: &vectorcraft_engine::HistoryEntry) -> String {
 /// to redo with the next one first. Empty with no document.
 fn names(app: &VectorcraftApp) -> Vec<String> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let mut names = vec![tl!("Open").to_string()];
-    names.extend(st.history.undo.iter().map(shown));
-    names.extend(st.history.redo.iter().rev().map(shown));
-    names
+    row_steps(st).map(row_name).collect()
+}
+
+/// The opening state and each history step, in list order, without formatting any labels yet.
+fn row_steps(st: &DocState) -> impl Iterator<Item = Option<&vectorcraft_engine::HistoryEntry>> {
+    std::iter::once(None).chain(st.history.undo.iter().map(Some)).chain(st.history.redo.iter().rev().map(Some))
+}
+
+fn row_name(step: Option<&vectorcraft_engine::HistoryEntry>) -> String {
+    step.map_or_else(|| tl!("Open").to_string(), shown)
 }
 
 /// The rows of the list: row `i` is state `i`, and the rows after the last undo step are redo
@@ -184,10 +190,9 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
             bookmarks.entry(Arc::as_ptr(&state)).or_insert(bookmark);
         }
     }
-    names(app)
-        .into_iter()
+    row_steps(st)
         .enumerate()
-        .filter_map(|(i, name)| {
+        .filter_map(|(i, step)| {
             let mark = history.state(now, i).and_then(|state| bookmarks.get(&Arc::as_ptr(state))).copied();
             if only && mark.is_none() {
                 return None;
@@ -197,7 +202,7 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
                 (None, 0) => "new_file",
                 (None, _) => "history",
             });
-            Some((HistoryRow::state(i as u64, name).icon(icon).redo(i > undone), mark))
+            Some((HistoryRow::state(i as u64, row_name(step)).icon(icon).redo(i > undone), mark))
         })
         .collect()
 }
@@ -211,7 +216,7 @@ struct BookmarkThumb {
 
 /// The pictures of one document's bookmarked states, drawn from the states the bookmarks mark.
 struct BookmarkThumbs {
-    /// Each bookmark's id and state.
+    /// Each bookmark's id and state, in increasing ID (creation) order.
     states: Vec<(u64, Weak<Document>)>,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
@@ -231,7 +236,7 @@ impl BookmarkThumbs {
     }
 
     fn state(&self, key: &BookmarkThumb) -> Option<&Weak<Document>> {
-        self.states.iter().find(|(id, _)| *id == key.id).map(|(_, state)| state)
+        self.states.binary_search_by_key(&key.id, |(id, _)| *id).ok().map(|at| &self.states[at].1)
     }
 }
 
@@ -374,7 +379,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 Divider::horizontal().show(ui);
             }
-            let out = FooterBar::actions([FooterAction::new(IconId::new("new_file"), tl!("Create New Document from Current State"))]).show_footer(ui);
+            let action = FooterAction::new(IconId::new("new_file"), tl!("Create New Document from Current State"))
+                .enabled(crate::menus::enabled(app, "edit.newDocumentFromState"));
+            let out = FooterBar::actions([action]).show_footer(ui);
             if !ui.is_sizing_pass() {
                 new_document |= out.picked.is_some();
             }
@@ -977,6 +984,28 @@ mod tests {
         assert_eq!(st.doc.layers[0].children().unwrap().len(), 1, "the art of the selected state");
         assert!(st.is_dirty(), "the new document is unsaved");
         assert!(std::sync::Arc::ptr_eq(&app.session.documents()[0].doc, &source), "the source stays at that state");
+    }
+
+    #[test]
+    fn the_new_document_button_is_disabled_during_composition() {
+        let mut app = app_with_two_rectangles();
+        let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "One"})).unwrap()["id"].clone();
+        app.run("tool.select", json!({"tool": "type"})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+        let view = app.view_info();
+        app.session.tool_preedit("xy", None, view).unwrap();
+        assert!(app.session.tool_composing());
+
+        let mut panel = Panel::new(app, show);
+        let button = "Create New Document from Current State";
+        assert!(!crate::menus::enabled(&panel.app(), "edit.newDocumentFromState"));
+        assert!(!panel.enabled(button));
+        crate::panels::character::end_typing(&mut panel.app());
+        panel.frame();
+        assert!(crate::menus::enabled(&panel.app(), "edit.newDocumentFromState"));
+        assert!(panel.enabled(button));
+        panel.click(button);
+        assert_eq!(panel.app().session.documents().len(), 2);
     }
 
     /// The bookmarks of the active document as (row, name, note).

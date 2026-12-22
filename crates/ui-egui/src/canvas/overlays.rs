@@ -10,7 +10,9 @@ use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sens
 use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
-use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce};
+use craft::ui::contract::{
+    Animate as _, Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce,
+};
 use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, StyleColor, StyleCx, TypeRole, UiTokens};
@@ -43,6 +45,8 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
+    let edit = app.session.active().map(|d| (d.uid, d.revision));
+    let typing = app.canvas.type_editor.is_some_and(|editor| craft::ui::runtime::focus::has(ui.ctx(), editor));
     ui.push_id("tool-lines", |ui| {
         KeptLines { common: Common::new(), lists }.show_at(ui, rect);
     });
@@ -52,7 +56,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     }
     for (i, list) in lists.into_iter().enumerate() {
         ui.push_id(("tool-marks", i), |ui| {
-            ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
+            ToolMarks { common: Common::new(), overlays: list, options, edit, typing }.show_at(ui, rect);
         });
     }
     // Over the marks, which run through it.
@@ -114,6 +118,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::SharedPath { dash: Some(_), .. }
         | Overlay::Band { .. }
         | Overlay::Line { .. }
+        | Overlay::TextCaret { .. }
         | Overlay::Anchor { .. }
         | Overlay::CurvePoint { .. }
         | Overlay::Handle { .. }
@@ -181,6 +186,24 @@ fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
     Pos2::new(wanted.x.clamp(rect.min.x, rect.max.x), wanted.y.clamp(rect.min.y, rect.max.y))
 }
 
+/// Where the text carets of an overlay list are. The blink starts over when any of it changes (#6406).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CaretPlace {
+    /// [`ToolMarks::edit`].
+    edit: Option<(u64, u64)>,
+    /// Whether the keys go to the caret ([`ToolMarks::takes_keys`]).
+    keys: bool,
+    /// Each mark's offset in the text and its top. The other end is left out: the direction tick's depends on the zoom.
+    marks: Vec<(usize, craft_geom::Point)>,
+}
+
+/// The place of the text carets in the last pass, and the pass time since which they have been there.
+#[derive(Clone, Default)]
+struct CaretBlink {
+    place: CaretPlace,
+    since: f64,
+}
+
 fn data(c: [u8; 3]) -> DataColor {
     DataColor::new(Color32::from_rgb(c[0], c[1], c[2]))
 }
@@ -199,6 +222,7 @@ pub struct ToolMarksStyle {
     dark: StyleColor,
     /// Text on the pill.
     ink: StyleColor,
+    caret: StyleColor,
     /// The selection ring of a stop chip.
     accent: StyleColor,
     /// Around a measure's text.
@@ -219,6 +243,28 @@ struct ToolMarks<'a> {
     common: Common,
     overlays: &'a [Overlay],
     options: PathOptionsSettings,
+    /// The active document's uid and revision: an edit that leaves the text caret in place, such as a forward
+    /// Delete, starts its blink over too.
+    edit: Option<(u64, u64)>,
+    /// Whether the Type tool's editor has the focus, and not a panel's field or another control.
+    typing: bool,
+}
+
+impl ToolMarks<'_> {
+    /// Whether what the user types goes to the text caret: the editor and the window both have the focus.
+    fn takes_keys(&self, ctx: &egui::Context) -> bool {
+        self.typing && ctx.input(|i| i.focused)
+    }
+
+    /// Whether a text caret is on the canvas, so that its blink shows.
+    fn caret_in(&self, view: &CanvasView, width: f32) -> bool {
+        self.overlays.iter().any(|o| {
+            let Overlay::TextCaret { a, b, dashed, .. } = o else { return false };
+            // egui pads line segments by the full stroke width and paths by half.
+            let margin = if *dashed { width } else { width / 2.0 };
+            a != b && visible_run(view, *a, *b, view.rect.expand(margin)).is_some()
+        })
+    }
 }
 
 impl Component for ToolMarks<'_> {
@@ -237,6 +283,7 @@ impl Component for ToolMarks<'_> {
             metrics: Metrics::new(),
             dark: cx.color(tokens.color.overlay.halo),
             ink: cx.color(tokens.color.text.on_picture),
+            caret: cx.color(tokens.color.overlay.caret),
             accent: cx.color(tokens.color.accent.indicator),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
@@ -249,10 +296,25 @@ impl Component for ToolMarks<'_> {
         Vec2::ZERO
     }
 
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        let marks = self.overlays.iter().filter_map(|o| if let Overlay::TextCaret { a, at, .. } = o { Some((*at, *a)) } else { None }).collect();
+        let place = CaretPlace { edit: self.edit, keys: self.takes_keys(&cx.ctx), marks };
+        let now = cx.now();
+        let blink = cx.memory::<CaretBlink>();
+        if blink.place != place {
+            *blink = CaretBlink { place, since: now };
+        }
+    }
+
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let _painter = ui.content_painter(cx);
-        paint(&ui.draw(), &space.view, self.overlays, &self.options, cx.style);
+        // The carets blink as the framework's text fields do, which asks for a pass only when they turn on or off. They
+        // stay on while the keys go elsewhere.
+        let blinks = self.takes_keys(&cx.ctx) && self.caret_in(&space.view, ui.draw().width(StrokeWidth::Thick));
+        let carets = !blinks || cx.blink(cx.recall::<CaretBlink>().since);
+        let shown = self.overlays.iter().filter(|o| carets || !matches!(o, Overlay::TextCaret { .. }));
+        paint(&ui.draw(), &space.view, shown, &self.options, cx.style);
         for o in self.overlays {
             if let Overlay::SelectionMarquee { enclosed, pointer, .. } = o {
                 let (current, other) = badge_rule(*enclosed);
@@ -269,7 +331,14 @@ impl Component for ToolMarks<'_> {
 /// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths, outlines and distances are controls
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
-fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
+fn paint<'a>(
+    draw: &Draw<'_>,
+    view: &CanvasView,
+    overlays: impl IntoIterator<Item = &'a Overlay>,
+    options: &PathOptionsSettings,
+    style: &ToolMarksStyle,
+) {
+    let mut carets = Vec::new();
     for o in overlays {
         match o {
             Overlay::Path { path, color, width, dashed } => {
@@ -286,6 +355,21 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             }
             Overlay::Line { a, b, color, dashed: false } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+            }
+            Overlay::TextCaret { a, b, dashed, .. } => {
+                if *dashed {
+                    let pattern = draw.dashes();
+                    let margin = pattern.dash + pattern.gap + draw.width(StrokeWidth::Thick);
+                    if let Some((run, from)) = visible_run(view, *a, *b, view.rect.expand(margin)) {
+                        let pattern = dashes_from(pattern, from);
+                        draw.dashed(&run, pattern, StrokeWidth::Thick, style.dark);
+                        carets.push((run, Some(pattern)));
+                    }
+                } else {
+                    let run = [view.to_screen(*a), view.to_screen(*b)];
+                    draw.stroke_path(run.to_vec(), StrokeWidth::Thick, style.dark);
+                    carets.push((run, None));
+                }
             }
             Overlay::GridLine { a, b, color } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
@@ -341,6 +425,13 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             | Overlay::Distance { .. }
             | Overlay::ValueBox { .. }
             | Overlay::HoverText { .. } => {}
+        }
+    }
+    for (run, pattern) in carets {
+        if let Some(pattern) = pattern {
+            draw.dashed(&run, pattern, StrokeWidth::Thin, style.caret);
+        } else {
+            draw.stroke_path(run.to_vec(), StrokeWidth::Thin, style.caret);
         }
     }
 }

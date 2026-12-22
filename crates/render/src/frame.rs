@@ -39,6 +39,20 @@ pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 /// stroke's place in it, width bits, tolerance level).
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
 
+/// A plain stroke on an immutable live-effect path. The exact width and tolerance, cap, join,
+/// miter and curve fitting mode distinguish the outlines this path can draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EffectStrokeKey {
+    pub(crate) geometry: usize,
+    pub(crate) width: u64,
+    pub(crate) tolerance: u64,
+    pub(crate) cap: vectorcraft_doc::LineCap,
+    pub(crate) join: vectorcraft_doc::LineJoin,
+    pub(crate) miter: u64,
+    pub(crate) fine: bool,
+    pub(crate) trim: u64,
+}
+
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
 /// object has changed: (the object's id, the stroke's place in its appearance items, width bits,
 /// tolerance level).
@@ -122,10 +136,25 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// How the art was placed through 9-slice guides ([`Renderer::sliced_art`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
-    /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    /// function that made it.
+    pub(crate) slice: Option<PlacedSlice>,
+}
+
+/// What symbol art kept by [`Renderer::sliced_art`] was placed with.
+#[derive(Clone)]
+pub(crate) struct PlacedSlice {
+    /// The 9-slice map: the art is placed again through any other.
+    pub(crate) map: vectorcraft_doc::NineSliceMap,
+    /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
+    pub(crate) most: u64,
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
+    pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew

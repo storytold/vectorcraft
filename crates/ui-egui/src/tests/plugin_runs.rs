@@ -19,6 +19,8 @@ use crate::dialogs::plugin::InstallPrompt;
 use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, export_progress, plugin_runs};
 
+mod inspection;
+
 /// An app with a new 200 × 200 pt document.
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -581,6 +583,30 @@ fn hold(app: &mut VectorcraftApp) {
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     assert!(plugin_runs::holds_documents(app), "the run holds the documents");
+}
+
+#[test]
+fn artboard_properties_show_refusals_while_a_run_holds_the_documents() {
+    use super::panel_harness::Panel;
+
+    let app = held_by_a_run(|app| {
+        app.select_tool("artboard");
+        crate::panels::artboards::select(app, 0);
+    });
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    panel.room(egui::vec2(800.0, 900.0));
+    let values = |panel: &Panel| {
+        let app = panel.app();
+        (app.session.active().unwrap().doc.artboards[0].show_center_mark, app.session.prefs.fade_region_outside_artboard)
+    };
+    let before = values(&panel);
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    for name in ["Show Center Mark", "Fade Region Outside Artboard"] {
+        panel.app().ui.status.clear();
+        panel.click(name);
+        assert_eq!(values(&panel), before, "{name}");
+        assert_eq!(panel.app().ui.status, busy, "{name}");
+    }
 }
 
 /// A refusal the status line shows while a run holds the documents, as a paint control's, is cleared once the run

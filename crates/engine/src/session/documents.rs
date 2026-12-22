@@ -1,12 +1,19 @@
 use std::collections::HashSet;
 
-use vectorcraft_doc::{Node, TextObject};
+use serde_json::Value;
+use vectorcraft_doc::{Node, NodeId, TextObject};
 use vectorcraft_render::effects::stroke;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
     Session, ViewInfo, cmd, command_specs, file_access,
 };
+
+/// A story range captured before a history-first batch's initial font poll.
+pub(super) struct HistoryFontPoll {
+    document: u64,
+    range: (NodeId, usize, usize),
+}
 
 impl Session {
     /// A session with no document open, the default preferences and the Selection tool. It also
@@ -25,14 +32,14 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
-        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
                 &symbols.document().inline_bounds(),
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |_, _| Ok(None),
+                |art, xf| Ok(place_inline(art, xf)),
             )
             .ok()
             .flatten()
@@ -86,6 +93,7 @@ impl Session {
             histories_seen: None,
             tool: vectorcraft_tools::create("selection"),
             lender: None,
+            returning_lender: None,
             back_to_painter: None,
             stop_pick: None,
             freeform_point_pick: None,
@@ -104,6 +112,7 @@ impl Session {
             press_lent: None,
             behind_armed: None,
             hover_lent: None,
+            borrowed_handle_hover: None,
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
@@ -133,6 +142,8 @@ impl Session {
             pending_paint: None,
             swatch_libraries: Default::default(),
             material_library_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_material_source: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),
@@ -226,6 +237,7 @@ impl Session {
             ruler_origin: None,
             port_marks: Default::default(),
             font_search: None,
+            font_reflow_selection_lost: HashSet::new(),
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
@@ -291,6 +303,22 @@ impl Session {
 
     pub fn doc_mut(&mut self) -> Result<&mut DocState> {
         self.active_mut().ok_or(EngineError::NoDocument)
+    }
+
+    /// Persist measured-unit defaults without copying the whole tool style into the document.
+    pub(crate) fn save_dimension_measurement(&mut self, options: &vectorcraft_doc::dimension::DimensionOptions) -> Result<()> {
+        if !self.prefs.dimension_options_per_document {
+            return Ok(());
+        }
+        let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(options);
+        let Some(active) = self.active() else { return Ok(()) };
+        if active.doc.dimension_measurement.as_ref() == Some(&measurement) {
+            return Ok(());
+        }
+        self.edit("Dimension Tool Options", |doc, _| {
+            doc.dimension_measurement = Some(measurement);
+            Ok(())
+        })
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state, so nothing
@@ -417,6 +445,9 @@ impl Session {
     /// settings change. New art is left no paint of a pattern that document lacks
     /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
+        if self.prefs.dimension_options_per_document {
+            self.refresh_dimension_style();
+        }
         cmd::colormgmt::use_front_profiles(self);
         self.settle_new_art_patterns(false);
     }
@@ -455,6 +486,8 @@ impl Session {
     /// holds for the type in symbol definitions, pattern tiles, graph designs and opacity masks too,
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
+        // The document is not open yet: the limit set is another document's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
         let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
@@ -481,6 +514,8 @@ impl Session {
         if !text_trees(&st.doc).any(|n| has_text_where(n, &mut stale)) {
             return;
         }
+        // The document can be in the back, or no command can be under way.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
@@ -513,27 +548,102 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        let (active_changed, waits) = self.poll_fonts_quietly();
-        if active_changed {
-            self.notify_text_tool("text.relayout");
-            self.after_command(None);
+        self.poll_fonts_with_selection_remap(true).1
+    }
+
+    /// History restores its own selected objects. Keep the current Type frame until the
+    /// history notification places its caret in the restored text. An ordinary batch that
+    /// fails can still need the story range from before this poll.
+    pub(super) fn poll_fonts_before_command(&mut self, id: &str, params: &Value) -> Option<HistoryFontPoll> {
+        // An ordinary batch starts with the same font-poll contract as its first step.
+        // Discarded previews retain their existing font polling path.
+        let history_command =
+            if id == "command.batch" && matches!(params.get("discard"), None | Some(Value::Null | Value::Bool(false))) && params["preview"].is_null()
+            {
+                params["commands"].as_array().and_then(|steps| steps.first()).and_then(|step| step["command"].as_str()).unwrap_or(id)
+            } else {
+                id
+            };
+        let restoring_history = match history_command {
+            "edit.undo" => cmd::can_undo(self).is_ok(),
+            "edit.redo" => cmd::can_redo(self).is_ok(),
+            _ => false,
+        };
+        if !restoring_history {
+            self.poll_fonts();
+            return None;
         }
-        waits
+        let before = if id == "command.batch" {
+            self.active().and_then(|st| cmd::font_reflow_selection(self).map(|range| HistoryFontPoll { document: st.uid, range }))
+        } else {
+            None
+        };
+        let (changed, _) = self.poll_fonts_with_selection_remap(false);
+        before.filter(|_| changed)
+    }
+
+    /// The history-first batch's initial font poll survives even if its steps fail.
+    pub(super) fn restore_font_selection_after_failed_history_poll(&mut self, poll: HistoryFontPoll) {
+        if self.active().is_some_and(|st| st.uid == poll.document) {
+            let lost = cmd::restore_font_reflow_selection(self, Some(poll.range));
+            self.after_command(None);
+            self.note_font_reflow_selection_loss(lost);
+        }
+    }
+
+    fn poll_fonts_with_selection_remap(&mut self, remap_selection: bool) -> (bool, bool) {
+        // A batch can close a document temporarily and then restore it. Once it has ended,
+        // forget pending warnings for documents that really closed.
+        if self.batch_stash.is_none() {
+            self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
+        }
+        let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
+        self.note_font_reflow_selection_loss(selection_lost);
+        (changed, waits)
+    }
+
+    fn note_font_reflow_selection_loss(&mut self, selection_lost: bool) {
+        if selection_lost && let Some(uid) = self.active().map(|st| st.uid) {
+            log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
+            self.font_reflow_selection_lost.insert(uid);
+        }
+    }
+
+    /// Poll the font layout and report a selection that could not follow the reflowed text, so the
+    /// window's automatic polling can show the same warning as Refresh Font List.
+    pub fn poll_fonts_with_warning(&mut self) -> (bool, Option<&'static str>) {
+        let waits = self.poll_fonts();
+        let selection_lost = self.active().map(|st| st.uid).is_some_and(|uid| self.font_reflow_selection_lost.remove(&uid));
+        (waits, selection_lost.then_some(cmd::FONT_REFLOW_SELECTION_WARNING))
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
     /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
+        let (changed, waits, _) = self.poll_fonts_inner(false, false);
+        (changed, waits)
+    }
+
+    fn poll_fonts_inner(&mut self, notify: bool, remap_selection: bool) -> (bool, bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
-            return (false, false);
+            return (false, false, false);
         }
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
-            return (false, true);
+            return (false, true, false);
         }
-        let measured = self.measure_type_in_fonts_now(true);
+        let before = remap_selection.then(|| cmd::font_reflow_selection(self)).flatten();
+        let (active_changed, waits) = self.measure_type_in_fonts_now(true);
         self.follow_bookmarks();
-        measured
+        let selection_lost = if active_changed && notify {
+            self.notify_text_tool("text.relayout");
+            let lost = cmd::restore_font_reflow_selection(self, before);
+            self.after_command(None);
+            lost
+        } else {
+            false
+        };
+        (active_changed, waits, selection_lost)
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
@@ -763,6 +873,7 @@ impl Session {
         // In a batch, the jobs are dropped when the batch ends without an error.
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
+            self.font_reflow_selection_lost.remove(&uid);
         }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
@@ -819,6 +930,8 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
 /// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
 /// when none differs, the document is left as it is, marked measured.
 fn measure_document(st: &mut DocState, now: u64) -> bool {
+    // Outside a command, or for a document in the back, the limit set is not this document's.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
     let mut trees = vec![];
     for (i, tree) in text_trees(&st.doc).enumerate() {
         let mut tree = tree.clone();

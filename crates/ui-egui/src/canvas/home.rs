@@ -15,19 +15,21 @@ use super::{Ui, VectorcraftApp, json};
 /// The presets the Home screen offers as templates (`file.newPresets`).
 const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844", "Postcard", "Social Square Post 1080×1080"];
 
-/// Home offers built-in templates. Saved presets keep their ordinary name lookup without replacing these cards.
+/// Resolve a built-in card independently of any saved preset with the same name.
 fn builtin_template(session: &vectorcraft_engine::Session, name: &str) -> Option<(&'static str, vectorcraft_engine::cmd::newdoc::DocSettings)> {
     use vectorcraft_engine::cmd::newdoc;
 
-    newdoc::CATEGORIES.iter().find_map(|(category, ..)| {
-        let preset = newdoc::category(session, category)?.into_iter().find(|preset| preset.name == name)?;
-        Some((*category, preset))
-    })
+    let (category, ..) = newdoc::CATEGORIES.iter().find(|(_, _, _, presets)| presets.iter().any(|(preset, ..)| *preset == name))?;
+    let preset = newdoc::category(session, category)?.into_iter().find(|preset| preset.name == name)?;
+    Some((*category, preset))
 }
 
 /// The id of the card after the presets, More Settings, which opens the New Document dialog (`file.newDialog`) for a
 /// custom size and units. No preset in `TEMPLATES` has this name.
 const NEW_DIALOG_CARD: &str = "file.newDialog";
+
+/// Saved cards have distinct IDs even when their names match built-in cards or More Settings.
+const SAVED_CARD_PREFIX: &str = "saved:";
 
 /// The Learn cards across a full-width column, and across a narrower one.
 const FOUR: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 4];
@@ -47,6 +49,12 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .filter_map(|name| builtin_template(&app.session, name))
         .map(|(_, s)| Template::new(s.name.clone(), s.name.clone(), s.size_label()).page(s.width, s.height))
         .collect();
+    // New Document's Saved presets are also quick-start cards, with their own identity and label.
+    if let Some(saved) = vectorcraft_engine::cmd::newdoc::category(&app.session, "Saved") {
+        templates.extend(saved.into_iter().map(|s| {
+            Template::new(format!("{SAVED_CARD_PREFIX}{}", s.name), format!("{} ({})", s.name, tl!("Saved")), s.size_label()).page(s.width, s.height)
+        }));
+    }
     // The card shows an upright page, as Letter's does; the dialog it opens sets the size.
     templates.push(Template::new(NEW_DIALOG_CARD, tl!("More Settings"), tl!("Custom size and units")).page(612.0, 792.0));
     let mut links = vec![];
@@ -114,6 +122,10 @@ fn run_action(app: &mut VectorcraftApp, action: StartAction) {
         StartAction::OpenRecent(path) => drop(crate::io::open_reporting(app, &path.to_string_lossy())),
         StartAction::UseTemplate(name) if name == NEW_DIALOG_CARD => run(app, "file.newDialog", json!({})),
         StartAction::UseTemplate(name) => {
+            if let Some(saved) = name.strip_prefix(SAVED_CARD_PREFIX) {
+                run(app, "file.new", json!({ "preset": saved, "presetCategory": "Saved" }));
+                return;
+            }
             let params = match builtin_template(&app.session, &name) {
                 Some((category, _)) => json!({ "preset": name, "presetCategory": category }),
                 None => json!({ "preset": name }),
@@ -151,10 +163,10 @@ fn learn(ui: &mut Ui, pressed: &mut Option<(&'static str, serde_json::Value)>) {
             for skill in SKILLS {
                 let card = Stack::new().surface(SurfaceKind::Raised).pad(Pad::Regular).gap(Gap::Stack).fill_width();
                 let _ = card.show(ui, |ui, _| {
-                    let _ = Text::new(skill.title).role(TypeRole::BodyStrong).show(ui);
+                    let _ = Text::new(tl!(skill.title)).role(TypeRole::BodyStrong).show(ui);
                     let _ = Stack::new().gap(Gap::PageLink).show(ui, |ui, _| {
                         for t in skill.tutorials {
-                            if clicked(&Link::new(t.title).id_salt(t.id).show(ui)) {
+                            if clicked(&Link::new(tl!(t.title)).id_salt(t.id).show(ui)) {
                                 tutorial = Some(t.id);
                             }
                         }

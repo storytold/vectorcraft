@@ -40,17 +40,44 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
 }
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
-/// Batch results follow the order of the commands in `params`. Return the warnings with their command ID.
+/// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
+/// Batch results follow the order of the commands in `params`. Return the warnings with their first command ID.
 fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
     match id {
-        "command.batch" => reply_warnings(id, v).map(|warnings| (warnings, id)).or_else(|| {
-            let results = v.get("results")?.as_array()?;
-            let steps = params.get("commands")?.as_array()?;
-            results.iter().zip(steps).find_map(|(result, step)| {
+        "command.batch" => {
+            let mut first = reply_warnings(id, v).map(|warnings| (warnings, id));
+            let (Some(results), Some(steps)) = (v["results"].as_array(), params["commands"].as_array()) else {
+                return first;
+            };
+            // An automatically reported font-selection warning stands beside the batch's first
+            // step warning. A batch's own warning still takes precedence over its steps.
+            let font_reselection = "The selected characters moved to another frame when the fonts changed. Select them again.";
+            let pending_font_warning =
+                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(font_reselection) && warnings.as_slice() == [font_reselection]);
+            for (result, step) in results.iter().zip(steps) {
                 let source_id = step["command"].as_str().unwrap_or_default();
-                reply_warnings(source_id, result).map(|warnings| (warnings, source_id))
-            })
-        }),
+                match &mut first {
+                    None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
+                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles") => {
+                        for note in reply_warnings(source_id, result).into_iter().flatten() {
+                            if !warnings.contains(&note) {
+                                warnings.push(note);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((pending, source_id)) = pending_font_warning {
+                let (warnings, _) = first.get_or_insert_with(|| (Vec::new(), source_id));
+                for note in pending {
+                    if !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
+                }
+            }
+            first
+        }
         "plugin.panelEvent" => panels::command_warnings(v).map(|warnings| (warnings, id)),
         _ => reply_warnings(id, v).map(|warnings| (warnings, id)),
     }
@@ -104,6 +131,64 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
         let reply = json!({"results": [preview_result, result]});
         assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_vec(), id)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_status_keeps_a_later_font_reselection_warning() {
+    use serde_json::json;
+
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let params = json!({"commands": [
+        {"command": "dataset.select"},
+        {"command": "text.rescanFonts"},
+        {"command": "text.addFontFiles"},
+        {"command": "object.expand"}
+    ]});
+    let mut reply = json!({"results": [
+        {"warning": "Data Set 1 was applied"},
+        {"families": 1, "faces": 1, "warning": warning},
+        {"copied": [], "warning": warning},
+        {"warning": "Unrelated later warning"}
+    ]});
+    let expected = vec!["Data Set 1 was applied", warning];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+
+    reply["warning"] = json!("Batch warning");
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Batch warning", warning], "command.batch")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
+    use serde_json::json;
+
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let params = json!({"commands": [
+        {"command": "dataset.select"},
+        {"command": "object.expand"},
+        {"command": "text.rescanFonts"}
+    ]});
+    let mut reply = json!({"warning": warning, "results": [
+        {"warning": "Data Set 1 was applied"},
+        {"warning": "Unrelated later warning"},
+        {"warning": warning}
+    ]});
+    let expected = vec!["Data Set 1 was applied", warning];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+
+    reply["results"] = json!([{}, {}, {}]);
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "command.batch")));
+    reply["results"][0] = json!({"warning": warning});
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "dataset.select")));
 }
 
 #[cfg(test)]
@@ -295,7 +380,11 @@ impl VectorcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         if self.font_preview_owner.is_some() {
+            if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
+                panels::character::check_panel_preview_text_range(self)?;
+            }
             let dismiss = match id {
+                "edit.cut" if self.session.tool_wants_text() => false,
                 "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
                 // The font menu can resize its own sample rows while a preview is active.
                 "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
@@ -334,12 +423,14 @@ impl VectorcraftApp {
         let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result
@@ -613,7 +704,7 @@ impl VectorcraftApp {
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
-                // commands' warnings in the step results; show the first when the reply has none.
+                // commands' warnings in the step results; keep a font refresh's request to reselect too.
                 self.report_command_reply_status(id, &params, v, status_sets, omitted_draft);
             }
         }

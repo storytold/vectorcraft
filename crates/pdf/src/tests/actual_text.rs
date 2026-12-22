@@ -3,7 +3,7 @@
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use vectorcraft_doc::{NodeKind, TextObject};
 
-fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
+pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
     let mut bytes = format!("<< /Length {} {entries} >>\nstream\n", content.len()).into_bytes();
     bytes.extend_from_slice(content);
     bytes.extend_from_slice(b"\nendstream");
@@ -332,5 +332,199 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(plain(&report), expected);
         assert!(texts(&report).iter().all(|text| text.vertical));
+    }
+}
+
+/// The glyph id of `c` in Source Serif 4 and its advance in thousandths of an em. The fixtures
+/// below embed that font under a name that isn't installed, so its glyphs go into a font kept with
+/// the document.
+fn kept_glyph(c: char) -> (u32, f64) {
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, Size};
+    let font = skrifa::FontRef::new(crate::tests::live_text::SOURCE_SERIF).unwrap();
+    let glyph = font.charmap().map(c).unwrap();
+    let advance = font.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(glyph).unwrap();
+    let em = font.metrics(Size::unscaled(), LocationRef::default()).units_per_em;
+    (glyph.to_u32(), f64::from(advance) * 1000.0 / f64::from(em))
+}
+
+/// A page showing `content` in Source Serif 4 ([`kept_glyph`]) as a TrueType font with
+/// WinAnsiEncoding.
+fn kept_pdf(content: &str) -> Vec<u8> {
+    let widths = (32u8..=126).map(|c| kept_glyph(char::from(c)).1.to_string()).collect::<Vec<_>>().join(" ");
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
+    );
+    let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
+    custom_pdf(content, font.as_bytes(), "", &[descriptor, stream("", &crate::tests::live_text::uninstalled_serif())])
+}
+
+/// A page showing `content` in Source Serif 4 ([`kept_glyph`]) written vertically (a Type 0 font,
+/// Identity-V, glyph ids as CIDs), whose ToUnicode map names the glyphs of `a` and `b` both as `a`.
+fn kept_vertical_pdf(content: &str) -> Vec<u8> {
+    let mappings = format!("<{:04X}> <0061> <{:04X}> <0061>", kept_glyph('a').0, kept_glyph('b').0);
+    kept_cid_pdf(content, "Identity-V", 2, &mappings)
+}
+
+fn kept_cid_pdf(content: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
+    let font =
+        format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
+    let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
+    let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
+    let map = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
+    );
+    let extra = [descendant, descriptor, stream("", &crate::tests::live_text::uninstalled_serif()), stream("", map.as_bytes())];
+    custom_pdf(content, font.as_bytes(), "", &extra)
+}
+
+/// The union of the bounds of the paths `report` imported.
+fn path_ink(report: &ImportReport) -> Option<kurbo::Rect> {
+    let mut ink: Option<kurbo::Rect> = None;
+    report.document.walk(|node| {
+        if matches!(node.kind, NodeKind::Path { .. })
+            && let Some(b) = node.geometric_bounds()
+        {
+            ink = Some(ink.map_or(b, |i| i.union(b)));
+        }
+    });
+    ink
+}
+
+/// `bytes` imported as type and as outlines: the type came in as the outlines of every glyph, where
+/// the file draws them, with the glyph conflict warning.
+fn assert_kept_as_outlines(bytes: &[u8]) {
+    let report = import_with_report(bytes, &ImportOptions::default()).unwrap();
+    assert!(texts(&report).is_empty(), "no type: {:?}", plain(&report));
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    let reference = import_with_report(bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let (got, want) = (path_ink(&report).unwrap(), path_ink(&reference).unwrap());
+    let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+    assert!(off < 0.25, "{got:?} is {off} pt from the file's {want:?}");
+}
+
+/// In a font kept with the document, a glyph of a span drawn on a line after the one its
+/// ActualText went to draws characters that are on that earlier line: type on its own line
+/// couldn't draw it, so that line comes in as outlines, type after the span included.
+#[test]
+fn a_spans_glyph_on_a_later_line_keeps_its_outline_in_a_kept_font() {
+    assert_kept_as_outlines(&kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj 0 -40 Td (b) Tj EMC (c) Tj"));
+}
+
+#[test]
+fn a_tagged_ligature_stays_as_outlines_when_the_kept_font_has_only_its_letters() {
+    let f = kept_glyph('f').0;
+    let i = kept_glyph('i').0;
+    let ligature = kept_glyph('\u{FB01}').0;
+    let mappings = format!("<{f:04X}> <0066> <{i:04X}> <0069> <{ligature:04X}> <00660069>");
+    let content = format!("<{f:04X}{i:04X}> Tj 0 -60 Td /Span << /ActualText (fi) >> BDC <{ligature:04X}> Tj EMC");
+    let report = import_with_report(&kept_cid_pdf(&content, "Identity-H", 3, &mappings), &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "fi", "only the separate letters stay editable");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the ligature keeps its ink");
+}
+
+/// A span whose ActualText names a letter its glyphs never draw goes on, after a line break, with
+/// only a blank glyph: the line its ActualText went to comes in as outlines, while type after the
+/// span on the later line, which holds none of the ActualText, stays type.
+#[test]
+fn undrawn_actual_text_outlines_only_its_own_line_in_a_kept_font() {
+    let report =
+        import_with_report(&kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj 0 -40 Td ( ) Tj EMC (c) Tj"), &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "c", "the later line stays type");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the first line's outlines");
+}
+
+/// A line whose only glyph is a space under ActualText naming a letter, in a font kept with the
+/// document, draws nothing in the file: it comes in as nothing, with the glyph conflict warning,
+/// instead of as type that draws the letter. The line before it stays type.
+#[test]
+fn a_blank_glyph_under_actual_text_naming_a_letter_draws_nothing_in_a_kept_font() {
+    let report = import_with_report(&kept_pdf("(a) Tj 0 -40 Td /Span << /ActualText (a) >> BDC ( ) Tj EMC"), &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "a", "only the first line is type");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert_eq!(path_ink(&report), None, "the blank glyph has no outline");
+}
+
+#[test]
+fn unpainted_replacement_glyphs_do_not_supply_ink() {
+    let bytes = kept_pdf("/Span << /ActualText (a) >> BDC ( ) Tj 3 Tr (a) Tj EMC");
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert!(texts(&report).is_empty(), "the visible artwork is blank");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert_eq!(path_ink(&report), None);
+}
+
+#[test]
+fn a_leading_blank_does_not_move_the_first_painted_actual_text_character() {
+    let options = ImportOptions::default();
+    let reference = import_with_report(&kept_pdf("( ab) Tj"), &options).unwrap();
+    let tagged = import_with_report(&kept_pdf("/Span << /ActualText (ab) >> BDC ( ab) Tj EMC"), &options).unwrap();
+    assert_eq!(plain(&tagged), "ab");
+    let distance = (character_origin(&reference, 'a') - character_origin(&tagged, 'a')).hypot();
+    assert!(distance < 0.05, "the first painted glyph moved {distance} pt");
+}
+
+/// `TJ` adjustments between the glyphs of a span whose ActualText names their characters, in a
+/// font kept with the document, space the type as they do without the span: each character takes
+/// its own spacing.
+#[test]
+fn spacing_within_a_matching_span_is_kept_in_a_kept_font() {
+    // The tracking after `a` and after `b`, which places `b` and `c` (the tracking after the last
+    // character places nothing).
+    let tracking = |content: &str| {
+        let report = import_with_report(&kept_pdf(content), &ImportOptions::default()).unwrap();
+        let texts = texts(&report);
+        assert_eq!(texts.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["abc"], "{content}");
+        assert!(texts.iter().all(|t| t.file_fonts.is_some()), "{content}: in the kept font");
+        texts.iter().flat_map(|t| &t.runs).flat_map(|r| r.text.chars().map(|_| r.style.tracking)).take(2).collect::<Vec<f64>>()
+    };
+    let untagged = tracking("[(a) -60 (b) -150 (c)] TJ");
+    assert!(untagged.len() == 2 && (untagged[1] - untagged[0]).abs() > 50.0, "the adjustments differ: {untagged:?}");
+    let tagged = tracking("/Span << /ActualText (abc) >> BDC [(a) -60 (b) -150 (c)] TJ EMC");
+    assert!(tagged.len() == untagged.len(), "{tagged:?}");
+    for (t, u) in tagged.iter().zip(&untagged) {
+        assert!((t - u).abs() < 5.0, "{tagged:?} within the span, {untagged:?} without it");
+    }
+}
+
+/// A vertical line in a font kept with the document that the kept font can't draw (two glyphs for
+/// one character, or a span's glyph for another character than its ActualText names) comes in as
+/// the outlines of its upright glyphs, filled, or filled and stroked.
+#[test]
+fn a_vertical_line_the_kept_font_cannot_draw_keeps_its_outlines() {
+    let (a, b) = (kept_glyph('a').0, kept_glyph('b').0);
+    // The union of the bounds of the paths filled, and of those stroked.
+    let painted = |bytes: &[u8]| {
+        let report = import_with_report(bytes, &ImportOptions::default()).unwrap();
+        let (mut filled, mut stroked): (Option<kurbo::Rect>, Option<kurbo::Rect>) = (None, None);
+        report.document.walk(|node| {
+            if let (NodeKind::Path { .. }, Some(b)) = (&node.kind, node.geometric_bounds()) {
+                if node.appearance.fill().is_some() {
+                    filled = Some(filled.map_or(b, |f| f.union(b)));
+                }
+                if node.appearance.stroke().is_some() {
+                    stroked = Some(stroked.map_or(b, |s| s.union(b)));
+                }
+            }
+        });
+        (filled, stroked)
+    };
+    for mode in ["0", "2"] {
+        for content in [format!("{mode} Tr <{a:04X}{b:04X}> Tj"), format!("{mode} Tr /Span << /ActualText (b) >> BDC <{a:04X}> Tj EMC")] {
+            let bytes = kept_vertical_pdf(&format!("0 0 1 RG 1 w {content}"));
+            assert_kept_as_outlines(&bytes);
+            let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let all = path_ink(&report);
+            let (filled, stroked) = painted(&bytes);
+            let close = |a: Option<kurbo::Rect>, b: Option<kurbo::Rect>| match (a, b) {
+                (Some(a), Some(b)) => (a.x0 - b.x0).abs().max((a.x1 - b.x1).abs()).max((a.y0 - b.y0).abs()).max((a.y1 - b.y1).abs()) < 0.01,
+                (a, b) => a == b,
+            };
+            assert!(close(filled, all), "{content}: every glyph filled: {filled:?} of {all:?}");
+            let want = if mode == "2" { all } else { None };
+            assert!(close(stroked, want), "{content}: every glyph stroked as the file strokes it, or none: {stroked:?} of {want:?}");
+        }
     }
 }

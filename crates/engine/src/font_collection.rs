@@ -93,8 +93,11 @@ pub fn export_collection(session: &crate::Session, format: &str, documents: Opti
     Ok(FontCollection { bytes, documents, styles })
 }
 
-pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+/// Checks the format, `acknowledgeLoss` and `documents` that `p` gives, as the command does before
+/// it reads any drawing, and returns the format and the listed drawing indices.
+fn options(p: &Value) -> crate::Result<(&str, Option<Vec<usize>>)> {
     let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(CMD, "Specify a font collection format."))?;
+    face_format(format).map_err(|e| bad(CMD, e))?;
     if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(CMD, "acknowledgeLoss must be a boolean."));
     }
@@ -116,6 +119,16 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             Ok(indices)
         })
         .transpose()?;
+    Ok((format, documents))
+}
+
+/// Checks the options a batch step gives before the batch opens a source file or selects a data set.
+pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
+    options(p).map(|_| ())
+}
+
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    let (format, documents) = options(p)?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
         crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
@@ -135,7 +148,11 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     }
     let collection = export_collection(session, format, documents.as_deref()).map_err(|e| bad(CMD, e))?;
     let styles: Vec<_> = collection.styles.iter().map(|style| style.label()).collect();
-    fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))
+    let result = fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))?;
+    if path.is_some() {
+        session.journal_query();
+    }
+    Ok(result)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -195,6 +212,40 @@ mod tests {
         assert_eq!(names, ["Poster Regular", "Poster Bold"]);
         assert_ne!(faces[0].1, 0);
         assert_eq!(faces[0].1, faces[1].1, "identical outlines share one glyf table");
+        Ok(())
+    }
+
+    #[test]
+    fn only_successful_collection_file_exports_are_recorded_as_actions() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "regular")?;
+        drawing(&mut session, "Poster", "bold")?;
+        drawing(&mut session, "Other", "regular")?;
+        drawing(&mut session, "Other", "bold")?;
+        session.set_active(0);
+        let folder = vectorcraft_testkit::TempDir::new("font-collection-journal");
+        let start = session.journal.len();
+        let mut params = json!({"format": "ttc", "documents": [0, 1]});
+
+        assert!(session.execute(CMD, &params)?["dataBase64"].is_string());
+        assert!(session.journal_for_action(start).is_empty());
+
+        params["path"] = json!(folder.join("missing").join("poster.ttc"));
+        assert!(session.execute(CMD, &params).is_err());
+        assert!(session.journal_for_action(start).is_empty());
+
+        let path = folder.join("poster.ttc");
+        params["path"] = json!(path);
+        session.execute(CMD, &params)?;
+        assert!(path.is_file());
+        let step = json!({"format": "ttc", "path": path});
+        assert_eq!(session.journal_for_action(start), [(CMD.to_owned(), step.clone())], "the step leaves out the drawing indices");
+
+        // Played with a drawing of another family active, the step exports that family.
+        session.set_active(3);
+        assert_eq!(session.execute(CMD, &step)?["documents"], json!([2, 3]));
+        let names: Vec<_> = faces(&std::fs::read(&path).map_err(|e| bad(CMD, e.to_string()))?).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Other Regular", "Other Bold"]);
         Ok(())
     }
 

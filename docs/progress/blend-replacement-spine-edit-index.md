@@ -1,0 +1,1 @@
+After Replace Spine, Direct Selection and spine commands now address the anchors and segments the current spine displays. If the first edit pins a key by splitting a segment, the edit still reaches the original anchor or the segment portion under the pointer. A regression covers a three-key blend whose middle key inserts a point before the anchor moved.
