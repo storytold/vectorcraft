@@ -302,7 +302,7 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
     let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(d.artboards.first().map(|a| a.rect));
     let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
-    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = d.layers.first().map(|l| l.id);
     d.insert(layer, usize::MAX, node)?;
     d.title = fileio::file_name(name);
@@ -906,8 +906,22 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 }
 
 /// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
-pub(crate) fn transformed(mut node: Node, m: Affine) -> Node {
-    node.transform(m, Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() });
+pub(crate) fn transformed(node: Node, m: Affine) -> Node {
+    transform_art(node, m, false)
+}
+
+/// `node` moved and scaled by `m` as placed art: its unlinked opacity masks go along too.
+pub(crate) fn placed(node: Node, m: Affine) -> Node {
+    transform_art(node, m, true)
+}
+
+fn transform_art(mut node: Node, m: Affine, include_unlinked_masks: bool) -> Node {
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() };
+    if include_unlinked_masks {
+        vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
+    } else {
+        node.transform(m, scaling);
+    }
     adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
     node
 }
@@ -1389,7 +1403,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
-        let mut node = transformed(build(d, loaded, link)?, m);
+        let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
