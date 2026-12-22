@@ -102,20 +102,32 @@ fn overlapping_bars_stay_together_and_a_kerned_neighbor_stays_separate() {
 fn an_insufficient_edge_budget_discards_crossing_bars() {
     let bar = Rect::new(0.0, 8.0, 20.0, 13.0).to_path(0.1);
     let stem = Rect::new(8.0, 0.0, 13.0, 30.0).to_path(0.1);
-    let mut edge_budget = 1;
-    let (groups, limited) = join_overlapping_groups(vec![bar, stem], &mut edge_budget).unwrap();
-    assert!(groups.is_empty());
-    assert!(limited);
+    let flatten_cost = (bar.elements().len() + stem.elements().len()) * 8;
+    for mut edge_budget in [1, flatten_cost + 1] {
+        let (groups, limited) = join_overlapping_groups(vec![bar.clone(), stem.clone()], &mut edge_budget).unwrap();
+        assert!(groups.is_empty());
+        assert!(limited);
+        assert_eq!(edge_budget, 1);
+    }
 }
 
 #[test]
 fn letters_skips_the_entire_compound_when_the_edge_budget_runs_out() {
-    let mut compound = Rect::new(0.0, 8.0, 20.0, 13.0).to_path(0.1);
+    // Subdivide one edge so this bar alone costs more to flatten than the budget holds.
+    let mut compound = BezPath::new();
+    compound.move_to((0.0, 8.0));
+    for step in 1..=64 {
+        compound.line_to((20.0 * f64::from(step) / 64.0, 8.0));
+    }
+    compound.line_to((20.0, 13.0));
+    compound.line_to((0.0, 13.0));
+    compound.close_path();
     compound.extend(kurbo::Ellipse::new((28.0, 15.0), (10.0, 15.0), 0.0).to_path(0.1));
     compound.extend(Rect::new(8.0, 0.0, 13.0, 30.0).to_path(0.1));
-    let separate = kurbo::Circle::new((60.0, 15.0), 10.0).to_path(0.1);
+    let mut separate = Rect::new(60.0, 8.0, 80.0, 13.0).to_path(0.1);
+    separate.extend(Rect::new(68.0, 0.0, 73.0, 30.0).to_path(0.1));
     let expected = LetterShape::of(&separate, true).unwrap();
-    let (read, truncated) = letters_with_edge_budget(&[piece(1, compound, None), piece(2, separate, None)], 1).unwrap();
+    let (read, truncated) = letters_with_edge_budget(&[piece(1, compound, None), piece(2, separate, None)], 256).unwrap();
     assert!(truncated);
     assert_eq!(read, [expected]);
 }

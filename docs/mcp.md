@@ -20911,7 +20911,7 @@ document.
   the largest difference listed. Families past that difference are not listed.
 - `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,
   the first 512 letter parts, or the first 64 different shapes compared. It is also true when splitting or measuring
-  a path hits a limit.
+  a path hits a limit. A compound path past the edge limit is left out.
 - At least three different letters are needed. With fewer, and when no family looks alike, `fonts` is empty.
 - A family whose letters look the same as those of another one is not in the table: the family made for Latin text,
   then the one with the shorter name, stands for both.

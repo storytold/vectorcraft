@@ -150,7 +150,6 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
         }
         let estimate = groups[i].elements().len().saturating_mul(8);
         let Some(remaining) = edge_budget.checked_sub(estimate) else {
-            *edge_budget = 0;
             return Ok(None);
         };
         *edge_budget = remaining;
@@ -209,7 +208,6 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
                 };
                 let scan = a_edges.len() + b_edges.len();
                 if scan > *edge_budget {
-                    *edge_budget = 0;
                     return Ok((vec![], true));
                 }
                 *edge_budget -= scan;
