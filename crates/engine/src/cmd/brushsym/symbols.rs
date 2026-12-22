@@ -692,16 +692,13 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Resu
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those
 /// without effects (Expand Appearance bakes the others), with no effects on their fills and
 /// strokes, not in perspective, and whose symbol `d` holds. The instances in blends, repeats and
-/// Intertwine groups are left to Expand, which turns those into plain groups. An instance that is a
-/// clipping path or in one is left out: it adds nothing to the region ([`Node::clip_shapes`]), and
-/// its art would. Those in an envelope under `roots` are not: Expand makes the envelope the
-/// distorted art of its instances, and the Fill and Stroke options reach that art.
+/// Intertwine groups are left to Expand, which turns those into plain groups. The instances that
+/// add nothing to a clipping region ([`InstanceClip`]) are left out: their art would add to it.
 pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    /// `clips`: whether `n` is a clipping path or in one, `None` in an envelope.
-    fn collect(d: &Document, n: &Node, clips: Option<bool>, out: &mut Vec<NodeId>) {
+    fn collect(d: &Document, n: &Node, clip: InstanceClip, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                if clips != Some(true)
+                if !clip.adds_nothing
                     && n.appearance.effects.is_empty()
                     && n.appearance.items.iter().all(|i| i.effects().is_empty())
                     && n.projection().is_none()
@@ -712,19 +709,64 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
             }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {}
             _ => {
-                let clips = clips.filter(|_| !matches!(n.kind, NodeKind::Envelope { .. }));
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    // The art that a clip group in a clipping path clips is not in the clipping path.
-                    collect(d, c, clips.map(|clips| if n.clips() { i == 0 } else { clips }), out);
+                    collect(d, c, clip.child(n, i), out);
                 }
             }
         }
     }
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, Some(crate::cmd::flatten::in_clipping_path(d, n.id)), &mut out);
+        collect(d, n, InstanceClip::of(d, n.id), &mut out);
     }
     out
+}
+
+/// An instance that is a clipping path or in one adds nothing to the clipping region
+/// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
+/// clipping path. Every instance in an envelope that is a clipping path or in one adds nothing.
+/// Any other envelope draws the art of all its instances, so once expansion enters it, every
+/// instance contributes art. The outermost envelope decides.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstanceClip {
+    pub(crate) adds_nothing: bool,
+    in_envelope: bool,
+    above: Option<bool>,
+}
+
+impl InstanceClip {
+    /// The place of object `id` of `d`.
+    pub(crate) fn of(d: &Document, id: NodeId) -> Self {
+        let mut clip = Self::default();
+        let Some(path) = d.index_path(id) else { return clip };
+        let Some((&layer, rest)) = path.split_first() else { return clip };
+        let Some(mut n) = d.layers.get(layer) else { return clip };
+        for &index in rest {
+            if matches!(n.kind, NodeKind::Envelope { .. }) && clip.above.is_none() {
+                clip.above = Some(clip.adds_nothing);
+                clip.in_envelope = clip.adds_nothing;
+            }
+            clip = clip.clip_child(n, index);
+            let Some(child) = n.children().and_then(|children| children.get(index)) else { return Self::default() };
+            n = child;
+        }
+        clip
+    }
+
+    /// The place of child `index` of `n`, which is at this place.
+    pub(crate) fn child(self, n: &Node, index: usize) -> Self {
+        if self.in_envelope {
+            return self;
+        }
+        if matches!(n.kind, NodeKind::Envelope { .. }) {
+            return Self { in_envelope: true, adds_nothing: self.above.unwrap_or(self.adds_nothing), ..self };
+        }
+        self.clip_child(n, index)
+    }
+
+    fn clip_child(self, n: &Node, index: usize) -> Self {
+        if !self.in_envelope && n.clips() { Self { adds_nothing: index == 0, ..self } } else { self }
+    }
 }
 
 /// How many objects [`break_links`] and [`expand_instances_under`] may make at once.

@@ -350,11 +350,19 @@ pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: 
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
 /// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
 /// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
-/// effect that the distorted content replaces could not be applied in full.
+/// effect that the distorted content replaces could not be applied in full. In an envelope that is a
+/// clipping path or in one, the symbol instances add nothing to the region: they stay instances,
+/// undistorted.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    let doc = &*d;
+    // Without the symbols' art, evaluation keeps the instances.
+    let without_symbols = crate::cmd::brushsym::InstanceClip::of(d, id).child(&n, 0).adds_nothing.then(|| {
+        let mut doc = d.clone();
+        doc.symbols.clear();
+        doc
+    });
+    let doc = without_symbols.as_ref().unwrap_or(d);
     let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
         .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;

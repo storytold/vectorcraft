@@ -44,6 +44,13 @@ fn path_boxes(n: &Node) -> Vec<Rect> {
     out
 }
 
+/// How many symbol instances are in `n`, itself included.
+fn instances_under(n: &Node) -> usize {
+    let mut count = 0;
+    n.walk(&mut |c| count += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+    count
+}
+
 fn close(a: Rect, b: Rect) -> bool {
     [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(x, y)| (x - y).abs() < 1e-6)
 }
@@ -171,28 +178,128 @@ fn an_instance_in_a_clipping_path_stays_an_instance() {
     }
 }
 
-/// Expand makes an envelope in a clipping path the distorted art of its instances, so the Stroke
-/// option counts the strokes in that art.
+/// In a clip group inside a repeat that is a clipping path, only the clipping path adds to the
+/// region, so an instance there stays an instance and one among the art it clips expands.
 #[test]
-fn the_stroke_option_counts_the_instances_of_an_envelope_in_a_clipping_path() {
+fn a_selected_instance_in_a_nested_clip_group_in_a_clipping_repeat() {
+    use vectorcraft_doc::pattern::RepeatSpec;
+    for select_clipping in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids = [rect(&mut s, 50.0, 50.0, 20.0, 20.0), rect(&mut s, 80.0, 50.0, 20.0, 20.0)];
+        s.select(|_, sel| sel.set(ids)).unwrap();
+        let clipping = NodeId(s.execute("symbol.new", &json!({"name": "Pair"})).unwrap()["id"].as_u64().unwrap());
+        let clipped = NodeId(s.execute("symbol.place", &json!({"name": "Pair", "x": 200, "y": 60})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Clip", |d, sel| {
+            let layer = d.layers[0].id;
+            let (path, art) = (d.remove(clipping)?, d.remove(clipped)?);
+            let mut source = Node::group(d.alloc_id(), vec![path, art]);
+            source.set_clips(true);
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![source.into()], 90.0, 0.0)));
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Default::default());
+            let mut group = Node::group(d.alloc_id(), vec![repeat.into(), art.into()]);
+            group.set_clips(true);
+            d.insert(Some(layer), 0, group)?;
+            sel.set([if select_clipping { clipping } else { clipped }]);
+            Ok(())
+        })
+        .unwrap();
+        let result = s.execute("object.expand", &json!({"fill": false, "stroke": false}));
+        if select_clipping {
+            assert!(result.is_err());
+            assert!(is_instance(&s, clipping));
+        } else {
+            result.unwrap();
+            assert!(matches!(s.doc().unwrap().doc.node(clipped).unwrap().kind, NodeKind::Group { .. }));
+        }
+    }
+}
+
+/// The instances in an envelope that is a clipping path add nothing to the region. Expanding the
+/// envelope keeps them instances, so the region stays the same, and the Stroke option does not count
+/// the strokes in their art.
+#[test]
+fn an_instance_in_an_envelope_in_a_clipping_path_stays_an_instance() {
+    use craft_geom::Shape;
+    for command in ["object.expand", "object.envelope.expand"] {
+        for with_path in [false, true] {
+            let how = format!("{command}, with a path: {with_path}");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            stroked_square(&mut s);
+            let ring = NodeId(s.execute("symbol.new", &json!({"name": "Ring"})).unwrap()["id"].as_u64().unwrap());
+            if with_path {
+                s.edit("Add path", |d, sel| {
+                    let path = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(90.0, 50.0, 110.0, 70.0)), Default::default());
+                    let path = d.insert(Some(d.layers[0].id), 0, path)?;
+                    sel.set([ring, path]);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let envelope = NodeId(s.execute("object.envelope.makeWithWarp", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let holder = s
+                .edit("Clip", |d, sel| {
+                    let layer = d.layers[0].id;
+                    let clipping = d.remove(envelope)?;
+                    let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Default::default());
+                    let mut group = Node::group(d.alloc_id(), vec![clipping, art.into()]);
+                    group.set_clips(true);
+                    let id = d.insert(Some(layer), 0, group)?;
+                    sel.set([id]);
+                    Ok(id)
+                })
+                .unwrap();
+            let region = |s: &Session| {
+                let path = &s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0];
+                vectorcraft_render::effects::clip_outline(path).map(|(region, _)| region.bounding_box())
+            };
+            let info = s.execute("object.expand.info", &json!({})).unwrap();
+            assert_eq!((info["object"].clone(), info["stroke"].clone()), (json!(true), json!(false)), "{how}: {info}");
+            let before = region(&s);
+            assert_eq!(before.is_some(), with_path, "{how}: only the path clips");
+            if command == "object.envelope.expand" {
+                s.select(|_, sel| sel.set([envelope])).unwrap();
+            }
+            s.execute(command, &json!({})).unwrap();
+            let expanded = s.doc().unwrap().doc.node(envelope).unwrap();
+            assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{how}");
+            assert_eq!(instances_under(expanded), 1, "{how}: the instance stays");
+            match (before, region(&s)) {
+                (Some(before), Some(after)) => assert!(close(before, after), "{how}: {before:?} became {after:?}"),
+                (before, after) => assert!(before.is_none() && after.is_none(), "{how}: {before:?} became {after:?}"),
+            }
+        }
+    }
+}
+
+/// An envelope that is not in a clipping path draws the art of an instance that is the clipping path
+/// of a clip group in it, so Expand gives that art.
+#[test]
+fn an_instance_that_clips_inside_an_envelope_expands() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    stroked_square(&mut s);
-    s.execute("symbol.new", &json!({"name": "Ring"})).unwrap();
-    let envelope = NodeId(s.execute("object.envelope.makeWithWarp", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let clipping = square_symbol(&mut s, "Square");
     s.edit("Clip", |d, sel| {
         let layer = d.layers[0].id;
-        let envelope = d.remove(envelope)?;
+        let clipping = d.remove(clipping)?;
         let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Default::default());
-        let mut group = Node::group(d.alloc_id(), vec![envelope, art.into()]);
+        let mut group = Node::group(d.alloc_id(), vec![clipping, art.into()]);
         group.set_clips(true);
         let id = d.insert(Some(layer), 0, group)?;
         sel.set([id]);
         Ok(())
     })
     .unwrap();
-    let info = s.execute("object.expand.info", &json!({})).unwrap();
-    assert_eq!((info["object"].clone(), info["stroke"].clone()), (json!(true), json!(true)), "{info}");
+    let envelope = NodeId(s.execute("object.envelope.makeWithWarp", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.select(|_, sel| sel.set([clipping])).unwrap();
+    assert!(s.execute("object.expand", &json!({"fill": false, "stroke": false})).is_err());
+    assert!(is_instance(&s, clipping));
+    s.select(|_, sel| sel.set([envelope])).unwrap();
+    s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+    let expanded = s.doc().unwrap().doc.node(envelope).unwrap();
+    assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+    assert_eq!(instances_under(expanded), 0);
 }
 
 /// An instance of a dynamic symbol keeps its own appearance changes when Object › Expand turns it

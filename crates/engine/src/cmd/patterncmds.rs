@@ -19,7 +19,7 @@ use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, Pa
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
-use super::brushsym::frame_marker;
+use super::brushsym::{InstanceClip, frame_marker};
 use super::edit::{outermost, selected_roots};
 use super::pathops::Beside;
 use super::{
@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, or in a clipping path (where a symbol instance adds nothing to the region) kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -1183,7 +1183,7 @@ fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     if !ids.is_empty() {
         reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
-        reply["warning"] = json!("Sampled symbol copies in perspective or with visible fill or stroke effects remain linked.");
+        reply["warning"] = json!("Sampled symbol copies in perspective, in a clipping path, or with visible fill or stroke effects remain linked.");
     }
 }
 
@@ -1215,7 +1215,8 @@ impl<'a> RepeatExpansion<'a> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
-        self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
+        let clip = InstanceClip::of(d, id);
+        self.finish_copies(d, &mut art, nested, 0, &mut final_ids, clip)?;
         for id in tracked.values_mut().flatten() {
             *id = final_ids[id];
         }
@@ -1243,12 +1244,22 @@ impl<'a> RepeatExpansion<'a> {
 
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a
     // nested Repeat live, including the sampled paint on its source instances.
-    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize, final_ids: &mut HashMap<NodeId, NodeId>) -> Result<()> {
+    // `clip` is the place of `art`: sampled instances that add nothing to a clipping region
+    // stay linked, since their art would add to it.
+    fn finish_copies(
+        &mut self,
+        d: &mut Document,
+        art: &mut Node,
+        nested: bool,
+        depth: usize,
+        final_ids: &mut HashMap<NodeId, NodeId>,
+        clip: InstanceClip,
+    ) -> Result<()> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }
         let original_id = art.id;
-        let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        let placed_depth = if clip.adds_nothing { depth } else { super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)? };
         if placed_depth != depth {
             // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
             mark_materialized_samples(art, self.placed);
@@ -1275,8 +1286,11 @@ impl<'a> RepeatExpansion<'a> {
             }
             *art = self.copies(d, art, &mut HashMap::new())?;
         }
-        for child in art.children_mut().into_iter().flatten() {
-            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids)?;
+        // Every child but the first has the same place.
+        let (first, rest) = (clip.child(art, 0), clip.child(art, 1));
+        for (i, child) in art.children_mut().into_iter().flatten().enumerate() {
+            let clip = if i == 0 { first } else { rest };
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids, clip)?;
         }
         Ok(())
     }
@@ -1431,10 +1445,110 @@ mod expansion_tests {
         let mut inst = sampled_instance(&mut doc);
         let original = inst.id;
         let mut tracked = HashMap::from([(original, original)]);
-        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut tracked).unwrap();
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut tracked, InstanceClip::default()).unwrap();
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
         assert_ne!(inst.id, original);
         assert_eq!(tracked[&original], inst.id);
+    }
+
+    /// The sampled copies of a repeat in a clipping path add nothing to the region, so they stay
+    /// linked and the region stays the same.
+    #[test]
+    fn sampled_copies_in_a_clipping_path_stay_linked() {
+        use craft_geom::Shape;
+
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let (holder, id) = s
+                .edit("Add clipping repeat", |doc, sel| {
+                    let sampled = sampled_instance(doc);
+                    let path = |doc: &mut Document, x| {
+                        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default())
+                    };
+                    // The instance's art reaches farther from the mirror axis than the path does.
+                    let source = vec![Arc::new(path(doc, 40.0)), Arc::new(sampled)];
+                    let id = doc.alloc_id();
+                    let repeat = Node::new(id, NodeKind::Repeat(RepeatSpec::mirror(source, 90.0, 0.0)));
+                    let art = path(doc, 0.0);
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(repeat), Arc::new(art)]);
+                    group.set_clips(true);
+                    let holder = doc.insert(doc.default_layer(), 0, group)?;
+                    sel.set([holder]);
+                    Ok((holder, id))
+                })
+                .unwrap();
+            let region = |s: &Session| {
+                let clipping = &s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0];
+                vectorcraft_render::effects::clip_outline(clipping).expect("the path clips").0.bounding_box()
+            };
+            let before = region(&s);
+            let params = if command == "object.expand" { json!({"stroke": false, "fill": false}) } else { json!({"ids": [id.0]}) };
+            let reply = s.execute(command, &params).unwrap();
+            let mut linked = vec![];
+            s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| {
+                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                    linked.push(node.id.0);
+                }
+            });
+            assert_eq!(linked.len(), 2, "{command}: the instance and its mirrored copy");
+            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("clipping path")), "{command}: {reply}");
+            let after = region(&s);
+            assert!((before.x0 - after.x0).abs() < 1e-6 && (before.x1 - after.x1).abs() < 1e-6, "{command}: {before:?} became {after:?}");
+        }
+    }
+
+    /// The clipping path of a clip group among the copies keeps its sampled instance, and the art it
+    /// clips does not. An envelope draws the art of both.
+    #[test]
+    fn a_sampled_instance_that_clips_among_the_copies_stays_linked() {
+        let mut doc = Document::new(100.0, 100.0);
+        let clipping = sampled_instance(&mut doc);
+        let mut clipped = clipping.clone();
+        clipped.id = doc.alloc_id();
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clipping), Arc::new(clipped)]);
+        group.set_clips(true);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(group.clone())],
+            kind: Box::new(vectorcraft_doc::live::EnvelopeKind::Warp {
+                style: "arc".into(),
+                bend: 50.0,
+                h: 0.0,
+                v: 0.0,
+                horizontal: true,
+                version: 0,
+            }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let mut envelope = Node::new(doc.alloc_id(), envelope);
+        let mut clipping_envelope = envelope.clone();
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(group.clone())], 90.0, 0.0)));
+        clipping_envelope.children_mut().unwrap()[0] = Arc::new(repeat);
+        for art in [&mut group, &mut envelope] {
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, art, true, 0, &mut HashMap::new(), InstanceClip::default()).unwrap();
+        }
+        let stays = |group: &Node| [0, 1].map(|i| matches!(group.children().unwrap()[i].kind, NodeKind::SymbolInstance { .. }));
+        assert_eq!(stays(&group), [true, false]);
+        assert_eq!(stays(&envelope.children().unwrap()[0]), [false, false]);
+
+        let envelope_id = clipping_envelope.id;
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let mut holder = Node::group(doc.alloc_id(), vec![Arc::new(clipping_envelope), Arc::new(art)]);
+        holder.set_clips(true);
+        let holder = doc.insert(doc.default_layer(), 0, holder).unwrap();
+        expand_repeats(&mut doc, &[holder], &mut HashSet::new()).unwrap();
+        let mut instances = 0;
+        doc.node(envelope_id).unwrap().walk(&mut |node| {
+            assert!(!matches!(node.kind, NodeKind::Path { .. }));
+            if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                instances += 1;
+            }
+        });
+        assert_eq!(instances, 4);
     }
 
     #[test]
@@ -1444,7 +1558,9 @@ mod expansion_tests {
         for isolate in [true, false] {
             let mut inst = base.clone();
             inst.isolate = isolate;
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
+            RepeatExpansion::new(&mut HashSet::new())
+                .finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new(), InstanceClip::default())
+                .unwrap();
             assert_eq!(inst.isolate, isolate);
             assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
         }
@@ -1760,11 +1876,13 @@ mod expansion_tests {
         let projection = projected.projection().unwrap();
         for nested in [false, true] {
             let mut art = projected.clone();
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0, &mut HashMap::new()).unwrap();
+            RepeatExpansion::new(&mut HashSet::new())
+                .finish_copies(&mut doc, &mut art, nested, 0, &mut HashMap::new(), InstanceClip::default())
+                .unwrap();
             assert_eq!(art.projection(), Some(projection));
             assert_eq!(art.extras().repeater_color, projected.extras().repeater_color);
         }
-        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new(), InstanceClip::default()).unwrap();
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
     }
 
@@ -1789,7 +1907,7 @@ mod expansion_tests {
         instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
 
         let mut placed = HashSet::new();
-        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0, &mut HashMap::new()).unwrap();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0, &mut HashMap::new(), InstanceClip::default()).unwrap();
         let child = instance.children().unwrap()[0].id;
         let mask = instance.extras().mask.as_ref().unwrap().art.id;
         assert!(!original.contains(&child) && !original.contains(&mask));
