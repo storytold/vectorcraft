@@ -12141,6 +12141,38 @@ fn an_empty_point_takes_no_copy_of_type_the_page_spells_with_another_sign() {
     }
 }
 
+/// Each sign the page spells another way is matched with a sign of the text object it stands with. A
+/// neighbor's own sign isn't used up for it, other signs may stand between it and its word, and a
+/// spare sign of one text object doesn't stand for a sign beside another.
+#[test]
+fn an_empty_point_takes_page_signs_only_where_their_own_text_object_has_none() {
+    // A digit is 6.958 points wide, and "77" starts just past the first text object.
+    for (made, at, drawn, copied) in [
+        (["+ 5555\r", "+ 77\r"], 8202.0, "- 5555 + 77", false),
+        (["+ $ 5555\r", "77\r"], 8212.0, "- $ 5555 77", false),
+        (["++5555\r", "77\r"], 8206.0, "- 5555 77 %", true),
+        // "7777" isn't the "77" the "%" stands with, though it spells it.
+        (["7777+\r", "77$\r"], 8199.0, "7777 77 $ %", true),
+        // The one "-" of the layers is the one in "-20".
+        (["-20+\r", "14\r"], 8189.0, "-20 14 -", true),
+    ] {
+        let stories = [
+            (made[0], 0, (8161.5, 8180.0), (0.0, 0.0), 0.0),
+            (made[1], 0, (at, 8180.0), (0.0, 0.0), 0.0),
+            ("\r", 0, (8200.0, 8220.0), (0.0, 0.0), 0.0),
+        ];
+        let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+        let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1) + &text_object(2))), &doc);
+        let page = format!("0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto ({drawn}) show");
+        let r = import(&eps(&page, &art)).unwrap();
+        let mut texts = made.map(str::trim_end).to_vec();
+        if copied {
+            texts.push(drawn);
+        }
+        assert_eq!(all_texts(&r.document), texts, "{drawn}: {:?}", r.warnings);
+    }
+}
+
 /// "55" under an orange bar, the page drawing its digits seven spaces apart and `extra` after them,
 /// with a blank text object in `blank`, its frame, over the bar.
 fn spaced_digits_under_a_bar(blank: Option<&str>, extra: &str) -> crate::import::Imported {
@@ -12239,6 +12271,20 @@ fn a_blank_text_object_takes_only_the_marks_beyond_made_type() {
     let r = import(&eps(page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert_eq!(all_texts(&r.document), ["1234567890", "##"], "{:?}", r.warnings);
+}
+
+/// A sign the page draws just past made type, nearer than strokes round type reach, is not that
+/// type's when the type has no such sign: the blank text object takes it.
+#[test]
+fn a_blank_text_object_takes_the_mark_just_past_made_type() {
+    let stories = [("ABC\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("\r", 0, (8161.5, 8220.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (ABC) show \
+                1 0 rmoveto (#) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(all_texts(&r.document), ["ABC", "#"], "{:?}", r.warnings);
 }
 
 /// A blank text object takes the page's signs even when the box of hidden made type holds them.

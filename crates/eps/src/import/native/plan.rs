@@ -277,9 +277,10 @@ pub(super) fn shows_made_words(infos: &[SlotInfo], made: &[Option<Made>]) -> boo
 /// than the made type there has: the "-" of "-2014" where "20" and "14" are made. [`spelling`] leaves
 /// those characters out of the word comparisons. A sign or mark with spaces around it ("- 2014") is
 /// compared too, unless the made type spells it another way: one made text object has all the piece's
-/// letters and digits, or the word beside it and another mark that the piece doesn't have. Pieces with
-/// only signs or marks are missing if made type covers less than half of them. Pieces already kept
-/// aren't looked at.
+/// letters and digits, or the word beside it and another mark to stand for it ([`marks_have_makers`]).
+/// Pieces with only signs or marks are missing if made type, with the room strokes round it take,
+/// covers less than half of them, or if the made type itself does ([`covered`]) and has fewer of one
+/// of them. Pieces already kept aren't looked at.
 /// The second result says whether the check was left unfinished.
 fn words_with_unmade_marks(
     shown: &[Vec<Arc<Node>>],
@@ -287,7 +288,6 @@ fn words_with_unmade_marks(
     stories: &[Option<Arc<Story>>],
     kept: &BTreeMap<usize, Vec<bool>>,
 ) -> (Vec<(usize, usize)>, bool) {
-    let is_mark = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
     let mut pieces = vec![];
     for (j, object) in shown.iter().enumerate() {
         for (k, node) in object.iter().enumerate() {
@@ -311,62 +311,63 @@ fn words_with_unmade_marks(
         }
         counts
     };
-    // Only made type that shows counts: where it draws, and the spelling and marks of its story's
-    // text (a later frame of a thread holds none itself).
-    let made: Vec<(Rect, String, BTreeMap<char, usize>)> = content
+    // Only made type that shows counts, with its story's text (a later frame of a thread holds none
+    // itself).
+    let made: Vec<MadeText> = content
         .iter()
         .enumerate()
         .filter_map(|(k, c)| {
             let Content::Made(node, Some(region), _) = c else { return None };
             let drawn = region.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            let own;
-            let text = if let Some(story) = stories.get(k).and_then(Option::as_ref) {
-                story.characters()
-            } else {
-                own = plain_text(node);
-                &own
+            let text = match stories.get(k).and_then(Option::as_ref) {
+                Some(story) => std::borrow::Cow::Borrowed(story.characters()),
+                None => plain_text(node).into(),
             };
-            Some((drawn, spelling(text), marks(text)))
+            Some(MadeText { drawn, spelled: spelling(&text), marks: marks(&text), words: Default::default(), text })
         })
         .collect();
     let mut budget = MAX_PAIRS;
     let mut found = vec![];
     for (j, k, node, text) in pieces {
         let Some(r) = node.visual_bounds() else { continue };
-        let near: Vec<_> = made.iter().filter(|(drawn, ..)| !drawn.intersect(r).is_zero_area()).collect();
+        let near: Vec<_> = made.iter().filter(|m| !m.drawn.intersect(r).is_zero_area()).collect();
+        // Do the made texts together have fewer of one of `counts`' marks? `None` past the budget.
+        let too_few = |counts: BTreeMap<char, usize>, budget: &mut usize| {
+            for (c, mut left) in counts {
+                for m in &near {
+                    *budget = budget.checked_sub(1)?;
+                    left = left.saturating_sub(m.marks.get(&c).copied().unwrap_or(0));
+                    if left == 0 {
+                        break;
+                    }
+                }
+                if left > 0 {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
         if !text.chars().any(char::is_alphanumeric) {
-            let inside: f64 = near.iter().map(|(drawn, ..)| drawn.intersect(r).area()).sum();
-            if inside < 0.5 * r.area().max(1e-9) {
+            let inside: f64 = near.iter().map(|m| m.drawn.intersect(r).area()).sum();
+            let mut unmade = inside < 0.5 * r.area().max(1e-9);
+            if !unmade && !covered(std::slice::from_ref(node), content, &[], |_| true) {
+                let Some(missing) = too_few(marks(&text), &mut budget) else { return (found, true) };
+                unmade = missing;
+            }
+            if unmade {
                 found.push((j, k));
             }
             continue;
         }
         // Does one made text have all of `spelled`? `None` past the budget.
         let in_one = |spelled: &str, budget: &mut usize| {
-            for (_, text, _) in &near {
-                *budget = budget.checked_sub(text.len().saturating_add(spelled.len()).max(1))?;
-                if text.contains(spelled) {
+            for m in &near {
+                *budget = budget.checked_sub(m.spelled.len().saturating_add(spelled.len()).max(1))?;
+                if m.spelled.contains(spelled) {
                     return Some(true);
                 }
             }
             Some(false)
-        };
-        // Which of `counts`' marks the made texts together don't have, and how many. `None` past the budget.
-        let not_made = |counts: BTreeMap<char, usize>, budget: &mut usize| {
-            let mut missing: BTreeMap<char, usize> = BTreeMap::new();
-            for (c, mut left) in counts {
-                for (_, _, has) in &near {
-                    *budget = budget.checked_sub(1)?;
-                    left = left.saturating_sub(has.get(&c).copied().unwrap_or(0));
-                    if left == 0 {
-                        break;
-                    }
-                }
-                if left > 0 {
-                    missing.insert(c, left);
-                }
-            }
-            Some(missing)
         };
         let mut unmade = false;
         // The marks that stand apart from the letters and digits: the "-" of "- 2014".
@@ -381,62 +382,24 @@ fn words_with_unmade_marks(
             if whole {
                 continue;
             }
-            let Some(missing) = not_made(marks(word), &mut budget) else { return (found, true) };
-            if !missing.is_empty() {
+            let Some(missing) = too_few(marks(word), &mut budget) else { return (found, true) };
+            if missing {
                 unmade = true;
                 break;
             }
         }
         // Those have no word to be looked for by: they are counted with the same marks elsewhere in
         // the piece. The made type may spell them another way: one made text has all the piece's
-        // letters and digits, or the made texts with a word beside a missing one have as many marks
-        // that the piece doesn't (the page's "- 5555 USD" where "+ 5555" and "USD" are made).
+        // letters and digits, or each has a made mark to stand for it ([`marks_have_makers`]).
         if !unmade && !apart.is_empty() {
-            let mut drawn = marks(&text);
-            let counts = drawn.iter().filter(|(c, _)| apart.contains(c)).map(|(&c, &n)| (c, n)).collect();
-            let Some(missing) = not_made(counts, &mut budget) else { return (found, true) };
-            if !missing.is_empty() {
+            let counts = marks(&text).into_iter().filter(|(c, _)| apart.contains(c)).collect();
+            let Some(missing) = too_few(counts, &mut budget) else { return (found, true) };
+            if missing {
                 let Some(whole) = in_one(&spelling(&text), &mut budget) else { return (found, true) };
-                unmade = !whole;
-            }
-            if unmade {
-                let words: Vec<(&str, String)> = word_pieces(&text).map(|w| (w, spelling(w))).collect();
-                // The words beside a mark that is missing.
-                let mut beside = std::collections::BTreeSet::new();
-                for pair in words.windows(2) {
-                    for ((mark, none), (_, word)) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
-                        if none.is_empty() && !word.is_empty() && mark.chars().any(|c| missing.contains_key(&c)) {
-                            beside.insert(word.as_str());
-                        }
-                    }
+                if !whole {
+                    let Some(made) = marks_have_makers(&text, &apart, &near, &mut budget) else { return (found, true) };
+                    unmade = !made;
                 }
-                let mut other = 0usize;
-                for (_, text, has) in &near {
-                    let mut holds = false;
-                    for word in &beside {
-                        let Some(left) = budget.checked_sub(text.len().saturating_add(word.len()).max(1)) else { return (found, true) };
-                        budget = left;
-                        if text.contains(word) {
-                            holds = true;
-                            break;
-                        }
-                    }
-                    if !holds {
-                        continue;
-                    }
-                    let Some(left) = budget.checked_sub(has.len()) else { return (found, true) };
-                    budget = left;
-                    // Marks that the piece draws too are taken from its count first.
-                    for (c, &n) in has {
-                        let same = drawn.get_mut(c).map_or(0, |left| {
-                            let same = n.min(*left);
-                            *left -= same;
-                            same
-                        });
-                        other = other.saturating_add(n - same);
-                    }
-                }
-                unmade = other < missing.values().sum();
             }
         }
         if unmade {
@@ -444,6 +407,158 @@ fn words_with_unmade_marks(
         }
     }
     (found, false)
+}
+
+/// Made type that shows, as [`words_with_unmade_marks`] compares it with the page's.
+struct MadeText<'a> {
+    /// Where it draws, with the room strokes round it take.
+    drawn: Rect,
+    text: std::borrow::Cow<'a, str>,
+    /// Its text as [`spelling`] has it.
+    spelled: String,
+    /// How many of each sign or mark it has.
+    marks: BTreeMap<char, usize>,
+    /// The [`spelling`] of each of its words, once they are looked for ([`MadeText::has_word`]).
+    words: std::cell::OnceCell<std::collections::BTreeSet<String>>,
+}
+
+impl MadeText<'_> {
+    /// Is `word`, as [`spelling`] has it, one of the text's words?
+    fn has_word(&self, word: &str) -> bool {
+        // A line break within a paragraph is a control character.
+        let words = || self.text.split(char::is_control).flat_map(word_pieces).map(spelling).collect();
+        self.words.get_or_init(words).contains(word)
+    }
+}
+
+/// Is `c` a sign or mark: not a letter, a digit, a space or a line break?
+fn is_mark(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()
+}
+
+/// Can every sign or mark of the page's `text` that is one of `apart` be given a mark of the made
+/// texts in `near`, each made mark given once? A mark takes the same mark of any made text, or another
+/// mark of a made text that has the word the mark stands with: the one it is part of, or the nearest
+/// on either side of it. Where no made text has that word by itself, one that spells it within others
+/// counts. The page's "- 5555 USD" is the made "+ 5555" and "USD"; its "- 5555 77 %" isn't the made
+/// "++5555" and "77", as nothing made with "77" stands for the "%". `None` past the budget.
+fn marks_have_makers(text: &str, apart: &std::collections::BTreeSet<char>, near: &[&MadeText], budget: &mut usize) -> Option<bool> {
+    let words: Vec<(&str, String)> = word_pieces(text).map(|w| (w, spelling(w))).collect();
+    // The nearest word with letters or digits before each word, and after it.
+    let nearest = |words: &mut dyn Iterator<Item = usize>, spelled: &[(&str, String)]| {
+        let mut last = None;
+        let mut found = vec![None; spelled.len()];
+        for w in words {
+            found[w] = last;
+            if !spelled[w].1.is_empty() {
+                last = Some(w);
+            }
+        }
+        found
+    };
+    let before = nearest(&mut (0..words.len()), &words);
+    let after = nearest(&mut (0..words.len()).rev(), &words);
+    // The made texts that have each word a mark of `apart` stands with.
+    let mut makers: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
+    // The page's marks: which, whether each needs a made one, and the words it stands with.
+    let mut signs: Vec<(char, bool, [Option<&str>; 2])> = vec![];
+    // Those of `apart` that are part of a word, with the word.
+    let mut within: Vec<(char, &str)> = vec![];
+    for (w, (word, spelled)) in words.iter().enumerate() {
+        let with = if spelled.is_empty() { [before[w], after[w]].map(|n| n.map(|n| words[n].1.as_str())) } else { [Some(spelled.as_str()), None] };
+        for c in word.chars().filter(|&c| is_mark(c)) {
+            let needed = apart.contains(&c);
+            for beside in with.into_iter().flatten().filter(|_| needed) {
+                if makers.contains_key(beside) {
+                    continue;
+                }
+                *budget = budget.checked_sub(near.len())?;
+                let mut has: Vec<bool> = near.iter().map(|m| m.has_word(beside)).collect();
+                if !has.contains(&true) {
+                    for (has, m) in has.iter_mut().zip(near) {
+                        *budget = budget.checked_sub(m.spelled.len().saturating_add(beside.len()).max(1))?;
+                        *has = m.spelled.contains(beside);
+                    }
+                }
+                makers.insert(beside, has);
+            }
+            if needed && !spelled.is_empty() {
+                within.push((c, spelled.as_str()));
+            } else {
+                signs.push((c, needed, with));
+            }
+        }
+    }
+    // The made marks: the text each is in, and how many of it.
+    let mut supply: Vec<(usize, char, usize)> = vec![];
+    for (t, m) in near.iter().enumerate() {
+        *budget = budget.checked_sub(m.marks.len())?;
+        supply.extend(m.marks.iter().map(|(&c, &n)| (t, c, n)));
+    }
+    // A mark within a word is the same mark of made type that has the word, for good.
+    for (c, word) in within {
+        *budget = budget.checked_sub(supply.len())?;
+        let has = makers.get(word);
+        match supply.iter_mut().find(|(t, made, n)| *made == c && *n > 0 && has.is_some_and(|has| has[*t])) {
+            Some((_, _, n)) => *n -= 1,
+            None => signs.push((c, true, [Some(word), None])),
+        }
+    }
+    // Marks in the page's words that aren't looked for take the same made marks first, and keep one.
+    signs.sort_by_key(|(_, needed, _)| *needed);
+    let fits = |(c, needed, with): &(char, bool, [Option<&str>; 2]), (t, made, _): &(usize, char, usize)| {
+        c == made || (*needed && with.iter().flatten().any(|w| makers.get(w).is_some_and(|has| has[*t])))
+    };
+    // Each mark in turn takes a made one that is left, or one whose taker can take another instead.
+    let mut taken: Vec<Option<usize>> = vec![None; signs.len()];
+    let mut takers: Vec<Vec<usize>> = vec![vec![]; supply.len()];
+    let mut gone = std::collections::BTreeSet::new();
+    for sign in 0..signs.len() {
+        let (c, needed, _) = signs[sign];
+        if !needed && gone.contains(&c) {
+            continue;
+        }
+        // Who asked for each made mark first.
+        let mut from: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut asked = vec![sign];
+        let mut next = 0;
+        let mut free = None;
+        'search: while let Some(&who) = asked.get(next) {
+            next += 1;
+            let mut full = vec![];
+            for (s, made) in supply.iter().enumerate() {
+                *budget = budget.checked_sub(1)?;
+                if from.contains_key(&s) || !fits(&signs[who], made) {
+                    continue;
+                }
+                from.insert(s, who);
+                if takers[s].len() < made.2 {
+                    free = Some(s);
+                    break 'search;
+                }
+                full.push(s);
+            }
+            for s in full {
+                *budget = budget.checked_sub(takers[s].len())?;
+                asked.extend(&takers[s]);
+            }
+        }
+        if free.is_none() {
+            if needed {
+                return Some(false);
+            }
+            gone.insert(c);
+        }
+        while let Some((s, who)) = free.and_then(|s| Some((s, *from.get(&s)?))) {
+            takers[s].push(who);
+            free = taken[who].replace(s);
+            if let Some(given_up) = free {
+                *budget = budget.checked_sub(takers[given_up].len())?;
+                takers[given_up].retain(|t| *t != who);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// The note that the page's type went into the text objects in the order the page paints it.
