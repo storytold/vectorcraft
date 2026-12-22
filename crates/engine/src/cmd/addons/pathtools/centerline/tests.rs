@@ -53,8 +53,9 @@ fn keep_original_and_variable_width_preserve_source_and_write_profile() {
         let node = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
         let profile = node.appearance.stroke().unwrap().profile.as_ref().unwrap();
         assert!(profile.points.len() >= 2);
-        assert!(profile.points.iter().all(|(t, a, b)| t.is_finite() && a.is_finite() && b.is_finite() && *a > 0.0 && *b > 0.0));
-        let lo = profile.points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        // Only the ends, which run on to the outline, may close.
+        assert!(profile.points.iter().all(|&(t, a, b)| a.is_finite() && b.is_finite() && (a > 0.0 && b > 0.0 || t == 0.0 || t == 1.0)));
+        let lo = profile.points.iter().filter(|p| p.0 > 0.0 && p.0 < 1.0).map(|p| p.1).fold(f64::INFINITY, f64::min);
         let hi = profile.points.iter().map(|p| p.1).fold(0.0, f64::max);
         varies |= hi > lo * 1.5;
     }
