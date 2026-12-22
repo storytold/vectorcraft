@@ -521,7 +521,7 @@ fn a_white_stroke_outside_its_clip_is_dropped() {
     for rules in [RULES, Rules { below: false, ..RULES }] {
         let out = without_white_strokes(&Document::new(100.0, 100.0), vec![node.clone()], &rules);
         assert!(out.below.is_empty() && out.above.is_empty() && !out.uncut);
-        assert_eq!(out.art, [node.clone()]);
+        assert_eq!(out.art, std::slice::from_ref(&node));
     }
 }
 
@@ -643,7 +643,7 @@ fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     // Steps past the budget leave the blend as it is.
     let out = without_white_strokes_bounded(&Document::new(100.0, 100.0), vec![blend.clone()], &RULES, 1);
     assert!(out.uncut);
-    assert_eq!(out.art, [blend.clone()]);
+    assert_eq!(out.art, std::slice::from_ref(&blend));
     blend.visible = false;
     assert_eq!(kept(vec![blend]), (0, 0));
 }

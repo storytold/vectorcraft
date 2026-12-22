@@ -189,7 +189,7 @@ fn coverage(doc: &Document, outline: &(BezPath, FillRule), region: Rect, scale: 
         *rule = outline.1;
     }
     let px = Renderer::new().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
-    px.chunks_exact(4).map(|p| p[3]).collect()
+    px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
 }
 
 /// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
