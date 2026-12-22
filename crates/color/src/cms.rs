@@ -342,8 +342,12 @@ impl Extend<DocumentProfile> for ProfileOwners {
     fn extend<T: IntoIterator<Item = DocumentProfile>>(&mut self, profiles: T) {
         let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         for profile in profiles {
-            state.names.push(profile.0.name.clone());
-            state.owners.push(profile);
+            if !state.names.contains(&profile.0.name) {
+                state.names.push(profile.0.name.clone());
+            }
+            if !state.owners.iter().any(|o| o.0.name == profile.0.name) {
+                state.owners.push(profile);
+            }
         }
     }
 }
