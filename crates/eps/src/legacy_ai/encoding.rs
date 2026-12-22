@@ -1,7 +1,7 @@
 use super::writer::Writer;
 use super::{
-    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, LeadingModel,
-    Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, JAPANESE,
+    LeadingModel, Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
 };
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
@@ -219,14 +219,30 @@ fn several_paths(kind: &TextKind) -> bool {
     path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() > 1
 }
 
-/// The document or installed face that type in style `st` is written in; `None` for a family that
-/// is missing, which the file names itself. A family name that no PostScript name can be made from
+/// The PostScript name that style `st` keeps from the file it was opened from
+/// ([`CharStyle::font_postscript`]), when this file can name the font by it: it is a PostScript name,
+/// without a predefined CMap's name after it, which would set how the strings are read, it stays one
+/// in its Japanese form (`_name-83pv-RKSJ-H`), and the style has no Variable Font settings (type with
+/// them is written in the face it is drawn in).
+fn kept_name(st: &CharStyle) -> Option<&str> {
+    let name = st.font_postscript.as_deref().filter(|_| st.font_axes.is_empty())?;
+    let written = crate::import::postscript_word(&format!("_{name}-{JAPANESE}"));
+    (written && !name.is_empty() && crate::import::composite_font(name).is_none()).then_some(name)
+}
+
+/// The document or installed face that type in style `st` is written in; `None` for a font that
+/// isn't installed, which the file names itself: one whose PostScript name the style keeps
+/// ([`kept_name`]), also when another font of its family and style is installed, or a family that
+/// is missing. A family name that no PostScript name can be made from
 /// (other than ASCII) gives the face the canvas draws the type in instead.
 fn named_face(st: &CharStyle) -> Option<Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
     let family = &st.font_family;
     if st.file_font_id.is_some_and(|id| db.is_file_font(id)) {
         return db.style_face(st);
+    }
+    if let Some(name) = kept_name(st) {
+        return crate::import::postscript_face(name, None, None);
     }
     if family.is_ascii() && family.contains(|c: char| c.is_ascii_alphanumeric()) && !db.has_family(family) {
         return None;
@@ -235,8 +251,9 @@ fn named_face(st: &CharStyle) -> Option<Arc<vectorcraft_text::FontFace>> {
 }
 
 /// The font type in style `st` is written in: its PostScript name, whether it's TrueType, and its
-/// ascent and descent (ems). A font that isn't installed is named after its family and style,
-/// or the face it is drawn in if its family name is non-ASCII.
+/// ascent and descent (ems). A font that isn't installed has the name its style keeps
+/// ([`kept_name`]), else one made of its family and style, or the name of the face it is drawn in
+/// if its family name is non-ASCII.
 pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
     match named_face(st) {
         Some(face) => {
@@ -246,10 +263,7 @@ pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
             (name, face.is_truetype(), ascent / em, descent / em)
         }
         None => {
-            let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
-            let style = squeeze(&st.font_style);
-            let name =
-                if style.is_empty() || style == "Regular" { squeeze(&st.font_family) } else { format!("{}-{style}", squeeze(&st.font_family)) };
+            let name = kept_name(st).map_or_else(|| crate::import::postscript_form(&st.font_family, &st.font_style), str::to_string);
             (if name.is_empty() { "Helvetica".into() } else { name }, false, 0.75, 0.25)
         }
     }

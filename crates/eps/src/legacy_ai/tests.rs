@@ -3050,6 +3050,61 @@ fn type_in_a_missing_font_names_that_font() {
     }
 }
 
+/// The PostScript name a file gives a font that isn't installed stays the same through a save, a
+/// reopen and another save, also when the family and style read from it don't give it back
+/// (`MissingkeptPS`, `Missingkept-Regular`).
+#[test]
+fn a_missing_font_keeps_its_postscript_name_through_a_reopen() {
+    let latin = |doc: &Document| String::from_utf8(write(doc).bytes).unwrap();
+    for (family, ps, kept) in [
+        ("MissingkeptPS", "MissingkeptPS", true),
+        ("Missingkept", "Missingkept", false),
+        ("Missingkept", "Missingkept-Regular", true),
+        ("Missingkept", "Missingkept-BoldMT", true),
+    ] {
+        for text in ["日本", "Latin"] {
+            let doc = typed_in(family, text, |t| t.runs[0].style.font_postscript = (family != ps).then(|| ps.into()));
+            let names = if text == "日本" { format!("%%DocumentFonts: {ps}-83pv-RKSJ-H\n") } else { format!("%%DocumentFonts: {ps}\n") };
+            let first = latin(&doc);
+            assert!(first.contains(&names), "missing {names:?} in\n{first}");
+            let back = crate::import(first.as_bytes()).unwrap().document;
+            let style = &texts(&back)[0].1.runs[0].style;
+            assert_eq!((style.font_family.as_str(), style.font_postscript.as_deref()), ("Missingkept", kept.then_some(ps)), "{ps}");
+            let again = latin(&back);
+            assert!(again.contains(&names), "missing {names:?} in\n{again}");
+        }
+    }
+}
+
+/// Type that keeps the name of a font that isn't installed, in the family and style of another
+/// font that is, names its own font, and its Japanese characters stay text when that other font
+/// lacks them. A kept name that the file can't name a font by, or that Variable Font settings
+/// replace, gives the installed font's name.
+#[test]
+fn a_kept_postscript_name_is_written_instead_of_the_installed_fonts() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let family = "Keptlegacy Sans";
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(named_copy(false, (family, "Regular", "1.0", "KeptlegacySansRegular")).unwrap()), 1);
+    let named = |kept: &str, text: &str, axes: bool| {
+        let doc = typed_in(family, text, |t| {
+            t.runs[0].style.font_postscript = Some(kept.into());
+            if axes {
+                t.runs[0].style.font_axes.insert("wght".into(), 700.0);
+            }
+        });
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        text.lines().find_map(|l| l.strip_prefix("%%DocumentFonts: ")).map(str::to_string)
+    };
+    assert_eq!(named("KeptlegacySans-Regular", "Latin", false).as_deref(), Some("KeptlegacySans-Regular"));
+    assert_eq!(named("KeptlegacySans-Regular", "日本", false).as_deref(), Some("KeptlegacySans-Regular-83pv-RKSJ-H"));
+    // 127 characters are the longest PostScript name: 114 with the `_` and `-83pv-RKSJ-H` written round it.
+    assert_eq!(named(&"K".repeat(114), "Latin", false), Some("K".repeat(114)));
+    let long = "K".repeat(115);
+    for (kept, axes) in [("Keptlegacy (Sans)", false), (&*long, false), ("KeptlegacySans-83pv-RKSJ-H", false), ("KeptlegacySans-Regular", true)] {
+        assert_eq!(named(kept, "Latin", axes).as_deref(), Some("KeptlegacySansRegular"), "{kept}");
+    }
+}
+
 /// An installed Japanese font is written by its own name for the characters it has.
 #[test]
 fn japanese_type_in_an_installed_font_reads_back_in_it() {

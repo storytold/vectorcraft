@@ -287,7 +287,7 @@ private editing data. VectorCraft:
   §15.4.12), without its mojikumi, kinsoku and burasagari settings; an installed font must have kana and the type's
   Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
   or full-width characters in that family (Greek or Cyrillic alone becomes outlines). Characters outside
-  Windows-1252 and that encoding, vertical type, ruby, inline graphics and gradient or pattern fills make that
+  Windows-1252 and that encoding, vertical type, ruby, warichu (except on a path), inline graphics and gradient or pattern fills make that
   type outlines, and so do rotated characters (Character Rotation, which a version 7 text object can't hold:
   the outlines keep the rotation, and the type is no longer editable text
   in the file), and Text: Outlines (`outlineText: true`) writes

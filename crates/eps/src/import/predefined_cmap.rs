@@ -410,7 +410,7 @@ pub(super) fn vertical(cmap: &str) -> bool {
 /// predefined CMap ([`known`]). A name ending in an Identity CMap is not read as one, nor is one
 /// that ends in an unknown CMap name with an encoding part (`UniFoo-UTF8-H`), which would otherwise
 /// end in `H`.
-pub(super) fn composite_font(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn composite_font(name: &str) -> Option<(&str, &str)> {
     if !(name.ends_with("-H") || name.ends_with("-V")) {
         return None;
     }
