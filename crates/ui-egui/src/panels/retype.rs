@@ -86,7 +86,7 @@ fn size_name(size: Size) -> &'static str {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut run: Option<(&str, Value)> = None;
-    let has_path = vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok();
+    let has_path = crate::menus::control_enabled(app, "type.retypeFonts");
     // The button searches the installed fonts off the UI thread, as `retype.find` from a menu does.
     if Button::new(tl!("Find Matching Fonts")).variant(Variant::PRIMARY).enabled(has_path).show(ui).clicked()
         && let Err(e) = find_in_background(app, &json!({}))
