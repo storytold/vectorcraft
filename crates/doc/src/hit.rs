@@ -1546,7 +1546,10 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
             NodeKind::Layer { preview: false, .. } if !opt.ignore_layer_preview => {
                 locked_children(c, p, HitOptions { outline: true, ..opt }, symbols, out)
             }
-            NodeKind::Blend { .. } => locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out),
+            NodeKind::Blend { .. } => {
+                let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
+                locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out);
+            }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => {
                 locked_children(c, p, opt, symbols, out)
             }
@@ -1863,6 +1866,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         if isolated.is_container() {
             let isolated = placed_node(doc, scope)?;
+            let _art_only = (opt.painted_live_art_only && matches!(isolated.kind, NodeKind::Blend { .. })).then(ArtOnly::set);
             return hit_children(&isolated, p, opt, &symbols, skip, &mut chain, editable_only).map(finish);
         }
         // A single object isolated (a path, an image…): only it hits, among its siblings.
@@ -3234,6 +3238,10 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                 if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
                     return Some(hit);
                 }
+            }
+            if ArtOnly::on() && opt.painted_live_art_only && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
+                let art = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))?;
+                return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
             }
             if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
                 // In a symbol's art, the character strokes can paint beyond the text's box.
