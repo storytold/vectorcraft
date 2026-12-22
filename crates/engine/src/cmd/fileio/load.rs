@@ -1294,6 +1294,9 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+    /// Whether the type is left to do once the linked files are read: stays set when the search for
+    /// the document's fonts is canceled.
+    type_left: bool,
     /// The loaded fonts and search notes, held until the document opens.
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
 }
@@ -1417,6 +1420,7 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
+        type_left: false,
         document_fonts: None,
     };
     if ask && file.choice.is_none() && file.ask().is_some() {
@@ -1476,7 +1480,7 @@ impl ReadFile {
     /// file that stopped for its profile question, or the linked files and the type of an answered
     /// one?
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.links_left.is_some()
+        self.rest.is_some() || self.links_left.is_some() || self.type_left
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
@@ -1485,12 +1489,23 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
-    /// Read the linked files and lay out the type of a file whose profile answer is applied
-    /// ([`Self::answer`]), once. A file still waiting for its answer is left as it is.
+    /// Lay out the type, once, after the linked files are read. A cancellation during the search for
+    /// the document's fonts leaves it to do.
+    fn finish_type(&mut self) -> Result<()> {
+        if self.type_left {
+            self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts)?;
+            self.type_left = false;
+        }
+        Ok(())
+    }
+
+    /// Read the linked files of a file whose profile answer is applied ([`Self::answer`]), once. A
+    /// file still waiting for its answer is left as it is.
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
@@ -1506,7 +1521,7 @@ impl ReadFile {
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
-        self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts);
+        self.type_left = true;
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
@@ -1609,9 +1624,11 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     Ok(r)
 }
 
-/// Load fonts next to the file when enabled and measure its type in the available fonts.
-fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Option<crate::cmd::documentfonts::Loaded> {
+/// Load fonts next to the file when enabled and measure its type in the available fonts. A
+/// cancellation during the font search leaves `loaded` unchanged.
+fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
     let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
+    vectorcraft_doc::cancel::check()?;
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
     if fonts_loaded {
         vectorcraft_text::FontDb::global().refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
@@ -1621,7 +1638,7 @@ fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Opti
             loaded.warnings.push(note);
         }
     }
-    fonts
+    Ok(fonts)
 }
 
 /// Keep the fonts with the opened document and report the search in the reply.
@@ -1658,7 +1675,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     clear_resolved_link_warnings(&mut loaded);
-    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true) } else { None };
+    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
     vectorcraft_doc::cancel::check()?;
     let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
     attach_document_fonts(s, &mut reply, fonts)?;
@@ -2437,6 +2454,34 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod document_font_tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Canceled Sans";
+        let text = format!(r#"<text x="10" y="130" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{text}</svg>"#);
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": true}), true, false).unwrap();
+        assert!(!file.read_left());
+        // The state the linked files leave when the cancellation comes during the font search.
+        file.document_fonts = None;
+        file.type_left = true;
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideCanceledSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Canceled.ttf"), font).unwrap();
+
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+        assert!(file.read_left() && file.links_left.is_none(), "only the type is left");
+        assert!(file.document_fonts.is_none());
+        file.finish_read().unwrap();
+        assert!(!file.read_left());
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the fonts were looked for again");
+    }
 
     #[test]
     fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {

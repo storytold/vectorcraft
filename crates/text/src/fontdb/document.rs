@@ -345,6 +345,19 @@ mod tests {
     }
 
     #[test]
+    fn a_documents_font_answers_by_postscript_name_for_a_removed_installed_file() {
+        let (fonts, dir) = (Folder::new("removed"), Folder::new("removed-beside"));
+        let names = ("Doc Sans Removed", "Regular", "Version 1.000", "DocSansRemoved-Regular");
+        let (own, theirs) = (fonts.font("own.ttf", names), dir.font("theirs.ttf", names));
+        let db = FontDb::with_font_dirs(vec![fonts.0.clone()]);
+        assert!(db.by_postscript_name(names.3).is_some(), "the scan found the installed file");
+        std::fs::remove_file(own).unwrap();
+        assert!(db.find_postscript(names.3).is_none());
+        db.use_document_fonts(1, read(&db, &theirs));
+        assert_eq!(db.find_postscript(names.3).and_then(|f| f.path().map(Path::to_path_buf)), Some(theirs));
+    }
+
+    #[test]
     fn a_documents_font_does_not_fill_in_for_characters_other_fonts_lack() {
         use crate::{FileFontInfo, FileGlyph, build_file_font};
         use kurbo::Shape;

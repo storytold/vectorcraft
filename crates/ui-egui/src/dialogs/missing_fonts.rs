@@ -301,6 +301,17 @@ impl StackDialog for MissingFontsDialog {
         self.state.set(field, value)
     }
 
+    /// A refused batch leaves the dialog as it was, the fields absent while unset and the file access
+    /// scopes of earlier requests included.
+    fn set_json_fields(&mut self, _: &Context, fields: &[(String, Value)]) -> Result<(), String> {
+        let before = self.state.clone();
+        let set = fields.iter().try_for_each(|(field, value)| self.state.set(field, value.clone()));
+        if set.is_err() {
+            self.state = before;
+        }
+        set
+    }
+
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Answer>> {
         let searching = self.state.searching();
         let can_add = self.state.can_add();

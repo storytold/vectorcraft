@@ -274,8 +274,11 @@ impl FontDb {
             return Some(f);
         }
         if let Some(face) = self.cataloged_postscript(name) {
-            self.face(&face.family, &face.style)?;
-            return loaded(self);
+            // The file may have been removed or changed since the scan: no loaded face has the name then.
+            let _ = self.face(&face.family, &face.style);
+            if let Some(f) = loaded(self) {
+                return Some(f);
+            }
         }
         self.document_faces().into_iter().find(|f| f.keys.postscript.contains(&key))
     }

@@ -15082,7 +15082,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
 - `loadDocumentFonts` (off by default): Preferences › Type › Load fonts from the document's Fonts folder. On, a document
   that opens without some of its fonts uses the exact matches in the `Fonts` folder next to it while it is open, as with
   `document.open`'s `loadDocumentFonts` (see `text.useDocumentFonts`). New from Template uses the template's folder,
-  and recovery uses the recovered document's original folder. It is VectorCraft's own option.
+  and recovery uses the recovered document's original folder. It is VectorCraft's own option. The web version does not
+  show it, because a document there has no folder next to it.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
   matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.

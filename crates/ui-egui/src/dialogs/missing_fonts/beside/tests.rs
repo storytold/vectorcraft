@@ -132,6 +132,30 @@ fn confirming_document_fonts_outside_the_read_roots_is_refused() {
 }
 
 #[test]
+fn a_refused_batch_keeps_the_requests_as_they_were() {
+    let (root, app, _) = opened("batch", &["Besidebatch A"], &["Besidebatch A"], false);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let refused = |field: &str, value: Value| {
+        let fields = [(field.to_string(), value), ("chosen".to_string(), json!(true))];
+        host(&app, |h| h.set_json_fields(&ctx, dialog_id(KIND), &fields)).unwrap_err()
+    };
+    let before = fields(&app).unwrap();
+    for (field, value) in [("useForDocument", json!(true)), ("searchFolder", json!(root.to_string_lossy())), ("discard", json!(true))] {
+        assert!(refused(field, value).contains("chosen"));
+        assert_eq!(fields(&app).unwrap(), before, "{field}");
+    }
+
+    // An earlier request keeps the scope of the caller that made it.
+    let allowed = root.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    confine(Some(&roots), || ask(&app, json!(true))).unwrap();
+    refused("discard", json!(true));
+    let scope = host(&app, |h| h.get::<super::super::MissingFontsDialog>().unwrap().state.beside.asked.clone()).unwrap();
+    assert!(scope.run(|| vectorcraft_engine::file_access::check_read(&root.join("Fonts").to_string_lossy())).is_err());
+}
+
+#[test]
 fn finishing_a_font_read_names_files_outside_the_callers_roots_by_file_name() {
     let family = "Besidescope A";
     let (root, mut app, _) = opened("scope", &[family], &[], false);

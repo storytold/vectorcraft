@@ -1,7 +1,7 @@
 //! The fonts an imported document's type names that aren't available, and the notes importers give
 //! on them.
 
-use std::cmp::Reverse;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
@@ -48,7 +48,8 @@ pub struct UnavailableFonts {
 }
 
 impl UnavailableFonts {
-    /// A note for each list that names a font.
+    /// A note for each list that names a font. A name that holds a comma and a space is in quotation
+    /// marks.
     pub fn notes(&self) -> Vec<String> {
         [
             (CARRIED_FONTS_NOTE, &self.carried),
@@ -59,7 +60,7 @@ impl UnavailableFonts {
         ]
         .into_iter()
         .filter(|(_, names)| !names.is_empty())
-        .map(|(note, names)| format!("{note}: {}", names.join(", ")))
+        .map(|(note, names)| format!("{note}: {}", names.iter().map(|name| listed(name)).collect::<Vec<_>>().join(", ")))
         .collect()
     }
 
@@ -134,47 +135,14 @@ impl FontDb {
     pub fn refresh_unavailable_notes(&self, warnings: &mut Vec<String>, d: &Document) {
         let Some(at) = warnings.iter().position(|w| UnavailableFonts::is_note(w)) else { return };
         let mut fonts = self.unavailable_fonts(d);
-        let mut comma_families = Vec::new();
-        for_each_text(d, |t| {
-            for run in &t.runs {
-                let family = run.style.font_family.as_str();
-                if !run.text.is_empty() && run.inline.is_none() && family.contains(", ") {
-                    comma_families.push(family);
-                }
-            }
-        });
-        comma_families.sort_unstable_by_key(|&family| (Reverse(family.len()), family));
-        comma_families.dedup();
         let append = |note: &str, list: &mut Vec<String>| {
             for names in warnings.iter().filter_map(|w| w.strip_prefix(note)?.strip_prefix(": ")) {
-                let mut parts = vec![(names, false)];
-                // Set aside whole family names before splitting the remaining parts of the list.
-                for &family in &comma_families {
-                    let mut i = 0;
-                    while i < parts.len() {
-                        let (part, whole) = parts[i];
-                        let mut starts = std::iter::once(("", part))
-                            .chain(part.match_indices(", ").map(|(end, separator)| (&part[..end], &part[end + separator.len()..])));
-                        if !whole
-                            && let Some((before, after)) = starts.find_map(|(before, rest)| {
-                                let after = rest.strip_prefix(family)?;
-                                let after = if after.is_empty() { after } else { after.strip_prefix(", ")? };
-                                Some((before, after))
-                            })
-                        {
-                            parts.splice(i..=i, [(before, false), (family, true), (after, false)]);
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                for family in parts.into_iter().flat_map(|(part, whole)| part.splitn(if whole { 1 } else { usize::MAX }, ", ")) {
+                for family in names_in(names) {
                     if list.len() >= MAX_NAMED {
                         return;
                     }
-                    if !family.is_empty() && !list.iter().any(|name| name == family) && !self.has_family(family) {
-                        list.push(family.to_string());
+                    if !family.is_empty() && !list.iter().any(|name| *name == family) && !self.has_family(&family) {
+                        list.push(family.into_owned());
                     }
                 }
             }
@@ -184,6 +152,43 @@ impl FontDb {
         warnings.retain(|w| !UnavailableFonts::is_note(w));
         warnings.splice(at..at, fonts.notes());
     }
+}
+
+/// `name` as a note lists it: in quotation marks when it holds the list's separator or starts with a
+/// quotation mark, with each closing mark inside it doubled, so that [`names_in`] reads it whole.
+fn listed(name: &str) -> Cow<'_, str> {
+    if name.contains(", ") || name.starts_with('“') { format!("“{}”", name.replace('”', "””")).into() } else { name.into() }
+}
+
+/// The names of a note's `list` of names, as [`listed`] writes them.
+fn names_in(list: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let mut rest = Some(list);
+    std::iter::from_fn(move || {
+        let list = rest?;
+        let (name, after) = quoted(list).unwrap_or_else(|| match list.split_once(", ") {
+            Some((name, after)) => (name.into(), Some(after)),
+            None => (list.into(), None),
+        });
+        rest = after;
+        Some(name)
+    })
+}
+
+/// The name in quotation marks that `list` starts with, and the list after it.
+fn quoted(list: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
+    let text = list.strip_prefix('“')?;
+    let mut marks = text.match_indices('”').map(|(at, mark)| (at, at + mark.len()));
+    // A doubled mark is part of the name.
+    let (end, next) = loop {
+        let (at, next) = marks.next()?;
+        if !text[next..].starts_with('”') {
+            break (at, next);
+        }
+        marks.next();
+    };
+    let after = &text[next..];
+    let after = if after.is_empty() { None } else { Some(after.strip_prefix(", ")?) };
+    Some((text[..end].replace("””", "”").into(), after))
 }
 
 /// Calls `f` with each text object in the layers, symbols, graph designs and patterns of `d`, those
@@ -266,12 +271,27 @@ mod tests {
         let face = crate::test_fonts::named_copy(false, ("Unavtest Never, Display, Tall", "Regular", "1.0", "UnavtestLate-Regular")).unwrap();
         assert_eq!(db.add_font(face), 1);
         db.refresh_unavailable_notes(&mut warnings, &d);
-        let styles = format!("{MISSING_STYLES_NOTE}: Unavtest Never, Display, Tall Bold");
-        assert_eq!(warnings, ["one".to_string(), format!("{MISSING_FONTS_NOTE}: Unavtest Never, Display, Unavtest Outlined"), styles, "two".into()]);
+        let styles = format!("{MISSING_STYLES_NOTE}: “Unavtest Never, Display, Tall Bold”");
+        assert_eq!(
+            warnings,
+            ["one".to_string(), format!("{MISSING_FONTS_NOTE}: “Unavtest Never, Display”, Unavtest Outlined"), styles, "two".into()]
+        );
 
         let mut none = vec!["one".to_string()];
         db.refresh_unavailable_notes(&mut none, &d);
         assert_eq!(none, ["one"], "a file read without notes on fonts gets none");
+    }
+
+    /// Type that came in as outlines names its family in the note alone.
+    #[test]
+    fn refreshed_notes_keep_the_outlined_families_whose_names_hold_a_comma() {
+        let names = ["Unavtest Gone, Unavtest Sans", "“Unavtest Quoted”", "Unavtest “Display”, Sans", "Unavtest Plain"];
+        let missing = names.map(String::from).to_vec();
+        let mut warnings = UnavailableFonts { missing, ..Default::default() }.notes();
+        let read = warnings.clone();
+        // `Unavtest Sans` alone is available.
+        db().refresh_unavailable_notes(&mut warnings, &document(&[("Unavtest Sans", "Regular", "Body")]));
+        assert_eq!(warnings, read);
     }
 
     #[test]
