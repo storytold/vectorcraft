@@ -263,6 +263,59 @@ fn taking_the_last_original_of_a_shaper_source_is_refused() {
     // The original is the top object, which leaves its place to become the mask or the envelope.
     refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, second.0]}));
     refused_by_template(&mut s, "object.envelope.makeWithTopObject", &json!({"ids": [below.0, second.0]}));
+    refused_by_template(&mut s, "shaper.releaseSource", &json!({"source": second.0}));
+
+    // Moved wholly outside the group's bounds, the original stays in the group, and the reply says why.
+    let around = s.doc().unwrap().doc.parent_of(second);
+    let moved = s.execute("object.transform", &json!({"ids": [second.0], "matrix": [1, 0, 0, 1, 0, 300], "releaseOutside": true})).unwrap();
+    assert!(moved["warning"].as_str().unwrap().contains("the Template Repeater around these objects"), "{moved}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(second).unwrap().geometric_bounds().unwrap().y0, 300.0);
+    assert_eq!(doc.parent_of(second), around);
+    assert!(doc.node(shaper).is_some());
+}
+
+#[test]
+fn moving_a_templates_only_source_to_a_layer_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, art]);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+
+    select(&mut s, &[art]);
+    refused_by_template(&mut s, "object.arrange.sendToCurrentLayer", &json!({}));
+    refused_by_template(&mut s, "layer.move", &json!({"ids": [art.0], "target": layer.0}));
+    refused_by_template(&mut s, "node.move", &json!({"id": art.0, "parent": layer.0}));
+
+    // A copy leaves the source where it is, and with another source for the area the move is made.
+    s.execute("layer.move", &json!({"ids": [art.0], "target": layer.0, "copy": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(outer));
+    name(&mut s, spare, "Tile");
+    s.execute("node.move", &json!({"id": art.0, "parent": layer.0})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(art), Some(layer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn clipping_a_templates_only_source_in_a_new_group_is_refused() {
+    let mut s = session();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[art]);
+    let image = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
+    name(&mut s, image, "Tile");
+    tile_repeater(&mut s, &[image]);
+    select(&mut s, &[image]);
+    refused_by_template(&mut s, "object.maskImage", &json!({}));
+
+    let path = rect(&mut s, 200.0, 100.0, 10.0, 10.0);
+    name(&mut s, path, "Tile");
+    tile_repeater(&mut s, &[path]);
+    select(&mut s, &[path]);
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    refused_by_template(&mut s, "shape.rectangle", &json!({"x": 202, "y": 102, "width": 5, "height": 5}));
 }
 
 #[test]

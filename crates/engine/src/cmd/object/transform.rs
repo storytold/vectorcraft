@@ -6,6 +6,7 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
+use crate::cmd::shaper::Released;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -662,20 +663,28 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
+    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
-        _ => Ok(false),
+        _ => Ok(Released::None),
     };
     if grouped && let Some(st) = s.active_mut() {
         st.undo_group = None;
-        if matches!(released, Ok(true))
+        if matches!(released, Ok(Released::Taken))
             && let Some(e) = st.history.undo.last_mut()
         {
             e.label = "Remove from Shaper Group".into();
         }
     }
-    released?;
+    if let Released::Refused(e) = released?
+        && let Ok(reply) = &mut r
+    {
+        let kept = format!("The shape stays in its Shaper Group: {e}");
+        reply["warning"] = match reply["warning"].as_str() {
+            Some(warning) => json!(format!("{warning} {kept}")),
+            None => json!(kept),
+        };
+    }
     r
 }
 
