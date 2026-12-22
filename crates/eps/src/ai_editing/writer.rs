@@ -903,7 +903,7 @@ impl<'a> Writer<'a> {
                     .mask
                     .as_ref()
                     .filter(|m| m.clip && !m.invert && !m.disabled && self.nest < MAX_NEST)
-                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &m.art));
+                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &self.mask_art_in_layer(m)));
                 if let Some(b) = masked {
                     self.shown.push(b.to_path(0.1));
                 }
@@ -1225,6 +1225,27 @@ impl<'a> Writer<'a> {
         id
     }
 
+    fn reduces_mask(&self, mask: &OpacityMask) -> bool {
+        !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+    }
+
+    /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
+    fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
+        let mut art = mask.art.clone();
+        if self.reduces_mask(mask) {
+            Arc::make_mut(&mut art).transform(
+                Affine::scale(1.0 / self.mask_canvas_scale),
+                vectorcraft_doc::Scaling {
+                    strokes: !self.expanded_mask_art,
+                    effects: Some(vectorcraft_effects::scale_effect),
+                    patterns: true,
+                    ..Default::default()
+                },
+            );
+        }
+        art
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
@@ -1239,20 +1260,8 @@ impl<'a> Writer<'a> {
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
-        let reduced = !m.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty();
-        let mut art = m.art.clone();
-        if reduced {
-            let art = Arc::make_mut(&mut art);
-            art.transform(
-                Affine::scale(1.0 / self.mask_canvas_scale),
-                vectorcraft_doc::Scaling {
-                    strokes: !self.expanded_mask_art,
-                    effects: Some(vectorcraft_effects::scale_effect),
-                    patterns: true,
-                    ..Default::default()
-                },
-            );
-        }
+        let reduced = self.reduces_mask(m);
+        let mut art = self.mask_art_in_layer(m);
         if !art.visible {
             Arc::make_mut(&mut art).visible = true;
         }
