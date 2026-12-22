@@ -231,9 +231,9 @@ pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOpti
 /// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
 /// with that export's notes in its order. `draw` is given `doc` with its linked images and placed
 /// documents read from their files (`place::document::full_documents`), without the opacity-mask or
-/// symbol editing layer ([`Document::without_edit_modes`]), without its template sublayers
-/// ([`Document::without_template_sublayers`]) and with the artboard's background color behind its art
-/// ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
+/// symbol editing layer ([`Document::without_edit_modes`]) and its template sublayers
+/// ([`Document::without_template_sublayers`]), and with the artboard's background color behind its
+/// art ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
 /// frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives

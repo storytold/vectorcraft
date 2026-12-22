@@ -50,9 +50,10 @@
 //!   or end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to XML ids longer than
 //!   255 characters, names and values past 8,388,608 bytes in all), and values past 200,000 text
 //!   lines and values in all.
-//! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b 0
-//!   dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors has the
-//!   index -1; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
+//! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
+//!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
+//!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
+//!   dimmed; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
 //!   `/ArtDictionary`, its art and sublayers, `LB`, `%AI5_EndLayer--`.
 //! - Colors: `g` gray, `k` CMYK, `c m y k r g b Xa` RGB (Lab is written as RGB); a spot color
 //!   `c m y k (name) tint x` (CMYK) or `c m y k r g b|L a b (name) tint 1|2 Xx` (RGB or Lab); a
@@ -582,8 +583,8 @@ impl Templates<'_> {
 }
 
 /// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
-/// sublayers of `full`, which is `doc` baked whole, in their places. The first of the copies that an
-/// effect makes of a template layer is kept.
+/// sublayers of `full`, which is `doc` baked whole, in their places. Of the copies that an
+/// effect makes of a template layer, the lowest one is kept: the farthest from the original.
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
     // `full` has the resources of all the placed art; the art of `printed` can add images.
     for (key, image) in std::mem::take(&mut printed.images) {

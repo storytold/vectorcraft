@@ -947,6 +947,52 @@ fn layers_have_fourteen_operands() {
     assert!(text.contains("%AI5_BeginLayer\n0 1 0 0 1 0 1 -1 10 200 30 0 70 0 Lb\n(Sub) Ln\n"), "{text}");
 }
 
+/// A template layer comes back as one, and an ordinary layer that is dimmed and doesn't print as an
+/// ordinary layer, at the top, as a sublayer and in a symbol's group.
+#[test]
+fn template_layers_are_told_from_dimmed_layers_that_do_not_print() {
+    let layers = |doc: &mut Document| -> Vec<Arc<Node>> {
+        let mut layer = |name: &str, dim: Option<u8>, is_template: bool| {
+            let square =
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(solid(BRAND), Paint::None, 0.0));
+            let mut n = Node::layer(doc.alloc_id(), name, LayerColor::Preset(0));
+            if let NodeKind::Layer { template, printable, dim_images, children, .. } = &mut n.kind {
+                (*template, *printable, *dim_images) = (is_template, is_template, dim);
+                children.push(Arc::new(square));
+            }
+            Arc::new(n)
+        };
+        vec![layer("Notes", None, true), layer("Draft", Some(30), false)]
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let mut holder = Node::layer(doc.alloc_id(), "Holder", LayerColor::Preset(1));
+    *holder.children_mut().unwrap() = layers(&mut doc);
+    let held = layers(&mut doc);
+    let art = Arc::new(Node::group(doc.alloc_id(), held));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+    doc.layers = layers(&mut doc);
+    doc.layers.push(Arc::new(holder));
+
+    let back = read_back(&doc);
+    let options = |roots: &[Arc<Node>]| {
+        let mut found = vec![];
+        for root in roots {
+            root.walk(&mut |n| {
+                if let NodeKind::Layer { template, printable, dim_images, .. } = n.kind
+                    && n.name.as_deref() != Some("Holder")
+                {
+                    found.push((n.name.clone().unwrap_or_default(), template, printable, dim_images));
+                }
+            });
+        }
+        found
+    };
+    let want = [("Notes".to_string(), true, false, Some(50)), ("Draft".to_string(), false, false, Some(30))];
+    assert_eq!(options(&back.layers[..2]), want, "at the top");
+    assert_eq!(options(&back.layers[2..]), want, "sublayers");
+    assert_eq!(options(std::slice::from_ref(&back.symbols[0].art)), want, "in a symbol");
+}
+
 #[test]
 fn layers_are_named_as_xml_ids_after_their_names() {
     let mut doc = sample();
@@ -1943,7 +1989,7 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
                 assert_eq!(boxes, [green, green], "in a symbol {in_symbol}: the layer's fill and the square");
             }
             let [notes] = kept.as_slice() else { panic!("{look:?}, in a symbol {in_symbol}: {} layers that don't print", kept.len()) };
-            assert!(notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
+            assert!(notes.is_template() && notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
             assert!(!notes.children().unwrap().is_empty(), "{look:?}, in a symbol {in_symbol}: the template's art");
         }
     }
