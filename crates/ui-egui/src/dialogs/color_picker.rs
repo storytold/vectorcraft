@@ -918,8 +918,8 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                 })
             } else if let Some(uid) = key.owner.filter(|_| !key.owner_is_active) {
                 find_owner(uid).map(|st| -> DrawnColors {
-                    let gamut = gamut_of(super::color_context::ColorContext::new(&st.doc).profiles);
-                    Arc::new(move |shown| gamut.nearest(shown).unwrap_or(shown))
+                    let profiles = super::color_context::ColorContext::new(&st.doc).profiles;
+                    Arc::new(move |shown| crate::panels::color::printable_display_in(&profiles, shown))
                 })
             } else {
                 Some(PRINTED_ROWS.clone())

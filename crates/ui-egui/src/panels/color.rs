@@ -345,6 +345,11 @@ pub(crate) fn printable_native_display(profiles: &cms::Cms, color: &Color, shown
     Srgba::new(r, g, b, shown.a)
 }
 
+pub(crate) fn printable_display_in(profiles: &cms::Cms, shown: Srgba) -> Srgba {
+    let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
+    printable_native_display(profiles, &Color::lab(lab.l, lab.a, lab.b), shown)
+}
+
 /// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
 fn map_to_gamut(c: Color) -> Color {
     let display = srgba(&c);
