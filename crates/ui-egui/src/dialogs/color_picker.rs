@@ -669,14 +669,9 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     // The picker stays open while another drawing is in front: its fields keep reading this drawing's colors.
     let profiles = OwnerProfiles::of_active(app);
     let drawing = app.session.active().map(|st| st.uid);
-    let inks = profiles.last_known();
-    let (swatches, view) = swatch_view_of(app, app.session.active().map(|st| st.doc.as_ref()), None, true);
-    let mut dialog = drawn_in_print(picker(app, key, &color, cmyk, None), &swatches, &view, cmyk, inks.as_ref(), SwatchPreview::Picker)
-        .swatch_view(swatches)
-        .gamut(profiles.gamut())
-        .working_rgb(OwnerRgb(profiles.clone()));
     let own_fields = cmyk || matches!(color, Color::Cmyk { .. });
-    let through = inks.as_deref().map(|inks| ShownThrough::new(inks, own_fields, cmyk, SwatchPreview::Picker));
+    let (dialog, view, through) = with_followed_swatches(app, picker(app, key, &color, cmyk, None), &profiles, cmyk, own_fields);
+    let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
     let start = opened_on(&dialog, &color);
     // The host replaces a picker only for the same document and artboard.
     if let Some((document, _, index, _)) = artboard {
@@ -779,6 +774,23 @@ fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>
     inks.cloned().or_else(|| cmyk.then(cms::active))
 }
 
+/// `dialog`, a picker of the active document, with the Color Swatches view of that document, whose profiles are
+/// `profiles`; with what the view lists, and what [`follow_new_profiles`] updates once the profiles change. `cmyk`: a CMYK
+/// document; `own_fields`: the CMYK fields convert through the document's CMYK profile.
+fn with_followed_swatches(
+    app: &VectorcraftApp,
+    dialog: ColorPickerDialog,
+    profiles: &OwnerProfiles,
+    cmyk: bool,
+    own_fields: bool,
+) -> (ColorPickerDialog, ViewSwatches, Option<ShownThrough>) {
+    let inks = profiles.last_known();
+    let (swatches, view) = swatch_view_of(app, app.session.active().map(|st| st.doc.as_ref()), None, true);
+    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, inks.as_ref(), SwatchPreview::Picker).swatch_view(swatches);
+    let through = inks.as_deref().map(|inks| ShownThrough::new(inks, own_fields, cmyk, SwatchPreview::Picker));
+    (dialog, view, through)
+}
+
 /// Opens the Color Picker for the color row `row` of the 3D and Materials panel, on the color of its `request`. It
 /// previews nothing; OK sets the row's color ([`answer_color`]).
 pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, row: ColorRow) {
@@ -795,7 +807,7 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
     if let Some(converter) = picker_cmyk(cmyk, None).and_then(|cms| working_cmyk(&cms)) {
         dialog = dialog.cmyk(&converter);
     }
-    dialog = with_swatch_view(app, dialog, cmyk, None, SwatchPreview::Picker);
+    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, cmyk);
     let start = dialog.opening().map_or(Srgba::rgb(1.0, 1.0, 1.0), |picked| picked.color);
     let canvas = CanvasSample::opening(app);
     if let Some(canvas) = &canvas {
@@ -811,12 +823,13 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
         swatch_deleted: None,
         start_model: None,
         preview: LivePreview::default(),
-        view: Vec::new(),
+        view,
         row: None,
         lights: None,
         canvas,
         drawing: Some(document),
         profiles,
+        through,
     });
 }
 
