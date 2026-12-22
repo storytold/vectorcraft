@@ -10719,7 +10719,8 @@ without the graphics, or from the graphics when the type has neither letters nor
 ## Flatten Transparency
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
-one undo step. The targets split into groups. A group holds each object with transparency and every object it
+one undo step. A layer in `ids` stands for the art in it and in its sublayers; hidden and locked art stays as it is.
+The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
 group takes.
@@ -11668,7 +11669,8 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
-template sublayers out of its `counts`, its `regions` and their bounds. A report on `ids` can include the art of template
+template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
+one object, as an export flattens it. A layer in `ids` stands for the art in it and in its sublayers. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
