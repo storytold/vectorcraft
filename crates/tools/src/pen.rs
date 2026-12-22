@@ -39,7 +39,7 @@ use crate::direct::hit_handle_over;
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct PenTool {
@@ -612,6 +612,7 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
+        let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.drag.is_none()
             && self.handle.is_none()
@@ -620,6 +621,13 @@ impl Tool for PenTool {
             // The segment a click at `h` adds, if any: it leaves the last anchor along its outgoing
             // handle and arrives at the anchor the click ends it on, with that anchor's handle.
             let raw = self.hover_raw.unwrap_or(h);
+            let h = if snapping {
+                h
+            } else {
+                let leave = Leave::segment(cx, last, self.hover_mods.shift);
+                let leave = if out == last { leave } else { leave.without_contact() };
+                DrawSnap::default().hover(cx, raw, &[id], Some(&leave))
+            };
             let angle_guides = cx.smart_guides && cx.alignment_guides;
             let segment = if cx.pen_rubber_band || cx.measurement_labels || angle_guides {
                 click_end(cx, (id, si, first, last), raw, h, self.hover_mods)
@@ -656,9 +664,11 @@ impl Tool for PenTool {
         if !self.busy()
             && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
         {
-            o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
+            if snapping {
+                o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
+            }
             o.push(label);
-        } else {
+        } else if snapping {
             o.extend_from_slice(self.snap.guides());
         }
         o

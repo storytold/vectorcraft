@@ -2402,11 +2402,19 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
 fn the_window_menu_opens_attributes_in_its_default_icon_group() {
     let mut h = Harness::new();
     h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("attributes"), "the command activates the requested tab");
     h.frames(2);
     let layout = h.layout();
     assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
     assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
     assert!(floating_window(&layout, "attributes").is_none());
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"));
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.open_panel.is_none(), "the same Window menu command still closes the flyout");
 }
 
 /// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws

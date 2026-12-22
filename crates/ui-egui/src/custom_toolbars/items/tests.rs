@@ -41,7 +41,7 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false);
+        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -509,6 +509,23 @@ fn the_icons_are_the_apps() {
         for tools in [ToolIcons::Current, ToolIcons::Classic] {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
+    }
+}
+
+/// Every number of a numbered command shows its family's icon and counts as a button that registers
+/// the command icon set ([`super::super::icons::register_for`] asks `uses_command_icon`); the id
+/// without a number, a number past the last command, a leading zero, other characters after the
+/// number and params do not.
+#[test]
+fn numbered_commands_share_their_familys_icon() {
+    use super::super::icons::uses_command_icon;
+    for id in ["view.goto1", "view.goto12", "view.goto25"] {
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-go-to-saved-view"), "{id}");
+        assert!(uses_command_icon(id), "{id} counts toward registering the command icon set");
+    }
+    for id in ["view.goto", "view.goto26", "view.goto0", "view.goto07", "view.goto3x", r#"view.goto3 {"n":3}"#, "view.gotoNext"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!uses_command_icon(id), "{id}");
     }
 }
 
