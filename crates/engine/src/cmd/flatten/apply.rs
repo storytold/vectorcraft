@@ -2852,13 +2852,11 @@ fn flatten_expanded_with(
 
 /// Move layer clipping paint or container transparency that needs flattening into groups.
 fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
-    if o.no_transparency.is_none() && d.patterns.is_empty() {
-        return false;
-    }
+    let brushes = BrushLookup::default();
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        changed |= normalize_node_transparency(d, Arc::make_mut(l), o);
+        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes);
     }
     d.layers = layers;
     changed
@@ -2874,7 +2872,26 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions) -> bool {
+/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, or a stroke with a
+/// brush that can paint see-through art ([`can_paint_see_through`]).
+fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
+    let may = |item: &AppearanceItem| {
+        item.visible()
+            && match item {
+                AppearanceItem::Stroke(s) if s.width <= 0.0 || s.paint.is_none() => false,
+                AppearanceItem::Stroke(s) if brushes.stroke(d, s).is_some_and(|b| can_paint_see_through(d, o, &b)) => true,
+                _ => matches!(item.paint(), Paint::Pattern { .. }),
+            }
+    };
+    let paint = clip.clip_paint();
+    let mut found = false;
+    for part in [paint.background, paint.fill, paint.stroke].iter().flatten() {
+        part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
+    }
+    found
+}
+
+fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
     let clips = n.clips();
@@ -2882,25 +2899,20 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
-                changed |= normalize_node_transparency(d, Arc::make_mut(c), o);
+                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes);
             }
         }
     }
 
-    let clips_with_pattern = clips
+    // The clipping path of a layer is not among the objects flattened, so paint of it that can need
+    // flattening, a pattern or a see-through brush, moves into a group with the art it clips.
+    let clips_with_paint = clips
         && n.visible
         && !n.is_template()
-        && n.children().and_then(|children| children.first()).is_some_and(|clip| {
-            clip.visible
-                && clip.appearance.items.iter().any(|item| {
-                    item.visible()
-                        && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.width <= 0.0)
-                        && matches!(item.paint(), Paint::Pattern { .. })
-                })
-        });
+        && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
     let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
 
-    if is_layer && (has_transparency || clips_with_pattern) {
+    if is_layer && (has_transparency || clips_with_paint) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         let (guides, art): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|c| c.is_ruler_guide());
 

@@ -5056,6 +5056,129 @@ fn see_through_brushes_of_the_document_flatten_in_files_without_transparency() {
     }
 }
 
+/// The see-through brush of a clipping path's stroke is flattened in files without transparency, all
+/// of its art included, for a clip group and a clipping layer: the art it clips stays clipped.
+#[test]
+fn see_through_brushes_of_clipping_paths_flatten_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for layer in [false, true] {
+        for pale in [true, false] {
+            let case = format!("clipping layer {layer}, see-through {pale}");
+            let mut s = session();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            // The brush paints a band of 25 pt on each side of the path.
+            let mut clip = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)));
+            clip.set_clipping_path(true);
+            let id = clip.id;
+            let clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+            let mut children = vec![Arc::new(clip), Arc::new(clipped)];
+            if !layer {
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                children = vec![Arc::new(group)];
+            }
+            let l = Arc::make_mut(&mut d.layers[0]);
+            *l.children_mut().unwrap() = children;
+            l.set_clips(layer);
+            assert_eq!(cmd::flatten::brush_art_shows_transparency(d, &Default::default()), pale, "{case}");
+            let before = picture(&s);
+            let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+            assert_eq!(warns_flattened(&v), pale, "{case}: {:?}", v["warnings"]);
+            let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+            assert!(!page.layers.iter().any(|l| l.shows_transparency()), "{case}");
+            let after = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+            let brushed = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+            for image in [&before, &after] {
+                assert!(near(picture_at(image, 200, 90), brushed), "{case}: {:?}", picture_at(image, 200, 90));
+                assert!(near(picture_at(image, 200, 150), BLUE), "{case}: {:?}", picture_at(image, 200, 150));
+                assert!(near(picture_at(image, 20, 20), [255; 3]), "{case}: {:?}", picture_at(image, 20, 20));
+            }
+            for (command, params) in
+                [("document.exportEps", json!({"previewFormat": "none", "thumbnails": false})), ("file.print", json!({"format": "postscript"}))]
+            {
+                let v = s.execute(command, &params).unwrap();
+                assert_eq!(warns_flattened(&v), pale, "{command}, {case}: {:?}", v["warnings"]);
+            }
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(id).unwrap().visible = false;
+            assert!(!cmd::flatten::brush_art_shows_transparency(d, &Default::default()), "{case}: a hidden clipping path paints nothing");
+        }
+    }
+}
+
+/// The see-through brush on the frame of the area type that a clipping layer clips by is flattened
+/// in files without transparency.
+#[test]
+fn a_see_through_brush_on_the_frame_of_clipping_type_flattens() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for pale in [true, false] {
+        let mut s = session();
+        let params = json!({"x": 100, "y": 100, "size": 48, "area": {"width": 200, "height": 100}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap());
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut text = d.node(id).unwrap().clone();
+        let brushed = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)));
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        t.type_path_paint = Some(Box::new((*brushed.appearance).clone()));
+        let clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        let l = Arc::make_mut(&mut d.layers[0]);
+        *l.children_mut().unwrap() = vec![Arc::new(text), Arc::new(clipped)];
+        l.set_clips(true);
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        assert_eq!(warns_flattened(&v), pale, "see-through {pale}: {:?}", v["warnings"]);
+        let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+        assert!(!page.layers.iter().any(|l| l.shows_transparency()), "see-through {pale}");
+        let after = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+        // In the brush art above the frame.
+        let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+        for image in [&picture(&s), &after] {
+            assert!(near(picture_at(image, 200, 90), expected), "see-through {pale}: {:?}", picture_at(image, 200, 90));
+        }
+    }
+}
+
+/// Flatten Transparency and the Flattener Preview count the see-through brush of a clip group's
+/// clipping path, and the result keeps the part of the brush art outside the path. A clip group that
+/// is a clipping path itself paints nothing.
+#[test]
+fn flattening_a_clip_group_includes_the_see_through_brush_of_its_clipping_path() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (pale, painted) in [(true, true), (false, true), (true, false)] {
+        let case = format!("see-through {pale}, painted {painted}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut clip = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)));
+        clip.set_clipping_path(true);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
+        if !painted {
+            let art = Arc::new(d.reid(&art));
+            group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group), art], clip: true });
+        }
+        let id = group.id;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let counts = pale && painted;
+        let preview = s.execute("flattener.preview", &json!({"ids": [id.0], "highlight": "transparentObjects"})).unwrap();
+        assert_eq!(preview["counts"]["transparentObjects"].as_u64().unwrap() > 0, counts, "{case}: {preview}");
+        let before = picture(&s);
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, counts, "{case}: {r}");
+        let after = picture(&s);
+        // In the brush art above the path, inside the path and clear of both.
+        let brushed = if !painted {
+            [255; 3]
+        } else if pale {
+            RED.map(|c| c.midpoint(255))
+        } else {
+            RED
+        };
+        for image in [&before, &after] {
+            assert!(near(picture_at(image, 200, 90), brushed), "{case}: {:?}", picture_at(image, 200, 90));
+            assert!(near(picture_at(image, 200, 150), BLUE), "{case}: {:?}", picture_at(image, 200, 150));
+            assert!(near(picture_at(image, 20, 20), [255; 3]), "{case}: {:?}", picture_at(image, 20, 20));
+        }
+    }
+}
+
 /// A brush paints see-through art with bristles, or through a symbol or pattern that its art names.
 /// The short line holds one copy of the scatter brushes, the long line several.
 #[test]
