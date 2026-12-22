@@ -107,11 +107,11 @@ pub(crate) fn may_copy(face: &FontFace) -> bool {
     use super::openfont::may_give;
 
     let db = FontDb::global();
-    let copies = db.document_face_files(face.id());
-    let installed = copies.is_none() && db.face_by_id(face.id()).is_some();
-    installed
-        || face.path().is_some_and(|path| may_give(path, face.real_path()))
-        || copies.iter().flatten().any(|file| may_give(&file.path, file.real.as_deref()))
+    match db.document_face_files(face.id()) {
+        // Not the file the face was first read from: the document that used it may have closed.
+        Some(copies) => copies.iter().any(|file| may_give(&file.path, file.real.as_deref())),
+        None => db.face_by_id(face.id()).is_some() || face.path().is_some_and(|path| may_give(path, face.real_path())),
+    }
 }
 
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those

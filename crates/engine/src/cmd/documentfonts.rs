@@ -893,6 +893,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside() {
+        use crate::file_access::confine;
+
+        let _fonts = crate::adding_fonts();
+        let swapped = Swapped::new("document-font-released", "Beside Released Copy Sans");
+        let outside = swapped.dir.join("outside/a.ttf");
+        std::fs::copy(&swapped.path, &outside).unwrap();
+        let use_file = |path: &Path| {
+            let mut held = None;
+            hold(&mut held, vec![swapped.search.faces_of(path, &[0], &mut 0).unwrap()[0].1.clone()]);
+            held.unwrap()
+        };
+        let (first, second) = (use_file(&swapped.path), use_file(&outside));
+        let face = FontDb::global().document_faces_of(second.user)[0].clone();
+        assert_eq!(face.path(), Some(swapped.path.as_path()), "the documents share the face of the first file");
+        assert!(confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
+        drop(first);
+        assert!(!confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unreadable_entries_leave_the_folder_search_incomplete() {
         use std::os::unix::fs::PermissionsExt;
 
