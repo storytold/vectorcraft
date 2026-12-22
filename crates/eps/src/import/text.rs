@@ -63,17 +63,30 @@ pub(super) fn bare_name(name: &str) -> &str {
 /// The font of type that a text document's font record names: by `name`, its PostScript name, and
 /// `version`, the version string (name ID 5) the record keeps, if any; `widths`, the widths the
 /// file's page gives the font's characters, if it has them ([`postscript_face`]). An installed face
-/// of that name gives its font ([`named_font`]). Without one, `name` is split ([`family_style`])
-/// and the family spelled as an available family is ([`FontDb::find_family`]: `MicrosoftYaHei` is
-/// Microsoft YaHei). → (family, style, version).
-///
-/// [`FontDb::find_family`]: vectorcraft_text::FontDb::find_family
+/// of that name gives its font ([`named_font`]). Without one, [`fallback_font`] supplies the family,
+/// style and the chosen face's version. → (family, style, version).
 pub(crate) fn document_font(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> (String, String, Option<String>) {
-    named_font(name, version, widths).unwrap_or_else(|| {
-        let (family, style) = family_style(name);
-        let family = vectorcraft_text::FontDb::global().find_family(&family).unwrap_or(family);
-        (family, style, None)
-    })
+    let (family, style, version, _) = document_font_kept(name, version, widths);
+    (family, style, version)
+}
+
+/// [`document_font`], and the PostScript name type keeps when no installed
+/// face has `name` and the family and style split from it are another installed font's. →
+/// (family, style, version, PostScript name).
+pub(crate) fn document_font_kept(
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> (String, String, Option<String>, Option<String>) {
+    match named_font(name, version, widths) {
+        Some((family, style, version)) => (family, style, version, None),
+        None => fallback_font(name),
+    }
+}
+
+/// The bare PostScript name type keeps when the chosen fallback has no matching alias.
+fn kept_postscript(name: &str, face: &vectorcraft_text::FontFace) -> Option<String> {
+    (!name.is_empty() && !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))).then(|| name.to_string())
 }
 
 /// The font of type set in the installed face of PostScript name `name` (a subset prefix and a
@@ -82,16 +95,16 @@ pub(crate) fn document_font(name: &str, version: Option<&str>, widths: Option<&v
 /// style alone resolve to another installed copy of the font. A library can keep two copies under
 /// one family and style that differ in their PostScript names or their versions, and draw the same
 /// text at different widths. → (family, style, version); `None` when no installed face has the name.
-pub(crate) fn named_font(
-    name: &str,
-    version: Option<&str>,
-    widths: Option<&vectorcraft_pdf::FontWidths>,
-) -> Option<(String, String, Option<String>)> {
+fn named_font(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> Option<(String, String, Option<String>)> {
     let face = postscript_face(bare_name(name), version, widths)?;
+    Some(font_family_style_version(&face))
+}
+
+fn font_family_style_version(face: &vectorcraft_text::FontFace) -> (String, String, Option<String>) {
     // As the PDF import names a version: only one that the family and style don't resolve to.
     let default = vectorcraft_text::FontDb::global().face(&face.family, &face.style);
     let version = default.filter(|d| d.version != face.version).map(|_| face.version.clone());
-    Some((face.family.clone(), face.style.clone(), version))
+    (face.family.clone(), face.style.clone(), version)
 }
 
 /// How far an installed face's advance may be from the width a page gives a character, in
@@ -194,14 +207,16 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
     (!names.is_empty()).then(|| format!("{OTHER_WIDTHS_NOTE}: {}", names.join(", ")))
 }
 
-/// The installed face of PostScript name `name` (without a subset prefix), among the installed
-/// faces that answer to it ([`FontDb::postscript_faces`]): those of exactly that name when there
-/// are any (PostScript names are case-sensitive, so `SampleSans` isn't the face named
-/// `SAMPLESANS`, and `SampleSerif-Bold` isn't `SampleSerifBold`), and of those the one in
-/// `version` when it is installed. Without a version, copies whose names, family and style are all
-/// one can still set the type at other widths: of those, the first that sets the characters of
-/// `widths` (the file's page's, when it has them) at their widths ([`sets_page_widths`], which
-/// compares the first 512 characters). Else the first. `None` when no installed face has the name.
+/// The installed face for PostScript name `name` (without a subset prefix). The initial lookup's
+/// face wins if its primary PostScript name matches exactly and it matches the supplied `version`
+/// or, when no version is supplied, the supplied page `widths`. With neither, the name suffices.
+/// Otherwise, among [`FontDb::postscript_faces`], prefer faces with any exact PostScript name
+/// match, then faces with any match ignoring ASCII case. If neither group exists, a name that
+/// differs in punctuation is another font (`Machine-Bold` isn't the face named `MachineBold`):
+/// admit only faces that match `version` or match nonempty page `widths` ([`sets_page_widths`],
+/// which compares up to 512 characters). In the selected group, take the first face in `version` if available, or the
+/// first matching `widths` when no version is supplied. Otherwise, take the first face in the group.
+/// Returns `None` if no face qualifies.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
 pub(crate) fn postscript_face(
@@ -211,29 +226,48 @@ pub(crate) fn postscript_face(
 ) -> Option<Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
     let found = db.find_postscript(name)?;
+    let page = widths.filter(|w| !w.is_empty());
     let widths = widths.filter(|_| version.is_none());
     let on_page = |f: &vectorcraft_text::FontFace| widths.is_none_or(|w| sets_page_widths(f, w));
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
     let faces = db.postscript_faces(name);
-    let named: Vec<_> = faces.iter().filter(|f| f.postscript_name() == name).cloned().collect();
-    let pool = if named.is_empty() { faces } else { named };
+    let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
+    let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
+    let pool = if !named.is_empty() {
+        named
+    } else if !in_case.is_empty() {
+        in_case
+    } else {
+        let same_font = |f: &vectorcraft_text::FontFace| version.is_some_and(|v| v == f.version) || page.is_some_and(|w| sets_page_widths(f, w));
+        let confirmed: Vec<_> = faces.into_iter().filter(|f| same_font(f)).collect();
+        if confirmed.is_empty() {
+            return None;
+        }
+        confirmed
+    };
     let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
     let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
-    Some(in_version.or_else(by_widths).or_else(|| pool.into_iter().next()).unwrap_or(found))
+    in_version.or_else(by_widths).or_else(|| pool.into_iter().next())
 }
 
 /// A font's family and style from its PostScript name, without a subset prefix (`ABCDEF+`) or the
-/// `*1` of a re-encoded copy (`ABCDEF+RollerBabyBV*1`): an installed or bundled face of that
-/// exact name gives its own (a family can hold hyphens: `rounded-x-mplus-1c-black` is Rounded-X
-/// M+ 1c, black); else the name is split, `Helvetica-BoldOblique` → (`Helvetica`, `Bold
-/// Oblique`), `TimesNewRomanPS-BoldMT` → (`Times New Roman`, `Bold`).
+/// `*1` of a re-encoded copy (`ABCDEF+RollerBabyBV*1`). A matching installed or bundled face
+/// gives its own family and style, ignoring case and punctuation in the lookup (a family can hold
+/// hyphens: `rounded-x-mplus-1c-black` is Rounded-X M+ 1c, black). Otherwise, the name is split
+/// into family and style ([`split_name`]).
 pub fn family_style(name: &str) -> (String, String) {
     let name = bare_name(name);
     if let Some(face) = vectorcraft_text::FontDb::global().find_postscript(name) {
         return (face.family.clone(), face.style.clone());
     }
+    split_name(name)
+}
+
+/// Splits the bare PostScript name into family and style. `Helvetica-BoldOblique` gives
+/// `Helvetica` and `Bold Oblique`, and `TimesNewRomanPS-BoldMT` gives `Times New Roman` and `Bold`.
+fn split_name(name: &str) -> (String, String) {
     let (family, style) = name.split_once('-').unwrap_or((name, ""));
     let trim = |s: &str| -> String {
         let s = ["PSMT", "MT", "PS"].iter().find_map(|suffix| s.strip_suffix(suffix)).unwrap_or(s);
@@ -254,6 +288,27 @@ pub fn family_style(name: &str) -> (String, String) {
         s => s.split(' ').map(style_word).collect::<Vec<_>>().join(" "),
     };
     (trim(family), style)
+}
+
+/// Splits the bare PostScript name into a family and style, using the installed family's spelling
+/// when available. If the split does not resolve exactly within that family, the family and style
+/// and version of the face whose PostScript name matches ignoring case and punctuation. The type
+/// keeps the file's name when it draws in a different face. Otherwise it uses the split name.
+fn fallback_font(name: &str) -> (String, String, Option<String>, Option<String>) {
+    let db = vectorcraft_text::FontDb::global();
+    let name = bare_name(name);
+    let (family, style) = split_name(name);
+    let family = db.find_family(&family).unwrap_or(family);
+    if let Some((face, vectorcraft_text::FontMatch::Exact)) = db.resolve(&family, &style)
+        && face.family == family
+    {
+        return (family, style, None, kept_postscript(name, &face));
+    }
+    if let Some(face) = db.find_postscript(name) {
+        let (family, style, version) = font_family_style_version(&face);
+        return (family, style, version, kept_postscript(name, &face));
+    }
+    (family, style, None, None)
 }
 
 impl Interp<'_> {
@@ -740,9 +795,9 @@ impl Interp<'_> {
         }
         // The installed face of that PostScript name, as type from a text document takes it; else
         // the available family's own spelling: `MicrosoftYaHei` is Microsoft YaHei, not "Microsoft Ya Hei".
-        let (font_family, font_style, font_version) = document_font(&name, None, None);
+        let (font_family, font_style, font_version, font_postscript) = document_font_kept(&name, None, None);
         let fill = if self.g.paint.is_none() { Paint::solid(vectorcraft_color::Color::BLACK) } else { self.g.paint.clone() };
-        let style = CharStyle { font_family, font_style, font_version, size, fill, stroke: Paint::None, ..CharStyle::default() };
+        let style = CharStyle { font_family, font_style, font_version, font_postscript, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);

@@ -1246,6 +1246,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is drawn in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading,
@@ -1391,6 +1393,8 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is shaped in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading: _,

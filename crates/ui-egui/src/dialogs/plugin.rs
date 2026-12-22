@@ -450,6 +450,16 @@ pub(crate) enum Opened {
 }
 
 impl PluginDialog {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let uid = match &self.kind {
+            Opened::Filter { doc, .. } => *doc,
+            Opened::Export { document, .. } => document.map(|(uid, _)| uid),
+            Opened::Generate { edit, .. } => edit.as_ref().and_then(|target| target.doc),
+            Opened::Import { .. } => None,
+        }?;
+        Some((self.id, uid))
+    }
+
     /// Whether the dialog is an importer's whose Open opens a file the picker chose, which is read off the UI thread
     /// where the app can.
     #[cfg(test)]
@@ -546,32 +556,37 @@ pub(super) fn heading(plugin: &str, command: Option<&str>, gone: &str) -> String
     shown.unwrap_or_else(|| gone.to_string())
 }
 
-/// The builder of a hosted plug-in dialog over its values: the rows of `all` whose parameter is
-/// shown for the values (`m.visible`), after the description. The rows are made again in the UI
+/// The builder of a hosted plug-in dialog over its shared rows and tabs, after the description.
+/// The rows are made again in the UI
 /// language when it changes while the dialog is open; the field values stay as they are.
 fn build(
     key: &'static str,
     m: Manifest,
-    all: Arc<[Param]>,
     look: Look,
     canvas: Option<egui::Id>,
 ) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static {
-    let rows_in = std::sync::Mutex::new((lang(), all));
+    let rows_in = std::sync::Mutex::new((lang(), form::plugin_layout(&m)));
     move |fields| {
-        let all = {
+        let (shared, tabs) = {
             let mut made = rows_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if made.0 != lang() {
-                *made = (lang(), form::plugin_params(&m, &m.defaults()).into());
+                *made = (lang(), form::plugin_layout(&m));
             }
-            Arc::clone(&made.1)
+            made.1.clone()
         };
-        let shown = m.visible(&form::json_of(&all, fields));
-        let mut rows = Vec::with_capacity(all.len() + 1);
+        let mut rows = Vec::with_capacity(shared.len() + 1);
         if !look.description.is_empty() {
             rows.push(Param::read_only_text("description", "", look.description.clone()).full_width());
         }
-        rows.extend(all.iter().filter(|p| shown.contains(p.key.as_str())).cloned());
-        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).previews(look.previews).values(Bind::bound(fields));
+        // Native rows enforce their conditions; filtering by parameter names here would
+        // discard the section headers and lose a hidden field's paired position.
+        rows.extend(shared);
+        // These tabs contain form fields, so the outer dialog owns their scrolling.
+        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows))
+            .tabs(tabs)
+            .collection_body(false)
+            .previews(look.previews)
+            .values(Bind::bound(fields));
         if let Some(canvas) = canvas.filter(|_| look.previews) {
             dialog = dialog.canvas(canvas);
         }
@@ -604,7 +619,7 @@ fn open_hosted(
     let fields = form::fields_of(&all, &values);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let held = look.command.is_some();
-    let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, Arc::clone(&all), look, canvas)).instance(instance.to_string());
+    let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, canvas)).instance(instance.to_string());
     let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
     Ok((id, all))
