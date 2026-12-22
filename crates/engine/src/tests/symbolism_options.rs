@@ -1052,22 +1052,23 @@ fn alt_with_the_styler_reduces_the_style_gradually() {
     assert!(state(&s) == before);
 }
 
+/// Gives instance `id` the fills `layers`, bottom to top, in place of its own.
+fn set_fills(s: &mut Session, id: NodeId, layers: Vec<vectorcraft_doc::FillLayer>) {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.items = layers.into_iter().map(vectorcraft_doc::AppearanceItem::Fill).collect();
+}
+
 /// A stroke that changes the amount of the instance's top fill leaves the fills under it as they
 /// are, and Alt takes off only that fill at 0.
 #[test]
 fn the_styler_keeps_the_fills_under_the_style() {
     let mut s = session();
     let a = stained_dot(&mut s);
-    let stain = fills(&s, a);
+    let red = fills(&s, a)[0].0.clone();
     let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
-    s.active_mut()
-        .unwrap()
-        .doc
-        .node_mut(a)
-        .unwrap()
-        .appearance
-        .items
-        .push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(sunshine.clone())));
+    let layer = |paint: &vectorcraft_color::Paint| vectorcraft_doc::FillLayer::new(paint.clone());
+    set_fills(&mut s, a, vec![layer(&red), layer(&sunshine)]);
+    let stain = vec![(red.clone(), 1.0)];
     let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
     let with = |amount: f32| [stain.clone(), vec![(sunshine.clone(), amount)]].concat();
     adjust(&mut s, p(true));
@@ -1079,17 +1080,10 @@ fn the_styler_keeps_the_fills_under_the_style() {
     assert_eq!(fills(&s, a), stain);
     // The samples of one Alt stroke after the one that takes the top fill off leave the fills under
     // it, whether they have the same paint or another.
-    let red = stain[0].0.clone();
-    let items = |fills: &[&vectorcraft_color::Paint]| -> Vec<_> {
-        fills.iter().map(|p| vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new((*p).clone()))).collect()
-    };
     for (tool, top, under) in [("style", &sunshine, &sunshine), ("stain", &red, &sunshine)] {
-        s.active_mut().unwrap().doc.node_mut(a).unwrap().appearance.items = items(&[under, top]);
-        let points = vec![[100, 150]; 20];
-        adjust(
-            &mut s,
-            json!({"tool": tool, "points": points, "radius": 10, "intensity": 10, "style": "Sunshine", "color": "#ff0000", "alt": true}),
-        );
+        set_fills(&mut s, a, vec![layer(under), layer(top)]);
+        let points = [[100, 150]; 20];
+        adjust(&mut s, json!({"tool": tool, "points": points, "radius": 10, "intensity": 10, "style": "Sunshine", "color": "#ff0000", "alt": true}));
         assert_eq!(fills(&s, a), [(under.clone(), 1.0)], "{tool}");
     }
 }
@@ -1103,7 +1097,7 @@ fn the_styler_replaces_a_hidden_fill_with_the_styles_paint() {
     let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
     let mut hidden = vectorcraft_doc::FillLayer::new(sunshine.clone());
     hidden.visible = false;
-    s.active_mut().unwrap().doc.node_mut(a).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(hidden)];
+    set_fills(&mut s, a, vec![hidden]);
     let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
     let before = state(&s);
     assert_eq!(adjust(&mut s, p(true))["count"], 0);

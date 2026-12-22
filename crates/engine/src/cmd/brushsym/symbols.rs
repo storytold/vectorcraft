@@ -1442,24 +1442,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                                 (paint, if alt { cur - step } else { cur + step })
                             }
                         };
-                        // A visible top fill that already has the paint only changes its amount, and
-                        // is taken off alone at 0. Otherwise the paint replaces every fill.
-                        let top = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
-                        if let Some(at) = top.filter(|_| n.appearance.fill().is_some_and(|f| f.visible && f.paint == paint)) {
-                            if o <= 0.0 {
-                                n.appearance.items.remove(at);
-                                taken_off.insert(*id);
-                            } else if let Some(AppearanceItem::Fill(f)) = n.appearance.items.get_mut(at) {
-                                f.opacity = o.min(1.0);
-                            }
-                        } else {
-                            n.appearance.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
-                            if o > 0.0 {
-                                let mut f = FillLayer::new(paint);
-                                f.opacity = o.min(1.0);
-                                n.appearance.items.insert(0, AppearanceItem::Fill(f));
-                            }
-                        }
+                        taken_off.extend(set_fill_amount(&mut n.appearance, paint, o).then_some(*id));
                     }
                     _ => {
                         let step = (0.1 * w * share) as f32;
@@ -1482,6 +1465,30 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((touched.len(), !touched.is_empty()))
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// Give an instance's stain or style the paint `paint` at `amount`. A visible top fill that already
+/// has the paint only changes its amount, and is taken off alone at 0. Otherwise the paint replaces
+/// every fill. Returns whether the top fill was taken off alone.
+fn set_fill_amount(look: &mut vectorcraft_doc::Appearance, paint: Paint, amount: f32) -> bool {
+    let top = look.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    if let Some(at) = top.filter(|_| look.fill().is_some_and(|f| f.visible && f.paint == paint)) {
+        if amount <= 0.0 {
+            look.items.remove(at);
+            return true;
+        }
+        if let Some(AppearanceItem::Fill(f)) = look.items.get_mut(at) {
+            f.opacity = amount.min(1.0);
+        }
+        return false;
+    }
+    look.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
+    if amount > 0.0 {
+        let mut f = FillLayer::new(paint);
+        f.opacity = amount.min(1.0);
+        look.items.insert(0, AppearanceItem::Fill(f));
+    }
+    false
 }
 
 /// Move the paint of instance `id`'s stain or style (`fill`, its topmost fill with the amount)
