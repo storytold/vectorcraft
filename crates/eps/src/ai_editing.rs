@@ -382,6 +382,7 @@ fn export_held_inner(
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y0]);
     let origin = ruler_origin(doc, to_art);
     let mut w = Writer::new(doc, to_art, origin);
+    w.keep_templates = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;

@@ -1557,6 +1557,7 @@ fn keep_differing(
     fn top_level(nodes: &[Arc<Node>], layer: &str, include_non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
         for n in nodes.iter().filter(|n| n.visible) {
             match &n.kind {
+                NodeKind::Layer { template: true, .. } if include_non_printing => {}
                 NodeKind::Layer { printable: false, .. } if !include_non_printing => {}
                 NodeKind::Layer { .. } => {
                     let name = Some(n.display_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("<{}>", n.kind_label()));
@@ -2541,10 +2542,10 @@ const UNSEEN_MARGIN: f64 = 5e-5;
 /// Clear the marks in `nodes` and say which marked objects show and print, by id.
 fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, include_non_printing: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
     for n in nodes {
-        let shown = shown && n.visible;
+        let shown = shown && n.visible && (!include_non_printing || !n.is_template());
         let prints = prints && (include_non_printing || !matches!(n.kind, NodeKind::Layer { printable: false, .. }));
         if let Some(name) = n.name.as_deref().and_then(|m| m.strip_prefix(MADE)) {
-            if shown && prints {
+            if shown && prints && (!include_non_printing || n.opacity > 0.0) {
                 found.push((n.id, n.visual_bounds()));
             }
             let name = (!name.is_empty()).then(|| name.to_string());
@@ -3945,6 +3946,22 @@ mod candidate_tests {
             craft_geom::shapes::rectangle(rect),
             vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0),
         )
+    }
+
+    #[test]
+    fn exported_art_does_not_weigh_zero_opacity_editable_text() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let text = vectorcraft_doc::TextObject::point(Point::new(10.0, 20.0), "Fixture", vectorcraft_doc::CharStyle::default());
+        let mut node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        node.name = Some(format!("{MADE}Hidden by opacity"));
+        node.opacity = 0.0;
+        let id = doc.insert(Some(layer), 0, node).unwrap();
+
+        let mut found = vec![];
+        unmark(&mut doc.layers, true, true, true, &mut found);
+        assert!(found.is_empty(), "the EPS page cannot contain zero-opacity editable text");
+        assert_eq!(doc.node(id).unwrap().name.as_deref(), Some("Hidden by opacity"));
     }
 
     /// A live envelope as [`drawn_or_trusted`] takes it: its id, what takes its place again, its note.

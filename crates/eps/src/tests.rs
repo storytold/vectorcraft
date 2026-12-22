@@ -125,6 +125,33 @@ fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
     }
 }
 
+#[test]
+fn editable_eps_keeps_template_art_out_of_its_visible_page_comparison() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    let mut template = Node::layer(doc.alloc_id(), "Synthetic template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { printable, template: is_template, .. } = &mut template.kind else {
+        panic!("the template fixture must be a layer");
+    };
+    *printable = false;
+    *is_template = true;
+    let template = doc.insert(None, usize::MAX, template).unwrap();
+    let blue = path(&mut doc, shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    doc.insert(Some(template), usize::MAX, blue).unwrap();
+
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let eps = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let page = import_with(&eps.bytes, false).unwrap();
+    let mut paths = 0;
+    page.document.walk(|node| paths += usize::from(matches!(node.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!(paths, 1, "only ordinary art is painted by the EPS page");
+
+    let read = import_with(&eps.bytes, true).unwrap();
+    let template = read.document.layers.iter().find(|n| n.name.as_deref() == Some("Synthetic template")).unwrap();
+    assert!(matches!(template.kind, NodeKind::Layer { template: true, printable: false, .. }));
+    assert!(template.visible && template.children().is_some_and(|children| children.len() == 1), "{:?}", read.warnings);
+}
+
 fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     use craft_geom::SubPath;
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};
