@@ -908,8 +908,8 @@ fn override_ref(app: &VectorcraftApp) -> CommandRef {
 }
 
 /// Save Graphic Style Library… of the styles selected in the panel.
-fn save_library(app: &VectorcraftApp) -> CommandRef {
-    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": selected(app) }))
+fn save_library(names: &[String]) -> CommandRef {
+    CommandRef::with_params("ui.saveGraphicStyleLibrary", json!({ "names": names }))
 }
 
 /// The panel menu's rows, in production's order.
@@ -936,7 +936,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("options"),
         PanelRow::Submenu(tl!("Open Graphic Style Library").into(), libraries),
-        PanelRow::Command(save_library(app)),
+        PanelRow::Command(save_library(&selected(app))),
     ]);
     rows
 }
@@ -959,7 +959,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("new", selection_len(app) > 0),
         ("duplicate", one),
         ("merge", sel.len() > 1),
-        ("delete", !doomed(&sel).is_empty()),
+        ("delete", sel.iter().any(|name| name != DEFAULT_GRAPHIC_STYLE)),
         ("selectUnused", app.session.active().is_some()),
         ("options", one && sel[0] != DEFAULT_GRAPHIC_STYLE),
     ];
@@ -970,7 +970,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(id("text")), CommandState::new().checked(preview == Preview::Text));
     states.set(CommandRef::new("graphicStyle.breakLink"), CommandState::new().enabled(app.session.selection_graphic_style().is_some()));
     states.set(override_ref(app), CommandState::new().checked(app.session.prefs.override_char_color));
-    states.set(save_library(app), CommandState::new().enabled(app.session.active().is_some()));
+    states.set(save_library(&sel), CommandState::new().enabled(app.session.active().is_some()));
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
@@ -1168,7 +1168,7 @@ impl LibraryKind for GraphicStyleLibraries {
         // As a command, so its file dialog, shown off the UI thread, loads the library when it
         // answers.
         MenuItem::command(CommandRef::new("window.graphicStyleLibrary.other")).show(ui);
-        MenuItem::command(save_library(app)).show(ui);
+        MenuItem::command(save_library(&selected(app))).show(ui);
     }
 }
 
