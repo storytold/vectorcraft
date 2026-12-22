@@ -609,6 +609,25 @@ fn branching_symbols_share_the_evaluation_budget() {
 }
 
 #[test]
+fn a_white_stroke_nested_too_deep_is_reported() {
+    let mut doc = Document::new(100.0, 100.0);
+    let instance = |level: usize| Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: format!("Mark {level}"), xf: Affine::IDENTITY });
+    for level in 0..=DEEPEST {
+        let art = if level == 0 { leaf(1, 0.0, vec![fill(BLACK), stroke(WHITE)]) } else { instance(level - 1) };
+        doc.symbols.push(Symbol { name: format!("Mark {level}"), art: Arc::new(art), dynamic: false });
+    }
+    let deep = vec![instance(DEEPEST)];
+    let out = without_white_strokes(&doc, deep.clone(), &RULES);
+    assert!(out.uncut);
+    assert_eq!(out.art, deep);
+    // A stroke beside it is still separated.
+    let out = without_white_strokes(&doc, vec![instance(DEEPEST), leaf(5, 40.0, vec![fill(BLACK), stroke(WHITE)])], &RULES);
+    assert!(out.uncut && out.above.len() == 1);
+    let out = without_white_strokes(&doc, vec![instance(2)], &RULES);
+    assert!(!out.uncut && out.above.len() == 1);
+}
+
+#[test]
 fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     let children = [(5, 0.0), (6, 75.0)]
         .into_iter()

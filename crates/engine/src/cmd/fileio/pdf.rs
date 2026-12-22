@@ -709,6 +709,8 @@ fn encode_carrying_at(
     if neighbours {
         notes.push(Note::loss(NEIGHBOURING_BLEED));
     }
+    // The editing copy holds all of the art, whatever the pages show.
+    let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -722,6 +724,7 @@ fn encode_carrying_at(
             notes.push(Note::setting(EDITING_NEEDS_EVERY_ARTBOARD));
         }
     }
+    let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -742,9 +745,10 @@ fn encode_carrying_at(
         d.layers = layers;
         d
     });
+    let shown = written.as_ref().unwrap_or(doc);
     let (written, band) = super::export::with_band_warning_over(
         doc,
-        written.as_ref().unwrap_or(doc),
+        shown,
         &regions,
         if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
         || write_pages(cmd, doc, &opts, p, &regions),
@@ -779,7 +783,12 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
-    if let Some(w) = super::super::rasterfx::uncut_strokes_warning(uncut_before) {
+    let uncut = if uncut_in_copy {
+        super::super::rasterfx::uncut_strokes_warning(uncut_before)
+    } else {
+        super::export::uncut_strokes_warning_over(shown, &regions, set.create_layers, uncut_before)
+    };
+    if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));

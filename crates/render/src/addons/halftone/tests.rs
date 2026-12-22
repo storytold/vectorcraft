@@ -288,7 +288,8 @@ fn a_white_stroke_is_drawn_solid_over_black_dots() {
         assert_eq!(r.pixel(at, 23), [255; 4], "the stroke at {at}");
     }
     for at in 30..70 {
-        assert!(r.pixel(at, 50)[..3].iter().all(|v| *v < 40), "the fill at {at}: {:?}", r.pixel(at, 50));
+        let [red, green, blue, _] = r.pixel(at, 50);
+        assert!(red.max(green).max(blue) < 40, "the fill at {at}: {red} {green} {blue}");
     }
 }
 

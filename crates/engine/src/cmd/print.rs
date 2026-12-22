@@ -729,7 +729,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
-        warnings.extend(super::rasterfx::uncut_strokes_warning(uncut_before).filter(|_| !printed_areas.is_empty()).map(str::to_owned));
+        warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
@@ -804,7 +804,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
-    warnings.extend(super::rasterfx::uncut_strokes_warning(uncut_before).filter(|_| !areas.is_empty()).map(str::to_owned));
+    warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
@@ -820,6 +820,16 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     warnings.extend(setting_notes);
     vectorcraft_doc::cancel::check()?;
     write_or_return(path, &out.bytes, json!({ "pages": plan.order.len(), "format": "postscript", "warnings": warnings }))
+}
+
+/// The warning of a print job for white strokes left in halftone dots since the count was `before`,
+/// in the part of `art` over the printed `areas`.
+fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Option<String> {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return None;
+    }
+    super::fileio::uncut_strokes_warning_over(art, areas, false, before).map(str::to_owned)
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`

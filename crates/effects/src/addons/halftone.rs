@@ -32,7 +32,7 @@ mod scattered;
 mod seams;
 mod strokes;
 
-pub use strokes::{Rules, Unstroked, has_multiple_paints, without_white_strokes};
+pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
 pub const HALFTONE: &str = "addon.color.halftone";
@@ -1068,22 +1068,69 @@ impl Samples {
     /// The samples with the paper taken out of the pixels on the edge of the outline the dots are
     /// clipped to, whose `coverage` of each pixel is a byte (255: the whole pixel). A pixel the
     /// outline covers in part mixes the art with what is drawn around it, so it takes the value
-    /// that gives the pixel when mixed with its surroundings by that share. If `may_overlap`,
-    /// use the nearby interior value when overlapping paint explains the pixel. Pixels just outside take the
-    /// value of the art beside them. `None` when `coverage` is not one byte for each pixel.
-    pub fn within(mut self, coverage: &[u8], may_overlap: bool) -> Option<Self> {
+    /// that gives the pixel when mixed with its surroundings by that share. Where two of `paints`,
+    /// the bounds of the art's paints ([`paint_bounds`]), meet, a pixel that overlapping paint
+    /// explains takes the nearby interior value. Pixels just outside take the value of the art
+    /// beside them. `None` when `coverage` is not one byte for each pixel.
+    pub fn within(mut self, coverage: &[u8], paints: &[Rect]) -> Option<Self> {
         let count = self.w * self.h;
         if coverage.len() != count {
             return None;
         }
         self.art = coverage.iter().map(|c| *c > 0).collect();
+        let shared = self.shared_pixels(paints);
+        let overlaps = |i: usize| shared.get(i).is_some_and(|s| *s);
         let edge: Vec<(usize, [u8; 4])> =
-            (0..count).filter(|i| coverage[*i] < 255).filter_map(|i| self.art_value(coverage, i, may_overlap).map(|value| (i, value))).collect();
+            (0..count).filter(|i| coverage[*i] < 255).filter_map(|i| self.art_value(coverage, i, overlaps(i)).map(|value| (i, value))).collect();
         for (i, value) in edge {
             self.px[i * 4..][..4].copy_from_slice(&value);
             self.art[i] = true;
         }
         Some(self)
+    }
+
+    /// Which pixels two or more of `paints`, grown by the two pixels that [`Self::art_value`] reads
+    /// around one, reach; empty when no two are given.
+    fn shared_pixels(&self, paints: &[Rect]) -> Vec<bool> {
+        if paints.len() < 2 {
+            return vec![];
+        }
+        if paints.iter().filter(|r| !r.is_finite()).count() > 1 {
+            return vec![true; self.w * self.h];
+        }
+        let span = |from: f64, to: f64, start: f64, size: usize| {
+            let at = |v: f64| ((v - start) * self.scale).clamp(-2.0, size as f64 + 2.0);
+            let (first, last) = ((at(from).floor() - 2.0).max(0.0) as usize, (at(to).ceil() + 2.0).max(0.0) as usize);
+            (first.min(size), last.min(size))
+        };
+        let across = |r: &Rect| (span(r.x0, r.x1, self.region.x0, self.w), span(r.y0, r.y1, self.region.y0, self.h));
+        let spans: Vec<_> = paints.iter().map(across).collect();
+        // A few paints apart from each other need no grid.
+        let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+        let any_meet = || spans.iter().enumerate().any(|(i, a)| spans[..i].iter().any(|b| meet(a.0, b.0) && meet(a.1, b.1)));
+        if spans.len() <= 64 && !any_meet() {
+            return vec![];
+        }
+        // Each rectangle marks its corners, and the running sums over rows and columns give how
+        // many cover a pixel.
+        let across = self.w + 1;
+        let mut counts = vec![0_i64; across * (self.h + 1)];
+        for ((x0, x1), (y0, y1)) in spans {
+            for (x, y, n) in [(x0, y0, 1), (x1, y0, -1), (x0, y1, -1), (x1, y1, 1)] {
+                counts[y * across + x] += n;
+            }
+        }
+        let mut above = vec![0_i64; self.w];
+        let mut shared = Vec::with_capacity(self.w * self.h);
+        for row in counts.chunks_exact(across).take(self.h) {
+            let mut along = 0;
+            for (above, n) in above.iter_mut().zip(row) {
+                along += n;
+                *above += along;
+                shared.push(*above > 1);
+            }
+        }
+        shared
     }
 
     /// The pixels up to `reach` columns and rows from pixel `i`, itself included.
@@ -3461,7 +3508,7 @@ mod tests {
                 let (b, path) = slanted(&h);
                 let outline = (path.clone(), FillRule::NonZero);
                 let (samples, coverage) = smooth_art(b, &path, &h, |_| 1.0);
-                let (layers, _) = h.layers(&samples.within(&coverage, false).unwrap(), b, Some(&outline));
+                let (layers, _) = h.layers(&samples.within(&coverage, &[]).unwrap(), b, Some(&outline));
                 let (dark, full) = (dark_within(&layers[0].0, &PathData::from_bezpath(&path)), path.area().abs());
                 assert!((dark - full).abs() < 1e-3 * full, "{shape:?} at {angle}°: {dark} of {full}");
             }
@@ -3473,7 +3520,7 @@ mod tests {
         let h = Halftone { screening: Screening::Scattered { spread: 0.5, seed: 0 }, ..spot_screen(DotShape::Circle, 0.0, true) };
         let (b, path) = slanted(&h);
         let (samples, coverage) = smooth_art(b, &path, &h, |_| 1.0);
-        let (layers, _) = h.layers(&samples.within(&coverage, false).unwrap(), b, Some(&(path.clone(), FillRule::NonZero)));
+        let (layers, _) = h.layers(&samples.within(&coverage, &[]).unwrap(), b, Some(&(path.clone(), FillRule::NonZero)));
         let (dark, full) = (dark_within(&layers[0].0, &PathData::from_bezpath(&path)), path.area().abs());
         assert!((dark - full).abs() < 1e-3 * full, "{dark} of {full}");
     }
@@ -3484,7 +3531,7 @@ mod tests {
         let h = spot_screen(DotShape::Square, 30.0, true);
         let (cell, (b, path)) = (h.cell(), slanted(&h));
         let (samples, coverage) = smooth_art(b, &path, &h, |_| 0.5);
-        let samples = samples.within(&coverage, false).unwrap();
+        let samples = samples.within(&coverage, &[]).unwrap();
         let dots = screen_dots(&samples, b, cell, &h.screens()[0], h.shape, h.screening, Some(&(path.clone(), FillRule::NonZero)));
         let reaching = dots.iter().filter(|(_, c, _)| fill_contains(&path, FillRule::NonZero, *c));
         let tones: Vec<f64> = reaching.map(|(dot, ..)| dot.to_bezpath().area().abs() / (cell * cell)).collect();
@@ -3498,8 +3545,8 @@ mod tests {
         let share = f64::from(coverage[1]) / 255.0;
         let edge = (128.0 + (255.0 - 128.0) * (1.0 - share).powi(2)).round() as u8;
         let px = vec![128, 128, 128, 255, edge, edge, edge, 255, 255, 255, 255, 255];
-        let samples = Samples::new(px, (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap().within(&coverage, true).unwrap();
         let bounds = Rect::new(0.0, 0.0, 1.0 + share, 1.0);
+        let samples = Samples::new(px, (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap().within(&coverage, &[bounds; 2]).unwrap();
         let outline = (shapes::rectangle(bounds).to_bezpath(), FillRule::NonZero);
         let h = spot_screen(DotShape::Square, 0.0, true);
         let dots = screen_dots(&samples, bounds, 1.0, &h.screens()[0], h.shape, h.screening, Some(&outline));
@@ -3512,8 +3559,11 @@ mod tests {
     fn a_single_paint_keeps_its_dark_edge() {
         let coverage = [255, 128, 0];
         let px = vec![128, 128, 128, 255, 159, 159, 159, 255, 255, 255, 255, 255];
-        let samples = Samples::new(px, (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap();
-        assert_eq!(&samples.within(&coverage, false).unwrap().px[4..8], &[64, 64, 64, 255]);
+        // Another paint away from it changes nothing.
+        for paints in [vec![], vec![Rect::new(0.0, 0.0, 1.5, 1.0), Rect::new(9.0, 0.0, 12.0, 1.0)]] {
+            let samples = Samples::new(px.clone(), (3, 1), Rect::new(0.0, 0.0, 3.0, 1.0), 1.0, true, false).unwrap();
+            assert_eq!(&samples.within(&coverage, &paints).unwrap().px[4..8], &[64, 64, 64, 255]);
+        }
     }
 
     #[test]
@@ -3522,7 +3572,7 @@ mod tests {
         let (cell, (b, path)) = (h.cell(), slanted(&h));
         let tone = |p: Point| ((b.x1 - p.x) / b.width()).clamp(0.0, 1.0);
         let (samples, coverage) = smooth_art(b, &path, &h, tone);
-        let samples = samples.within(&coverage, false).unwrap();
+        let samples = samples.within(&coverage, &[]).unwrap();
         let dots = screen_dots(&samples, b, cell, &h.screens()[0], h.shape, h.screening, Some(&(path.clone(), FillRule::NonZero)));
         let step = cell / b.width();
         let mut seen = 0;
@@ -3537,7 +3587,7 @@ mod tests {
     #[test]
     fn coverage_of_another_size_is_refused() {
         let (samples, _) = black_square(20.0, &spot_screen(DotShape::Circle, 0.0, true));
-        assert!(samples.within(&[255; 3], false).is_none());
+        assert!(samples.within(&[255; 3], &[]).is_none());
     }
 
     /// Black one level off draws no pinholes, and a tone with holes of 1% or more keeps them.

@@ -17,7 +17,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, has_multiple_paints, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, paint_bounds, split, without_white_strokes,
 };
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
@@ -45,6 +45,11 @@ thread_local! {
 /// Counts live halftone evaluations and cache hits with white strokes left in the dots.
 pub fn uncut_strokes() -> u64 {
     UNCUT_STROKES.with(Cell::get)
+}
+
+/// Puts [`uncut_strokes`] back to an earlier `count`, for evaluations whose art is not written.
+pub fn restore_uncut_strokes(count: u64) {
+    UNCUT_STROKES.with(|c| c.set(count));
 }
 
 pub(crate) fn add_uncut_strokes(n: u64) {
@@ -128,10 +133,10 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     }
     let Unstroked { art, below, above, uncut, .. } = separated;
     let only_strokes = art.is_empty();
-    let may_overlap = outline.is_some() && has_multiple_paints(&art);
+    let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
     if let Some(outline) = &outline {
-        samples = samples.within(&coverage(doc, outline, region, scale), may_overlap)?;
+        samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
     Some(Read { samples, outline, below, above, only_strokes, uncut })
 }

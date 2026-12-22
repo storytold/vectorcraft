@@ -203,6 +203,24 @@ fn exporting_a_halftone_to_svg_warns_when_white_strokes_stay_in_the_dots() {
     assert!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)));
 }
 
+#[test]
+fn a_pdf_warns_about_white_strokes_in_the_dots_only_for_the_art_it_shows() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    // A halftone whose white stroke is separated.
+    s.execute("shape.rectangle", &json!({"x": 1020, "y": 20, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    for (artboard, warns) in [(0, true), (1, false)] {
+        let result = s.execute("document.export", &json!({"format": "pdf", "artboards": [artboard]})).unwrap();
+        let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+        assert_eq!(warned, warns, "artboard {artboard}: {}", result["warnings"]);
+    }
+}
+
 /// The dot path Vector Halftone makes from a gray square with `params`.
 fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
     let mut s = session();

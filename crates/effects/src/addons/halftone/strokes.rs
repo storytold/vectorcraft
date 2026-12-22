@@ -8,11 +8,11 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, shapes};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
-/// How many times a node is replaced by the art it draws on the way down to its strokes, and how
-/// deep symbols are looked into for one.
+/// How many times a node is replaced by the art it draws on the way down to its strokes.
 const DEEPEST: usize = 16;
 /// The shared limit on nodes made by evaluations.
 const MOST_EVALUATED: usize = 1_000_000;
@@ -37,7 +37,8 @@ pub struct Unstroked {
     pub below: Vec<Node>,
     /// The strokes drawn above the dots, bottom to top.
     pub above: Vec<Node>,
-    /// Whether the strokes could not be cut apart from the art over them, and so stay in the art.
+    /// Whether strokes stay in the art because they could not be cut apart from the art over them
+    /// or are nested too deep.
     pub uncut: bool,
 }
 
@@ -89,21 +90,25 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
             above: vec![],
             covers: vec![],
             uncut: false,
+            deep: false,
             cuts_left: MOST_CUTS,
             clip_elements_left,
             pairs_left: MOST_PAIRS,
             evaluated_left,
             symbols: HashMap::new(),
         };
-        if !nodes.iter().any(|n| walk.may_hold(n, DEEPEST, false)) {
+        if !nodes.iter().any(|n| walk.may_hold(n)) {
             return None;
         }
         let art: Vec<Node> = nodes.iter().filter_map(|n| walk.node(n, DEEPEST)).collect();
-        Some((art, walk)).filter(|(_, walk)| walk.uncut || !walk.below.is_empty() || !walk.above.is_empty())
+        Some((art, walk))
     };
     let Some((mut art, walk)) = walked(HashMap::new(), MOST_CLIP_ELEMENTS, evaluated_left) else {
         return Unstroked { art: nodes, ..Default::default() };
     };
+    if !walk.uncut && walk.below.is_empty() && walk.above.is_empty() {
+        return Unstroked { art: nodes, uncut: walk.deep, ..Default::default() };
+    }
     let shown = if walk.uncut { None } else { cut(walk.above, &walk.covers, walk.cuts_left, walk.pairs_left) };
     let Some(Shown { above, through, seen }) = shown else {
         return Unstroked { art: nodes, uncut: true, ..Default::default() };
@@ -120,7 +125,7 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     }
     let mut below = walk.below;
     below.extend(through);
-    Unstroked { art, shape, below, above, uncut: false }
+    Unstroked { art, shape, below, above, uncut: walk.deep }
 }
 
 /// Is `c` white: no ink, or full light, in its own mode?
@@ -167,31 +172,40 @@ fn not_drawn(n: &Node, live_member: bool) -> bool {
     (!n.visible && !live_member) || n.is_ruler_guide() || n.hidden_by_view(true, true)
 }
 
-/// Whether the sampled art can draw more than one paint at an edge.
-pub fn has_multiple_paints(nodes: &[Node]) -> bool {
-    fn reaches_limit(n: &Node, remaining: &mut usize) -> bool {
-        if not_drawn(n, false) || n.opacity <= 0.0 {
-            return false;
+/// The bounds of each paint `nodes` draw in `doc`. Where two of them meet, an edge can hold more than
+/// one paint. Art whose paints or their reach are not known from its outline (effects, brushes, type,
+/// symbols, live art) counts as two paints everywhere.
+pub fn paint_bounds(doc: &Document, nodes: &[Node]) -> Vec<Rect> {
+    const EVERYWHERE: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+
+    fn add(symbols: &SymbolBoxes, n: &Node, out: &mut Vec<Rect>) {
+        // Once two paints are everywhere, no other bounds change the answer.
+        if not_drawn(n, false) || n.opacity <= 0.0 || out.last() == Some(&EVERYWHERE) {
+            return;
         }
-        if n.is_compound_shape() || n.appearance.effects.iter().any(|e| e.visible) {
-            return true;
-        }
-        if n.appearance.items.iter().filter(|item| shows(item)).any(|item| {
-            *remaining -= 1;
-            *remaining == 0 || item.effects().iter().any(|e| e.visible)
-        }) {
-            return true;
-        }
+        let changed = |effects: &[Effect]| effects.iter().any(|e| e.visible);
+        let brushed = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let shown: Vec<_> = n.appearance.items.iter().filter(|item| shows(item)).collect();
+        let unknown = n.is_compound_shape() || changed(&n.appearance.effects) || shown.iter().any(|item| changed(item.effects()) || brushed(item));
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                children.iter().skip(usize::from(n.clips() && !paints_clip(n))).any(|c| reaches_limit(c, remaining))
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !unknown && shown.is_empty() => {
+                for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+                    add(symbols, c, out);
+                }
             }
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
-            _ => true,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if !unknown => {
+                let bounds = crate::preview::visual_bounds(symbols, n);
+                out.extend(bounds.into_iter().flat_map(|b| std::iter::repeat_n(b, shown.len().min(2))));
+            }
+            _ => out.extend([EVERYWHERE; 2]),
         }
     }
-    let mut remaining = 2;
-    nodes.iter().any(|n| reaches_limit(n, &mut remaining))
+    let symbols = doc.symbol_boxes();
+    let mut out = vec![];
+    for n in nodes {
+        add(&symbols, n, &mut out);
+    }
+    out
 }
 
 fn drawn_leaves(n: &Node) -> usize {
@@ -312,6 +326,8 @@ struct Walk<'a> {
     covers: Vec<Cover>,
     /// Whether the walk could not separate strokes from the sampled art.
     uncut: bool,
+    /// Whether strokes nested deeper than the walk goes stay in the art.
+    deep: bool,
     cuts_left: usize,
     clip_elements_left: usize,
     pairs_left: usize,
@@ -387,8 +403,13 @@ impl Walk<'_> {
     }
 
     /// Whether a white stroke may be found in `n`, as a quick test before its art is evaluated.
-    fn may_hold(&mut self, n: &Node, deeper: usize, live_member: bool) -> bool {
-        if not_drawn(n, live_member) {
+    fn may_hold(&mut self, n: &Node) -> bool {
+        self.may_hold_within(n, MAX_DRAWN_DEPTH, false)
+    }
+
+    /// [`Self::may_hold`] for symbols nested up to `deeper` levels, the most a document draws.
+    fn may_hold_within(&mut self, n: &Node, deeper: usize, live_member: bool) -> bool {
+        if not_drawn(n, live_member) || (n.opacity <= 0.0 && !live_member) {
             return false;
         }
         let image = matches!(n.kind, NodeKind::Image(_));
@@ -411,12 +432,12 @@ impl Walk<'_> {
                 let Some(art) = doc.symbols.iter().find(|s| s.name == *symbol).filter(|_| deeper > 0) else { return false };
                 // A symbol inside its own art adds nothing.
                 self.symbols.insert(symbol.clone(), false);
-                let held = self.may_hold(&art.art, deeper - 1, false);
+                let held = self.may_hold_within(&art.art, deeper - 1, false);
                 self.symbols.insert(symbol.clone(), held);
                 held
             }
             // Live objects can draw art from hidden members.
-            _ => n.children().is_some_and(|ch| ch.iter().any(|c| self.may_hold(c, deeper, live_member || is_live(n)))),
+            _ => n.children().is_some_and(|ch| ch.iter().any(|c| self.may_hold_within(c, deeper, live_member || is_live(n)))),
         }
     }
 
@@ -426,7 +447,7 @@ impl Walk<'_> {
         if self.uncut {
             return None;
         }
-        if !self.may_hold(n, deeper, false) || !is_plain(n) {
+        if !self.may_hold(n) || !is_plain(n) {
             self.paint_over(n, deeper, true);
             return Some(n.clone());
         }
@@ -443,6 +464,7 @@ impl Walk<'_> {
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if is_plain_container(n) => self.container(n, deeper),
             _ => {
+                self.deep |= deeper == 0;
                 let art = if deeper > 0 { self.evaluated(n) } else { None };
                 match art {
                     Some(art) => self.node(&art, deeper - 1),
@@ -492,7 +514,7 @@ impl Walk<'_> {
             if self.uncut {
                 break;
             }
-            if self.may_hold(c, deeper, false) {
+            if self.may_hold(c) {
                 kept.extend(self.node(c, deeper).map(Arc::new));
             } else {
                 self.paint_over(c, deeper, true);
