@@ -414,12 +414,15 @@ impl Writer<'_> {
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
+        // The tile is its own picture: no knockout mask is around its art.
+        let saved_levels = std::mem::take(&mut self.knockout_levels);
         for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
             self.xf = def.instance_xf(o);
             for a in &def.art {
                 self.node(a);
             }
         }
+        self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         self.masks = masks;
         self.filter_context = enclosing_filter;
@@ -1224,7 +1227,7 @@ pub(super) fn exact_matrix(a: Affine) -> String {
 /// The SVG filter (Effect › SVG Filters) of an object's `effects` that SVG keeps as a `<filter>`:
 /// its last visible effect, in any user space the effect gives it ([`Writer::turned_filter_space`])
 /// that SVG import can store again.
-fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_effects::svg_filter::SvgFilterFx> {
+pub(super) fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_effects::svg_filter::SvgFilterFx> {
     if !vectorcraft_effects::svg_filter::writes_live(effects) {
         return None;
     }
