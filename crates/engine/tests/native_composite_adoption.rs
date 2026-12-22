@@ -1439,6 +1439,18 @@ fn one_pattern_override(root: &Node) -> vectorcraft_doc::SymbolOverride {
     found.pop().unwrap()
 }
 
+/// The transform of the one symbol instance in `root`.
+fn only_instance_xf(root: &Node) -> craft_geom::Affine {
+    let mut found = Vec::new();
+    root.walk(&mut |node| {
+        if let NodeKind::SymbolInstance { xf, .. } = &node.kind {
+            found.push(*xf);
+        }
+    });
+    assert_eq!(found.len(), 1, "CONTROL: one symbol instance");
+    found.pop().unwrap()
+}
+
 fn override_pattern(override_: &vectorcraft_doc::SymbolOverride) -> String {
     use vectorcraft_color::Paint;
 
@@ -1469,12 +1481,18 @@ fn assert_override_native_roundtrip(source: &Document, path: &Path, incoming: &C
     assert!(!CompositeFont::same_name(&family, &incoming.name));
     let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
     assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+    // [`place`] centers the 100 x 80 page on (30, 25). Tiles are drawn in document coordinates, not
+    // in the instance's, so they keep their place on the art only when both take that move.
+    let moved = craft_geom::Affine::translate((-20.0, -15.0));
+    let placed_xf = only_instance_xf(document(&session).node(first).unwrap());
+    assert_eq!(placed_xf, moved * only_instance_xf(&source.layers[0]), "the instance takes the placement");
     let mut expected = original.clone();
     for paint in [&mut expected.fill, &mut expected.stroke].into_iter().flatten() {
-        let Paint::Pattern { pattern: name, .. } = paint else { panic!("CONTROL: both override paints are patterns") };
+        let Paint::Pattern { pattern: name, xf } = paint else { panic!("CONTROL: both override paints are patterns") };
         *name = pattern.clone();
+        *xf = moved * *xf;
     }
-    assert_eq!(imported, expected, "override paths, transforms, opacity and blend retain their source values");
+    assert_eq!(imported, expected, "override tiles move with the instance; paths, opacity and blend retain their source values");
     let used_symbol = only_symbol_name(document(&session).node(first).unwrap());
     assert_eq!(used_symbol, symbol, "plain base symbol still shares its unchanged art and options");
     assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(&used_symbol), Some(&options));

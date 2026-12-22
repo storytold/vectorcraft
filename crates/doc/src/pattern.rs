@@ -449,9 +449,9 @@ pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scalin
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included, after [`Node::transform`] moved `n`. Masks that it moved stay
-/// ([`MaskScope`]).
-fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+/// inside mask art included. `n` is in the scope `outer`. The masks that [`Node::transform`] moves
+/// with `n` stay ([`MaskScope::moves`]): whatever moves `n` moves them.
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
     let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let moved = scope.moves(mask);
