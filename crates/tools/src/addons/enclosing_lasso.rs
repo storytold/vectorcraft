@@ -41,9 +41,11 @@ fn enclosed(path: &BezPath, region: &Region) -> bool {
             }
         }
     }
+    let mut ts = Vec::new();
     for seg in path.segments() {
         any = true;
-        let mut ts = vec![0.0, 1.0];
+        ts.clear();
+        ts.extend([0.0, 1.0]);
         for line in region.near(seg.bounding_box()) {
             ts.extend(seg.intersect_line(*line).iter().map(|x| x.segment_t).filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0));
         }
@@ -87,9 +89,7 @@ fn node_inside(n: &Node, symbols: &SymbolBoxes, region: &Region) -> bool {
     match &n.kind {
         NodeKind::Path { path, rule, .. } => path_inside(path, *rule, filled, region),
         NodeKind::Compound { rule, .. } => n.stroke_path().is_some_and(|path| path_inside(&PathData::from_bezpath(&path), *rule, filled, region)),
-        _ => {
-            n.geometric_bounds_with(symbols).is_some_and(|b| path_inside(&PathData::from_bezpath(&b.to_path(0.01)), FillRule::NonZero, true, region))
-        }
+        _ => bounds.is_some_and(|b| path_inside(&PathData::from_bezpath(&b.to_path(0.01)), FillRule::NonZero, true, region)),
     }
 }
 
