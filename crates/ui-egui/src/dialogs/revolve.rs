@@ -782,7 +782,11 @@ pub(super) fn answer_light_color(
     let hex = color.with_alpha(1.0).to_hex();
     if let Value::Array(mut list) = lights {
         let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
-        list.get_mut(index)?.as_object_mut()?.insert("color".into(), Value::String(hex));
+        let light = list.get_mut(index)?.as_object_mut()?;
+        if hex == "#ffffff" && !light.contains_key("color") {
+            return Some(());
+        }
+        light.insert("color".into(), Value::String(hex));
         dialog.set_field("lights", FieldValue::Json(Value::Array(list)));
     } else {
         dialog.set_field("lightColor", FieldValue::Text(hex));

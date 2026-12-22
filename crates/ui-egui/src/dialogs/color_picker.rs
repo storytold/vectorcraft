@@ -836,7 +836,7 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
         && super::revolve::LIGHT_PICKS.contains(&key.as_str())
         && (open.lights.is_none() || super::revolve::picked_lights(host, *parent, key) != open.lights)
     {
-        return Err(lights_changed());
+        return Err(light_answer_refusal(open.lights.as_ref()));
     }
     if let Target::Panel { row, .. } = &open.target
         && let Some(problem) = open.target.document_problem(app).or_else(|| row.problem(app))
@@ -852,8 +852,12 @@ pub(super) fn rows_changed() -> String {
 }
 
 /// Why a picker's OK answers nothing over a 3D dialog.
-fn lights_changed() -> String {
-    tl!("The lights changed while the Color Picker was open. Open it again to continue.").to_string()
+fn light_answer_refusal(opened: Option<&Value>) -> String {
+    if opened.is_none() {
+        tl!("This light can't take a color.").to_string()
+    } else {
+        tl!("The lights changed while the Color Picker was open. Open it again to continue.").to_string()
+    }
 }
 
 /// Whether the parent previews swatches for CMYK artwork or CMYK export output.
@@ -1215,7 +1219,7 @@ fn finish(
                 if dialogs.with(|h| super::revolve::answer_light_color(h, *parent, key, open.lights.as_ref(), r.picked.color)).is_some() {
                     ctx.request_repaint();
                 } else {
-                    app.status(lights_changed());
+                    app.status(light_answer_refusal(open.lights.as_ref()));
                 }
                 return;
             }

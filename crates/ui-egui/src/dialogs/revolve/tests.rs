@@ -1254,7 +1254,7 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     assert_eq!(color_well(&h).as_deref(), Some("#ff8040"));
 
     let reason = "The lights changed while the Color Picker was open. Open it again to continue.";
-    let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId| {
+    let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId, reason: &str| {
         let params = json!({"dialog": picker.value().to_string()});
         let dialogs = h.app().dialogs().unwrap();
         let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
@@ -1264,21 +1264,33 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     };
     let picker = press_light_color(&mut h);
     h.set("lightColor", json!("#abcdef"));
-    refuses(&mut h, picker);
+    refuses(&mut h, picker, reason);
     assert_eq!(h.json("lightColor"), json!("#abcdef"));
     let picker = press_light_color(&mut h);
     h.set("lightIntensity", json!(35.0));
-    refuses(&mut h, picker);
+    refuses(&mut h, picker, reason);
     assert_eq!(h.json("lightColor"), json!("#abcdef"), "a change to another setting of the light refuses OK too");
+
+    h.set("lights", json!([{"color": "#112233"}, false]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    refuses(&mut h, picker, "This light can't take a color.");
+
+    let implicit_white = json!([{"color": "#112233"}, {"intensity": 35}]);
+    h.set("lights", implicit_white.clone());
+    assert_eq!(color_well(&h).as_deref(), Some("#ffffff"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ffffff");
+    assert_eq!(h.json("lights"), implicit_white);
 
     h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
     h.set("__light", json!(1));
     let picker = press_light_color(&mut h);
     h.set("__light", json!(0));
-    h.set("__page", json!("object"));
+    h.set("__page", json!("rotation"));
     answer_light_color(&mut h, picker, "#4080ff");
     let colors = |lights: &Value| [lights[0]["color"].clone(), lights[1]["color"].clone()];
-    assert_eq!(h.fields().text("__page"), Some("object"));
+    assert_eq!(h.fields().text("__page"), Some("rotation"));
     let lights = Value::Array(super::explicit_lights(&h.fields()).unwrap());
     assert_eq!(colors(&lights), [json!("#112233"), json!("#4080ff")], "the light the picker opened for takes the color");
 
@@ -1286,7 +1298,7 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     let picker = press_light_color(&mut h);
     let changed = json!([{"color": "#4080ff"}, {"color": "#112233"}]);
     h.set("lights", changed.clone());
-    refuses(&mut h, picker);
+    refuses(&mut h, picker, reason);
     assert_eq!(colors(&h.json("lights")), colors(&changed));
     let before = source(&h);
     h.ok();
