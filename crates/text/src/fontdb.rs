@@ -31,6 +31,7 @@ mod host;
 mod installed;
 mod lookup;
 mod names;
+mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
@@ -72,6 +73,7 @@ use names::SysFallback;
 pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{native_family_name, norm, pick_native_label};
+pub use opened::OpenedFont;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
 #[cfg(test)]
