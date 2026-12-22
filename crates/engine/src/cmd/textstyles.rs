@@ -3,7 +3,8 @@
 //! A style is a named, partial set of attributes ([`TextStyleDef`]); text using it records the
 //! name in `CharStyle::style_name` / `ParaStyle::style_name`. Applying a style sets its attributes
 //! (Clear Overrides first resets to the Normal style). Redefining a style updates its users but keeps
-//! their local overrides: an attribute changes only where it still had the old style's value.
+//! their local overrides: an attribute changes only where it still had the old style's value, or,
+//! for a font's version, PostScript name and settings, where the text changes to the style's font.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -88,7 +89,7 @@ const fn spec(id: &'static str, label: &'static str, menu: &'static [&'static st
 }
 
 macro_rules! style_cmds {
-    ($kind:expr, $p:literal, $menu:literal, $what:literal, $bounds:literal) => {
+    ($kind:expr, $p:literal, $menu:literal, $what:literal, $fonts:literal, $bounds:literal) => {
         vec![
             spec(concat!($p, ".list"), concat!($what, " Styles"), &[], "{} → {styles: [{name, attrs, uses}]}", |s, _| list(s, $kind), false),
             spec(
@@ -111,7 +112,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                "{name, id?, start?: byte, end?: byte} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start; users keep their overrides",
+                concat!("{name, id?, start?: byte, end?: byte} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start; users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -119,7 +120,7 @@ macro_rules! style_cmds {
                 concat!($p, ".setAttrs"),
                 concat!($what, " Style Options"),
                 &[],
-                concat!("{name, attrs: {…}} replace the style's attributes; users keep their overrides", $bounds),
+                concat!("{name, attrs: {…}} replace the style's attributes; users keep their overrides", $fonts, $bounds),
                 |s, p| set_attrs(s, p, $kind),
                 true,
             ),
@@ -172,13 +173,14 @@ pub fn specs() -> Vec<CommandSpec> {
         "charStyle",
         "Character Styles",
         "Character",
+        "; text that changes to the style's font takes the font version, PostScript name and fontAxes the style gives, or Normal's in the Normal style's font, in place of its own",
         "; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings"
     );
     v.push(spec(
         "charStyle.edit",
         "Edit Character Style",
         &[],
-        "{name, to, attrs: {…}} replace name and sparse attributes in one undo step; [Normal Character Style] takes only `to` equal to `name`; users keep local overrides; text that goes back to the Normal style's font takes the font version, PostScript name and fontAxes Normal gives; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings",
+        "{name, to, attrs: {…}} replace name and sparse attributes in one undo step; [Normal Character Style] takes only `to` equal to `name`; users keep local overrides; text that changes to the style's font takes the font version, PostScript name and fontAxes the style gives, or Normal's in the Normal style's font, in place of its own; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings",
         |s, p| edit_style(s, p, Kind::Char),
         true,
     ));
@@ -187,6 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "paraStyle",
         "Paragraph Styles",
         "Paragraph",
+        "",
         "; changed numeric attrs: indents, space_before and space_after -1296..=1296 pt; hyphenation words_longer_than 1..=25, after_first and before_last 1..=15, hyphen_limit 0..=25, zone 0..=1296 pt; justification word_spacing 0..=1000%, letter_spacing -100..=500%, glyph_scaling 50..=200% (each [min, desired, max] in order), auto_leading 0..=500%; changed tabs: at most 256 stops, each changed stop's position 0..=100000 pt and leader at most 8 characters, sorted by position keeping the first of stops at one position"
     ));
     v.push(spec(
@@ -376,22 +379,17 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     let font = FONT.map(|k| m.get(k).cloned());
     let followed = own_font == FONT.map(|k| old.get(k).or_else(|| old_base.get(k)).cloned());
     let fits = font == FONT.map(|k| new.get(k).or_else(|| base.get(k)).cloned());
-    // The selectors the new style does not give are those of the base's font: a run that goes to
-    // that font takes them, and a run in another font does not.
+    // A run that goes to the new style's font takes that font's selectors, the base's where the
+    // style gives none: its own went with the font it had. A run in another font does not take
+    // the base's.
     for ((k, none), own) in font_selectors().into_iter().zip(own_selectors) {
-        if new.contains_key(k) {
-            continue;
-        }
-        if !fits {
-            // Also one the old style gave with the base's own value.
-            if own.as_ref() == old.get(k) {
-                m.insert(k.into(), none);
+        if fits && font != own_font {
+            if let Some(v) = new.get(k).or_else(|| base.get(k)) {
+                m.insert(k.into(), v.clone());
             }
-        } else if font != own_font
-            && own.as_ref() == old.get(k).or_else(|| old_base.get(k))
-            && let Some(v) = base.get(k)
-        {
-            m.insert(k.into(), v.clone());
+        } else if !fits && !new.contains_key(k) && own.as_ref() == old.get(k) {
+            // Also one the old style gave with the base's own value.
+            m.insert(k.into(), none);
         }
     }
     // A font's PostScript name goes with that font: only a run in the old style's font, or one that

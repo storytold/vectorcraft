@@ -164,6 +164,50 @@ fn text_that_goes_to_the_styles_font_takes_the_name_the_style_gives() {
     }
 }
 
+/// A version, PostScript name and settings set on the text belong to the font it had: they go when
+/// the style changes that font, and stay when it does not.
+#[test]
+fn text_with_its_own_selectors_takes_the_new_fonts() {
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    let old = json!({"font_family": "Test", "font_version": "2", "font_postscript": "Test-Custom", "fontAxes": {"wght": 600.0}});
+    for (new, family, version, name, wght) in [
+        (
+            json!({"font_family": "New", "font_version": "3", "font_postscript": "New-Custom", "fontAxes": {"wght": 700.0}}),
+            "New",
+            Some("3"),
+            Some("New-Custom"),
+            Some(700.0),
+        ),
+        (json!({"font_family": "New"}), "New", None, None, None),
+        // Normal's font: with Normal's selectors, and with one the definition gives.
+        (json!({}), "Base", Some("1"), Some("Base-Custom"), Some(650.0)),
+        (json!({"font_version": "3"}), "Base", Some("3"), Some("Base-Custom"), Some(650.0)),
+        // The font stays.
+        (
+            json!({"font_family": "Test", "font_version": "3", "font_postscript": "Second-Custom", "fontAxes": {"wght": 700.0}}),
+            "Test",
+            Some("9"),
+            Some("Own-Custom"),
+            Some(900.0),
+        ),
+    ] {
+        let (mut s, id) = session_with_text("Linked");
+        s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Body", "attrs": old})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("text") };
+        let own = &mut t.runs[0].style;
+        assert_eq!(own.font_family, "Test");
+        (own.font_version, own.font_postscript, own.font_axes) = (Some("9".into()), Some("Own-Custom".into()), [("wght".into(), 900.0)].into());
+        s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": new})).unwrap();
+        let style = runs(&s, id)[0].style.clone();
+        assert_eq!(style.font_family, family, "font under {new}");
+        assert_eq!((style.font_version.as_deref(), style.font_postscript.as_deref()), (version, name), "version and name under {new}");
+        assert_eq!(style.font_axes.get("wght").copied(), wght, "settings under {new}");
+    }
+}
+
 #[test]
 fn text_in_another_font_does_not_take_normals_selectors() {
     let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
