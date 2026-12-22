@@ -252,7 +252,7 @@ impl LibraryKind for SwatchLibraries {
     fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
         let shown = inputs.inks.shown(&w.paint, inputs.cmyk);
         let paint = shown.as_ref().unwrap_or(&w.paint);
-        paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name).map(|d| &**d));
+        paint_swatch(cx, rect, paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name));
     }
     fn drags() -> bool {
         true
