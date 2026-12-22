@@ -97,9 +97,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "{defaultsOnly?: bool} set the active proxy (fill or stroke) to None, as paint.setFill or paint.setStroke with none does (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool, or with `defaultsOnly: true`, only the default changes) → {objects}",
             has_doc,
             |s, p| {
-                let f = s.fill_active;
                 let only = switch_or(p, "defaultsOnly", false, "paint.none")?;
-                set_paint(s, &with_defaults_only(json!({"none": true}), only), f)
+                let mut params = with_defaults_only(json!({"none": true}), only);
+                let mut fill = s.fill_active;
+                if s.replaying() && p.get("recordedTypePath") == Some(&Value::Bool(true)) {
+                    fill = !stroke_param(s, p, "paint.none")?;
+                    for key in ["recordedTypePath", "recordedLiteralTypePathRow", "item"] {
+                        if let Some(value) = p.get(key) {
+                            params[key] = value.clone();
+                        }
+                    }
+                }
+                set_paint(s, &params, fill)
             }
         ),
         cmd!(
@@ -1273,6 +1282,13 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
     result
 }
 
+fn has_type_path_paint(s: &Session, rows: &std::collections::HashMap<NodeId, Option<usize>>, fill: bool) -> bool {
+    let Ok(state) = s.doc() else { return false };
+    rows.iter().any(|(&id, &index)| {
+        state.doc.node(id).and_then(super::typepath::shape_of).is_some_and(|shape| shape.appearance.paint_at(index, fill).is_some())
+    })
+}
+
 /// [`apply_paint`] with `paint` optional, which also sets the `opacity` (0..1) of the fill (or
 /// stroke) item each target takes it on, in the same undo step: the picked gradient mesh points'
 /// own opacity for a fill (with no paint or a solid color), nothing on a target without that item.
@@ -1284,7 +1300,8 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// An opacity-only type path edit counts only paths with a row that takes the opacity.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
-    let for_tool = tool_color_params(s, p, cmd, !fill)?;
+    let recorded = super::typepath::recorded_targets(s, p, cmd)?;
+    let for_tool = if recorded.is_some() { None } else { tool_color_params(s, p, cmd, !fill)? };
     let p = for_tool.as_ref().unwrap_or(p);
     // A bad `target` or `aligned` is refused for every kind of target: selected characters take
     // the paint before `item_target` reads either.
@@ -1295,7 +1312,19 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let span = spans_targets(p, paint.as_ref().unwrap_or(&Paint::None)).map_err(|e| bad(cmd, e))?;
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object during replay, as `given_nodes` reads it.
-    let on_characters = !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
+    let recorded_rows = recorded.as_ref().map(|ids| super::typepath::row_items(s, p, ids, fill, cmd)).transpose()?;
+    if let Some(rows) = &recorded_rows
+        && opacity.is_some()
+        && paint.is_none()
+        && !has_type_path_paint(s, rows, fill)
+    {
+        return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
+    }
+    if recorded.is_some() && super::edit::typing_in_progress(s) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::edit::settle_interaction(s)?;
+    }
+    let on_characters = recorded.is_none() && !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
     // An opacity for the characters is refused before their typing session ends, so the session
     // and its undo step stay as they are.
     if on_characters && opacity.is_some() && super::textedit::selected_range(s).is_some_and(|(_, a, b)| a != b) {
@@ -1360,7 +1389,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     // An object of a dynamic symbol instance's art selected with Direct Selection: that object's
     // fill or stroke changes for this instance only (solid, none, gradient or pattern).
-    if let Some((id, path)) = selected_part_target(s, p, cmd)? {
+    if recorded.is_none()
+        && let Some((id, path)) = selected_part_target(s, p, cmd)?
+    {
         let Some(paint) = paint.filter(|_| opacity.is_none()) else {
             return Err(bad(cmd, "an object selected in a symbol instance has no fill or stroke opacity of its own"));
         };
@@ -1380,14 +1411,19 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     // The type paths selected with Direct Selection or Group Selection take the paint and the
     // opacity as a path's own fill or stroke does, and their characters keep theirs.
-    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    let type_paths = match recorded {
+        Some(ids) => ids,
+        None if for_tool.is_none() => super::typepath::targets(s, p)?,
+        None => vec![],
+    };
     if !type_paths.is_empty() {
-        let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
-        let has_item = |n: &Node| {
-            let Some(&index) = rows.get(&n.id) else { return false };
-            super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some())
+        let rows = match recorded_rows {
+            Some(rows) => rows,
+            None => super::typepath::row_items(s, p, &type_paths, fill, cmd)?,
         };
-        if opacity.is_some() && paint.is_none() && !type_paths.iter().any(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(has_item)) {
+        let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
+        super::typepath::note_frame_edit(s, p, row, Some(!fill));
+        if opacity.is_some() && paint.is_none() && !has_type_path_paint(s, &rows, fill) {
             return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
         }
         let paint = match paint {
@@ -2605,9 +2641,16 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
 /// Saved null target keys count as omitted when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
-    if s.doc()?.doc.mask_edit.is_none() && !super::typepath::targets(s, p)?.is_empty() {
+    let recorded_ids = super::typepath::recorded_targets(s, p, C)?;
+    let recorded = recorded_ids.is_some();
+    if recorded && s.doc()?.doc.mask_edit.is_some() {
+        return Err(bad(C, "a recorded frame edit cannot run while editing an opacity mask"));
+    }
+    if s.doc()?.doc.mask_edit.is_none() && (recorded || !super::typepath::targets(s, p)?.is_empty()) {
         for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
-            if !matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id") {
+            if !(matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id")
+                || (recorded && key == "recordedTypePath"))
+            {
                 return Err(bad(C, format!("`{key}` is not supported on a selected type path row; give ids to edit the type object")));
             }
         }
@@ -2632,10 +2675,24 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "give opacity or blend"));
         }
         let mut row = json!({"index": index});
+        if recorded {
+            row["recordedTypePath"] = Value::Bool(true);
+        }
+        if p.get("item").is_none() {
+            s.note_journal("item", json!(index));
+        }
         for key in ["opacity", "blend"] {
             if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
                 row[key] = value.clone();
             }
+        }
+        if let Some(ids) = &recorded_ids
+            && super::edit::typing_in_progress(s)
+        {
+            // A missing row is refused before the typing session ends.
+            super::typepath::rows(s, ids, index, C)?;
+            s.set_tool_option("commitTyping", &Value::Bool(true));
+            super::edit::settle_interaction(s)?;
         }
         return super::appearance::set_item(s, &row);
     }

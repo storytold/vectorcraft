@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Production Preflight",
         [],
         None,
-        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards, pdf and screen check visible artwork on these artboards. Reuses output-aware font, overflow and omitted Ruby reading checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. A text finding with code `rubyOmitted` means the selected output omitted Ruby readings to keep layout bounded. → {output, minPpi, artboards, checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
+        "{output?: pdf|print|screen (pdf), minPpi?: 1..9600 (300, or 96 for screen), artboards?: [index, …] (0-based whole numbers; default all), savedPrintScope?: bool (false, print only; omit artboards when true)} check the selected output without writing files or editing the document; print reuses the saved print settings with these artboards by default. savedPrintScope uses the saved Print Artboards mode and reports the printed artboard indices (null when Ignore Artboards). pdf and screen check visible artwork on their selected artboards. Reuses output-aware font, overflow and omitted Ruby reading checks, Links file status and image.info effective resolution. Resource findings locate their first visible canvas owner; resolution inside resource art is reported as not checked because its placed scale can differ. A text finding with code `rubyOmitted` means the selected output omitted Ruby readings to keep layout bounded. → {output, minPpi, artboards, savedPrintScope? (true for the saved scope), checks: [{kind: fonts|text|links|resolution, status: passed|failed|notChecked, count, notChecked}], findings: [{kind, code, ids (canvas objects), name, detail?, sourceId?, effectivePpi?, threshold?}], outputWarnings (print: the print preview's warnings; pdf: in a CMYK document, the PDF export's warning about its RGB colors and images with the default settings, Output › Color conversion › No conversion, which writes RGB images in RGB; the check uses the same linked image contents as PDF export and rechecks images shown as saved previews), limitations}; a pass covers only these checks, not certification of a produced file",
         has_doc,
         check
     )]
@@ -73,15 +73,28 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     if !min_ppi.is_finite() || !(1.0..=9600.0).contains(&min_ppi) {
         return Err(bad(COMMAND, "minPpi must be from 1 to 9600"));
     }
-    let indices = match p.get("artboards").filter(|v| !v.is_null()) {
-        Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
-        None => (0..s.doc()?.doc.artboards.len()).collect(),
+    let saved_scope = match p.get("savedPrintScope") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(saved)) => *saved,
+        _ => return Err(bad(COMMAND, "savedPrintScope must be a boolean")),
+    };
+    let listed = p.get("artboards").filter(|v| !v.is_null());
+    if saved_scope && (output != "print" || listed.is_some()) {
+        return Err(bad(COMMAND, "savedPrintScope requires Print output without an artboard range"));
+    }
+    let indices = if saved_scope {
+        Vec::new()
+    } else {
+        match listed {
+            Some(v) => super::panelcmds::listed_artboards(&s.doc()?.doc, v, "artboards", COMMAND)?,
+            None => (0..s.doc()?.doc.artboards.len()).collect(),
+        }
     };
     let st = s.doc()?;
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
     let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
     let context = if output == "print" {
-        let context = super::print::preflight_context(s, &indices, cache, &checks.changed)?;
+        let context = super::print::preflight_context(s, (!saved_scope).then_some(indices.as_slice()), cache, &checks.changed)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
         statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
@@ -95,6 +108,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
             bitmap: false,
             pages,
             warnings,
+            saved_artboards: None,
         }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
@@ -194,11 +208,16 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
         };
         json!({ "kind": kind, "status": status, "count": count, "notChecked": not_checked })
     });
-    Ok(json!({
-        "output": output, "minPpi": min_ppi, "artboards": indices, "checks": checks,
+    let artboards = if saved_scope { context.saved_artboards } else { Some(indices) };
+    let mut report = json!({
+        "output": output, "minPpi": min_ppi, "artboards": artboards, "checks": checks,
         "findings": findings, "outputWarnings": output_warnings,
         "limitations": ["These checks do not certify an exported file.", "Resolution inside symbols, patterns, brushes, opacity masks and placed documents is not checked."]
-    }))
+    });
+    if saved_scope {
+        report["savedPrintScope"] = json!(true);
+    }
+    Ok(report)
 }
 
 /// The links' statuses as [`super::links::statuses`] gives them.

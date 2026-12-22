@@ -1,0 +1,1 @@
+The Type tool's text caret blinks on the canvas at the rate of the interface's text fields and starts over when the caret moves or the document changes. The marks of a split caret blink together. The caret stays on while another window or control has the keyboard focus, or motion is off (#6406).
