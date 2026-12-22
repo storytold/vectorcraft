@@ -57,6 +57,14 @@ fn shows(n: &Node, p: (f64, f64)) -> bool {
     fill_contains(&clip.path_data().unwrap().to_bezpath(), FillRule::NonZero, Point::new(p.0, p.1))
 }
 
+fn assert_samples_through(out: &Unstroked) {
+    let sampled = out.art[0].children().unwrap();
+    assert_eq!(sampled.len(), 2);
+    assert_eq!(sampled[0].appearance.items.first(), Some(&fill(BLACK)));
+    assert!(sampled[0].appearance.stroke().is_none());
+    assert_eq!(sampled[1].as_ref(), &out.below[0]);
+}
+
 #[test]
 fn a_white_stroke_leaves_the_art_and_keeps_its_place() {
     // Above the fill.
@@ -76,8 +84,8 @@ fn screen_fill_samples_the_first_white_stroke_as_its_backdrop() {
     let under = leaf(5, 0.0, vec![stroke(WHITE)]);
     let mut screen = FillLayer::new(Paint::solid(BLACK));
     screen.blend = BlendMode::Screen;
-    let out = apart(vec![under.clone(), leaf(6, 10.0, vec![AppearanceItem::Fill(screen)])]);
-    assert_eq!(out.art[0], under);
+    let out = apart(vec![under, leaf(6, 10.0, vec![AppearanceItem::Fill(screen)])]);
+    assert_eq!(out.art[0], out.below[0]);
     assert_eq!((out.below.len(), out.above.len()), (1, 1));
     assert!(shows(&out.below[0], (15.0, 0.5)) && !shows(&out.below[0], (5.0, 0.5)));
     assert!(shows(&out.above[0], (5.0, 0.5)) && !shows(&out.above[0], (15.0, 0.5)));
@@ -230,7 +238,7 @@ fn a_nested_template_layer_neither_keeps_nor_cuts_white_strokes() {
 }
 
 #[test]
-fn see_through_art_over_a_white_stroke_is_sampled_with_the_stroke() {
+fn see_through_art_samples_only_the_covered_part_of_a_top_white_stroke() {
     let under_fill = |opacity: f32, rules: &Rules| {
         let mut over = FillLayer::new(Paint::solid(BLACK));
         over.opacity = opacity;
@@ -239,8 +247,8 @@ fn see_through_art_over_a_white_stroke_is_sampled_with_the_stroke() {
     };
     for rules in [RULES, Rules { below: false, ..RULES }] {
         let half = under_fill(0.5, &rules);
-        assert_eq!(half.art[0].appearance.items, [fill(BLACK), stroke(WHITE)], "the stroke shows through");
         assert_eq!((half.below.len(), half.above.len()), (1, 1));
+        assert_samples_through(&half);
         assert!(!shows(&half.above[0], (15.0, 0.5)) && shows(&half.above[0], (5.0, 0.0)));
         assert!(shows(&half.below[0], (15.0, 0.5)) && !shows(&half.below[0], (5.0, 0.0)), "the part that shows through is under the dots");
     }
@@ -249,6 +257,22 @@ fn see_through_art_over_a_white_stroke_is_sampled_with_the_stroke() {
     assert_eq!(solid.art[0].appearance.items, [fill(BLACK)]);
     assert!(clear.above[0].children().is_none(), "art at 0% covers nothing");
     assert_eq!(clear.art[0].appearance.items, [fill(BLACK)]);
+}
+
+#[test]
+fn only_the_top_painted_row_can_be_sampled_as_a_clipped_stroke() {
+    let mut half = FillLayer::new(Paint::solid(BLACK));
+    half.opacity = 0.5;
+    let over = leaf(6, 10.0, vec![AppearanceItem::Fill(half.clone())]);
+    let under = |last| leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE), last]);
+    let mut hidden = half.clone();
+    hidden.visible = false;
+    let out = apart(vec![under(AppearanceItem::Fill(hidden)), over.clone()]);
+    assert_samples_through(&out);
+    let under = under(AppearanceItem::Fill(half));
+    let out = apart(vec![under.clone(), over]);
+    assert_eq!(out.art[0], under);
+    assert_eq!(out.below.len(), 1);
 }
 
 #[test]
@@ -261,14 +285,14 @@ fn a_knockout_group_can_show_the_white_stroke_under_it() {
         over.knockout = knockout;
         over.knockout_shape = knockout_shape;
         let out = apart(vec![under.clone(), over]);
-        assert_eq!(out.art[0].appearance.items, [fill(BLACK), stroke(WHITE)]);
         assert_eq!(out.below.len(), 1);
+        assert_samples_through(&out);
         assert!(shows(&out.below[0], (15.0, 0.5)));
     }
 }
 
 #[test]
-fn a_translucent_freeform_point_leaves_the_white_stroke_in_the_sample() {
+fn a_translucent_freeform_point_leaves_part_of_the_white_stroke_in_the_sample() {
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     let mut paint = GradientPaint::new(Gradient::new(GradientKind::Freeform, Gradient::default().stops));
     for opacity in [1.0, 0.5] {
@@ -282,7 +306,11 @@ fn a_translucent_freeform_point_leaves_the_white_stroke_in_the_sample() {
         let over = leaf(6, 10.0, vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(paint.clone()))))]);
         let out = apart(vec![under.clone(), over]);
         assert!(!out.uncut);
-        assert_eq!(out.art[0].appearance.stroke().is_some(), opacity < 1.0);
+        if opacity < 1.0 {
+            assert_samples_through(&out);
+        } else {
+            assert_eq!(out.art[0].appearance.items, [fill(BLACK)]);
+        }
     }
 }
 
@@ -297,8 +325,12 @@ fn blurred_art_over_a_white_stroke_is_sampled_with_the_stroke() {
             over.appearance.items[0].effects_mut().push(blur);
         }
         let out = apart(vec![leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]), over]);
-        assert_eq!(out.art[0].appearance.items, [fill(BLACK), stroke(WHITE)]);
         assert_eq!((out.below.len(), out.above.len()), (1, 1));
+        assert_samples_through(&out);
+        // The dots' outline does not take in the area the blur may reach.
+        let shape = out.shape.as_ref().unwrap();
+        assert_eq!(shape.len(), 2);
+        assert_eq!(shape[0].appearance.items, [fill(BLACK)]);
         assert!(shows(&out.below[0], (8.0, 0.5)) && !shows(&out.below[0], (2.0, 0.5)));
         assert!(shows(&out.above[0], (2.0, 0.5)) && !shows(&out.above[0], (8.0, 0.5)));
     }
@@ -312,9 +344,9 @@ fn live_halftone_covers_strokes_through_gaps_and_past_its_path() {
         dots.appearance.effects.push(crate::new_effect(super::super::HALFTONE, &json!({"clip": false, "frequency": 20})).unwrap());
 
         let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
-        let out = apart(vec![under.clone(), dots.clone()]);
-        assert_eq!(out.art[0], under);
+        let out = apart(vec![under, dots.clone()]);
         assert_eq!((out.below.len(), out.above.len()), (1, 1));
+        assert_samples_through(&out);
         assert!(shows(&out.below[0], (10.0, 0.5)) && shows(&out.below[0], (18.0, 0.5)));
         assert!(shows(&out.above[0], (2.0, 0.5)) && !shows(&out.above[0], (10.0, 0.5)));
 
@@ -333,9 +365,9 @@ fn outward_contour_paint_reaches_a_white_stroke_past_the_path() {
         [(AppearanceItem::Fill(FillLayer::new(paint.clone())), (19.5, 0.5)), (AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0)), (17.5, 0.5))]
     {
         let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
-        let out = apart(vec![under.clone(), leaf(6, 26.0, vec![item])]);
-        assert_eq!(out.art[0], under);
+        let out = apart(vec![under, leaf(6, 26.0, vec![item])]);
         assert_eq!((out.below.len(), out.above.len()), (1, 1));
+        assert_samples_through(&out);
         assert!(shows(&out.below[0], covered) && !shows(&out.above[0], covered));
         assert!(shows(&out.above[0], (0.5, 10.0)) && !shows(&out.below[0], (0.5, 10.0)));
     }
@@ -352,9 +384,9 @@ fn a_shadow_reaches_a_white_stroke_past_the_objects_path() {
     container.appearance.effects.push(shadow);
     for over in [object, row, container] {
         let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
-        let out = apart(vec![under.clone(), over]);
-        assert_eq!(out.art[0], under);
+        let out = apart(vec![under, over]);
         assert_eq!((out.below.len(), out.above.len()), (1, 1));
+        assert_samples_through(&out);
         assert!(shows(&out.below[0], (19.0, 0.5)) && !shows(&out.above[0], (19.0, 0.5)));
         assert!(shows(&out.above[0], (2.0, 0.5)) && !shows(&out.below[0], (2.0, 0.5)));
     }
@@ -472,6 +504,18 @@ fn a_clip_group_still_clips_the_stroke_taken_out_of_it() {
 }
 
 #[test]
+fn a_sampled_stroke_part_is_clipped_once() {
+    let mut half = FillLayer::new(Paint::solid(BLACK));
+    half.opacity = 0.5;
+    let under = clipped(leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]), square(5.0), FillRule::NonZero);
+    let out = apart(vec![under, leaf(6, 10.0, vec![AppearanceItem::Fill(half)])]);
+    let sampled = &out.art[0].children().unwrap()[1].children().unwrap()[1];
+    assert!(sampled.clips() && sampled.children().unwrap()[1].appearance.stroke().is_some());
+    // The part drawn below the dots keeps the clip.
+    assert!(out.below[0].children().unwrap()[1].clips());
+}
+
+#[test]
 fn a_white_stroke_outside_its_clip_is_dropped() {
     let node = clipped(leaf(6, 30.0, vec![stroke(WHITE)]), square(0.0), FillRule::NonZero);
     for rules in [RULES, Rules { below: false, ..RULES }] {
@@ -546,6 +590,25 @@ fn strokes_in_type_and_symbols_are_kept() {
 }
 
 #[test]
+fn branching_symbols_share_the_evaluation_budget() {
+    let mut doc = Document::new(300.0, 100.0);
+    let instance =
+        |id, level: u32, x| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("Mark {level}"), xf: Affine::translate((x, 0.0)) });
+    let mut art = leaf(1, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    for level in 0..3 {
+        doc.symbols.push(Symbol { name: format!("Mark {level}"), art: Arc::new(art), dynamic: false });
+        art = group(2, vec![instance(3, level, 0.0), instance(4, level, 30.0 * f64::from(1_u32 << level))]);
+    }
+    let nodes = vec![art];
+    let out = without_white_strokes_bounded(&doc, nodes.clone(), &RULES, 16);
+    assert!(out.uncut);
+    assert_eq!(out.art, nodes);
+    assert!(out.below.is_empty() && out.above.is_empty());
+    let full = without_white_strokes(&doc, nodes, &RULES);
+    assert!(!full.uncut && full.above.len() > 1);
+}
+
+#[test]
 fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     let children = [(5, 0.0), (6, 75.0)]
         .into_iter()
@@ -558,6 +621,10 @@ fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
     let mut blend = Node::new(NodeId(7), NodeKind::Blend { children, spec });
     assert_eq!(kept(vec![blend.clone()]), (0, 2));
+    // Steps past the budget leave the blend as it is.
+    let out = without_white_strokes_bounded(&Document::new(100.0, 100.0), vec![blend.clone()], &RULES, 1);
+    assert!(out.uncut);
+    assert_eq!(out.art, [blend.clone()]);
     blend.visible = false;
     assert_eq!(kept(vec![blend]), (0, 0));
 }
@@ -578,9 +645,9 @@ fn a_brushed_stroke_can_cover_a_white_stroke_past_its_nominal_line() {
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     let over = leaf(6, 29.0, vec![AppearanceItem::Stroke(brush)]);
     let rules = Rules { brush_reach: &|_| 12.0, ..RULES };
-    let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under.clone(), over], &rules);
-    assert_eq!(out.art[0], under);
+    let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
     assert_eq!((out.below.len(), out.above.len()), (1, 1));
+    assert_samples_through(&out);
     assert!(shows(&out.below[0], (19.5, 10.0)) && !shows(&out.above[0], (19.5, 10.0)));
     assert!(shows(&out.above[0], (0.5, 10.0)) && !shows(&out.below[0], (0.5, 10.0)));
 }

@@ -2,18 +2,20 @@
 //! out of the art the dots are made from and gives each as an object to draw with the dots, in its
 //! place in the stacking order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, shapes};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::live::is_live;
+use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Knockout, Node, NodeId, NodeKind, StrokeLayer};
 
 /// How many times a node is replaced by the art it draws on the way down to its strokes, and how
 /// deep symbols are looked into for one.
 const DEEPEST: usize = 16;
+/// The shared limit on nodes made by evaluations.
+const MOST_EVALUATED: usize = 1_000_000;
 /// The shared limit for clipping covers and cutting strokes.
 const MOST_CUTS: usize = 4096;
 /// The limit on clip path elements copied for kept strokes.
@@ -28,6 +30,9 @@ const MOST_PAINTED: usize = 256;
 pub struct Unstroked {
     /// The art the dots are made from.
     pub art: Vec<Node>,
+    /// The art without the strokes that `art` also samples, when it has any: its outline is the
+    /// one that Clip to Art uses.
+    pub shape: Option<Vec<Node>>,
     /// The strokes drawn below the dots, bottom to top.
     pub below: Vec<Node>,
     /// The strokes drawn above the dots, bottom to top.
@@ -63,11 +68,15 @@ pub struct Rules<'a> {
 /// also stay in the art when another effect reads the object's stroke, in placed documents and in
 /// type with inline graphics, or when the strokes cannot be cut apart from the art over them.
 pub fn without_white_strokes(doc: &Document, nodes: Vec<Node>, rules: &Rules) -> Unstroked {
+    without_white_strokes_bounded(doc, nodes, rules, MOST_EVALUATED)
+}
+
+fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules, evaluated_left: usize) -> Unstroked {
     let mut depths = HashMap::new();
     let below = rules.below && nodes.iter().all(|n| plain_symbol_depth(doc, n, false, DEEPEST, &mut depths).is_some());
     let rules = Rules { below, ..*rules };
     let only_drawn_leaf = nodes.iter().map(drawn_leaves).sum::<usize>() == 1;
-    let walked = |seen: HashSet<usize>, clip_elements_left| {
+    let walked = |seen, clip_elements_left, evaluated_left| {
         let mut walk = Walk {
             doc,
             rules: &rules,
@@ -83,6 +92,7 @@ pub fn without_white_strokes(doc: &Document, nodes: Vec<Node>, rules: &Rules) ->
             cuts_left: MOST_CUTS,
             clip_elements_left,
             pairs_left: MOST_PAIRS,
+            evaluated_left,
             symbols: HashMap::new(),
         };
         if !nodes.iter().any(|n| walk.may_hold(n, DEEPEST, false)) {
@@ -91,25 +101,26 @@ pub fn without_white_strokes(doc: &Document, nodes: Vec<Node>, rules: &Rules) ->
         let art: Vec<Node> = nodes.iter().filter_map(|n| walk.node(n, DEEPEST)).collect();
         Some((art, walk)).filter(|(_, walk)| walk.uncut || !walk.below.is_empty() || !walk.above.is_empty())
     };
-    let Some((mut art, walk)) = walked(HashSet::new(), MOST_CLIP_ELEMENTS) else {
+    let Some((mut art, walk)) = walked(HashMap::new(), MOST_CLIP_ELEMENTS, evaluated_left) else {
         return Unstroked { art: nodes, ..Default::default() };
     };
     let shown = if walk.uncut { None } else { cut(walk.above, &walk.covers, walk.cuts_left, walk.pairs_left) };
     let Some(Shown { above, through, seen }) = shown else {
         return Unstroked { art: nodes, uncut: true, ..Default::default() };
     };
+    let mut shape = None;
     if !seen.is_empty() {
-        let Some((sampled, _)) = walked(seen, walk.clip_elements_left).filter(|(_, walk)| !walk.uncut) else {
+        let Some((sampled, _)) = walked(seen, walk.clip_elements_left, walk.evaluated_left).filter(|(_, walk)| !walk.uncut) else {
             return Unstroked { art: nodes, uncut: true, ..Default::default() };
         };
-        art = sampled;
+        shape = Some(std::mem::replace(&mut art, sampled));
     }
     if !art.iter().any(draws) {
         art.clear();
     }
     let mut below = walk.below;
     below.extend(through);
-    Unstroked { art, below, above, uncut: false }
+    Unstroked { art, shape, below, above, uncut: false }
 }
 
 /// Is `c` white: no ink, or full light, in its own mode?
@@ -287,8 +298,8 @@ struct Walk<'a> {
     doc: &'a Document,
     rules: &'a Rules<'a>,
     only_drawn_leaf: bool,
-    /// The strokes of `above`, by place, that show through art above them.
-    seen: HashSet<usize>,
+    /// The clipped parts of strokes that show through, indexed by position in `above`.
+    seen: HashMap<usize, Option<Node>>,
     /// Bounds of the art painted so far, excluding kept strokes.
     painted: Vec<Rect>,
     /// Whether the current node casts a shadow that is made with its strokes in it.
@@ -304,6 +315,7 @@ struct Walk<'a> {
     cuts_left: usize,
     clip_elements_left: usize,
     pairs_left: usize,
+    evaluated_left: usize,
     /// Which symbols may hold a white stroke.
     symbols: HashMap<String, bool>,
 }
@@ -411,6 +423,9 @@ impl Walk<'_> {
     /// `n` without its white strokes, which are added to the walk's; `None` when nothing of it is
     /// left. A node evaluated to find them is returned as that art.
     fn node(&mut self, n: &Node, deeper: usize) -> Option<Node> {
+        if self.uncut {
+            return None;
+        }
         if !self.may_hold(n, deeper, false) || !is_plain(n) {
             self.paint_over(n, deeper, true);
             return Some(n.clone());
@@ -431,6 +446,7 @@ impl Walk<'_> {
                 let art = if deeper > 0 { self.evaluated(n) } else { None };
                 match art {
                     Some(art) => self.node(&art, deeper - 1),
+                    None if self.uncut => None,
                     None => {
                         self.paint_over(n, deeper, true);
                         Some(n.clone())
@@ -440,33 +456,20 @@ impl Walk<'_> {
         };
         self.shadowed = outer;
         // The shadow of strokes alone still draws, from the strokes themselves.
-        left.or_else(|| shadow.then(|| n.clone()))
+        left.or_else(|| (shadow && !self.uncut).then(|| n.clone()))
     }
 
     /// `n` as the art it draws, when that takes evaluating.
-    fn evaluated(&self, n: &Node) -> Option<Node> {
-        let doc = Some(self.doc);
-        match &n.kind {
-            NodeKind::Group { .. } if n.is_compound_shape() => {
-                let hook = |c: &Node| crate::outline_object(doc, c);
-                if n.appearance.effects.is_empty() { crate::compound_shape_art(doc, n, Some(&hook)) } else { None }
-            }
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if paints_clip(n) => crate::expand_clipping(n),
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => crate::evaluate_container(doc, n),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => crate::expand_outlined(doc, n, None),
-            NodeKind::Text(t) if t.runs.iter().all(|r| r.inline.is_none()) => crate::reshape::as_art(doc, n, None),
-            NodeKind::Image(_) if n.appearance.items.iter().any(|i| shows(i) && crate::reshape::gives_image_shape(i.effects())) => {
-                crate::reshape::as_art(doc, n, None)
-            }
-            NodeKind::SymbolInstance { symbol, .. } => {
-                let sym = self.doc.symbols.iter().find(|s| s.name == *symbol)?;
-                let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-                crate::reshape::as_art(doc, n, Some(&art))
-            }
-            NodeKind::PlacedDocument(_) => None,
-            _ if is_live(n) => Some(crate::expand_live_deep(doc, n)).filter(|m| !is_live(m)),
-            _ => None,
-        }
+    fn evaluated(&mut self, n: &Node) -> Option<Node> {
+        let doc = self.doc;
+        // This reserves copies and live art before they are made, and takes the nodes from the budget.
+        let made = with_placement_work(&mut self.evaluated_left, || {
+            let art = drawn_art(doc, n);
+            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, nodes)
+        });
+        self.uncut |= made.is_none();
+        made.and_then(|(art, _)| art)
     }
 
     /// [`Self::node`] for a group or layer [`is_plain_container`] takes.
@@ -486,6 +489,9 @@ impl Walk<'_> {
         }
         let frame = kept.len();
         for c in members {
+            if self.uncut {
+                break;
+            }
             if self.may_hold(c, deeper, false) {
                 kept.extend(self.node(c, deeper).map(Arc::new));
             } else {
@@ -510,18 +516,22 @@ impl Walk<'_> {
     fn leaf(&mut self, n: &Node) -> Option<Node> {
         self.cover_path_effects(n);
         let uses_stroke = uses_object_stroke(n);
+        let top = n.appearance.items.iter().rposition(shows);
         let mut gone = vec![];
+        let mut sample = None;
         for piece in pieces(n) {
             let Some(item) = n.appearance.items.get(piece.index) else { continue };
             self.cover_item_effects(n, item);
             let shadow = has_shadow(item.effects());
             if !uses_stroke && self.stays(item) {
-                // A shadow is made from its stroke, and art that shows the stroke through is
-                // sampled over it, so that stroke stays in the art as well.
                 let index = piece.index;
-                let seen = self.keep(n.id, piece);
-                if !shadow && !self.shadowed && !seen {
-                    gone.push(index);
+                let seen = self.keep(n.id, piece).and_then(|kept| self.seen.get(&kept));
+                if shadow || self.shadowed || (seen.is_some() && top != Some(index)) {
+                    continue;
+                }
+                gone.push(index);
+                if let Some(Some(through)) = seen {
+                    sample = Some(without_inner_clips(through, self.clips.len()));
                 }
             } else {
                 self.cover(piece, true);
@@ -533,46 +543,50 @@ impl Walk<'_> {
             index += 1;
             !gone.contains(&(index - 1))
         });
-        out.appearance.items.iter().any(crate::paints).then_some(out)
+        let out = out.appearance.items.iter().any(crate::paints).then_some(out);
+        match (out, sample) {
+            (Some(out), Some(through)) => Some(Node::group(n.id, vec![Arc::new(out), Arc::new(through)])),
+            (out, sample) => out.or(sample),
+        }
     }
 
-    /// Add the stroke `piece` of the object `id`. True when it shows through art above it.
-    fn keep(&mut self, id: NodeId, piece: Piece) -> bool {
+    /// Add the stroke and return its index if it goes above the dots.
+    fn keep(&mut self, id: NodeId, piece: Piece) -> Option<usize> {
         if self.uncut {
-            return false;
+            return None;
         }
         let brush_reach = self.brush_reach(&piece.item);
         let mut stroke = path_node(id, piece.path, piece.rule, Appearance { items: vec![piece.item], ..Default::default() });
         let bounds = stroke.visual_bounds();
         let brush_bounds = bounds.map(|b| b.inflate(brush_reach, brush_reach));
         if !self.clips.is_empty() && brush_bounds.is_some_and(|b| b.is_finite() && self.clipped_bounds(b).is_none()) {
-            return false;
+            return None;
         }
         let below = self.rules.below && !self.overlaps_paint(brush_bounds, self.rules.dot_reach);
         for clip in self.clips.iter().rev() {
             let Some(left) = self.clip_elements_left.checked_sub(clip.elements) else {
                 self.uncut = true;
-                return false;
+                return None;
             };
             self.clip_elements_left = left;
             stroke = clipped(stroke, clip.area.clone(), clip.rule);
         }
         if below {
             self.below.push(stroke);
-            return false;
+            return None;
         }
-        let seen = self.seen.contains(&self.above.len());
+        let index = self.above.len();
         let reach = 1.0 + brush_reach;
         let bounds = if self.clips.is_empty() { bounds } else { stroke.visual_bounds() };
         let bounds = bounds.map(|b| b.inflate(reach, reach));
         self.above.push(Kept { stroke, below: self.covers.len(), bounds });
-        seen
+        Some(index)
     }
 
     /// Note that `n` is painted over the art so far. `solid` tracks whether its containers are
     /// opaque, unmasked, and in Normal mode with effects that keep their paint and no active knockout.
     fn paint_over(&mut self, n: &Node, deeper: usize, solid: bool) {
-        if not_drawn(n, false) || n.opacity <= 0.0 {
+        if self.uncut || not_drawn(n, false) || n.opacity <= 0.0 {
             return;
         }
         let draws_other_art = |e: &Effect| e.visible && (e.id == crate::CROP_MARKS || crate::addons::color::is_color_effect(&e.id));
@@ -632,7 +646,7 @@ impl Walk<'_> {
         let art = if deeper > 0 { self.evaluated(n) } else { None };
         if let Some(art) = art {
             self.paint_over(&art, deeper - 1, solid);
-        } else {
+        } else if !self.uncut {
             self.cover_effects(n);
             self.cover_unknown(n);
         }
@@ -866,6 +880,49 @@ fn clipped(n: Node, area: PathData, rule: FillRule) -> Node {
     Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })
 }
 
+/// `n` as the art it draws in `doc`, when that takes evaluating ([`Walk::evaluated`]).
+fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
+    let of = Some(doc);
+    match &n.kind {
+        NodeKind::Group { .. } if n.is_compound_shape() => {
+            let hook = |c: &Node| crate::outline_object(of, c);
+            if n.appearance.effects.is_empty() { crate::compound_shape_art(of, n, Some(&hook)) } else { None }
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if paints_clip(n) => crate::expand_clipping(n),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => crate::evaluate_container(of, n),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => crate::expand_outlined(of, n, None),
+        NodeKind::Text(t) if t.runs.iter().all(|r| r.inline.is_none()) => crate::reshape::as_art(of, n, None),
+        NodeKind::Image(_) if n.appearance.items.iter().any(|i| shows(i) && crate::reshape::gives_image_shape(i.effects())) => {
+            crate::reshape::as_art(of, n, None)
+        }
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
+            if !reserve_placement_work(|| sym.art.count_with_masks()) {
+                return None;
+            }
+            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            crate::reshape::as_art(of, n, Some(&art))
+        }
+        NodeKind::PlacedDocument(_) => None,
+        _ if is_live(n) => Some(crate::expand_live_deep(of, n)).filter(|m| !is_live(m)),
+        _ => None,
+    }
+}
+
+/// `n`, a group [`clipped`] made, without the `count` clip groups [`Walk::keep`] put directly
+/// inside it, for a place where those clips already apply.
+fn without_inner_clips(n: &Node, count: usize) -> Node {
+    let inner = |m: &Arc<Node>| m.children().and_then(|ch| ch.get(1)).cloned();
+    let mut out = n.clone();
+    if let Some(shown) = out.children_mut().and_then(|ch| ch.get_mut(1)) {
+        for _ in 0..count {
+            let Some(next) = inner(shown) else { break };
+            *shown = next;
+        }
+    }
+    out
+}
+
 /// Strokes cut by the art above them ([`cut`]).
 #[derive(Default)]
 struct Shown {
@@ -873,8 +930,8 @@ struct Shown {
     above: Vec<Node>,
     /// The parts under covers that may show them, and under no other.
     through: Vec<Node>,
-    /// The places, among the strokes cut, of those that show through a cover.
-    seen: HashSet<usize>,
+    /// The clipped parts, by stroke index, for strokes under see-through covers.
+    seen: HashMap<usize, Option<Node>>,
 }
 
 /// `strokes` without the parts that the `covers` painted after them hide.
@@ -903,11 +960,10 @@ fn cut(strokes: Vec<Kept>, covers: &[Cover], mut left: usize, pairs_left: usize)
             shown = less(&shown, c)?;
         }
         if !showing.is_empty() {
-            out.seen.insert(index);
             let through = try_boolean(&open, FillRule::NonZero, &shown, FillRule::NonZero, BoolOp::Difference, DEFAULT_PRECISION).ok()?;
-            if !through.is_empty() {
-                out.through.push(clipped(stroke.clone(), through, FillRule::NonZero));
-            }
+            let through = (!through.is_empty()).then(|| clipped(stroke.clone(), through, FillRule::NonZero));
+            out.through.extend(through.clone());
+            out.seen.insert(index, through);
         }
         if !shown.is_empty() {
             out.above.push(clipped(stroke, shown, FillRule::NonZero));

@@ -24199,9 +24199,10 @@ width profile, alignment and brush, and the dots are made from the rest of the a
 is drawn whole below the dots and shows between the dots of the art above it, unless `invert` is on and the dots are unclipped.
 Art counts as under a stroke when its bounds reach the stroke. Other strokes are drawn above the dots and clipped where
 art covers them. A blend mode other than Normal anywhere in the art sends every stroke through this second rule.
-A stroke partly under see-through art is also sampled with the art, so dots beside it can be lighter. The part under
-the see-through art is drawn below the dots. When the dots are clipped, an object's Drop Shadow or Outer Glow is cast
-without its white strokes only when it is the only drawn leaf object in the sampled art and its fills are solid.
+The part of a stroke under see-through art is sampled and drawn below the dots. The sample keeps the whole stroke
+when another painted row is above it on the same object or a shadow needs it. When the dots are clipped, an object's
+Drop Shadow or Outer Glow is cast without its white strokes only when it is the only drawn leaf object in the sampled
+art and its fills are solid.
 A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
 effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:
 

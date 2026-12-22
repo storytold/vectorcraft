@@ -118,7 +118,7 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     };
     let original = ht.clip.then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
-    let outline = if ht.clip { art_outline(&separated.art) } else { None };
+    let outline = if ht.clip { art_outline(separated.shape.as_ref().unwrap_or(&separated.art)) } else { None };
     if let Some(nodes) = original
         && outline.is_none()
         && !separated.art.is_empty()
@@ -126,7 +126,7 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
         let unclipped = Rules { below: !ht.invert, dot_reach: ht.unclipped_dot_reach(), shadows: true, ..rules };
         separated = without_white_strokes(doc, nodes, &unclipped);
     }
-    let Unstroked { art, below, above, uncut } = separated;
+    let Unstroked { art, below, above, uncut, .. } = separated;
     let only_strokes = art.is_empty();
     let may_overlap = outline.is_some() && has_multiple_paints(&art);
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
