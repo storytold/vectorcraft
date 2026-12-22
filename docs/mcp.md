@@ -307,8 +307,14 @@ that names no glyph stops the comparison of every composed glyph, and so do
 more than 64 failed builds. When a check cannot run, the panel shows its error
 and does not report that no issues were found. Click a glyph in the report to
 open its artboard.
+The Master Compatibility view compares two members of a mapped weight master
+family at a time. The regular outline and selected source share the same
+coordinate scale, with contour starts and corresponding selected points marked.
+Unavailable outlines are shown as unavailable. The view retains the prepared
+outline order and leaves the authored artwork unchanged. See the
+[Glyphs Handbook outline compatibility](https://handbook.glyphsapp.com/interpolation/outline-compatibility/).
 `document.auditFontOutlines` accepts optional `sequence`, `baseline`,
-`autoSpace`, `margin`, and `features` with `weightMasters`,
+`autoSpace`, `margin`, `masterCharacter`, `masterSource`, and `features` with `weightMasters`,
 `intermediateMasters`, `glyphMetrics`, `components`, `baseAnchors`,
 `markAnchors` and `trueTypeBearings`, and uses the saved settings for omitted
 options. A supplied `features` object replaces the saved features: its omitted
@@ -322,6 +328,18 @@ bearing, whatever the other glyphs report. It returns `issues`, each with
 which holds a component recipe, anchor or glyph metrics error that names no
 mapped glyph. A spacing glyph whose weight master has no advance is reported on
 that glyph, and its other masters and the other glyphs are still compared.
+When `masterCharacter` names the regular glyph of a valid weight master family
+and `weightError` is null, the result also includes `masterCompatibility` with the base character, the source
+characters, and `regular` and `comparison` entries. Each outline entry has a
+`character`, an artboard `index` (or null), and the prepared `outline` path
+(or null if unavailable). The first source is the default; supply another
+source character of that family as `masterSource` to compare it instead.
+`masterSource` requires `masterCharacter`; supplying a source alone is an error.
+When neither selection option is supplied, the audit returns its usual report without the extra outlines.
+Selecting a family first validates all weight master rule declarations. An invalid
+declaration, including one for another family, returns a command error in a
+selected-family request; the ordinary audit reports it in `weightError`.
+An unknown selected regular glyph or source also returns a command error.
 While `weightError` is set, no master contours are compared and no base glyph
 of a weight master rule is checked at its custom bearing. The recipes a
 `componentError` affects are not compared. The command does not change the drawing.
@@ -22128,6 +22146,14 @@ suitcase font's resource fork, are open and checked, a folder replaced later doe
 Copy only fonts you own or are licensed to install. `command.batch` returns before a search ends; later requests over MCP or the control channel poll
 `text.findFontFiles {}`. `vectorcraft-cli run` stops the search when its last step ends. The web build has no Fonts
 folder and no folder search.
+
+In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
+list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
+into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
+font downloads on, with their own click. After that, a download starts when Download is pressed or, in an app without
+automation roots, when automation sets the dialog's `download` field and confirms it (`answer_dialog`). With automation
+roots, only the person's own click downloads. `docs/control-protocol.md` lists the dialog's fields. These are
+VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
 frame threaded with it) is drawn in a font that isn't available as named, as `text.missingFonts` reads them, opens a
