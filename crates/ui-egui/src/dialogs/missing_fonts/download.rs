@@ -263,11 +263,9 @@ pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
         Notice::new(Tone::Warn, text).show(ui);
     }
     let mut ask = None;
-    if !part.offers.is_empty() {
-        if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
-            part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
-            ask = Some(Ask::Download(caller(ui)));
-        }
+    if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
+        part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
+        ask = Some(Ask::Download(caller(ui)));
     }
     if let Some(progress) = part.progress {
         let fraction = if progress.total == 0 { 0.0 } else { (progress.done as f64 / progress.total as f64) as f32 };
