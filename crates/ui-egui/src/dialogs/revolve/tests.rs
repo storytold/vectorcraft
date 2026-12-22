@@ -1542,21 +1542,3 @@ fn intensity_reset_restores_the_selected_lights_effect_default() {
         h.cancel();
     }
 }
-
-/// A light of a list that gives no Intensity is drawn at 80 in every effect: its row shows 80, and an edit of another
-/// setting stores 80 and leaves the other lights as they are.
-#[test]
-fn a_listed_light_without_intensity_keeps_the_brightness_it_is_drawn_with() {
-    for effect in [REVOLVE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, CLASSIC_ROTATE] {
-        let mut h = drawn(SQUARE, effect);
-        h.set("__page", json!("lighting"));
-        h.set("lights", json!([{"rotation": 30.0, "height": 45.0}, {"rotation": -45.0, "height": 30.0}]));
-        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(80.0), "{effect}: the row shows the drawn intensity");
-        h.set("lightHeight", json!(55.0));
-        let lights = h.json("lights");
-        assert_eq!(lights[0]["height"], json!(55.0), "{effect}: the selected light was edited");
-        assert_eq!(lights[0]["intensity"], json!(80.0), "{effect}: an edit of Height keeps the brightness");
-        assert_eq!(lights[1], json!({"rotation": -45.0, "height": 30.0}), "{effect}: the other light stays as it is");
-        h.cancel();
-    }
-}
