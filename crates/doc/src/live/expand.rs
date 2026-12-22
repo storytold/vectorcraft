@@ -33,6 +33,10 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 pub struct Hooks<'a> {
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
+    /// Type in a clipping path as its glyph outlines alone, without shapes for its painted frame or
+    /// path or for its strokes, which are no part of the region (without this hook, `outline`
+    /// gives them).
+    pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
@@ -62,7 +66,8 @@ pub struct Hooks<'a> {
     /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
     pub reserve: Option<&'a dyn Fn(usize) -> bool>,
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
-    /// separate art, before an envelope maps it (`None` when it has no such clip).
+    /// separate art, before an envelope maps it (`None` to map the group as it is). Not called in
+    /// a clipping path, where the group gives only its region.
     pub separate_clip: Outliner<'a>,
     /// Distort Appearance and Distort Pattern Fills: a clip group with its clipping path as the
     /// region it clips to and what that path paints as separate art, which then bends as other art
@@ -115,7 +120,10 @@ impl Hooks<'_> {
     fn outline_node(self, n: &Node) -> Option<Node> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
-            None => self.outline.and_then(|h| h(n)),
+            None => {
+                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                clip.or(self.outline).and_then(|h| h(n))
+            }
         }
     }
 }
@@ -266,8 +274,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         w
     };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
-    // strokes, frame and inline art are kept apart from the region first.
-    if n.clips()
+    // strokes, frame and inline art are kept apart from the region first. A clip group in a
+    // clipping path gives only its region, which the separate art would widen.
+    if !w.hooks.clipping
+        && n.clips()
         && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
