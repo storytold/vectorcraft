@@ -184,6 +184,10 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) lobe_fallback: bool,
     pub(crate) image: Arc<Pixmap>,
     pub(crate) contour_fallbacks: usize,
+    /// How many Rasterize band fallbacks each reuse of these pixels reports.
+    pub(crate) rasterize_band_fallbacks: u64,
+    /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
+    pub(crate) band_pixels: fx::BandPixels,
 }
 
 pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
