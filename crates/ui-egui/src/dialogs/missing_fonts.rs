@@ -224,7 +224,7 @@ impl StackDialog for MissingFontsDialog {
         let searching = self.state.searching();
         let can_add = self.state.can_add();
         let state_name = self.state.name().to_string();
-        let lines = progress(&Value::Object(self.state.status.clone()));
+        let lines = progress(&self.state.status);
         let any_found = self.state.found.iter().any(|f| f["files"].as_array().is_some_and(|files| !files.is_empty()));
         let mut act = None;
         let MissingFontsDialog { state, .. } = &mut *self;
@@ -600,10 +600,10 @@ fn update(state: &mut State, r: &Value) {
 
 /// A folder search's progress under the dialog's buttons, from its `state` object (keys `state`,
 /// `folder`, `searched`, `skipped`, `unreadable`, `stopped` and `error`), in Find Linked Files too.
-pub(crate) fn progress(state: &Value) -> Vec<Label> {
+pub(crate) fn progress(state: &Map<String, Value>) -> Vec<Label> {
     let mut lines: Vec<Label> = Vec::new();
-    if state["state"] == "searching" {
-        lines.push(state["folder"].as_str().unwrap_or_default().to_string().into());
+    if state.get("state").and_then(Value::as_str) == Some("searching") {
+        lines.push(state.get("folder").and_then(Value::as_str).unwrap_or_default().to_string().into());
     }
     if let Some(e) = state.get("error").and_then(Value::as_str) {
         lines.push(crate::i18n::message(crate::i18n::current(), e).into());

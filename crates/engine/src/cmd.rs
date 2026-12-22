@@ -1090,6 +1090,10 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
 
+/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
+/// Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
+
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
