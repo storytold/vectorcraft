@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use vectorcraft_doc::AngledGuides;
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
+use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -187,6 +188,79 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
         vectorcraft_doc::pattern::transform_patterns_only(n, xf);
     }
     false
+}
+
+/// Transform Patterns without Transform Objects for characters: each object of `moves` has the
+/// pattern tiles on the characters of the type in it, and in the art of the opacity masks that move
+/// with it ([`MaskScope`]), moved by its transform on the canvas. [`transform_node`] with `objects`
+/// off moves the other tiles. A blend that turns a key turns the tiles on its characters too, so
+/// they take the transform where the key is stored.
+pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affine)]) {
+    /// Whether `n`, in the scope `outer`, has something to move on its characters or in its mask.
+    fn holds(n: &Node, outer: MaskScope) -> bool {
+        let scope = outer.at(n);
+        characters_use_pattern(n, None) || n.extras().mask.as_deref().is_some_and(|m| scope.moves(m) && holds_any(&m.art, scope.mask_art()))
+    }
+    fn holds_any(n: &Node, outer: MaskScope) -> bool {
+        holds(n, outer) || n.children().into_iter().flatten().any(|c| holds_any(c, outer.at(n)))
+    }
+    /// The objects at and under `n` with something to move, each with the scope around it.
+    fn holders(n: &Node, outer: MaskScope, found: &mut Vec<(NodeId, MaskScope)>) {
+        if holds(n, outer) {
+            found.push((n.id, outer));
+        }
+        for c in n.children().into_iter().flatten() {
+            holders(c, outer.at(n), found);
+        }
+    }
+    /// The same for the last of `lineage`, in mask art: each with its index path from the first and
+    /// how the blends in between place it.
+    fn find(lineage: &mut Vec<&Node>, path: &mut Vec<usize>, outer: MaskScope, found: &mut Vec<(Vec<usize>, Affine, MaskScope)>) {
+        let Some(n) = lineage.last().copied() else { return };
+        if holds(n, outer) {
+            found.push((path.clone(), vectorcraft_doc::hit::lineage_transform(lineage), outer));
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            lineage.push(c);
+            path.push(i);
+            find(lineage, path, outer.at(n), found);
+            path.pop();
+            lineage.pop();
+        }
+    }
+    fn shift(n: &mut Node, m: Affine, outer: MaskScope) {
+        transform_character_patterns(n, m);
+        let scope = outer.at(n);
+        let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|mask| scope.moves(mask)) else { return };
+        let mut found = vec![];
+        find(&mut vec![&*mask.art], &mut vec![], scope.mask_art(), &mut found);
+        for (path, frame, outer) in found {
+            let held = path.iter().try_fold(Arc::make_mut(&mut mask.art), |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
+            if let Some(held) = held {
+                shift(held, stored_transform_in(frame, m), outer);
+            }
+        }
+    }
+    let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
+    let mut typed = vec![];
+    for (id, m) in moves {
+        if let Some(n) = paths.get(id).and_then(|p| d.node_at(p)) {
+            let mut found = vec![];
+            holders(n, MaskScope::default(), &mut found);
+            typed.extend(found.into_iter().map(|(id, scope)| (id, *m, scope)));
+        }
+    }
+    if typed.is_empty() {
+        return;
+    }
+    let ids = || typed.iter().map(|(id, ..)| *id);
+    let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, ids()).into_iter().collect();
+    let paths = d.index_paths(ids());
+    for (id, m, scope) in &typed {
+        if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
+            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope);
+        }
+    }
 }
 
 pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
@@ -435,6 +509,10 @@ fn apply_transform_moving_guides(
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                 }
+            }
+            if !objects && sc.patterns {
+                let moves: Vec<(NodeId, Affine)> = targets.iter().map(|id| (*id, xf)).collect();
+                transform_character_tiles(d, &moves);
             }
             copied_keys.of_copies(&copies).hold(d);
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
