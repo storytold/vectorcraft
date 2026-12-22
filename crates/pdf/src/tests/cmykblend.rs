@@ -1187,15 +1187,16 @@ fn see_through_bitmap_glyphs_put_a_cmyk_page_in_a_group() {
     }
 }
 
+/// The square of [`FILLS`] whose index an SVG glyph's `document` holds, for [`super::read_svg_glyphs`].
+pub(super) fn glyph_fill(document: &[u8]) -> Option<Node> {
+    let (opacity, blend, _) = *FILLS.get(std::str::from_utf8(document).ok()?.parse::<usize>().ok()?)?;
+    Some(filled(opacity, blend))
+}
+
 #[test]
 fn svg_glyph_art_counts_for_the_cmyk_page_group() {
     use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
-    /// Stands in for the SVG importer: the square of [`FILLS`] that the document gives the index of.
-    fn reader(document: &[u8], _: u32, _: f64, _: Color, _: Option<Color>) -> Option<(Node, bool)> {
-        let (opacity, blend, _) = *FILLS.get(std::str::from_utf8(document).ok()?.parse::<usize>().ok()?)?;
-        Some((filled(opacity, blend), false))
-    }
-    vectorcraft_text::set_svg_glyph_reader(reader);
+    super::read_svg_glyphs();
     let gid = source_sans_gid(SVG_CHAR).unwrap();
     for (index, (opacity, blend, group)) in FILLS.into_iter().enumerate() {
         let family = format!("Pdfgroup Vector {index}");

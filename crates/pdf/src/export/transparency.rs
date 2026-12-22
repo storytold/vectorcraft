@@ -693,6 +693,8 @@ impl<'s, 'a> Search<'s, 'a> {
     /// art have it searched once before it is placed.
     fn color_glyphs(&mut self, text: &TextArt<'_>, page: Option<Rect>, at: At) -> bool {
         let xf = text.text.xf;
+        // The writer leaves out COLR and SVG art of type that its transform flattens.
+        let draws_layers = xf.determinant().abs() > 0.0;
         let meets = |to_doc: Affine, bounds: Rect| page.is_none_or(|page| super::exporter::rects_overlap(to_doc.transform_rect_bbox(bounds), page));
         // Whether each art may show what is sought, and its painted box in font units.
         let mut arts: HashMap<*const Node, (bool, Option<Rect>)> = HashMap::new();
@@ -703,7 +705,7 @@ impl<'s, 'a> Search<'s, 'a> {
             {
                 return true;
             }
-            let Some(art) = &g.colour else { return false };
+            let Some(art) = g.colour.as_ref().filter(|_| draws_layers) else { return false };
             let (shows, bounds) = *arts.entry(Arc::as_ptr(art)).or_insert_with(|| {
                 let source = |search: &mut Self| !search.charge(art) || search.root(art, None, at);
                 // Without a page, the images in the art are kept for the search it is part of.
@@ -1058,6 +1060,28 @@ mod tests {
         for (x, shows) in [(0.0, true), (50.0, true), (200.0, false)] {
             let page = Rect::new(x, 0.0, x + 40.0, 100.0);
             assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "page at {x}");
+        }
+    }
+
+    /// The writer leaves out the layers of a color glyph whose type is flattened onto a line, so
+    /// they do not count, though a slanted line has a box on the page.
+    #[test]
+    fn the_layers_of_color_glyphs_in_flattened_type_do_not_count() {
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_alpha_font};
+
+        const FAMILY: &str = "Pdfgroup Flat Layer";
+        vectorcraft_text::FontDb::global().add_font(colr_alpha_font(FAMILY, 0.5).unwrap());
+        for (xf, shows) in [(Affine::translate((10.0, 50.0)), true), (Affine::new([1.0, 0.25, 0.0, 0.0, 10.0, 50.0]), false)] {
+            let style = vectorcraft_doc::CharStyle { font_family: FAMILY.into(), size: 20.0, ..Default::default() };
+            let mut t = TextObject::point(craft_geom::Point::ZERO, &COLOUR_CHAR.to_string(), style);
+            t.xf = xf;
+            let mut d = Document::new(100.0, 100.0);
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+            let set = crate::PdfSettings::default();
+            let mut ex = Exporter::new(&d, &set);
+            let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+            assert_eq!(ex.shows_transparency(page, vectorcraft_doc::MAX_SYMBOL_NODES), shows, "type placed by {xf:?}");
         }
     }
 
