@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Patterns",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters and of the art of the opacity masks that move with the objects included, by the matrix in document coordinates (Transform Patterns); generated art drawn again keeps it; one undo step, none when nothing changes (the identity matrix, or no pattern paint and no generated art in the objects, inside them or in that mask art) → {count: objects with a pattern paint, those inside the objects and in that mask art included, also when nothing moves}",
+            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters and of the art of the opacity masks that move with the objects included, by the matrix in document coordinates (Transform Patterns); generated art drawn again keeps it; one undo step, none when nothing changes (the identity matrix, or no pattern paint and no generated art in the objects, inside them or in that mask art); an error, and no change, when a placement would hold a number too large to store → {count: objects with a pattern paint, those inside the objects and in that mask art included, also when nothing moves}",
             has_selection_or_ids,
             pattern_transform
         ),
