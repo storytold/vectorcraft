@@ -397,6 +397,11 @@ fn in_blending_groups(d: &mut Document, children: Vec<Node>, levels: usize) -> N
 const ORANGE: [f32; 3] = [1.0, 0.6, 0.2];
 const VIOLET: [f32; 3] = [0.6, 0.5, 1.0];
 
+/// How many of the three color channels of `px` are within 6 of `want`.
+fn channels_near(px: [u8; 4], want: [i32; 3]) -> usize {
+    want.iter().zip(px).filter(|&(a, b)| (a - i32::from(b)).abs() <= 6).count()
+}
+
 /// Each knockout group around deeply nested ones adds the same number of draws, whatever is
 /// around it: the work grows with the depth, not as a power of it.
 #[test]
@@ -514,7 +519,7 @@ fn members_of_deeply_nested_masked_elements_blend_with_each_other() {
             in_knockout_groups(d, pair, levels, |_, _| {})
         });
         let px = r.pixel(50, 50);
-        assert!(want.iter().zip(px).all(|(a, b)| (a - i32::from(b)).abs() <= 6), "{levels} around: {px:?}, want {want:?}");
+        assert_eq!(channels_near(px, want), 3, "{levels} around: {px:?}, want {want:?}");
     }
 }
 
@@ -533,7 +538,7 @@ fn deeply_nested_knockout_elements_blend_with_the_backdrop() {
         let want = want.map(|v| (v * 255.0).round() as i32);
         for levels in [0, 7] {
             let px = draw_new(|d| blending_knockouts(d, levels, tweak)).0.pixel(50, 50);
-            assert!(want.iter().zip(px).all(|(a, b)| (a - i32::from(b)).abs() <= 6), "{what}, {levels} around: {px:?}, want {want:?}");
+            assert_eq!(channels_near(px, want), 3, "{what}, {levels} around: {px:?}, want {want:?}");
         }
     }
 }
@@ -565,7 +570,7 @@ fn deeply_nested_type_and_shadows_blend_with_the_backdrop() {
         n
     };
     let want = [0, 1, 2].map(|i| (ORANGE[i] * VIOLET[i] * 255.0).round() as i32);
-    let multiplied = |px: [u8; 4]| want.iter().zip(px).all(|(a, b)| (a - i32::from(b)).abs() <= 6);
+    let multiplied = |px: [u8; 4]| channels_near(px, want) == 3;
     for (what, element) in [("type", type_fill), ("shadow", shadow)] {
         let [alone, deep] = [0, 5].map(|levels| {
             draw_new(|d| {
