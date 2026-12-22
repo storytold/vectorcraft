@@ -678,6 +678,35 @@ pub fn caret_position(layout: &TextLayout, byte: usize) -> (Point, Point) {
     (pos + up * line.ascent, pos - up * line.descent)
 }
 
+/// At a horizontal bidirectional run boundary, the logical insertion offset has two physical positions.
+/// Returns the alternate segment at the preceding cluster's trailing edge, and the direction of the
+/// primary caret (the following cluster). Ordinary caret hit testing and navigation keep using
+/// [`caret_position`]. A wrap, a ligature interior, or two coincident edges has no alternate caret.
+pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Point, Point, bool)> {
+    if layout.vertical || layout.on_path {
+        return None;
+    }
+    let line = layout.lines.get(layout.line_of(byte))?;
+    let glyphs = &layout.glyphs[line.glyph_start..line.glyph_end];
+    let after = glyphs.iter().find(|g| g.len > 0 && g.byte == byte)?;
+    let before_index = glyphs.iter().position(|g| g.len > 0 && g.byte + g.len == byte)?;
+    let before = &glyphs[before_index];
+    if after.rtl == before.rtl || after.warichu.is_some() || before.warichu.is_some() {
+        return None;
+    }
+    let (left, right) = cluster_extent(layout, glyphs, before_index)?;
+    let d = dir(before.angle);
+    let up = Vec2::new(d.y, -d.x);
+    let pos = Point::new(left, before.origin.y) + d * if before.rtl { 0.0 } else { right - left };
+    let top = pos + up * line.ascent;
+    let bottom = pos - up * line.descent;
+    let (primary, _) = caret_position(layout, byte);
+    if (primary - top).hypot2() < 1e-12 {
+        return None;
+    }
+    Some((top, bottom, after.rtl))
+}
+
 /// Byte offset nearest to the text-space point `p` (for clicking/dragging with the Type tool).
 pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
     if layout.on_path {
