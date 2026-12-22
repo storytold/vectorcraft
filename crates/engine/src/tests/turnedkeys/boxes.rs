@@ -311,7 +311,9 @@ fn tiles_follow_the_snap_of_a_drawn_move() {
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let n = doc.node_mut(bar).unwrap();
         n.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
-        n.extras_mut().pixel_aligned = true;
+        // The bar's centered 1 pt stroke puts its edges on half points, off the whole points it is
+        // made at. The command snaps both axes now, so each move below snaps only the axis it changes.
+        s.execute("object.setPixelAligned", &json!({"ids": [bar.0]})).unwrap();
         let before = drawn(&s, bar)[0];
         let plain = if mixed {
             let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
@@ -331,6 +333,7 @@ fn tiles_follow_the_snap_of_a_drawn_move() {
             assert!(step.x.abs() < 1e-6 && step.y > 0.0, "{cmd}: {step:?}");
             let moved = after - before;
             assert!((moved.y - requested).abs() > 1e-6, "{moved:?}");
+            assert!((step.y - 3.0).abs() < 1e-6, "{cmd}: a move of 3.25 snaps to 3: {step:?}");
             let n = stored(&s, bar);
             let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern") };
             assert_at(&[xf * Point::ZERO], &[moved.to_point()], "the tiles follow the snapped art");
