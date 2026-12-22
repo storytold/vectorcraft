@@ -349,6 +349,45 @@ matrix is required before changing those figures or the remaining-hour estimates
   [#13492](https://github.com/storytold/vectorcraft/pull/13492)) is also present;
   the original user report remains open for confirmation.
 
+### Area-by-area review (2026-12-22)
+
+All 23 feature areas have a current status entry. The examples below identify
+merged work or existing behavior and specific remaining work. Performance
+changes count as improvements to existing workflows. The earlier weighted
+scores require a separate comparative behavior and runtime assessment.
+
+| Area | Current main or existing workflow | Remaining work |
+|---|---|---|
+| Selection, transform and align | Group expansion batches path lookups ([#13264](https://github.com/storytold/vectorcraft/pull/13264)) | Select blends and envelopes by painted artwork ([#13099](https://github.com/storytold/vectorcraft/pull/13099)) |
+| Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)) | Curvature hover preview cleanup ([#13297](https://github.com/storytold/vectorcraft/pull/13297)) |
+| Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Remaining path editing and Shape Builder gaps in the detailed assessment |
+| Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)) | Translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) |
+| Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)) | Retain brushes used by styles ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) |
+| Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)) | Preserve clipping effect bounds when grouping separate type paint ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) |
+| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)) | Draw inline graphics in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) |
+| Advanced type | Retype ranks installed fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)) | Favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) |
+| Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)) | Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) |
+| Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance | Photo presets and Paths/Corners control behavior ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) |
+| Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Editing effects on several selected objects ([#10825](https://github.com/storytold/vectorcraft/issues/10825)) |
+| 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)) | Material catalog and Turntable ([#13072](https://github.com/storytold/vectorcraft/pull/13072), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Effect fidelity and remaining filter coverage in the detailed assessment |
+| Layers, artboards and document setup | Artboard Guide Label color ([#13454](https://github.com/storytold/vectorcraft/pull/13454)) | Locate Object report confirmation ([#13273](https://github.com/storytold/vectorcraft/issues/13273)) |
+| View and navigation | Menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)) | Infinite canvas tile caching and transparency grid defaults ([#13124](https://github.com/storytold/vectorcraft/pull/13124), [#10857](https://github.com/storytold/vectorcraft/issues/10857)) |
+| File formats | Existing AI, EPS and PDF exchange workflows | AI layer count report, mirrored type import and live symbol type save ([#951](https://github.com/storytold/vectorcraft/issues/951), [#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) |
+| Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)) | Nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) |
+| Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)) | Remember successful format and artboard choices ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) |
+| Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)) | Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)) |
+| Automation | Actions, Variables and scripting workflows | Replay type-path paint targets and bulk ID workflow ([#13126](https://github.com/storytold/vectorcraft/pull/13126), [#6029](https://github.com/storytold/vectorcraft/issues/6029)) |
+| UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)) | Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) |
+| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Retain stroke and pattern tile brushes in style libraries ([#13012](https://github.com/storytold/vectorcraft/pull/13012), [#13133](https://github.com/storytold/vectorcraft/pull/13133)) |
+| Generative AI | Shared provider contracts provide groundwork | Provider availability and Turntable scope ([#4596](https://github.com/storytold/vectorcraft/issues/4596), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+
+The application still builds its local `vectorcraft-trace` crate. Adoption of
+shared trace improvements requires a separate integration and output validation
+pass. See [architecture.md](architecture.md) and [image-trace-quality.md](image-trace-quality.md)
+for implementation and quality guidance.
+
+
 ### In progress
 
 The [roadmap's open work snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc)
