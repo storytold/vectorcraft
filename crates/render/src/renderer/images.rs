@@ -171,6 +171,12 @@ impl Renderer {
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
         let in_stack = stack.is_some();
         let deferred = self.stats.stacks_deferred;
+        // A frame of made stacks only is of no use once it has left an image out: the stacks of the
+        // images after it are not looked up.
+        if in_stack && self.leaves_stacks_out() {
+            self.stats.stacks_deferred += 1;
+            return;
+        }
         let (stacked, hard) = match (stack, tint.clone()) {
             (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
             (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
@@ -501,9 +507,7 @@ impl Renderer {
                 }
                 None if self.made_stacks_only => {
                     let undecodable = self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref());
-                    if !undecodable {
-                        self.defer_bilevel(stack);
-                    }
+                    self.stats.stacks_deferred += usize::from(!undecodable);
                     undecodable.then_some(false)
                 }
                 None if f.opts.kept_images_only => None,
@@ -515,7 +519,12 @@ impl Renderer {
                         Some(b)
                     }
                     Some(_) => {
-                        self.defer_bilevel(stack);
+                        self.stats.stacks_deferred += 1;
+                        if self.rasterize_band.is_none()
+                            && let Some(memo) = self.stack_memo(stack)
+                        {
+                            memo.deferred = stamp;
+                        }
                         None
                     }
                     // Pixels that can never be had are not black and white; pixels with no room to
@@ -541,18 +550,6 @@ impl Renderer {
             memo.bilevel = Some(all);
         }
         all
-    }
-
-    /// Count an image of `stack` drawn before [`Self::stack_bilevel`] knows its answer, which this
-    /// frame does not look for again.
-    fn defer_bilevel(&mut self, stack: &crate::stacked::Stack) {
-        self.stats.stacks_deferred += 1;
-        let stamp = self.stamp;
-        if self.rasterize_band.is_none()
-            && let Some(memo) = self.stack_memo(stack)
-        {
-            memo.deferred = stamp;
-        }
     }
 
     /// The key of the decoded pixels of `shown`, the image of stack member `n`, and their size

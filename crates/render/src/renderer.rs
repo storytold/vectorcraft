@@ -478,7 +478,8 @@ impl Renderer {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if display && !bytes.is_empty() {
+        // The visibility passes draw with new renderers, which make every stack in the frame.
+        if display && !bytes.is_empty() && !self.leaves_stacks_out() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
@@ -575,6 +576,11 @@ impl Renderer {
     /// for use when that count is 0.
     pub fn set_made_stacks_only(&mut self, only: bool) {
         self.made_stacks_only = only;
+    }
+
+    /// Whether this frame draws only the stacks made and has left an image of another out.
+    pub(crate) fn leaves_stacks_out(&self) -> bool {
+        self.made_stacks_only && self.stats.stacks_deferred > 0
     }
 
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
