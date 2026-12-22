@@ -5135,6 +5135,12 @@ through `$`:
   hold the members the scripting constants page lists. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
   `pageToOpen` and `pDFCropToBox`. These options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+  For DXF and DWG, pass a `new OpenOptionsAutoCAD()` as the third argument (see the
+  [open options reference](https://ai-scripting.docsforadobe.dev/jsobjref/OpenOptionsAutoCAD/)).
+  Set `selectedLayoutName`, `centerArtwork`, `mergeLayers` and `scaleLineweights` to control what comes in.
+  `globalScaleOption` defaults to `AutoCADGlobalScaleOption.FitArtboard`; `OriginalSize` applies the specified
+  `AutoCADUnit` and `unitScaleRatio`. `ScaleByValue` also applies `globalScalePercent`. A zero or out-of-range
+  resulting scale is rejected. Omit the options entirely to use the CAD drawing's normal open defaults.
   `app.open` rejects a file over 128 MiB before reading it.
   Optional arguments to `saveAs`, `exportFile`, `app.open` and `close` use defaults when omitted or `undefined`;
   explicit `null` throws a type error. `app.userInteractionLevel` is `UserInteractionLevel.DISPLAYALERTS` at the start of
