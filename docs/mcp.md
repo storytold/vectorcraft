@@ -10125,8 +10125,8 @@ back where the press found it, leaves the maps as they were stored and the dialo
 ## Edit Colors and Recolor Artwork
 
 `edit.colors.invert`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
-`edit.colors.saturate`, `edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or `ids`) in one undo step:
-fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
+`edit.colors.saturate`, `edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or
+`ids`) in one undo step: fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
@@ -10156,10 +10156,10 @@ that only the cyan, magenta and yellow plates print it. It takes the params of `
 the mix of the three inks closest to how the old color prints in the document's CMYK working space. These rules are
 VectorCraft's own:
 
-* Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces, and on most
-  presses a profile describes, that mix is lighter than black ink; in Device CMYK (uncalibrated) it shows the same. The
-  three inks total at most 300%, the limit of the built-in press spaces. The total ink limit of a CMYK profile loaded
-  from a file is not read, so check it for dark colors.
+* Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces that mix is
+  lighter than black ink, and in Device CMYK (uncalibrated) it shows the same. The three inks total at most 300%, the
+  limit of the built-in press spaces. The total ink limit of a CMYK profile loaded from a file is not read, so check it
+  for dark colors.
 * A CMYK color that has no black keeps its inks and its swatch link. A color that changes loses its link to a global or
   spot swatch and becomes a process color; the swatch itself stays as it is. A gradient stop that prints black beside
   its spot ink also loses its link. `[Registration]` keeps printing on every plate.
