@@ -599,27 +599,28 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         _ => 0.0,
     };
     // Where a line of glyphs `sg` that take `steps` starts with the tracking counted, where it
-    // starts without it, and how far past the first it may start. A glyph is set where the middle of its step falls, so on an open path the
-    // line moves no further than keeps the middle of every step on the path (the farthest one, not
-    // always the last's when a step goes back), even where the last character's tracking is wider
-    // than its glyph.
+    // starts without it, and how far before and past the first it may start. A glyph is set where
+    // the middle of its step falls, so on an open path the line moves no further than keeps the
+    // middle of every step on the path: the farthest one at the end (not always the last's when a
+    // step goes back), even where the last character's tracking is wider than its glyph, and the
+    // nearest one at the start, where negative tracking moves the line back (unless the text
+    // starts before the path: the glyphs before it are hidden).
     let place = |sg: &[SGlyph], steps: &[f64], hung: (f64, f64, usize)| {
         let total: f64 = steps.iter().sum();
         let before = align(total, hung);
-        let room = if ap.is_closed() {
-            f64::INFINITY
+        let (back, on) = if ap.is_closed() {
+            (f64::NEG_INFINITY, f64::INFINITY)
         } else {
             let mut x = 0.0;
-            let farthest = steps
-                .iter()
-                .map(|&step| {
-                    x += step;
-                    x - step * 0.5
-                })
-                .fold(f64::NEG_INFINITY, f64::max);
-            (ap.len() - before - farthest).max(0.0)
+            let (nearest, farthest) = steps.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &step| {
+                x += step;
+                let middle = x - step * 0.5;
+                (lo.min(middle), hi.max(middle))
+            });
+            let back = if lead { f64::NEG_INFINITY } else { (-before - nearest).min(0.0) };
+            (back, (ap.len() - before - farthest).max(0.0))
         };
-        (before, before + (align(total - trailing(sg, steps, hung), hung) - before).min(room), room)
+        (before, before + (align(total - trailing(sg, steps, hung), hung) - before).max(back).min(on), (back, on))
     };
     // The glyphs `sg` arranged on the path: their steps, where the first starts, the hangs, and how
     // far the tracking after the last character moves that start along the path.
@@ -644,10 +645,10 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 steps = path_steps(&ap, sg, s0, spacing);
             }
         }
-        // If the loop never settled, the last steps were measured from `s0`: it keeps the cap
+        // If the loop never settled, the last steps were measured from `s0`: it keeps the limits
         // for them.
-        let (before, _, room) = place(sg, &steps, hung);
-        let s0 = before + (s0 - before).min(room);
+        let (before, _, (back, on)) = place(sg, &steps, hung);
+        let s0 = before + (s0 - before).max(back).min(on);
         (steps, s0, hung, s0 - before)
     };
     // How many of the arranged glyphs fit before one runs past the end bracket (with the hang).

@@ -457,6 +457,41 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
     for (a, b) in lay.glyphs.iter().zip(&lay.glyphs[1..]) {
         assert!(near(b.origin.x, a.origin.x + a.advance), "a glyph starts {} from where the one before ends", b.origin.x - a.origin.x - a.advance);
     }
+    // Negative tracking after the last character moves the line back: no further than keeps the
+    // nearest step's middle on the path, here the first's, whose step goes back.
+    let mut o = point("iWW", plain.clone());
+    o.runs = vec![
+        TextRun::new("i", CharStyle { tracking: -1000.0, ..plain.clone() }),
+        TextRun::new("W", plain.clone()),
+        TextRun::new("W", CharStyle { tracking: -200.0, ..plain.clone() }),
+    ];
+    o.para.justify = Justify::Right;
+    let total = width(&o);
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(total + 9.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(!lay.overflow && lay.glyphs.len() == 3 && lay.glyphs[0].advance < 0.0, "the path holds the line, its first step going back");
+    for (a, b) in lay.glyphs.iter().zip(&lay.glyphs[1..]) {
+        assert!(near(b.origin.x, a.origin.x + a.advance), "a glyph starts {} from where the one before ends", b.origin.x - a.origin.x - a.advance);
+    }
+    // The first glyph's middle at the path's start: the second glyph starts half its step before.
+    let second = lay.glyphs[1].origin.x;
+    assert!(
+        near(second, lay.glyphs[0].advance / 2.0),
+        "the line moves back until the first glyph's middle is at the path's start: the second starts at {second}"
+    );
+    // Text that starts before an open path hides the glyphs before it: no limit there.
+    let mut o = point("WWWWWWWW", plain.clone());
+    o.runs = vec![TextRun::new("WWWWWWW", plain.clone()), TextRun::new("W", CharStyle { tracking: -200.0, ..plain.clone() })];
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(100.0)), start: -0.5, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.glyphs[0].origin.x + lay.glyphs[0].advance / 2.0 <= 0.0, "the first glyph's middle is before the path's start");
+    let last = lay.glyphs.last().unwrap();
+    assert!(
+        near(last.origin.x + last.advance + 4.0, 100.0),
+        "right aligned, the last glyph ends {} from the path's end",
+        last.origin.x + last.advance + 4.0 - 100.0
+    );
     // With Spacing on an open path that bends near its end, the glyphs are spaced from where the
     // line starts: right aligned, they sit as left-aligned type started there sits.
     let mut bent = straight_path(300.0);
