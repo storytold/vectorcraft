@@ -23739,20 +23739,21 @@ lands where it was drawn.
   stays one piece). Spaces between the pieces go. A paragraph keeps its lines: where the layout wrapped one, the piece
   has a forced line break. Justified lines close up, and a paragraph broken out whole keeps its bullet (not its
   number; the other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are and are
-  listed in `skipped`.
+  listed in `skipped`. The pattern tiles and placed gradients of the characters stay where they were, here and in
+  `addon.cleanup.splitText`.
 - `addon.cleanup.combineText {ids?}` merges one-line horizontal point type into as few objects as it can, every glyph
   staying where it was (within 0.01 pt). Pieces turned and sheared alike whose baselines lie within 0.4 em of each
   other join left to right (a baseline a little off becomes baseline shift); a space goes between pieces at least half
   a space apart, and tracking on the character before each piece keeps its place. A gap wider than 10 em, an overlap of
   more than 1 em, another look (paint, opacity, effects), another visibility or lock state, or a piece that can't keep
   its place once joined (a ligature forming across the join) starts another object. Each object made takes the place
-  and paint of its leftmost piece. The main use is type from a PDF that arrives one glyph per object.
+  and paint of its leftmost piece. The pattern tiles and placed gradients of the characters stay where they were. The main use is type from a PDF that arrives one glyph per object.
 - `addon.cleanup.joinText {ids?}` (Join Point Text) joins one-line horizontal point type into one point type object,
   for text that arrives one line or fragment per object. Pieces turned and sheared like the top-left one, and as visible
   and as locked as it is, are read as lines (baselines within 0.4 em), top to bottom; a line's pieces join left to
   right with a space between them. Each line becomes a left-aligned paragraph whose leading is the distance from the
   baseline above, so the lines stay where they were. Character styles stay; the object takes the top-left piece's
-  place and paint. Returns `{id, joined, lines}`.
+  place and paint. The pattern tiles and placed gradients of each piece move with its characters. Returns `{id, joined, lines}`.
   Both point text commands skip pieces whose character contour would change when baking their scale. A partial
   result includes `warning` and `skipped: [{id, reason}]`. If no pieces can be merged after a contour refusal, the
   command returns the contour error.

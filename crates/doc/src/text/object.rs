@@ -101,8 +101,7 @@ impl TextObject {
             if style.has_stroke() {
                 scale_contour(&mut style.stroke, sx, sy)?;
             }
-            transform_placed_paint(&mut style.fill, grow);
-            transform_placed_paint(&mut style.stroke, grow);
+            style.transform_placed_paints(grow);
             style.stroke_width *= stroke_scale;
             if let Some(dash) = &mut style.stroke_dash {
                 dash.scale(stroke_scale);
@@ -832,18 +831,6 @@ impl crate::Document {
         for root in roots {
             crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
         }
-    }
-}
-
-/// Map a pattern's tiles or a placed gradient through `a`. A gradient fitted to the type stays
-/// fitted, and a contour gradient's distance stays as it is ([`scale_contour`]). Under an uneven
-/// `a` a conic, diamond or freeform gradient takes the nearest placement, as an object's own paints
-/// do ([`crate::Appearance::transform_gradients`]).
-fn transform_placed_paint(paint: &mut Paint, a: Affine) {
-    match paint {
-        Paint::Gradient(g) => g.transform(a),
-        Paint::Pattern { xf, .. } => *xf = a * *xf,
-        Paint::None | Paint::Solid { .. } => {}
     }
 }
 
