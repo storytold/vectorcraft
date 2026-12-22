@@ -39,7 +39,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
+use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
 use crate::panels::{color_json, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
@@ -361,35 +361,26 @@ fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, in
     if !cmyk {
         return dialog;
     }
-    // Keep Lab components through separation. The displayed sRGB can clip an out-of-gamut Lab color.
+    let profiles = inks.cloned().unwrap_or_else(cms::active);
+    let source = cms::active();
+    let convert_rgb = source.settings().rgb != profiles.settings().rgb;
     let display = |swatch: &vectorcraft_color::Swatch| {
         let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (color, srgba(&color), OnceLock::<Srgba>::new())))
+        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| {
+            let shown = srgba(&color);
+            // The picker returns a swatch selection in display sRGB. Match the receiving document's conversion.
+            let separated = if convert_rgb && matches!(color, Color::Rgb { .. }) {
+                screen_color::sampled(&profiles, [shown.r, shown.g, shown.b])
+            } else {
+                color
+            };
+            (separated, shown, OnceLock::<Srgba>::new())
+        }))
     };
     let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
-    let gamut = inks.map(|inks| gamut_of(inks.clone()));
-    let profiles = inks.cloned();
     dialog.swatches_drawn(move |at| {
         let (color, shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
-        if matches!(color, Color::Lab { .. }) {
-            return Some(*mapped.get_or_init(|| {
-                let profiles = profiles.clone().unwrap_or_else(cms::active);
-                if !profiles.out_of_gamut(color) {
-                    return *shown;
-                }
-                let [c, m, y, k] = profiles.to_cmyk(color, profiles.settings().intent);
-                let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
-                Srgba::rgb(r, g, b)
-            }));
-        }
-        Some(match &gamut {
-            Some(gamut) => *mapped.get_or_init(|| {
-                #[cfg(test)]
-                crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
-                gamut.nearest(*shown).unwrap_or(*shown)
-            }),
-            None => printable_display(true, *shown),
-        })
+        Some(*mapped.get_or_init(|| crate::panels::color::printable_native_display(&profiles, color, *shown)))
     })
 }
 

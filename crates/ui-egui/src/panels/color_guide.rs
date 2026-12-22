@@ -731,10 +731,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // reads the app; it goes back before any action runs.
     let mut model = std::mem::take(&mut app.ui.color_guide_panel);
     let mut state = panel_state(model.rule, app.ui.color_guide);
-    let base = srgba(&base_color(app));
+    let native_base = base_color(app);
+    let base = srgba(&native_base);
     // A CMYK document's guide draws its colors as they print; what a click, a drag and a save take stays as it is.
     let cmyk = cmyk_document(app);
-    let base_drawn = printable_display(cmyk, base);
+    let base_drawn = match native_base {
+        Color::Rgb { .. } | Color::Lab { .. } => srgba(&printable_color(cmyk, native_base)),
+        _ => printable_display(cmyk, base),
+    };
     let tints = spot_paints(app, model.rule);
     let tint_colors: Vec<(usize, Srgba)> = tints.iter().filter_map(|(col, p)| Some((*col, srgba(&p.color()?)))).collect();
     let limit = model.palette.as_ref().map(|l| l.shown.as_slice()).filter(|s| !s.is_empty());
@@ -770,6 +774,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .base_drawn(base_drawn)
                 .cell_drawn(|c: &GuideCell| match tint_at(&tints, grid_spot(c.at)).and_then(Paint::color) {
                     Some(tint) => srgba(&printable_color(cmyk, tint)),
+                    None if c.color == base => base_drawn,
                     None => printable_display(cmyk, c.color),
                 })
                 .cell_menu()
