@@ -306,8 +306,8 @@ impl InkImages<'_> {
             Some(new) => !new.is_cmyk(),
             // No copy: the image prints no black already, or it can't be read or written.
             None => match extra_samples_tiff_inks(&blob.bytes) {
-                Ok(Some((inks, alpha))) => inks.data.chunks_exact(4).zip(alpha).any(|(px, a)| px[3] > 0 && a > 0),
-                Ok(None) => blob.cmyk().is_none_or(|inks| inks.data.chunks_exact(4).any(|px| px[3] > 0)),
+                Ok(Some((inks, alpha))) => inks.data.as_chunks::<4>().0.iter().zip(alpha).any(|(px, a)| px[3] > 0 && a > 0),
+                Ok(None) => blob.cmyk().is_none_or(|inks| inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0)),
                 Err(_) => true,
             },
         };
