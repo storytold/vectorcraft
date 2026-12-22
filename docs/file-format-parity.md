@@ -236,7 +236,7 @@ private editing data. VectorCraft:
   the canvas's space with y down.
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
-  each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift,
+  each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
   scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing and direction; other character
   and paragraph attributes are left out with a warning. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named

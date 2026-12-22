@@ -250,6 +250,8 @@ pub struct ToolContext<'a> {
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
+    /// Allow guides and artwork to snap before falling back to the grid.
+    pub prefer_snap_targets_over_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -561,6 +563,10 @@ impl ToolContext<'_> {
                 PixelOp::Moving => self.pixel_snap.moving,
                 PixelOp::Scaling => self.pixel_snap.scaling,
             }
+    }
+    /// Whether the grid excludes nearby artwork and Smart Guide targets.
+    pub(crate) fn grid_overrides_snap_targets(&self) -> bool {
+        self.snap_to_grid && !self.prefer_snap_targets_over_grid
     }
     /// What Snap to Grid snaps to: the grid's subdivisions (or its lines without any).
     pub fn grid_step(&self) -> f64 {
