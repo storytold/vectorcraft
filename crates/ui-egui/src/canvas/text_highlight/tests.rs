@@ -85,6 +85,46 @@ fn inside(polygon: &[Point], p: Point) -> bool {
     sides.iter().all(|d| *d > 0.0) || sides.iter().all(|d| *d < 0.0)
 }
 
+/// The part of the line from `a` to `b` inside the convex `polygon`, as fractions of the line.
+fn inside_part(polygon: &[Point], a: Point, b: Point) -> Option<(f64, f64)> {
+    let center = polygon.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / polygon.len() as f64;
+    let (from, to) = edges(polygon, 0.0).try_fold((0.0_f64, 1.0_f64), |(from, to), (c, d)| {
+        let inward = side(c, d, center.to_point()).signum();
+        let (at_a, at_b) = (inward * side(c, d, a), inward * side(c, d, b));
+        match (at_a > 0.0, at_b > 0.0) {
+            (false, false) => None,
+            (true, true) => Some((from, to)),
+            (false, true) => Some((from.max(at_a / (at_a - at_b)), to)),
+            (true, false) => Some((from, to.min(at_a / (at_a - at_b)))),
+        }
+    })?;
+    (from < to).then_some((from, to))
+}
+
+/// Does any stretch of `line` longer than [`TOUCH`] have the inside of `quad` on both sides? A line along the quad's own
+/// edge has it on one side.
+fn runs_through([a, b]: [Pos2; 2], quad: &[Point; 4]) -> bool {
+    let [a, b] = [a, b].map(|p| Point::new(f64::from(p.x), f64::from(p.y)));
+    let along = b - a;
+    // Both sides are a little off the line, so a line on the quad's own edge does not count.
+    let off = Vec2::new(-along.y, along.x).normalize() * 0.02;
+    let parts = [off, -off].map(|off| inside_part(quad, a + off, b + off));
+    matches!(parts, [Some(left), Some(right)] if (left.1.min(right.1) - left.0.max(right.0)) * along.hypot() > TOUCH)
+}
+
+/// A line that crosses a quad away from the line's middle runs through it, and one along the quad's edge does not.
+#[test]
+fn a_line_runs_through_a_quad_it_crosses_anywhere() {
+    let line = [Pos2::new(10.0, 0.0), Pos2::new(10.0, 10.0)];
+    let mut crossed = quad(8.0, -5.0, 12.0, 9.0);
+    assert!(runs_through(line, &crossed), "the first 4 of 10 points are inside");
+    crossed.reverse();
+    assert!(runs_through(line, &crossed), "corners in the other direction");
+    assert!(runs_through(line, &quad(8.0, 9.9, 12.0, 9.0)), "only the last tenth of a point is inside");
+    assert!(!runs_through(line, &quad(0.0, 0.0, 10.0, 10.0)), "along an edge");
+    assert!(!runs_through(line, &quad(8.0, 10.0, 12.0, 9.0)), "up to an edge");
+}
+
 fn length(region: &Region) -> f32 {
     region.rim.iter().map(|[a, b]| a.distance(*b)).sum()
 }
@@ -101,11 +141,9 @@ fn assert_covered_once(quads: &[[Point; 4]]) {
         let expected = usize::from(quads.iter().any(|q| inside(q, p)));
         assert_eq!(triangles.iter().filter(|t| inside(*t, p)).count(), expected, "{p:?} in {quads:?}");
     }
-    for [a, b] in &region.rim {
-        let middle = Point::new(f64::from(a.x + b.x) / 2.0, f64::from(a.y + b.y) / 2.0);
-        // A little off the line on both sides, so a point on a quad's own edge does not count.
-        let off = Vec2::new(f64::from(a.y - b.y), f64::from(b.x - a.x)).normalize() * 0.02;
-        let through = quads.iter().any(|q| inside(q, middle + off) && inside(q, middle - off));
+    for line in &region.rim {
+        let [a, b] = line;
+        let through = quads.iter().any(|q| runs_through(*line, q));
         let sides = [(a.x, b.x, cut.left()), (a.x, b.x, cut.right()), (a.y, b.y, cut.top()), (a.y, b.y, cut.bottom())];
         let along_cut = sides.iter().any(|(a, b, side)| (a - side).abs().max((b - side).abs()) < TOUCH as f32);
         let within_cut = [*a, *b].iter().all(|p| cut.expand(TOUCH as f32).contains(*p));
