@@ -2519,6 +2519,58 @@ fn artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_prof
     assert_eq!(expected.unwrap().map(|color| previews_of(&mut panel, color)), [1, 0]);
 }
 
+/// The fill's picker keeps the numbers of the drawing it opened on when another one comes in front.
+#[test]
+fn a_fill_picker_keeps_the_numbers_of_its_own_drawing() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing};
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_fill_picker_keeps_the_numbers_of_its_own_drawing") {
+        return;
+    }
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("paint.setFill", json!({"color": "#608090"})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    panel.frame();
+    panel.frame();
+    let channels = |panel: &Panel| ["Red", "Green", "Blue"].map(|name| panel.value_role(name, craft::ui::contract::Role::SPIN_BUTTON).unwrap());
+    assert_eq!(channels(&panel), ["96", "128", "144"], "its drawing is in front");
+    behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#608090").unwrap());
+    panel.frame();
+    panel.frame();
+    assert_eq!(channels(&panel), ["96", "128", "144"], "behind another drawing");
+}
+
+/// The gamut warning of the fill's picker offers the nearest printable color of the drawing it opened on, also when
+/// another one with other inks comes in front.
+#[test]
+fn a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks() {
+    use crate::tests::panel_harness::Panel;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks") {
+        return;
+    }
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    app.run("paint.setFill", json!({"color": VIVID.to_hex()})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    panel.frame();
+    let printable = |app: &VectorcraftApp| gamut(app).nearest(srgba(&VIVID)).expect("outside the gamut").to_hex();
+    let own = printable(&panel.app());
+    panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    assert_ne!(printable(&panel.app()), own, "the two profiles print the color differently");
+    panel.click("Out of gamut for printing: click for the nearest printable color");
+    let picker = id(&panel.app());
+    let picked = panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+    assert_eq!(picked.expect("the picker holds a color").color.to_hex(), own);
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]

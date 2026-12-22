@@ -635,7 +635,10 @@ fn show_body(
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
-    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, marks, |ui| {
+        selection::show_outline_registrations(app, ui, space);
+        selection::show(app, ui, space, win, kind);
+    });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
