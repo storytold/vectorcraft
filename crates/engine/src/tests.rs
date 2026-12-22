@@ -155,6 +155,7 @@ mod params;
 mod params_cache;
 mod path_menu_enabled;
 mod pathfinder_clip;
+mod pathlength;
 mod pathops;
 mod pathtype;
 mod pattern;
@@ -170,6 +171,8 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
 mod plugin_events;
 mod plugins;
 mod prefs;

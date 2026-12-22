@@ -88,14 +88,82 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
             }
             TextKind::OnPath { path: on, .. } => {
                 // Stretched or mirrored type on a path keeps its path in its own space, and stands
-                // off it by as much as the stretch takes it.
-                *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                // off it by as much as the stretch takes it. The brackets are places on the frame's
+                // path: an own path that is the same curve drawn from another anchor would carry
+                // them elsewhere, so the frame's path is kept, with its start and direction, as the
+                // page draws it (#13186).
+                let own = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                if !redrawn_from_elsewhere(on, &own) {
+                    *on = own;
+                }
                 let reach = size * 1.5 * text.xf.spectral_norm();
                 *region = path.bounds().map(|r| r.inflate(reach, reach));
             }
             TextKind::Point => {}
         }
     }
+}
+
+/// How near (in points) an own path's control points must lie to its frame's for the two to count
+/// as one curve ([`redrawn_from_elsewhere`]).
+const SAME_CURVE: f64 = 0.05;
+
+/// The most segments an own path is compared with its frame's in [`redrawn_from_elsewhere`]: type
+/// paths have far fewer, and a longer one keeps its own path, as before.
+const MAX_SAME_CURVE_SEGMENTS: usize = 512;
+
+/// Is `own`, a text object's own path in the art, the closed curve of `frame`, the text document's
+/// path for it, drawn from another anchor (either way round)? Each is one closed subpath; the same
+/// segments, in turn from some anchor, forwards or backwards, with their control points within
+/// [`SAME_CURVE`], make the same curve. A straight segment counts as its ends, wherever its handles
+/// lie along it, and a segment that goes nowhere (no point of it farther than [`SAME_CURVE`] from its
+/// start, such as a line back to the start before the path closes) isn't counted. An own path that
+/// starts at the frame's start anchor is not one, even when it runs the other way: nothing yet shows
+/// whether the page follows the frame or the own path there, so it is taken as before.
+fn redrawn_from_elsewhere(frame: &craft_geom::PathData, own: &craft_geom::PathData) -> bool {
+    use kurbo::PathSeg;
+    let cubics = |p: &craft_geom::PathData| -> Option<Vec<[Point; 4]>> {
+        let [sub] = p.subpaths.as_slice() else { return None };
+        if !sub.closed || sub.anchors.len() > MAX_SAME_CURVE_SEGMENTS {
+            return None;
+        }
+        // Handles on the chord between its ends make a straight segment.
+        let straight = |c: &[Point; 4]| {
+            let line = kurbo::Line::new(c[0], c[3]);
+            [c[1], c[2]].iter().all(|h| kurbo::ParamCurveNearest::nearest(&line, *h, 1e-9).distance_sq.sqrt() <= SAME_CURVE)
+        };
+        let c: Vec<[Point; 4]> = p
+            .to_bezpath()
+            .segments()
+            .map(|s| match s {
+                PathSeg::Line(l) => [l.p0, l.p0, l.p1, l.p1],
+                PathSeg::Quad(q) => {
+                    let c = q.raise();
+                    [c.p0, c.p1, c.p2, c.p3]
+                }
+                PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
+            })
+            .map(|c| if straight(&c) { [c[0], c[0], c[3], c[3]] } else { c })
+            .filter(|c| c.iter().any(|p| p.distance(c[0]) > SAME_CURVE))
+            .collect();
+        let finite = c.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite());
+        (finite && c.len() >= 2).then_some(c)
+    };
+    // The paths' own first anchors, before any short segment is left out of the comparison.
+    let start = |p: &craft_geom::PathData| p.subpaths.first().and_then(|s| s.anchors.first()).map(|a| a.p);
+    match (start(frame), start(own)) {
+        (Some(a), Some(b)) if a.distance(b) > SAME_CURVE => {}
+        _ => return false,
+    }
+    let (Some(f), Some(o)) = (cubics(frame), cubics(own)) else { return false };
+    if f.len() != o.len() {
+        return false;
+    }
+    let near = |a: &[Point; 4], b: &[Point; 4]| a.iter().zip(b).all(|(p, q)| p.distance(*q) <= SAME_CURVE);
+    let back: Vec<[Point; 4]> = o.iter().rev().map(|c| [c[3], c[2], c[1], c[0]]).collect();
+    let n = f.len();
+    // Only the anchors where the frame's first segment could start are tried.
+    [&o, &back].into_iter().any(|o| (0..n).filter(|&k| near(&f[0], &o[k])).any(|k| (0..n).all(|i| near(&f[i], &o[(i + k) % n]))))
 }
 
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
@@ -2656,6 +2724,29 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An own path that starts at the frame's start anchor is not one redrawn from elsewhere, even
+    /// when the frame's first segments are too short to be compared: the start is the paths' own
+    /// first anchor, not the first one left after those segments. The same path reversed from
+    /// another anchor is.
+    #[test]
+    fn an_own_path_from_the_frames_start_anchor_is_not_redrawn_after_short_first_segments() {
+        let polygon = |points: &[(f64, f64)]| {
+            let mut bp = kurbo::BezPath::new();
+            for (i, (x, y)) in points.iter().enumerate() {
+                let p = Point::new(*x, *y);
+                if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+            }
+            bp.close_path();
+            craft_geom::PathData::from_bezpath(&bp)
+        };
+        let frame = polygon(&[(0.0, 0.0), (0.04, 0.0), (0.08, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        let reversed_from_start = polygon(&[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0)]);
+        assert!(!redrawn_from_elsewhere(&frame, &frame.clone()));
+        assert!(!redrawn_from_elsewhere(&frame, &reversed_from_start));
+        let reversed_from_corner = polygon(&[(100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0), (0.0, 0.0), (0.0, 100.0)]);
+        assert!(redrawn_from_elsewhere(&frame, &reversed_from_corner));
+    }
 
     fn made_only(
         infos: &[SlotInfo],

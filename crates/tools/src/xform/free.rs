@@ -18,8 +18,8 @@ use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::select::{handle_cursor, matrix_json, scaled_box_size, screen_handle, selection_box};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DistortMode {
@@ -79,6 +79,40 @@ struct Drag {
     bx: OrientedBox,
     start: Point,
     began: bool,
+    /// Whether strokes or effects put the visual box (Use Preview Bounds) off the geometric one
+    /// along x and y; true where it was not measured, with no size marked at the press.
+    margins: [bool; 2],
+    /// Along an axis with [`Self::margins`]: whether the scale in proportion that takes the box to
+    /// the size marked at the press gives it that size. Strokes and effects that keep their size,
+    /// such as the strokes in a symbol's art, can leave it off.
+    in_proportion: [bool; 2],
+}
+
+/// [`Drag::in_proportion`] of the selection, whose box is `bx`, with its `margins`.
+fn in_proportion(cx: &ToolContext, bx: &OrientedBox, margins: [bool; 2]) -> [bool; 2] {
+    // Pixels, and the grid unless snap targets go first, snap instead of the marked size.
+    let marked = cx.snap_size_reference.filter(|_| !cx.grid_overrides_snap_targets() && !cx.snaps_to_pixel(PixelOp::Scaling));
+    let Some(marked) = marked else { return [false; 2] };
+    let length = [bx.rect.width(), bx.rect.height()];
+    [0, 1].map(|i| {
+        let k = marked[i] / length[i];
+        let lands = |size: [f64; 2]| (size[i] - marked[i]).abs() <= 1e-6 * marked[i];
+        margins[i] && k.is_finite() && k > 0.0 && scaled_box_size(cx, bx.angle, k).is_some_and(lands)
+    })
+}
+
+/// [`Drag::margins`] of the selection, whose box is `bx`.
+fn margins(cx: &ToolContext, bx: &OrientedBox) -> [bool; 2] {
+    if !cx.preview_bounds {
+        return [false; 2];
+    }
+    if cx.snap_size_reference.is_none() {
+        return [true; 2];
+    }
+    let Some(geometric) = selection_box(&ToolContext { preview_bounds: false, preview_memo: None, ..*cx }) else { return [true; 2] };
+    let (g, r) = (geometric.rect, bx.rect);
+    let off = |a: f64, b: f64| a.abs() > 1e-6 || b.abs() > 1e-6;
+    [off(g.x0 - r.x0, g.x1 - r.x1), off(g.y0 - r.y0, g.y1 - r.y1)]
 }
 
 #[derive(Default)]
@@ -251,7 +285,12 @@ impl FreeTransformTool {
                 // Scaled in the box's own frame, then turned back onto the page.
                 let mut a = scale_for_drag(bx.rect, h, bx.to_local(p), shift, m.alt);
                 if let Some(t) = &self.targets {
-                    (a, self.guides) = t.snap_scale(cx, &bx, h, a, shift, m.alt);
+                    // Margins that don't scale with the box leave it off the marked size: they can only
+                    // in proportion, and only those that scale. A size of 0 is not snapped to.
+                    let reach = |size: f64, i: usize| if d.margins[i] && !(shift && d.in_proportion[i]) { 0.0 } else { size };
+                    let size = cx.snap_size_reference.map(|[w, h]| [reach(w, 0), reach(h, 1)]);
+                    let cx = ToolContext { snap_size_reference: size, ..*cx };
+                    (a, self.guides) = t.snap_scale(&cx, &bx, h, a, shift, m.alt);
                 }
                 let (w, h) = bx.shown_size(a.transform_rect_bbox(bx.rect));
                 self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
@@ -292,9 +331,11 @@ impl Tool for FreeTransformTool {
                 self.drag = None;
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
-                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx));
+                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx).by_matrix());
                     self.level = if matches!(op, Op::Rotate) { LevelSnap::begin(cx, false) } else { None };
-                    self.drag = Some(Drag { op, bx, start: p, began: false });
+                    let margins = if op.handle().is_some() { margins(cx, &bx) } else { [true; 2] };
+                    let in_proportion = if op.handle().is_some() { in_proportion(cx, &bx, margins) } else { [false; 2] };
+                    self.drag = Some(Drag { op, bx, start: p, began: false, margins, in_proportion });
                 }
                 vec![]
             }
@@ -526,7 +567,8 @@ mod tests {
     }
 
     /// With Use Preview Bounds on, a handle drags the visual box, and Smart Guides line up the
-    /// selection's geometric edge with the other art's geometric edge.
+    /// selection's geometric edge with the other art's geometric edge. The matrix scales the
+    /// geometric box with the visual one, whether the strokes scale or not.
     #[test]
     fn handle_drag_lines_up_geometric_edges_with_use_preview_bounds_on() {
         use vectorcraft_color::{Color, Paint};
@@ -543,18 +585,112 @@ mod tests {
         add(Rect::new(300.0, 100.0, 400.0, 200.0));
         let s = Selection { objects: vec![a], ..Default::default() };
         let p = paint();
-        let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
-        // The right edge of the visual box (90 to 210) after a drag of its right-middle handle.
-        let right = |to: f64| {
-            let mut t = FreeTransformTool::default();
-            t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
-            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+        for scale_strokes in [false, true] {
+            let c = ToolContext { preview_bounds: true, scale_strokes, ..cx(&d, &s, &p) };
+            // Where `x` goes in a drag of the right-middle handle of the visual box (90 to 210).
+            let moved = |to: f64, x: f64| {
+                let mut t = FreeTransformTool::default();
+                t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
+                let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+                let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+                v["matrix"][0].as_f64().unwrap() * x + v["matrix"][4].as_f64().unwrap()
+            };
+            // The geometric edge (200) 1 pt short of x = 300 lands on it; the visual edge 1 pt past
+            // does not.
+            assert!((moved(318.0, 200.0) - 300.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(318.0, 200.0));
+            assert!((moved(301.0, 210.0) - 301.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(301.0, 210.0));
+        }
+    }
+
+    /// A handle lands on a marked size when the scale gives the box that size, and not when strokes
+    /// leave the visual box off it.
+    #[test]
+    fn a_marked_size_snaps_only_when_the_scale_reaches_it() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let p = paint();
+        let square = Rect::new(100.0, 100.0, 200.0, 200.0);
+        // Its 20 pt stroke reaches past the top of `square` and not past its sides.
+        let above = Rect::new(120.0, 90.0, 180.0, 110.0);
+        let (plain, stroked, top) = (vec![(square, 0.0)], vec![(square, 20.0)], vec![(square, 0.0), (above, 20.0)]);
+        // The art, Use Preview Bounds, Scale Strokes & Effects, Constrain, and whether it snaps.
+        for (art, preview_bounds, scale_strokes, constrain, snaps) in [
+            (&stroked, false, false, false, true),
+            (&stroked, true, false, false, false),
+            (&stroked, true, false, true, false),
+            // A stroke scales by the mean of the two axes, so only a drag in proportion fits.
+            (&stroked, true, true, false, false),
+            (&stroked, true, true, true, true),
+            (&plain, true, false, false, true),
+            (&top, true, false, false, true),
+        ] {
+            let mut d = Document::new(1000.0, 1000.0);
+            let l = d.layers[0].id;
+            let mut objects = vec![];
+            for (r, stroke) in art {
+                let id = d.alloc_id();
+                let line = if *stroke > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+                let look = Appearance::basic(Paint::solid(Color::WHITE), line, *stroke);
+                d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(*r), look)).unwrap();
+                objects.push(id);
+            }
+            let s = Selection { objects, ..Default::default() };
+            let c = ToolContext { preview_bounds, scale_strokes, snap_size_reference: Some([160.0, 0.0]), ..cx(&d, &s, &p) };
+            let b = selection_box(&c).unwrap().rect;
+            let mut t = FreeTransformTool { constrain, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, b.x1, b.center().y));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, b.x0 + 161.0, b.center().y));
             let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
-            v["matrix"][0].as_f64().unwrap() * 210.0 + v["matrix"][4].as_f64().unwrap()
+            let width = v["matrix"][0].as_f64().unwrap() * b.width();
+            let want = if snaps { 160.0 } else { 161.0 };
+            assert!((width - want).abs() < 1e-6, "{art:?}, preview {preview_bounds}, scaled {scale_strokes}, in proportion {constrain}: {width}");
+        }
+    }
+
+    /// A drag in proportion with Use Preview Bounds and Scale Strokes & Effects on lands a symbol
+    /// instance on a marked size when the strokes in its art scale with it, or stay inside the box.
+    #[test]
+    fn a_marked_size_counts_the_strokes_in_symbol_art_that_keep_their_weight() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol};
+        let p = paint();
+        let stroked = |id, r| {
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            Node::path(id, craft_geom::shapes::rectangle(r), look)
         };
-        // The geometric edge 1 pt short of x = 300 lands on it; the visual edge 1 pt past does not.
-        assert!((right(309.0) - 310.0).abs() < 1e-9, "{}", right(309.0));
-        assert!((right(301.0) - 301.0).abs() < 1e-9, "{}", right(301.0));
+        // Scale Strokes in Symbol Instances, whether a larger stroked path lies around the
+        // instance, Snap to Grid with snap targets going first, and whether it snaps.
+        for (art_strokes, around, grid, snaps) in
+            [(false, false, false, false), (true, false, false, true), (false, true, false, true), (true, false, true, true)]
+        {
+            let mut d = Document::new(1000.0, 1000.0);
+            let l = d.layers[0].id;
+            // A 100 pt square in the symbol, 120 pt wide with its stroke.
+            let art = stroked(NodeId(0), Rect::new(-50.0, -50.0, 50.0, 50.0));
+            d.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: std::sync::Arc::new(art) });
+            let instance = d.alloc_id();
+            let xf = Affine::translate((200.0, 200.0));
+            d.insert(Some(l), 0, Node::new(instance, NodeKind::SymbolInstance { symbol: "Frame".into(), xf })).unwrap();
+            let mut objects = vec![instance];
+            if around {
+                let id = d.alloc_id();
+                d.insert(Some(l), 0, stroked(id, Rect::new(100.0, 100.0, 300.0, 300.0))).unwrap();
+                objects.push(id);
+            }
+            let s = Selection { objects, ..Default::default() };
+            let shown = ToolContext { preview_bounds: true, scale_strokes: true, scale_symbol_art_strokes: art_strokes, ..cx(&d, &s, &p) };
+            let b = selection_box(&shown).unwrap().rect;
+            assert!((b.width() - if around { 220.0 } else { 120.0 }).abs() < 1e-6, "{b:?}");
+            let marked = b.width() + 40.0;
+            let c = ToolContext { snap_size_reference: Some([marked, 0.0]), snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
+            let mut t = FreeTransformTool { constrain: true, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, b.x1, b.center().y));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, b.x1 + 41.0, b.center().y));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let width = v["matrix"][0].as_f64().unwrap() * b.width();
+            let want = if snaps { marked } else { marked + 1.0 };
+            assert!((width - want).abs() < 1e-6, "art strokes scale {art_strokes}, path around {around}, grid {grid}: {width}, not {want}");
+        }
     }
 
     /// In a view turned 90° the handles' cursors turn with the view.
