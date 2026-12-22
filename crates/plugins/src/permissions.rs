@@ -21,8 +21,12 @@ use crate::{Error, Kind, Result};
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
 /// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
-/// level 7 adds a filter's input scope ([`SCOPE_API`]).
-pub const API_LEVEL: u32 = 7;
+/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 9 adds explicit deletion of typed
+/// filter inputs ([`DELETE_INPUTS_API`]).
+pub const API_LEVEL: u32 = 9;
+
+/// The API level for a filter's `deleteInputs` declaration. Earlier hosts refuse the manifest.
+pub const DELETE_INPUTS_API: u32 = 9;
 
 /// The API level that reads `inputScope` ([`crate::InputScope`]). Earlier hosts refuse the
 /// manifest rather than approve the same bytes while silently ignoring its broader input.
