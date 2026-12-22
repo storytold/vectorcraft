@@ -4050,7 +4050,7 @@ sizes and turns one, the arrow keys change its count and values while dragging, 
 double-click places one with the last settings, and its panel edits the numbers other than the slice angles (its W and
 H keep the point chosen in the shared reference point locator in place, and the center when anchors are
 direct-selected). The slice angles are set with `sliceStart` and `sliceEnd` on `addon.pathtools.shape.create` and
-`addon.pathtools.shape.set`. A shape is a plain path
+`addon.pathtools.shape.set`. Reverse Slice swaps a slice’s start and end. Duplicate and Reverse Slice adds a copy holding the rest of the shape. A shape is a plain path
 whose numbers and outline fingerprint sit in one object-data entry that SVG export
 leaves out; moving, rotating or scaling it keeps it editable, editing its anchors makes it a plain path. Convert to
 Parametric Shape recognises plain rectangles, ellipses and regular polygons. Geometry in
