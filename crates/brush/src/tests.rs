@@ -3831,3 +3831,21 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
         assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
     }
 }
+
+#[test]
+fn art_and_pattern_brushes_use_explicit_profile_sides() {
+    let bp = line(0.0, 0.0, 100.0, 0.0);
+    let doc = Document::new(100.0, 100.0);
+    let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] };
+    for brush in [art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)] {
+        let mut st = stroke(1.0);
+        st.profile = Some(profile.clone());
+        let legacy = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+        assert!(near(legacy.y0, -2.0, 0.01) && near(legacy.y1, 2.0, 0.01), "{legacy:?}");
+        st.set_width_profile(Some(profile.clone()));
+        let shaped = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+        assert!(near(shaped.y0, -3.0, 0.01) && near(shaped.y1, 1.0, 0.01), "{shaped:?}");
+        st.set_width_profile(None);
+        assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), legacy);
+    }
+}

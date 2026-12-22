@@ -1018,6 +1018,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         profile_start,
         brush,
         brush_options,
+        brush_uses_width_profile,
         opacity,
         blend,
         visible,
@@ -1031,13 +1032,14 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         rotation: _,
         wheel: _,
     } = m;
-    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
+    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, brush_uses_width_profile, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
     if n.profile.is_none() {
         n.profile_start = 0.0;
     }
     // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
     if a.brush != b.brush {
         n.brush_options = brush_options.clone();
+        n.brush_uses_width_profile = *brush_uses_width_profile;
     }
 }
 

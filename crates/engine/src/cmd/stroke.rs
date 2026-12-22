@@ -372,11 +372,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             st.arrow_align = a;
         }
         if let Some(pr) = &profile {
-            let had_profile = st.profile.is_some();
-            st.profile = pr.clone();
-            if !had_profile || st.profile.is_none() {
-                st.profile_start = 0.0;
-            }
+            st.set_width_profile(pr.clone());
         }
     };
     if !type_paths.is_empty() {
@@ -904,7 +900,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             arrows_and_profile(st);
             if let Some(b) = &brush {
                 if st.brush != *b {
-                    st.brush_options.clear();
+                    st.clear_brush_options();
                 }
                 st.brush = b.clone();
             }
@@ -935,7 +931,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(b) = &brush {
             // The path's own brush settings (Options of Selected Object) go with the brush they set.
             if st.brush != *b {
-                st.brush_options.clear();
+                st.clear_brush_options();
             }
             st.brush = b.clone();
         }

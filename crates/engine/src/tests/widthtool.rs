@@ -1106,3 +1106,25 @@ fn width_tool_select_switch_handles_edge_cases_ancestors_and_settlement() {
         assert!(moved != 0.0, "realtime={realtime}: the drag moved the start");
     }
 }
+
+#[test]
+fn art_brush_size_source_follows_an_explicit_width_edit() {
+    let (mut s, c, _) = compound();
+    let brush_art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 5})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [brush_art]})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "Band"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [c.0], "profile": "lens"})).unwrap();
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(options["useWidthProfile"], true);
+    let points = profile(&s, c).expect("the stroke keeps its width points");
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+    assert_eq!(options["useWidthProfile"], false);
+    assert_eq!(profile(&s, c), Some(points));
+    s.execute("stroke.widthPoint.set", &json!({"id": c.0, "t": 0.25, "left": 10, "right": 10})).unwrap();
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(options["useWidthProfile"], true);
+    s.execute("brush.new", &json!({"type": "art", "name": "Other Band", "ids": [brush_art]})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "Other Band"})).unwrap();
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(options["useWidthProfile"], false, "a different brush starts with its own size source");
+}
