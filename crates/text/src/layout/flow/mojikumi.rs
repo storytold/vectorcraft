@@ -220,6 +220,22 @@ mod tests {
         assert!((separation(&custom.glyphs) - separation(&original.glyphs) - 5.0).abs() < 0.01);
     }
 
+    /// The space at a right-to-left line's end is at its left edge, not between its last letters.
+    #[test]
+    fn custom_mojikumi_rtl_line_end_spacing_keeps_the_letters_together() {
+        use MojikumiClass::{LineEnd, WesternLetter};
+        let mut text = TextObject::point(Point::ZERO, "אב", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.justify = Justify::Left;
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("RTL end".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, LineEnd, MojikumiSpacing::new(250, 250, 250, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        let shift = |k: usize| custom.glyphs[k].outline.bounding_box().x0 - original.glyphs[k].outline.bounding_box().x0;
+        assert!((shift(0) - 5.0).abs() < 0.01, "the last letter is 5 pt from the edge: {}", shift(0));
+        assert!((shift(1) - shift(0)).abs() < 0.01, "the letters keep their distance: {} and {}", shift(0), shift(1));
+    }
+
     #[test]
     fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
         let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority });

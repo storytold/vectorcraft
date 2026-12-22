@@ -830,7 +830,9 @@ pub(super) fn break_line_with_mojikumi<'k>(
         while te > first && g[te - 1].is_space() {
             te -= 1;
         }
-        te > first && zone > 0.0 && width - g[i..te].iter().map(|g| g.adv).sum::<f64>() <= zone + EPS
+        // With a custom set, the line would end with the spacing its last glyph has there.
+        let credit = if custom_gaps.is_empty() { 0.0 } else { line_end_credit(g, line_end, te) };
+        te > first && zone > 0.0 && width - (g[i..te].iter().map(|g| g.adv).sum::<f64>() - credit) <= zone + EPS
     };
     if let Some((opts, zone)) = hyphenate
         && g[j].is_letter()

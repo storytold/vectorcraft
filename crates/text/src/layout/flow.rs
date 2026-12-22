@@ -1568,6 +1568,25 @@ fn justified_flow_gap(
     0.0
 }
 
+/// The space at the line's end that glyph `j` is set with, before and after it as it is drawn: none
+/// unless it is the line's last character. A right-to-left character that is drawn first has a
+/// custom set's space before it, at the line's left edge; the change to the gap the break splits
+/// comes off after it, where the glyph's advance holds it.
+fn line_end_gap(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, justification: &LineJustification, j: usize) -> (f64, f64) {
+    if j + 1 != line.trimmed {
+        return (0.0, 0.0);
+    }
+    let gap = justification.custom_end - line.end_trim;
+    let drawn_first = line.drawn.first() == Some(&j) && paragraph.sg.get(j).is_some_and(|g| g.level.is_rtl());
+    match paragraph.custom_pairs.as_deref().filter(|_| drawn_first) {
+        Some(pairs) => {
+            let split = pairs.get(j).copied().flatten().map_or(0.0, |pair| pair.change);
+            (gap + split, -split)
+        }
+        None => (0.0, gap),
+    }
+}
+
 /// Lay out `line` of `paragraph` as `justification` aligns it: each glyph placed along the
 /// baseline (tabs as [`tab_glyph`] sets them), its hyphen, and the line's record, then the pen
 /// moved on past it.
@@ -1611,11 +1630,9 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         let glyph_index = index + offset;
         let Some(glyph) = sg.get(glyph_index) else { continue };
         let glyph = if glyph_index == first { repeat.as_ref().unwrap_or(glyph) } else { glyph };
-        let start_gap = if glyph_index == index { justification.custom_start } else { 0.0 };
-        let mut advance = glyph.adv + start_gap;
-        if glyph_index + 1 == trimmed {
-            advance += justification.custom_end - line.end_trim;
-        }
+        let (edge_before, edge_after) = line_end_gap(paragraph, line, justification, glyph_index);
+        let start_gap = edge_before + if glyph_index == index { justification.custom_start } else { 0.0 };
+        let mut advance = glyph.adv + start_gap + edge_after;
         // Glyph scaling a justified line adds to the glyph (1: none).
         let mut scale = 1.0;
         let mut leader = "";

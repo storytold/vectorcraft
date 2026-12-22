@@ -833,23 +833,30 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
-fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// The Mojikumi Set menu's entry for the selected paragraphs: a built-in set, or one of the
+/// document's `custom` sets after them. None when the paragraphs differ, and for a set the document
+/// does not have, which a pasted paragraph can keep under the name of one it has.
+fn current_mojikumi_entry(app: &VectorcraftApp, custom: &[vectorcraft_doc::MojikumiSet]) -> Option<usize> {
     let builtin = mojikumi_sets();
-    let custom: Vec<String> = app.session.active().map(|st| st.doc.mojikumi_sets.iter().map(|set| set.name.clone()).collect()).unwrap_or_default();
-    let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
-    entries.extend(custom.iter().enumerate().map(|(i, name)| Entry::new((builtin.len() + i) as u32, name.clone())));
-    let current = shared_para(app, |p| match &p.mojikumi_set {
-        Some(set) => custom.iter().position(|name| *name == set.name).map(|i| builtin.len() + i),
+    shared_para(app, |p| match &p.mojikumi_set {
+        Some(set) => custom.iter().position(|own| own == set.as_ref()).map(|i| builtin.len() + i),
         None => builtin.iter().position(|set| set.1 == p.mojikumi),
     })
     .flatten()
-    .map(|i| i as u32);
+}
+
+/// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
+fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let builtin = mojikumi_sets();
+    let custom = app.session.active().map(|st| st.doc.mojikumi_sets.clone()).unwrap_or_default();
+    let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
+    let current = current_mojikumi_entry(app, &custom).map(|i| i as u32);
     let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
     if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
-    } else if let Some(name) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
-        format(app, json!({"mojikumi": name}));
+    } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
+        format(app, json!({"mojikumi": set.name}));
     }
 }
 

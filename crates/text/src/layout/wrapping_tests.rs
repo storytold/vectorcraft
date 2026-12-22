@@ -2300,6 +2300,33 @@ fn a_word_after_a_break_that_does_not_fit_is_still_hyphenated() {
         &gaps,
     );
     assert_eq!(ended, (3, true));
+
+    // The hyphenation zone is what the line leaves free as it is drawn. A's 30 pt gap goes at the
+    // line's end, so the break after it leaves 80 pt, more than the 60 pt zone, and the word breaks.
+    let mut glyphs = full_width("A happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    glyphs[0].adv = 40.0;
+    let ended = break_line_with_mojikumi(
+        "A happen",
+        &glyphs,
+        0,
+        90.0,
+        &[],
+        36.0,
+        0.0,
+        Some((&opts, 60.0)),
+        hanging,
+        Kinsoku::None,
+        push_out,
+        false,
+        false,
+        &[30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        None,
+        &[None; 8],
+    );
+    assert_eq!(ended, (5, true));
 }
 
 /// The single-line composer reads a run of spaces once, not again from each of them, with and
