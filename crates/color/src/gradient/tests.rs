@@ -472,6 +472,22 @@ fn a_very_narrow_radial_keeps_its_aspect() {
     assert_eq!((flat.end, flat.aspect), (Point::new(200.0, 0.0), 0.0));
 }
 
+/// The determinant of the scale is 1e-340, which an `f64` rounds to 0. The mapped radii are 1 and 0.5.
+#[test]
+fn a_radial_scaled_from_a_huge_length_keeps_its_aspect() {
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.5, focal: None };
+    g.transform(Affine::scale(1e-170), GradientKind::Radial);
+    assert!(close(g.end, Point::new(1.0, 0.0)) && (g.aspect - 0.5).abs() < 1e-9, "{g:?}");
+    assert!((g.param_at(GradientKind::Radial, Point::new(0.0, 0.25)) - 0.5).abs() < 1e-9, "{g:?}");
+    // Scales whose coefficients times the length are past the largest `f64`, or whose coefficients
+    // are too far apart for one `f64` to hold their ratio. Both mapped radii are ordinary numbers.
+    for (length, sx, sy, want) in [(1e160, 1e150, 2e-160, 5e9), (1e150, 1e180, 1e-150, 1e30)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(0.0, length), aspect: 1e-300, focal: None };
+        g.transform(Affine::scale_non_uniform(sx, sy), GradientKind::Radial);
+        assert!(close(g.end, Point::new(0.0, length * sy)) && (g.aspect / want - 1.0).abs() < 1e-9, "{g:?}");
+    }
+}
+
 #[test]
 fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
     let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };

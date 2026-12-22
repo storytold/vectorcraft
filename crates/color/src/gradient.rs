@@ -1159,10 +1159,18 @@ impl GradientGeom {
         } else {
             // The radii multiply to |det M|. Dividing by the larger one keeps the digits of a
             // narrow ellipse's smaller one, which `p + q - disc` rounds to 0. `mul_add` adds back
-            // what rounding `m1 * m2` drops from the determinant of a nearly flat `a`.
-            let m12 = m1 * m2;
-            let det = m0.mul_add(m3, -m12) - m1.mul_add(m2, -m12);
-            let s2 = (det.abs() * self.aspect.abs() * u.hypot() / s1 * u.hypot()).max(0.0);
+            // what rounding `n1 * n2` drops from the determinant of a nearly flat `a`. The
+            // coefficients are scaled first by the power of two next to the geometric mean of the
+            // ellipse's radii before `a`. That rounds nothing, and the determinant then has the
+            // size of the product of the mapped radii, however small or large `a` is.
+            // `f64::hypot` measures a vector whose square is past the largest `f64`.
+            let (length, aspect) = (u.x.hypot(u.y), self.aspect.abs());
+            let unit = 2f64.powi((length.log2() + aspect.log2() / 2.0).floor().clamp(-1022.0, 1023.0) as i32);
+            let [n0, n1, n2, n3] = [m0, m1, m2, m3].map(|m| m * unit);
+            let n12 = n1 * n2;
+            let det = n0.mul_add(n3, -n12) - n1.mul_add(n2, -n12);
+            let along = length / unit;
+            let s2 = (det.abs() / s1 * (along * (along * aspect))).max(0.0);
             let th = 0.5 * (2.0 * r).atan2(p - q);
             let e1 = Vec2::new(th.cos(), th.sin());
             let e2 = perp(e1);
