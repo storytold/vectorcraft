@@ -989,11 +989,12 @@ fn profile_knots(mut points: &[(f64, f64, f64)]) -> Vec<ProfileKnot> {
         let step = width_difference(knot.incoming, knot.outgoing);
         if step > 0.0 && step.is_finite() {
             steps.push((i, step));
-        } else if let Some((before, after)) = i.checked_sub(1).and_then(|prev| knots.get(prev).zip(knots.get(i + 1))) {
+        }
+        if let Some((before, after)) = i.checked_sub(1).and_then(|prev| knots.get(prev).zip(knots.get(i + 1))) {
             let t = (knot.t - before.t) / (after.t - before.t);
             let interpolate = |a: f64, b: f64| (1.0 - t) * a + t * b;
             let line = (interpolate(before.outgoing.0, after.incoming.0), interpolate(before.outgoing.1, after.incoming.1));
-            let bend = width_difference(knot.incoming, line);
+            let bend = width_difference(knot.incoming, line).max(width_difference(knot.outgoing, line));
             if bend > 0.0 && bend.is_finite() {
                 bends.push((i, bend));
             }
@@ -1898,6 +1899,30 @@ mod tests {
         let (top, _) = profile_outline(r, 1.0, Some(&noisy));
         let peak_x = r.left() + 0.48 * r.width();
         assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < r.top() + 2.0), "the later peak survives the earlier small turns");
+    }
+
+    #[test]
+    fn width_profile_thumbnails_keep_a_sharp_peak_with_a_small_step() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(80.0, 16.0));
+        let mut noisy = Vec::new();
+        // Fill both candidate budgets with small, frequent turns and steps.
+        for i in 0..514 {
+            let t = f64::from(i * 3) / 10000.0;
+            noisy.extend([(t, 1.0, 1.0), (t, 1.1, 1.1), (t + 0.0001, 1.0, 1.0), (t + 0.0002, 1.0, 1.0)]);
+        }
+        // A later steep peak between regular samples, with a nearly invisible step at its tip.
+        noisy.extend([
+            (0.47399, 1.0, 1.0),
+            (0.474, 1.0, 1.0),
+            (0.48, 10.0, 10.0),
+            (0.48, 10.000001, 10.000001),
+            (0.486, 1.0, 1.0),
+            (0.48601, 1.0, 1.0),
+            (1.0, 1.0, 1.0),
+        ]);
+        let (top, _) = profile_outline(r, 1.0, Some(&noisy));
+        let peak_x = r.left() + 0.48 * r.width();
+        assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < r.top() + 2.0), "a small step must not hide the large bend");
     }
 
     #[test]
