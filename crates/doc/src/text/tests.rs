@@ -1490,6 +1490,35 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
     }
 }
 
+/// A radial gradient far thinner across than along keeps its extent across when type is copied
+/// from or pasted into scaled type, and when Scale Text Attributes bakes the scale.
+#[test]
+fn text_scale_keeps_thin_radial_gradients() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut thin = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+    thin.geom = Some(GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect: 1e-9, focal: None });
+    let style = CharStyle { fill: Paint::Gradient(Box::new(thin)), ..Default::default() };
+    let copied = TypeFragment { runs: vec![TextRun::new("a", style.clone())], ..Default::default() };
+    // `ratio` is the vertical scale over the horizontal one.
+    let check = |style: &CharStyle, ratio: f64, step: &str| {
+        let Paint::Gradient(g) = &style.fill else { panic!("expected a gradient") };
+        let aspect = g.geom.unwrap().aspect;
+        assert!((aspect / (1e-9 * ratio) - 1.0).abs() < 1e-9, "{step}: {aspect} at ratio {ratio}");
+    };
+    for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
+        let mut t = TextObject::point(Point::ZERO, "a", style.clone());
+        t.xf = Affine::scale_non_uniform(sx, sy);
+        check(&t.fragment_to_document(copied.clone()).runs[0].style, sy / sx, "copied");
+        let mut destination = TextObject::point(Point::ZERO, "", CharStyle::default());
+        destination.xf = t.xf;
+        check(&destination.fragment_from_document(copied.clone()).runs[0].style, sx / sy, "pasted");
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        check(&t.runs[0].style, sy / sx, "baked");
+    }
+}
+
 /// Character paints and strokes are drawn in text space, through the object's transform: baking the
 /// scale into the characters keeps their tiles, placed gradients, weights and dashes as they are
 /// drawn. A horizontal linear fill without a place of its own still fits the type.
