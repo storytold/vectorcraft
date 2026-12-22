@@ -769,4 +769,6 @@ mod tests;
 #[cfg(test)]
 mod tests_edge_scroll;
 #[cfg(test)]
+mod tests_path_ends;
+#[cfg(test)]
 mod tests_ui_scaling;
