@@ -7,6 +7,7 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -400,10 +401,16 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
 pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    (paint.into_owned(), global, spot)
+}
+
+/// Borrow the stored paint unless the displayed spot color needs conversion.
+fn shown_paint<'a>(d: &Document, index: &SwatchIndex, s: &'a Swatch) -> (Cow<'a, Paint>, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
-        Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
-        _ => s.paint.clone(),
+        Paint::Solid { color, swatch: None, .. } if spot => Cow::Owned(Paint::solid(d.linked_color(color, true))),
+        _ => Cow::Borrowed(&s.paint),
     };
     (paint, global, spot)
 }
@@ -418,8 +425,8 @@ fn swatch_color(c: &Color) -> SwatchColor {
 }
 
 fn entry(d: &Document, index: &SwatchIndex, s: &Swatch) -> SwatchEntry {
-    let (paint, global, spot) = shown(d, index, s);
-    let held = match &paint {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    let held = match paint.as_ref() {
         Paint::Solid { color, .. } => match s.tint_of() {
             Some((base, tint)) => SwatchPaint::Tint { base: base.to_string(), tint, color: swatch_color(color) },
             None => SwatchPaint::Color(swatch_color(color)),
