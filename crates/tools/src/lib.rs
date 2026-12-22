@@ -988,6 +988,7 @@ pub(crate) mod testutil {
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
+            painted_live_art_only: false,
             unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,

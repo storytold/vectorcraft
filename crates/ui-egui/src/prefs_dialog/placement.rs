@@ -122,6 +122,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectionTolerance",
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
+                    "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
                     "scissorsCutWidthProfile",
