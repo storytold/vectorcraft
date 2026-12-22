@@ -429,7 +429,6 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-export-all-svg.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Export All Open Documents as SVG, on a custom toolbar |
 | `assets/icons/dc-export-as.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As…, on a custom toolbar |
 | `assets/icons/dc-export-css.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export CSS… (a Command Palette command), on a custom toolbar |
-| `assets/icons/dc-export-cut-file.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export Cut File from the Command Palette, on a custom toolbar |
 | `assets/icons/dc-export-for-screens.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export for Screens dialog button on a custom toolbar |
 | `assets/icons/dc-export-in-background.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Continue in Background, while exporting (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-export-png.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As PNG…, on a custom toolbar |
