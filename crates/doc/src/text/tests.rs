@@ -1197,6 +1197,61 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
         check(&t.fragment_from_document(f.clone()), Affine::scale_non_uniform(1.0 / sx, 1.0 / sy), 1.0 / mean);
     }
 
+    // Copying scaled type preserves the distinct endpoints of a short gradient.
+    for x in [1000.0, 500000.0] {
+        let mut short = gradient(GradientKind::Linear);
+        short.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 2e-7, 0.0), aspect: 1.0, focal: None });
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.xf = Affine::scale(2.0);
+        let shown = t.fragment_to_document(TypeFragment { runs: vec![run(&Paint::Gradient(Box::new(short)), &pattern)], ..Default::default() });
+        let Paint::Gradient(g) = &shown.runs[0].style.fill else { panic!("expected a gradient") };
+        let geom = g.geom.as_ref().unwrap();
+        assert_ne!(geom.start, geom.end, "at {x}");
+    }
+
+    // Pasted back into the type it was copied from, the type has equal attributes: values that have
+    // no short decimal form, an unset contour distance, and a conic gradient turned against an
+    // uneven scale included.
+    let mut conic = gradient(GradientKind::Conic);
+    conic.geom = Some(GradientGeom { start, end: Point::new(20.0, 7.0), aspect: 0.7, focal: None });
+    let mut own = f.clone();
+    own.runs.push(run(&Paint::Gradient(Box::new(conic)), &pattern));
+    own.paras = vec![ParaStyle { left_indent: 14.173228346456693, space_before: 2.834645669291339, ..Default::default() }];
+    for (sx, sy) in [(0.72, 0.72), (1.29, 1.29), (2.0, 2.0), (8.0, 2.0), (0.79, 1.83)] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.runs.clone_from(&own.runs);
+        t.para = own.paras[0].clone();
+        t.xf = Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+        let shown = t.fragment_to_document(own.clone());
+        assert_ne!(shown, own);
+        assert_eq!(t.fragment_from_document(shown), own, "{sx} x {sy}");
+    }
+
+    // Distinct contour settings can have equal document attributes. Each pasted run gets its own
+    // stored style, including when both runs are pasted together.
+    let mut explicit_contour = gradient(GradientKind::Contour);
+    explicit_contour.contour = Some(ContourGradient::default());
+    let explicit_contour = Paint::Gradient(Box::new(explicit_contour));
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.runs = vec![run(&unset_contour, &pattern), run(&explicit_contour, &pattern)];
+    t.xf = Affine::scale(0.72);
+    let own = TypeFragment { runs: t.runs.clone(), ..Default::default() };
+    let shown = t.fragment_to_document(own.clone());
+    assert_ne!(own.runs[0].style, own.runs[1].style);
+    assert_eq!(shown.runs[0].style, shown.runs[1].style);
+    for (at, run) in own.runs.iter().enumerate() {
+        let part = TypeFragment { runs: vec![run.clone()], ..Default::default() };
+        assert_eq!(t.fragment_from_document_at(t.fragment_to_document(part.clone()), at), part);
+    }
+    assert_eq!(t.fragment_from_document_at(shown, 0), own);
+
+    // Type with the same scale that has none of those runs gets the values without rounding noise.
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.xf = Affine::scale(0.72);
+    let plain_tile = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    let even = TypeFragment { runs: vec![run(&plain_tile, &placed), run(&points, &contour)], ..Default::default() };
+    assert_eq!(t.fragment_from_document(t.fragment_to_document(even.clone())), even);
+
     // A contour distance past the limit on the clipboard returns to the type it came from as it was,
     // and is kept to the limit in type without that scale.
     let distance = |f: &TypeFragment| {

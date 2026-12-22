@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::object::transform_placed_paint;
-use super::{Affine, Paint, ParaStyle, RubySpan, TextObject, TextRun, TextStyleScale};
+use super::{Affine, Paint, ParaStyle, Point, RubySpan, TextObject, TextRun, TextStyleScale};
 
 /// A copied range of type: its styled runs with the paragraph attributes and the ruby they had.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -51,10 +53,12 @@ impl TypeFragment {
             return Some(self);
         }
         // Remove ordinary rounding noise only when it is negligible relative to the dimension.
-        let near = |v: f64| {
+        let round_near = |v: f64, tolerance: f64| {
             let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
-            if (rounded - v).abs() <= v.abs() * 1e-9 { rounded } else { v }
+            if (rounded - v).abs() <= v.abs() * tolerance { rounded } else { v }
         };
+        let near = |v| round_near(v, 1e-9);
+        let near_placement = |v| round_near(v, 16.0 * f64::EPSILON);
         let across = scale.points * scale.horizontal;
         let paint_scale = Affine::scale_non_uniform(across, scale.points);
         // The mean of the two scales, written so that an even scale stays exact.
@@ -64,9 +68,13 @@ impl TypeFragment {
             st.stroke_width = near(st.stroke_width * mean);
             if let Some(d) = &mut st.stroke_dash {
                 d.scale(mean);
+                for v in d.pattern.iter_mut().chain([&mut d.offset]) {
+                    *v = near(*v);
+                }
             }
             for paint in [&mut st.fill, &mut st.stroke] {
                 transform_placed_paint(paint, paint_scale);
+                map_placement(paint, near_placement);
                 if let Paint::Gradient(g) = paint
                     && let Some(mut contour) = g.contour()
                 {
@@ -107,6 +115,49 @@ impl TypeFragment {
     }
 }
 
+/// Put every number that places `paint` (a pattern's matrix, a placed gradient's geometry and
+/// freeform points) through `f`.
+fn map_placement(paint: &mut Paint, f: impl Fn(f64) -> f64) {
+    let point = |p: Point| Point::new(f(p.x), f(p.y));
+    match paint {
+        Paint::Pattern { xf, .. } => *xf = Affine::new(xf.as_coeffs().map(&f)),
+        Paint::Gradient(g) => {
+            if let Some(geom) = &mut g.geom {
+                geom.start = point(geom.start);
+                geom.end = point(geom.end);
+                geom.focal = geom.focal.map(point);
+                geom.aspect = f(geom.aspect);
+            }
+            if let Some(freeform) = &mut g.freeform {
+                freeform.map_points(point);
+            }
+        }
+        Paint::None | Paint::Solid { .. } => {}
+    }
+}
+
+/// Match copied attributes to their own indices, starting at `from` and wrapping to the start.
+/// Advance past each match so consecutive equal attributes can restore distinct stored values.
+fn matching_indices<T: Serialize + PartialEq>(own: impl Iterator<Item = T>, copied: impl Iterator<Item = T>, mut from: usize) -> Vec<Option<usize>> {
+    let own: Vec<_> = own.collect();
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, item) in own.iter().enumerate() {
+        if let Ok(key) = serde_json::to_string(item) {
+            index.entry(key).or_default().push(i);
+        }
+    }
+    copied
+        .map(|item| {
+            let key = serde_json::to_string(&item).ok()?;
+            let indices = index.get(&key)?;
+            let partition = indices.partition_point(|&i| i < from);
+            let i = indices.iter().skip(partition).chain(indices.iter().take(partition)).copied().find(|&i| own.get(i) == Some(&item))?;
+            from = i + 1;
+            Some(i)
+        })
+        .collect()
+}
+
 impl TextObject {
     /// `f`, copied from this object, at the size it has in the document: the object's scale is
     /// taken into its character dimensions, strokes and paints, paragraph distances and inline
@@ -116,13 +167,23 @@ impl TextObject {
     }
 
     /// `f`, at its size in the document, as this object stores it: it then shows at that size
-    /// through the object's scale.
+    /// through the object's scale. Runs and paragraphs that have the attributes of the object's own
+    /// at that size get the object's own, so type copied from it comes back with equal attributes.
     pub fn fragment_from_document(&self, f: TypeFragment) -> TypeFragment {
-        let mut f = self
-            .style_scale()
-            .map(|s| TextStyleScale { points: 1.0 / s.points, horizontal: 1.0 / s.horizontal })
-            .and_then(|s| f.clone().scaled(s, self.vertical))
-            .unwrap_or(f);
+        self.fragment_from_document_at(f, 0)
+    }
+
+    /// As [`Self::fragment_from_document`], preferring matching attributes at or after byte `at`.
+    pub fn fragment_from_document_at(&self, f: TypeFragment, at: usize) -> TypeFragment {
+        let mut f = match self.style_scale() {
+            Some(s) if s != (TextStyleScale { points: 1.0, horizontal: 1.0 }) => {
+                let inverse = TextStyleScale { points: 1.0 / s.points, horizontal: 1.0 / s.horizontal };
+                let mut stored = f.clone().scaled(inverse, self.vertical).unwrap_or_else(|| f.clone());
+                self.restore_own_attributes(&f, &mut stored, s, at);
+                stored
+            }
+            _ => f,
+        };
         // Clipboard distances are in document units. Only destination-local values have the
         // storage limits, including an identity-scaled destination.
         for run in &mut f.runs {
@@ -132,5 +193,40 @@ impl TextObject {
             para.keep_spacing_in_range();
         }
         f
+    }
+
+    /// Give each run and paragraph of `stored` the attributes of this object's own run or paragraph
+    /// that `copied` shows at the object's `scale`. Dividing by the scale cannot give them back
+    /// exactly: products round, an unset contour distance becomes a set one, and an uneven scale
+    /// moves some gradients to the nearest placement.
+    fn restore_own_attributes(&self, copied: &TypeFragment, stored: &mut TypeFragment, scale: TextStyleScale, at: usize) {
+        let own = TypeFragment { runs: self.runs.clone(), paras: self.paragraph_styles(), ruby: vec![] };
+        let Some(shown) = own.clone().scaled(scale, self.vertical) else { return };
+        let mut remaining = at;
+        let mut run_from = 0;
+        let mut para_from = 0;
+        for run in &own.runs {
+            para_from += run.text.bytes().take(remaining).filter(|&b| b == b'\n').count();
+            if remaining < run.text.len() {
+                break;
+            }
+            remaining -= run.text.len();
+            run_from += 1;
+        }
+        let matches = matching_indices(shown.runs.iter().map(|r| (&r.style, &r.inline)), copied.runs.iter().map(|r| (&r.style, &r.inline)), run_from);
+        for (run, matched) in stored.runs.iter_mut().zip(matches) {
+            if let Some(r) = matched.and_then(|i| own.runs.get(i)) {
+                run.style.clone_from(&r.style);
+                if run.inline.is_some() {
+                    run.inline.clone_from(&r.inline);
+                }
+            }
+        }
+        let matches = matching_indices(shown.paras.iter(), copied.paras.iter(), para_from);
+        for (para, matched) in stored.paras.iter_mut().zip(matches) {
+            if let Some(p) = matched.and_then(|i| own.paras.get(i)) {
+                para.clone_from(p);
+            }
+        }
     }
 }
