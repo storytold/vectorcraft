@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Symbol, TextKind};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, InlineArt, LineJoin, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Symbol, TextKind, TextObject, TextRun,
+};
 use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
@@ -52,6 +54,16 @@ fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
     }
 }
 
+/// Unstroked type that shows the symbol named `symbol` as an inline graphic at its natural size.
+fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
+    let size = d.inline_art_bounds(symbol).unwrap().height();
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle { size, ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))))
+}
+
 /// Each object that shows the type's spike counts it, and a clip group counts only the type it
 /// clips by. Type without strokes stays in its box.
 #[test]
@@ -62,7 +74,23 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
         d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: text.clone() });
         let instance = |xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf });
         let double = instance(Affine::scale(2.0));
+        let graphic = inline_graphic(&d, "Wedge");
+        d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: graphic.clone() });
+        let label = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::scale(2.0) });
+        // The other key shows the graphic at the same size, by a font five times as large. The step
+        // halfway takes the mean font size, three times the first key's, and can take its scale.
+        let mut far = (*graphic).clone();
+        let NodeKind::Text(t) = &mut far.kind else { panic!("expected type") };
+        t.xf = Affine::translate((0.0, 200.0)) * t.xf;
+        t.runs[0].style.size *= 5.0;
+        t.runs[0].inline.as_mut().unwrap().scale = 0.2;
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        let blend = NodeKind::Blend { children: vec![graphic.clone(), Arc::new(far)], spec: Default::default() };
         let objects = [
+            ("inline graphic", (*graphic).clone(), 1.0),
+            ("inline graphic in an inline graphic", (*inline_graphic(&d, "Label")).clone(), 1.0),
+            ("symbol with an inline graphic at twice its size", label, 2.0),
+            ("blend of inline graphics", Node::new(NodeId(8), blend), 3.0),
             ("type", (*text).clone(), 1.0),
             ("group", Node::group(NodeId(5), vec![square(), text.clone()]), 1.0),
             ("symbol", instance(Affine::IDENTITY), 1.0),
