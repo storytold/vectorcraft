@@ -3620,6 +3620,26 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
 }
 
 #[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
 fn scallop_tool_options_show_in_properties_with_nothing_selected() {
     let mut app = new_app();
     app.select_tool("scallop");

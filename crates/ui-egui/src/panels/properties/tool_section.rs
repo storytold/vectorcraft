@@ -104,12 +104,14 @@ fn panel_shows_options(app: &VectorcraftApp) -> bool {
     crate::panel_docking::panel_body_shown(app, "properties") && eligible(app)
 }
 
-/// Draws the Liquify fields and the button that opens the active tool's dialog.
+/// Draws the shared tool fields and the button that opens the active tool's dialog.
 pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tool = app.session.tool_id();
     super::section(tl!("Tool Options")).show(ui, |ui, _| {
         if let Some(kind) = LiquifyKind::parse(tool) {
             liquify_fields(app, ui, kind);
+        } else if tool == vectorcraft_tools::select_by_path::ID {
+            crate::dialogs::select_by_path_options::properties(app, ui);
         }
         Button::command(CommandRef::with_params("tool.options", json!({ "tool": tool })))
             .label(tl!("Tool Options…"))
