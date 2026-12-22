@@ -102,8 +102,8 @@ impl Renderer {
     /// ([`vectorcraft_doc::NineSliceMap::place`], stained by the instance), and whether it is kept,
     /// when the frame's symbol budget (`used`, see [`vectorcraft_doc::charge_symbol_art`]) has room
     /// for it. The art is kept between frames as [`Self::placed_art`] keeps it, under the same key
-    /// and only with the same map and, for art that shows pattern art, the same patterns
-    /// ([`PlacedSlice`]); kept art is not placed again. Kept and new art both need room
+    /// and only with the same map and, for art that shows pattern, symbol or brush art, the same
+    /// patterns ([`PlacedSlice`]); kept art is not placed again. Kept and new art both need room
     /// for the most objects placing can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), so
     /// whether an instance fits does not depend on the art kept from earlier frames. Both are
     /// charged by the placed art's own object count, the art of its opacity masks included

@@ -149,10 +149,11 @@ pub(crate) struct PlacedSlice {
     pub(crate) map: vectorcraft_doc::NineSliceMap,
     /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
     pub(crate) most: u64,
-    /// The document's inputs when the art shows pattern art ([`fx::Reads::shows_definitions`]). An
-    /// object that crosses a guide is placed as one piece when the tile of a pattern it is painted
-    /// with draws a symbol, and otherwise in clip groups for the cells, so the art is placed again
-    /// when the patterns change ([`fx::DocInputs::same_patterns`]).
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
     pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
