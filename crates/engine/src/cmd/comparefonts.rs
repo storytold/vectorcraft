@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, Point, Rect, union_opt};
 use serde_json::{Value, json};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextKind, TextObject};
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Compare Fonts",
             [],
             None,
-            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names and face settings unless the family is missing or an explicit style replaces a substituted style; other runs reset their face settings. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null if it paints nothing). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard, or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
+            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names and face settings unless the family is missing or an explicit style replaces a substituted style; other runs reset their face settings. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null if it paints nothing). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
             has_doc,
             compare
         ),
@@ -259,19 +259,20 @@ fn comparison_bounds(doc: &Document, node: &Node, text: &TextObject) -> Option<R
     let frame_paints = frame.as_ref().is_some_and(|frame| appearance_paints(&frame.appearance));
     let text = doc.inline_resolved(text);
     let object_paints = appearance_paints(&node.appearance);
+    let color = color_glyph_ink(&text);
     let ink = if object_paints || character_or_inline_paint(&text) {
         vectorcraft_render::effects::preview::text_ink_in(&text, Affine::IDENTITY)
     } else {
-        color_glyph_ink(&text)
+        None
     };
-    if !frame_paints && ink.is_none() {
+    if !frame_paints && ink.is_none() && color.is_none() {
         return None;
     }
     if object_paints || frame_paints || node.projection().is_some() || text.runs.iter().any(|r| r.inline.is_some()) {
         return vectorcraft_render::painted_bounds(doc, node);
     }
     let reach = text.char_paint_reach();
-    ink.map(|ink| ink.inflate(reach, reach))
+    union_opt(ink.map(|ink| ink.inflate(reach, reach)), color)
 }
 
 fn paint_visible(paint: &Paint) -> bool {
@@ -289,7 +290,10 @@ fn appearance_paints(appearance: &Appearance) -> bool {
 /// Character paint also draws underlines and strikethroughs.
 fn character_or_inline_paint(text: &TextObject) -> bool {
     text.runs.iter().any(|r| {
-        r.inline.is_some() || (!r.text.is_empty() && (paint_visible(&r.style.fill) || (r.style.has_stroke() && paint_visible(&r.style.stroke))))
+        r.inline.is_some()
+            || (!r.text.is_empty()
+                && (!r.text.trim().is_empty() || r.style.underline || r.style.strikethrough)
+                && (paint_visible(&r.style.fill) || (r.style.has_stroke() && paint_visible(&r.style.stroke))))
     })
 }
 
@@ -302,7 +306,7 @@ fn color_glyph_ink(text: &TextObject) -> Option<Rect> {
         .filter(|g| !g.off_path)
         .flat_map(|g| {
             let image = g.placed_image().map(|(image, xf)| (text.xf * xf).transform_rect_bbox(image.rect()));
-            let color = g.placed_colour(text.xf).and_then(|art| art.geometric_bounds());
+            let color = g.placed_colour(text.xf).and_then(|art| art.visual_bounds());
             [image, color]
         })
         .flatten()

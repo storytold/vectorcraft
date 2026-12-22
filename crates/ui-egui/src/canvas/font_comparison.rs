@@ -37,7 +37,7 @@ use craft::ui::runtime::focus::{self, ActivateKeys, FocusTarget, KeyUse};
 use craft::ui::runtime::pointer;
 use craft::ui::style::{ComponentStyle, Corners, DataColor, FocusLook, StyleColor, StyleCx, SurfaceKind, TypeRole};
 use craft_geom::{Affine, Rect as DocRect};
-use egui::{Color32, CornerRadius, Pos2, Rect, Response, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::{CompositeFont, Document, Node, NodeId, NodeKind};
@@ -78,11 +78,17 @@ pub(crate) struct FontComparison {
     copies: Vec<ComparedText>,
     /// It has been on the screen: the first frame only shows the bar.
     shown: bool,
+    /// The control that held focus on the first frame.
+    opening_focus: Option<Id>,
     fits_left: usize,
     /// Overflow in screen points before the last fit.
     last_overflow: f32,
-    /// A ready copy has been given initial focus.
+    /// Initial focus has been handled.
     focused: bool,
+    /// The pictures are being drawn, so the focus is settled once they are ready.
+    focus_due: bool,
+    /// The card that has the focus, or had it before its picture was drawn again.
+    restore_focus: Option<Id>,
     /// The last settled result announced for these pictures.
     announced_pictures: Option<PictureOutcome>,
     #[cfg(test)]
@@ -113,9 +119,12 @@ impl FontComparison {
             plugins: vectorcraft_render::effects::plugin_revision(),
             copies: vec![],
             shown: false,
+            opening_focus: None,
             fits_left: MAX_FITS,
             last_overflow: f32::INFINITY,
             focused: false,
+            focus_due: true,
+            restore_focus: None,
             announced_pictures: None,
             #[cfg(test)]
             fail_pictures: false,
@@ -129,14 +138,16 @@ impl FontComparison {
             return false;
         }
         let doc = &st.doc;
-        if !Arc::ptr_eq(doc, &self.doc) {
-            let ids = || self.frames.iter().map(|(id, _)| *id);
-            if (self.doc.text_threads != doc.text_threads && !ids().eq(frames(doc, self.comparison.id)))
-                || !self.frames.iter().all(|(id, was)| doc.node_arc(*id).is_some_and(|now| Arc::ptr_eq(now, was) || now == was))
-                || check_frame_access(doc, ids()).is_err()
-            {
-                return false;
-            }
+        let ids = || self.frames.iter().map(|(id, _)| *id);
+        // Deselecting new art can end its artboard lock exemption without replacing the document.
+        if check_frame_access(doc, ids()).is_err() {
+            return false;
+        }
+        if !Arc::ptr_eq(doc, &self.doc)
+            && ((self.doc.text_threads != doc.text_threads && !ids().eq(frames(doc, self.comparison.id)))
+                || !self.frames.iter().all(|(id, was)| doc.node_arc(*id).is_some_and(|now| Arc::ptr_eq(now, was) || now == was)))
+        {
+            return false;
         }
         let composite_changed = !Arc::ptr_eq(doc, &self.doc) && self.doc.composite_fonts != doc.composite_fonts;
         if composite_changed
@@ -182,6 +193,7 @@ impl FontComparison {
         if changed || (self.protect, self.layout, self.plugins) != (protect, layout, plugins) {
             (self.protect, self.layout, self.plugins) = (protect, layout, plugins);
             self.copies.clear();
+            self.focus_due = true;
             self.serial = next_serial();
             self.announced_pictures = None;
         }
@@ -215,6 +227,9 @@ pub(crate) fn unavailable(app: &VectorcraftApp) -> Option<&'static str> {
 
 /// Starts a canvas comparison after ending any active Type tool edit.
 pub(crate) fn start(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if app.session.tool_composing() {
+        return Err(tl!("Finish typing the text before you compare fonts").to_owned());
+    }
     if let Some(reason) = unavailable(app) {
         return Err(reason.to_owned());
     }
@@ -249,20 +264,21 @@ pub(crate) fn end(app: &mut VectorcraftApp) -> bool {
     ended
 }
 
-/// Ends a comparison in Presentation Mode or when its inputs change.
+/// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    if app.ui.presenting() {
-        if end(app) {
-            let message = tl!("Compare Fonts ended because Presentation Mode started");
-            app.status(message);
-            announce(ctx, message, Politeness::Polite);
-        }
-    } else if app.canvas.font_comparison.as_ref().is_some_and(|c| !c.holds(app)) {
-        end(app);
-        let message = tl!("Compare Fonts ended: its text, a font or its document changed");
-        app.status(message);
-        announce(ctx, message, Politeness::Polite);
-    }
+    let Some(comparison) = &app.canvas.font_comparison else { return };
+    let message = if app.ui.presenting() {
+        tl!("Compare Fonts ended because Presentation Mode started")
+    } else if crate::menus::home_covers_document(app) {
+        tl!("Compare Fonts ended because the Home screen opened")
+    } else if !comparison.holds(app) {
+        tl!("Compare Fonts ended: its text, a font or its document changed")
+    } else {
+        return;
+    };
+    end(app);
+    app.status(message);
+    announce(ctx, message, Politeness::Polite);
 }
 
 /// The picture of one copy: its comparison's serial and its place in it.
@@ -582,6 +598,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if layout_changed {
         pictures(ui.ctx()).retain(ui.ctx(), |key| key.serial == comparison.serial);
     }
+    if !comparison.shown {
+        comparison.opening_focus = ui.ctx().memory(|m| m.focused());
+    }
     if !comparison.shown || layout_changed {
         announce(ui.ctx(), tl!("Compare Fonts. Setting the text in the selected fonts."), Politeness::Polite);
     }
@@ -700,8 +719,14 @@ fn copies(
     let places = place(original, artboard.map(|a| Rect::from_points(&space.view.quad(a.rect))), &sizes, gap);
     let card_bounds = places.iter().copied().fold(Rect::NOTHING, Rect::union);
     let around = original.union(card_bounds);
+    // Showing a disabled card can drop its focus.
+    let focused = ctx.memory(|m| m.focused());
+    if focused.is_some() && focused != comparison.restore_focus {
+        comparison.restore_focus = None;
+    }
     let mut act = None;
     let mut first = None;
+    let mut preferred = None;
     let mut loading = false;
     let mut failed = false;
     for (i, (card, rect)) in cards.into_iter().zip(places).enumerate() {
@@ -713,13 +738,21 @@ fn copies(
             pointer::hold_ground(ui, ui.scope_id().with(("font-copy-ground", i)), rect);
         }
         let out = card.show_at(ui, rect);
+        let id = out.response.id;
+        if focused == Some(id) || out.response.has_focus() {
+            comparison.restore_focus = Some(id);
+        }
         if ready {
-            first.get_or_insert(out.response.id);
+            first.get_or_insert(id);
+            if comparison.restore_focus == Some(id) {
+                preferred = Some(id);
+            }
         }
         if out.kept {
             act = Some(Act::Keep(i));
         }
     }
+    comparison.focus_due |= loading;
     let outcome = (!loading).then_some(match (first, failed) {
         (None, _) => PictureOutcome::Failed,
         (Some(_), true) => PictureOutcome::Partial,
@@ -743,13 +776,40 @@ fn copies(
             comparison.fits_left = 0;
         }
     }
-    if !comparison.focused
-        && !loading
-        && let Some(first) = first
-    {
-        comparison.focused = focus::request(&ctx, FocusTarget::Id(first));
+    if !loading {
+        settle_focus(ui, comparison, preferred.or(first));
     }
     (around, act, outcome)
+}
+
+/// Gives `card` the focus once the pictures are ready: at the start, and again when a card had it before
+/// they were redrawn. A control the user moved to meanwhile keeps it.
+fn settle_focus(ui: &Ui, comparison: &mut FontComparison, card: Option<Id>) {
+    let ctx = ui.ctx();
+    let current = ctx.memory(|m| m.focused());
+    if !comparison.focus_due {
+        if current.is_none() {
+            comparison.restore_focus = None;
+        }
+        return;
+    }
+    // Let the focus runtime process a press elsewhere before requesting focus.
+    if ui.input(|i| i.pointer.any_pressed()) {
+        ctx.request_repaint();
+        return;
+    }
+    let opening = if comparison.focused { None } else { comparison.opening_focus };
+    let wanted = card.filter(|_| !comparison.focused || comparison.restore_focus.is_some());
+    if current.is_some() && current != opening {
+        comparison.focused = true;
+    } else if let Some(card) = wanted {
+        if !focus::request(ctx, FocusTarget::Id(card)) {
+            return;
+        }
+        comparison.focused = true;
+        comparison.restore_focus = Some(card);
+    }
+    comparison.focus_due = false;
 }
 
 /// The document's box around screen rectangle `r`.

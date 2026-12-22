@@ -2,6 +2,7 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use craft::ui::testing::Fixture;
+use craft::ui::testing::focus::AccessActionKind;
 use egui::{Key, Modifiers};
 use vectorcraft_engine::Session;
 
@@ -42,9 +43,13 @@ impl Window {
         self.app.borrow_mut()
     }
 
+    /// Runs frames until the copies show. Each font takes a frame of its own after the first, and one
+    /// `Fixture::settle` stops after a few frames.
     fn settle(&mut self) {
         crate::testing::fixture_input(&mut self.app.borrow_mut(), &mut self.fx);
-        self.fx.settle();
+        for _ in 0..4 {
+            self.fx.settle();
+        }
         crate::testing::fixture_input(&mut self.app.borrow_mut(), &mut self.fx);
     }
 
@@ -209,6 +214,59 @@ fn enter_keeps_the_focused_font() {
     assert_eq!(style(&window.app(), id).0, "Inter");
 }
 
+#[test]
+fn zoom_and_input_changes_restore_focus_to_the_second_card() {
+    let (app, id) = app("Compare");
+    let mut window = Window::comparing(app, two());
+    let card = window.fx.by_label("JetBrains Mono").unwrap();
+    window.fx.access(AccessActionKind::Focus, &card);
+    assert_eq!(window.fx.tree().focused_key(), card.node);
+    let store = pictures(window.fx.ctx());
+    store.hold(true);
+    window.app().view_mut().unwrap().zoom *= 1.25;
+    window.settle();
+    assert!(window.fx.tree().is_disabled_key(card.node));
+    store.hold(false);
+    window.settle();
+    assert_eq!(window.fx.tree().focused_key(), card.node);
+    let protect = window.app().session.prefs.missing_glyph_protection;
+    window.app().session.prefs.missing_glyph_protection = !protect;
+    window.settle();
+    assert_eq!(window.fx.tree().focused_key(), card.node);
+    window.key(Key::Enter);
+    assert_eq!(style(&window.app(), id).0, "JetBrains Mono");
+}
+
+#[test]
+fn zoom_leaves_focus_on_cancel() {
+    let (app, _) = app("Compare");
+    let mut window = Window::comparing(app, two());
+    let cancel = window.fx.by_label("Cancel").unwrap();
+    window.fx.access(AccessActionKind::Focus, &cancel);
+    assert_eq!(window.fx.tree().focused_key(), cancel.node);
+    window.app().view_mut().unwrap().zoom *= 1.25;
+    window.settle();
+    assert_eq!(window.fx.tree().focused_key(), cancel.node);
+}
+
+#[test]
+fn initial_pictures_leave_focus_on_cancel() {
+    let (app, _) = app("Compare");
+    let mut window = Window::open(app, two());
+    let store = pictures(window.fx.ctx());
+    store.hold(true);
+    window.settle();
+    let cancel = window.fx.by_label("Cancel").unwrap();
+    assert_ne!(window.fx.tree().focused_key(), cancel.node);
+    window.fx.access(AccessActionKind::Focus, &cancel);
+    assert_eq!(window.fx.tree().focused_key(), cancel.node);
+    store.hold(false);
+    window.settle();
+    let card = window.fx.by_label("Inter").unwrap();
+    assert!(!window.fx.tree().is_disabled_key(card.node));
+    assert_eq!(window.fx.tree().focused_key(), cancel.node);
+}
+
 /// A card without its picture keeps nothing, by click or key, until the picture shows.
 #[test]
 fn a_font_is_kept_only_once_it_shows() {
@@ -300,7 +358,8 @@ fn an_empty_continuation_card_explains_why_it_is_blank() {
 /// Invalidating the text or changing its editing context ends the comparison.
 #[test]
 fn the_comparison_ends_with_its_text_or_its_document() {
-    let edits: [(&str, fn(&mut VectorcraftApp, NodeId)); 7] = [
+    type Edit = fn(&mut VectorcraftApp, NodeId);
+    let edits: [(&str, Edit); 7] = [
         ("a locked artboard", |app, _| {
             app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
         }),
@@ -340,6 +399,22 @@ fn the_comparison_ends_with_its_text_or_its_document() {
 }
 
 #[test]
+fn deselecting_new_text_on_a_locked_artboard_ends_the_comparison() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    app.run("text.create", json!({"x": 20, "y": 60, "text": "Compare", "font": "Source Sans 3", "size": 24})).unwrap();
+
+    let mut window = Window::comparing(app, two());
+    assert!(window.comparing_now());
+    let (doc, _) = document(&window.app());
+    window.app().run("select.none", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&doc, &document(&window.app()).0));
+    window.settle();
+    assert!(!window.comparing_now());
+}
+
+#[test]
 fn presentation_mode_refuses_to_start_and_ends_a_comparison() {
     let (mut app, _) = app("Compare");
     let params = json!({"fonts": two()});
@@ -359,18 +434,28 @@ fn presentation_mode_refuses_to_start_and_ends_a_comparison() {
 }
 
 #[test]
-fn home_screen_refuses_to_start_a_comparison() {
+fn home_screen_refuses_to_start_and_ends_a_comparison() {
     let (mut app, _) = app("Compare");
+    app.run("type.compareFonts", json!({"fonts": two()})).unwrap();
     app.run("app.home", json!({})).unwrap();
     let error = app.run("type.compareFonts", json!({"fonts": two()})).unwrap_err();
     assert_eq!(error, "Open the document canvas to compare fonts");
+
+    let ctx = crate::testing::ui_context();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert!(crate::menus::home_covers_document(&app));
     assert!(!active(&app));
+    assert_eq!(app.ui.status, "Compare Fonts ended because the Home screen opened");
 }
 
 /// Fonts the command can't compare start nothing, and leave a comparison already on as it is.
 #[test]
 fn refused_fonts_leave_the_comparison_on() {
     let (mut app, _) = app("Compare");
+    for params in [json!([]), json!("Inter")] {
+        let error = app.run("type.compareFonts", params).unwrap_err();
+        assert!(error.contains("`fonts` must be a list"), "{error}");
+    }
     let seven: Vec<Value> = (0..7).map(|_| json!({"font": "Inter"})).collect();
     for fonts in [json!([{"font": "Inter"}]), json!(seven), json!([{"font": "Inter"}, {"font": "No Such Font 21433"}])] {
         assert!(app.run("type.compareFonts", json!({"fonts": fonts})).is_err(), "{fonts}");
@@ -431,9 +516,8 @@ fn paper_contrasts_with_the_fill_above_the_characters() {
 fn the_note_stops_after_the_first_missing_characters() {
     let listed: Vec<char> = ('a'..='z').collect();
     assert_eq!(missing_note(&[]), None);
-    let all = missing_note(&listed[..LISTED]).unwrap();
-    assert!(all.ends_with(listed[LISTED - 1]), "{all}");
-    assert_eq!(missing_note(&listed).unwrap(), format!("{all} …"));
+    assert_eq!(missing_note(&listed[..8]).as_deref(), Some("Not in this font: a b c d e f g h"));
+    assert_eq!(missing_note(&listed).as_deref(), Some("Not in this font: a b c d e f g h …"));
 }
 
 /// The cards go right of the text in as many columns as the artboard has room for, under it when it has
@@ -442,10 +526,11 @@ fn the_note_stops_after_the_first_missing_characters() {
 fn cards_follow_the_room_on_the_artboard() {
     let cells = [vec2(100.0, 40.0), vec2(80.0, 50.0), vec2(90.0, 30.0)];
     let gap = 10.0;
-    let text = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 40.0));
+    let text = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 40.0));
     let board = |width: f32| Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0)));
 
     let row = place(text, None, &cells, gap);
+    assert_eq!(row.len(), cells.len());
     assert!(row.iter().all(|c| c.left() > text.right() && c.top() == text.top()));
     assert!(row.windows(2).all(|w| w[1].left() > w[0].right()));
 
@@ -461,6 +546,7 @@ fn cards_follow_the_room_on_the_artboard() {
     assert_eq!(below[1].top(), below[0].top());
 
     let column = place(text, board(130.0), &cells, gap);
+    assert_eq!(column.len(), cells.len());
     assert!(column.iter().all(|c| c.left() == text.left()));
     assert!(column.windows(2).all(|w| w[1].top() > w[0].bottom()));
 }
@@ -497,7 +583,7 @@ fn the_copies_follow_missing_glyph_protection() {
 }
 
 #[test]
-fn the_copies_follow_document_fonts_color_profiles_setup_and_brushes() {
+fn the_copies_follow_document_fonts_swatches_setup_and_brushes() {
     const MIX: &str = "Compare Fonts Canvas Mix";
     let definitions = |size| {
         json!({"fonts": [{
@@ -525,14 +611,15 @@ fn the_copies_follow_document_fonts_color_profiles_setup_and_brushes() {
     assert_ne!(new_serial, serial);
     assert!(new_width > width);
 
-    w.app().run("edit.assignProfile", json!({"rgb": vectorcraft_color::cms::DISPLAY_P3})).unwrap();
+    let swatch = "Comparison Swatch";
+    w.app().run("swatch.new", json!({"name": swatch, "color": "#336699"})).unwrap();
     w.settle();
-    let profile_serial = {
+    let swatch_serial = {
         let app = w.app();
         let serial = copy(&app).0;
         assert_ne!(serial, new_serial);
         let snapshot = &app.canvas.font_comparison.as_ref().unwrap().doc;
-        assert_eq!(snapshot.color_profiles, document(&app).0.color_profiles);
+        assert!(snapshot.swatch(swatch).is_some());
         serial
     };
 
@@ -541,7 +628,7 @@ fn the_copies_follow_document_fonts_color_profiles_setup_and_brushes() {
     w.settle();
     {
         let app = w.app();
-        assert_ne!(copy(&app).0, profile_serial);
+        assert_ne!(copy(&app).0, swatch_serial);
         assert_eq!(app.canvas.font_comparison.as_ref().unwrap().doc.setup.highlight_substituted_glyphs, highlight);
     }
 

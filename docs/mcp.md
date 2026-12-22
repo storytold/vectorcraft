@@ -21736,14 +21736,14 @@ closest one the family has. A run that already draws with the chosen face keeps 
 settings, such as variation axes, unless its own family is missing or `style` replaces a style its family lacks. The
 other runs lose those settings.
 `text.keepFont {id?, font, style?}` applies the same result in one undo step when the text changes. Size, spacing and
-color stay as they were. The family of every character is replaced, so text that mixed fonts ends in one. With Enable
-Missing Glyph Protection on, characters the new font lacks stay in the font they had when that font has them. Ruby
-readings follow their base characters' font. A thread takes the font in all its frames. Both commands fail when the
-object is not a text object, when neither it nor any frame of its thread holds text, when it or another frame of its
-thread is locked or hidden, on a locked artboard, or in a locked or hidden group or layer, when a font or style is
-unavailable, or when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the
-copies beside the text on the canvas until one is clicked or the comparison is canceled, and without parameters it
-opens Type › Compare Fonts….
+color stay as they were, except that Dynamic Text fits its size to its frame again. Every character ends up in the
+chosen font, so text that mixed fonts uses one family. With Enable Missing Glyph Protection on, characters the new font
+lacks stay in the font they had when that font has them. Ruby readings follow their base characters' font. A thread
+takes the font in all its frames. Both commands fail when the object is not a text object, when neither it nor any frame
+of its thread holds text, when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is
+new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable, or
+when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the copies beside the text
+on the canvas until one is clicked or the comparison is canceled, and without parameters it opens Type › Compare Fonts….
 
 ```json
 {"name":"run_command","arguments":{"command":"text.fontList","params":{}}}

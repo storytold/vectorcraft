@@ -102,7 +102,7 @@ fn two_to_six_fonts_are_compared_without_changing_the_document() {
 
 #[test]
 fn unpainted_text_has_null_bounds() {
-    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, TextRun};
 
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
@@ -113,7 +113,8 @@ fn unpainted_text_has_null_bounds() {
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let node = doc.node_mut(id).unwrap();
     let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
-    let mut fill = FillLayer::new(t.runs[0].style.fill.clone());
+    let painted = t.first_style();
+    let mut fill = FillLayer::new(painted.fill.clone());
     for run in &mut t.runs {
         run.style.fill = Paint::None;
         run.style.stroke = Paint::None;
@@ -142,6 +143,16 @@ fn unpainted_text_has_null_bounds() {
     node.appearance.effects.push(Effect { id: "cropMarks".into(), params: json!({}), visible: true });
     let compared = s.execute("text.compareFonts", &params).unwrap();
     assert!(compared["fonts"][0]["bounds"].is_object());
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let node = doc.node_mut(id).unwrap();
+    node.appearance.effects.clear();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
+    t.runs = vec![TextRun::new("A", t.first_style()), TextRun::new(" ", painted)];
+    let compared = s.execute("text.compareFonts", &params).unwrap();
+    let fonts = compared["fonts"].as_array().unwrap();
+    assert_eq!(fonts.len(), 2);
+    assert!(fonts.iter().all(|font| font.get("bounds").is_some_and(Value::is_null)));
 }
 
 #[test]
@@ -396,6 +407,7 @@ fn keeping_regular_distinguishes_a_carried_face_from_the_installed_face() {
         let drawn = layout(db, t);
         assert_eq!(drawn.glyphs.iter().map(|g| g.font_id).collect::<Vec<_>>(), [regular.id(), carried]);
         assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&reference));
+        assert!(!t.runs.is_empty());
         assert!(t.runs.iter().all(|r| r.style.file_font_id.is_none()));
     };
     s.execute("prefs.set", &json!({"key": "missingGlyphProtection", "value": true})).unwrap();
@@ -427,7 +439,10 @@ fn mixed_text_ends_in_one_family_with_its_own_or_the_given_style() {
     assert_eq!(kept.first(), Some(&face("Source Sans 3", "Regular")));
     assert_eq!(kept.last(), Some(&face("Source Sans 3", "Bold")), "the bold word stays bold");
     s.execute("text.keepFont", &json!({"font": "Source Sans 3", "style": "semibold"})).unwrap();
-    assert!(faces(&s, id).iter().all(|f| *f == face("Source Sans 3", "Semibold")), "{:?}", faces(&s, id));
+    let kept = faces(&s, id);
+    let expected = face("Source Sans 3", "Semibold");
+    assert!(!kept.is_empty());
+    assert!(kept.iter().all(|f| f == &expected), "{kept:?}");
 }
 
 /// Lists missing glyphs once each and skips format controls with protection on or off.
@@ -588,7 +603,9 @@ fn a_thread_takes_the_font_in_every_frame() {
     assert_eq!(r["ids"], json!([first, second]));
     assert_eq!(steps(&s), undo + 1);
     for id in [first, second] {
-        assert!(faces(&s, id).iter().all(|(family, _)| family == "JetBrains Mono"));
+        let kept = faces(&s, id);
+        assert!(!kept.is_empty(), "frame {id} should have text runs");
+        assert!(kept.iter().all(|(family, _)| family == "JetBrains Mono"));
     }
     assert_eq!(text(&s, first).plain_text() + &text(&s, second).plain_text(), story, "no text is lost");
 }
@@ -608,7 +625,9 @@ fn an_empty_frame_of_a_nonempty_thread_can_compare_and_keep_fonts() {
     assert!(fonts.iter().all(|font| font.get("bounds").is_some_and(Value::is_null)));
     let kept = s.execute("text.keepFont", &json!({"id": second, "font": "JetBrains Mono"})).unwrap();
     assert_eq!(kept["ids"], json!([first, second]));
-    assert!(faces(&s, first).iter().all(|(family, _)| family == "JetBrains Mono"));
+    let kept = faces(&s, first);
+    assert!(!kept.is_empty());
+    assert!(kept.iter().all(|(family, _)| family == "JetBrains Mono"));
 }
 
 /// Locked or hidden text is refused by both commands, also when the lock is on its layer or on
@@ -658,5 +677,7 @@ fn a_composite_font_is_compared_without_a_style() {
     let error = s.execute("text.keepFont", &styled).unwrap_err().to_string();
     assert!(error.contains("is a composite font, which has no styles"), "{error}");
     s.execute("text.keepFont", &json!({"font": "Compare Mix"})).unwrap();
-    assert!(faces(&s, id).iter().all(|(family, _)| family == "Compare Mix"));
+    let kept = faces(&s, id);
+    assert!(!kept.is_empty());
+    assert!(kept.iter().all(|(family, _)| family == "Compare Mix"));
 }

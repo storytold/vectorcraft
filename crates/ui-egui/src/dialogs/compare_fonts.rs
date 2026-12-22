@@ -3,7 +3,8 @@
 //! own style or the closest one the family has. Compare starts the comparison
 //! ([`crate::canvas::font_comparison`]); nothing in the document changes until a font is kept there.
 //!
-//! The dialog opens on the two fonts used last that the text is not set in.
+//! The dialog starts with the two most recently used available families, skipping the family of the
+//! text's first characters and filling any remaining slots from the font list.
 //!
 //! Field: `fonts` (2 to 6 of `{font, style?}`, as `text.compareFonts` takes them).
 
