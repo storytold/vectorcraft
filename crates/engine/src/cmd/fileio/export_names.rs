@@ -86,14 +86,16 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         None => json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) }),
     };
     if path.is_some() {
-        // An image an SVG links to is named after its bytes: a file by its name that holds them
-        // already is left as it is.
+        // An image that an SVG, DXF or DWG file links to is named after its content: a file by its
+        // name that holds its bytes already is left as it is.
         let linked_at = enc.files.len()..enc.files.len() + enc.linked.len();
         let writes: Vec<_> = files.iter().enumerate().filter(|(i, (p, bytes))| !(linked_at.contains(i) && holds_bytes(p, bytes))).collect();
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (_, (p, _)) in &writes {
-                super::access::may_write_file(p)?;
+            for (i, (p, bytes)) in &writes {
+                let check = || super::access::may_write_file(p);
+                let checked = if linked_at.contains(i) { write_image_again(p, bytes, check) } else { check() };
+                checked?;
                 if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
                     return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
                 }
@@ -102,9 +104,11 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (i, (p, bytes)) in writes {
-            write_file(p, bytes)?;
             if linked_at.contains(&i) {
+                write_image_again(p, bytes, || write_file(p, bytes))?;
                 note_image(p, bytes);
+            } else {
+                write_file(p, bytes)?;
             }
         }
     }
@@ -138,7 +142,8 @@ pub(super) fn holds_bytes(_: &str, _: &[u8]) -> bool {
     false
 }
 
-/// Records the completed write of an image an SVG links to for [`write_image_again`].
+/// Records the completed write of an image that an SVG, DXF or DWG file links to for
+/// [`write_image_again`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn note_image(path: &str, bytes: &[u8]) {
     crate::file_access::note_contents(path, bytes);
@@ -327,21 +332,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_image_again_requires_an_unreadable_file_of_the_same_size() {
+    fn write_image_again_requires_an_unreadable_file_of_the_noted_bytes() {
         use crate::file_access::{AutomationRoots, confine, is_writing_again, with_written_contents};
 
         let dir = vectorcraft_testkit::TempDir::new("write-image-again");
-        let file = dir.join("image.png");
-        let path = file.to_str().unwrap();
+        let (file, other) = (dir.join("image.png"), dir.join("other.png"));
+        let (path, never_noted) = (file.to_str().unwrap(), other.to_str().unwrap());
         let bytes = b"image";
         let roots = AutomationRoots::new(&[], &[file.parent().unwrap()]).unwrap();
         with_written_contents(|| {
             std::fs::write(path, bytes).unwrap();
+            std::fs::write(never_noted, bytes).unwrap();
             note_image(path, bytes);
-            confine(roots.as_ref(), || assert!(write_image_again(path, bytes, is_writing_again)));
-            assert!(!write_image_again(path, bytes, is_writing_again));
+            confine(roots.as_ref(), || {
+                assert!(write_image_again(path, bytes, is_writing_again));
+                assert!(!write_image_again(path, b"other", is_writing_again), "other bytes of the same length");
+                assert!(!write_image_again(never_noted, bytes, is_writing_again), "a file the batch did not note");
+            });
+            assert!(!write_image_again(path, bytes, is_writing_again), "a file it can read");
             std::fs::write(path, b"different length").unwrap();
-            confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again)));
+            confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again), "a file of another length"));
+        });
+    }
+
+    /// A file whose permissions let this process write it but not read it counts as unreadable
+    /// with no roots in force.
+    #[cfg(unix)]
+    #[test]
+    fn write_image_again_takes_a_file_the_system_does_not_let_it_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::file_access::{is_writing_again, with_written_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("write-image-again-mode");
+        let file = dir.join("image.png");
+        let path = file.to_str().unwrap();
+        let bytes = b"image";
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads any file.
+        if std::fs::File::open(path).is_ok() {
+            return;
+        }
+        with_written_contents(|| {
+            assert!(!write_image_again(path, bytes, is_writing_again), "not noted yet");
+            note_image(path, bytes);
+            assert!(write_image_again(path, bytes, is_writing_again));
         });
     }
 
