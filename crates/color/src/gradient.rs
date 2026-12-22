@@ -368,6 +368,14 @@ fn curve_offset(a: &GradientStop, b: &GradientStop, v: f32) -> f32 {
     a.offset + (b.offset - a.offset) * u
 }
 
+/// Whether a stop added at `t` between stops `a` and `b` leaves both stops their own offsets.
+/// Between stops a few float steps apart, [`curve_offset`] can round to one of theirs, and
+/// [`Gradient::sample`] would give the added stop's color there. Stops that share an offset or run
+/// backwards have no room between them, so any `t` does.
+fn apart_from_ends(a: &GradientStop, b: &GradientStop, t: f32) -> bool {
+    a.offset >= b.offset || (a.offset < t && t < b.offset)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GradientStop {
     /// 0..=1 along the gradient.
@@ -731,11 +739,12 @@ impl Gradient {
             // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
             // [`Self::sample`] maps them.
             let perceptual = next.filter(|_| !self.method.is_classic()).map(|n| {
-                perceptual_mixes(self.method, s, n).into_iter().map(move |v| {
+                perceptual_mixes(self.method, s, n).into_iter().filter_map(move |v| {
                     let mid = v == 0.5;
                     let t = curve_offset(s, n, v);
                     let o = s.opacity + (n.opacity - s.opacity) * v;
-                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
+                    apart_from_ends(s, n, t)
+                        .then(|| (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v))))
                 })
             });
             std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(perceptual.into_iter().flatten())
@@ -829,6 +838,10 @@ impl Gradient {
                 })
             };
             for v in perceptual_mixes(self.method, s, n) {
+                let t = curve_offset(s, n, v);
+                if !apart_from_ends(s, n, t) {
+                    continue;
+                }
                 let weight = if by_position {
                     v
                 } else {
@@ -845,7 +858,7 @@ impl Gradient {
                     }
                     (lo + hi) / 2.0
                 };
-                out.push((curve_offset(s, n, v), i, weight, s.opacity + (n.opacity - s.opacity) * v));
+                out.push((t, i, weight, s.opacity + (n.opacity - s.opacity) * v));
             }
         }
         Some(out)
