@@ -394,9 +394,11 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             m.insert(k.into(), v.clone());
         }
     }
-    // A font's PostScript name goes with that font: only a run in the old style's font takes the
-    // new one's. Another run keeps its own name while the style gives one and its font stays.
-    if new.contains_key(FONT_POSTSCRIPT) && m.get(FONT_POSTSCRIPT) != own_postscript.as_ref() && !(followed && fits) {
+    // A font's PostScript name goes with that font: only a run in the old style's font, or one that
+    // goes to the new style's, takes the new one's. Another run keeps its own name while the style
+    // gives one and its font stays.
+    let takes = fits && (followed || font != own_font);
+    if new.contains_key(FONT_POSTSCRIPT) && m.get(FONT_POSTSCRIPT) != own_postscript.as_ref() && !takes {
         let kept = own_postscript.filter(|_| font == own_font);
         m.insert(FONT_POSTSCRIPT.into(), kept.unwrap_or(Value::Null));
     }
