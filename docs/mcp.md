@@ -10970,6 +10970,19 @@ If the default Grid reaches the 100,000-copy limit or runs out of layout work, `
 When a saved step replays, `object.repeater.make` treats null cell sizes and gaps as omitted.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
 default 0).
+`hexGrid` sets the spaces and shifts of the Grid layout for hexagons: `hexByRow` staggers every other row, for hexagons
+with a corner at the top, `hexByColumn` staggers every other column, for hexagons with an edge at the top, and `auto`
+picks by row for a cell at least as tall as it is wide, otherwise by column. `none` is the default. `hexGap` (points,
+default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
+cell takes the size of a copy at 100 percent `content`, measured without strokes. With one of `extentW` and `extentH`
+given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
+and circles pack at their diameter plus the gap. A shape longer than a regular hexagon along its corners keeps a step of
+three quarters of its length plus the gap. A gap no larger than minus the cell's width by row, or minus its height by
+column, is refused, and so is `hexGrid` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
+`fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different
+space or shift, or `fixedTileCount: true`, turns the hex grid off and keeps the other values, as the panel's fields and
+the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is. Turning, mirroring or evenly scaling the
+Repeater keeps the hex grid, and a stretch or skew turns it off.
 `fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching
 or shrinking the steps while leaving the cell extents unchanged. Before shifts, the outer cell centers sit half a
 fitted step inside the edges.
@@ -11139,6 +11152,9 @@ Its source list shows artwork thumbnails. `object.repeater.sources` reads the li
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
 Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
 a source with the symbol it already shows, or moving it to the position it already has, records none.
+With a hex grid on, a source list change fits the new artwork inside the current cell and updates the spaces and shifts,
+while editing artwork inside the Repeater leaves the cell as it is until the hex grid, gap, an extent, angle or geometry
+is set again.
 
 `sourceSelection` accepts `together`, `cycle`, `random`, or `backdrop`. The default places all sources at each
 position. Random uses `sourceSeed`. Backdrop maps dark samples to the first source and light samples to the last.
@@ -11147,7 +11163,8 @@ Template continues to place the source that matches each area's name.
 `object.repeater.geometry.copy` copies the current geometry to the session clipboard and returns a geometry packet.
 `object.repeater.geometry.paste` accepts that packet as `data` or uses the session clipboard. Use
 `object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
-or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
+or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied. With a hex
+grid on, the cell is fitted to the target's shapes inside the saved cell.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
 clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
 `object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
@@ -11169,7 +11186,8 @@ says so. Print as Bitmap draws each Repeater with them, so it gives no such warn
 hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.
-For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
+For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
+`fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 

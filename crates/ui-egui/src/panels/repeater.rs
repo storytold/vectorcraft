@@ -1,7 +1,7 @@
 //! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
-//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, Clipped Content and the four
+//! Hex Grid and its Gap (they set Space and Shift until one of those is edited), Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, Clipped Content and the four
 //! buttons that flip every other row or column. The footer runs Make (`object.repeater.make`, on
 //! the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog) and Expand (`object.repeat.expand`): icon buttons that stay on the
@@ -51,6 +51,11 @@ pub(crate) const FLIPS: [(&str, &str, bool, bool); 4] = [
     ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", false, true),
     ("flipColumnsVertical", "Flip Alternate Columns Vertically", false, false),
 ];
+
+/// The Hex Grid choices: (`hexGrid` value, name).
+pub(crate) fn hex_grids() -> [(&'static str, &'static str); 4] {
+    [("none", tl!("None")), ("auto", tl!("Automatic")), ("hexByRow", tl!("Hex by Row")), ("hexByColumn", tl!("Hex by Column"))]
+}
 
 /// The icon of a flip that mirrors every other grid row or column running across the page, left to right.
 const FLIP_ROWS_LEFT_RIGHT_ICON: &str = "dc-flip-rows-left-right";
@@ -570,6 +575,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
                 link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).show(ui).value().copied();
             });
+            let hex = r["hexGrid"].as_str().unwrap_or("none");
+            row(ui, tl!("Hex Grid:"), |ui, name| {
+                let layouts = hex_grids().map(|(id, name)| Entry::new(id.to_owned(), name));
+                let pick = Select::new(name.to_owned(), Bind::given(hex.to_owned()), &layouts).show(ui);
+                edits.extend(pick.events.committed().map(|id| json!({ "hexGrid": id })));
+            });
+            if hex != "none" {
+                row(ui, tl!("Gap:"), |ui, name| {
+                    let out = NumberField::length(name.to_owned(), Bind::given(Some(num("hexGap"))), lengths).show(ui);
+                    edits.extend(out.events.committed().copied().flatten().map(|v| json!({ "hexGap": v })));
+                });
+            }
             for (key, label) in [("spaceX", tl!("Space X:")), ("spaceY", tl!("Space Y:"))] {
                 row(ui, label, |ui, name| {
                     let out = NumberField::length(name.to_owned(), Bind::given(Some(num(key))), lengths).show(ui);
@@ -1596,6 +1613,29 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(option(&panel, "shiftX"), json!(0.0), "one step undoes the shift alone");
         assert_eq!(option(&panel, "spaceX"), json!(4.0));
+    }
+
+    #[test]
+    fn the_hex_grid_sets_the_spacing_until_a_space_is_edited() {
+        let mut panel = panel();
+        panel.frame();
+        assert!(!panel.shows("Gap"));
+        panel.click("Hex Grid");
+        panel.click("Automatic");
+        assert_eq!(option(&panel, "hexGrid"), json!("auto"));
+        // The source is wider than it is tall, so its hexagons line up in columns.
+        assert_eq!((option(&panel, "shiftX"), option(&panel, "shiftY")), (json!(0.0), json!(50.0)));
+        panel.type_into("Gap", "2");
+        assert_eq!((option(&panel, "hexGap"), option(&panel, "spaceY")), (json!(2.0), json!(2.0)));
+        // One extent alone keeps the source's proportions.
+        panel.app().session.prefs.constrain_proportions = false;
+        panel.type_into("Extent W", "40");
+        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(20.0)));
+        assert_eq!(option(&panel, "hexGrid"), json!("auto"));
+        panel.type_into("Space X", "4");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(4.0)));
+        assert_eq!(option(&panel, "shiftY"), json!(50.0), "the rest of the spacing stays");
+        assert!(!panel.shows("Gap"));
     }
 
     #[test]
