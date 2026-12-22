@@ -541,9 +541,7 @@ impl MoveSnap {
         if let (Some(t), Some(b)) = (targets, self.edges) {
             if t.has_point_near(start + d, cx.snap_tol()) {
                 let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
-                if cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
-                    return (q - start, ov);
-                }
+                held_target = true;
                 d = q - start;
                 guides = ov;
             } else {

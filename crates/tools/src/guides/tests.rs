@@ -415,24 +415,29 @@ fn spacing_guides_resize_of_a_quarter_turned_box_spaces_the_edge_that_moves() {
 }
 
 /// With strokes that scale, the edges that line up are inside the box the handle drags and the far
-/// one moves a little too. A gap repeated from two other objects lands exactly, and equal gaps
-/// either side that the far edge would leave again are no snap.
+/// one moves a little too. A gap repeated from two other objects lands exactly, also when it is
+/// farther than equal gaps either side that the far edge would leave again, which are no snap.
 #[test]
 fn spacing_guides_resize_of_inner_edges_marks_only_gaps_that_hold() {
     use crate::bbox::scale_for_drag;
     let (inner, outer) = (Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(95.0, 95.0, 205.0, 205.0));
     let bx = OrientedBox::aligned(outer);
-    let drag = scale_for_drag(outer, Handle::Right, Point::new(202.9, 150.0), false, false);
-    let snap = |others: &[Rect]| resize_targets(inner, others).snap_scale_edges(&bx, Some((inner, false)), Handle::Right, drag, false, false, 4.0);
     let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    // The right edge of `inner` dragged to `x`, among `beside` and the objects `beyond`.
+    let snap = |x: f64, beyond: &[Rect]| {
+        let handle = Point::new(95.0 + 110.0 * (x - 95.0) / 105.0, 150.0);
+        let drag = scale_for_drag(outer, Handle::Right, handle, false, false);
+        let t = resize_targets(inner, &[&beside[..], beyond].concat());
+        let (a, ov) = t.snap_scale_edges(&bx, Some((inner, false)), Handle::Right, drag, false, false, 4.0);
+        (a.transform_rect_bbox(inner).x1, ov)
+    };
 
-    let (a, ov) = snap(&beside);
-    assert_eq!((a, ov.len()), (drag, 0), "{ov:?}");
-
-    let (a, ov) = snap(&[beside[0], beside[1], Rect::new(350.0, 70.0, 400.0, 230.0)]);
-    let out = a.transform_rect_bbox(inner);
-    assert!((out.x1 - 200.0).abs() < 1e-9, "50 pt from the next object, as the two beyond are: {out:?}");
-    assert!(!ov.is_empty());
+    let (x, ov) = snap(198.0, &[]);
+    assert!((x - 198.0).abs() < 1e-9 && ov.is_empty(), "{x}: {ov:?}");
+    for (from, beyond, to) in [(198.0, 350.0, 200.0), (200.9, 348.0, 202.0)] {
+        let (x, ov) = snap(from, &[Rect::new(beyond, 70.0, 400.0, 230.0)]);
+        assert!((x - to).abs() < 1e-9 && !ov.is_empty(), "as far from the next object as the one beyond it is: {x}, {ov:?}");
+    }
 }
 
 /// Preferences › Smart Guides › Display Options (#394): the colour, and Alignment Guides and

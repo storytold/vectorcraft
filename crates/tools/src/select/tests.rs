@@ -5164,6 +5164,27 @@ fn preferred_snap_targets_keep_exact_shift_alignment_with_guides_hidden() {
     assert!(guides.is_empty(), "{guides:?}");
 }
 
+/// A Shift-move with an anchor and a ruler guide in reach goes to the ruler guide, with the grid on
+/// as with it off.
+#[test]
+fn preferred_snap_targets_order_an_anchor_and_a_ruler_guide_as_without_the_grid() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 166.0));
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(163.0, 151.0, 260.0, 300.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { smart_guides: true, snap_to_point: true, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..c };
+        let (moved, _) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.2, 0.0), false);
+        assert!(moved_by(moved, (16.0, 0.0)), "grid {snap_to_grid}: {moved:?}");
+    }
+}
+
 /// With Smart Guides off, Snap to Point holds a Shift-move whose grabbed point is exactly on a
 /// ruler guide there, instead of handing it to the grid.
 #[test]

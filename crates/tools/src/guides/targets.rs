@@ -2371,37 +2371,40 @@ impl Targets {
     }
 
     /// The scale that carries the dragged edge of `to` from where the scale `n` puts it to equal
-    /// gaps along the page's x axis (`page_x`) or y axis, and those gaps. None where the box at
-    /// that scale does not have them, as when its other edge moves too.
+    /// gaps along the page's x axis (`page_x`) or y axis, and those gaps. Of the shifts within
+    /// `tol`, the nearest that keeps the edge on its side of the other one and leaves the box with
+    /// equal gaps wins; one may not, as when the other edge moves too.
     fn space_resized_axis(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<([f64; 2], Vec<[f64; 3]>)> {
         let axis = to.axis(page_x)?;
         let (edge, still) = to.edge(n, axis, page_x);
-        let (shift, _) = self.resize_shift(to.landed(n), page_x, edge < still, tol)?;
-        let f = (edge + shift - still) / (edge - still);
-        if !f.is_finite() || f <= 0.0 {
-            return None;
-        }
-        let mut m = n;
-        m[axis] *= f;
-        if to.proportional {
-            m[1 - axis] *= f;
-        }
+        let scale = |shift: f64| {
+            let f = (edge + shift - still) / (edge - still);
+            let mut m = n;
+            m[axis] *= f;
+            if to.proportional {
+                m[1 - axis] *= f;
+            }
+            (f.is_finite() && f > 0.0).then_some(m)
+        };
+        let holds = |shift: f64| scale(shift).is_some_and(|m| self.resize_gaps(to, m, page_x, tol).is_some());
+        let (shift, _) = self.resize_shift(to.landed(n), page_x, edge < still, tol, &holds)?;
+        let m = scale(shift)?;
         Some((m, self.resize_gaps(to, m, page_x, tol)?))
     }
 
     /// The equal gaps that the box of `to` already has at the scale `n`.
     fn resize_gaps(&self, to: &Resize, n: [f64; 2], page_x: bool, tol: f64) -> Option<Vec<[f64; 3]>> {
         let (edge, still) = to.edge(n, to.axis(page_x)?, page_x);
-        self.resize_shift(to.landed(n), page_x, edge < still, tol).filter(|(shift, _)| shift.abs() <= 1e-6).map(|(_, gaps)| gaps)
+        self.resize_shift(to.landed(n), page_x, edge < still, tol, &|shift| shift.abs() <= 1e-6).map(|(_, gaps)| gaps)
     }
 
     /// How far to move only the minimum (`moves_min`) or the maximum edge of the resized box `r`
     /// along one page axis for equal gaps, and the gaps then. Of the shifts within `tol`, the
-    /// nearest that keeps the edge on its side of the other one wins.
-    fn resize_shift(&self, r: Rect, page_x: bool, moves_min: bool, tol: f64) -> Option<(f64, Vec<[f64; 3]>)> {
+    /// nearest that keeps the edge on its side of the other one and that `accept` takes wins.
+    fn resize_shift(&self, r: Rect, page_x: bool, moves_min: bool, tol: f64, accept: &dyn Fn(f64) -> bool) -> Option<(f64, Vec<[f64; 3]>)> {
         let (lo, hi) = span(&r, page_x);
-        let keeps_side = |shift: f64| if moves_min { lo + shift < hi } else { hi + shift > lo };
-        self.spacing_shift(r, page_x, tol, Some(moves_min), Some(&keeps_side))
+        let fits = |shift: f64| (if moves_min { lo + shift < hi } else { hi + shift > lo }) && accept(shift);
+        self.spacing_shift(r, page_x, tol, Some(moves_min), Some(&fits))
     }
 }
 

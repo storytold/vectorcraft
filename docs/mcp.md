@@ -14763,7 +14763,9 @@ draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 Prioritize Snap Targets Over Grid (`preferSnapTargetsOverGrid`, off by default; its category is Smart Guides) lets nearby Snap to Point and Smart Guide targets take priority.
-The grid still applies when those targets are out of reach.
+The grid still applies when those targets are out of reach, and to a segment near only a construction guide through the point it leaves,
+which gives a direction and is no target. The Artboard tool, Snap to Glyph and `drawingSpacingGuides` do not use this preference: with
+Snap to Grid on, the Artboard tool snaps to the grid, and the other two are off.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
 (`restored: true`), which keep the grid they were saved with.
