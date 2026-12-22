@@ -21,6 +21,33 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
 }
 
 #[test]
+fn retype_menus_open_the_panel_without_converting_the_artwork() {
+    for context in [false, true] {
+        let mut app = crate::testing::windowed(app());
+        assert!(!has_command(&app, "ui.retype"), "the context menu needs a selection");
+        app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        assert!(menus::enabled(&app, "type.retype"));
+        let entries = if context {
+            menus::context_entries(&app)
+        } else {
+            let entries = menus::menu_entries(&app);
+            assert!(entries.iter().any(|e| e.path.first().is_some_and(|p| p == "Type") && e.command.as_deref() == Some("type.retype") && e.enabled));
+            entries.into_iter().filter(|e| e.path.first().is_some_and(|p| p == "Type")).collect()
+        };
+        let entry = entries.into_iter().find(|e| e.command.as_deref() == Some("ui.retype")).expect("the Retype panel command");
+        assert!(entry.enabled);
+        let st = app.session.active().unwrap();
+        let (before, selection) = (st.doc.clone(), st.selection.clone());
+        assert!(!crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+        assert!(crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.selection, selection);
+    }
+}
+
+#[test]
 fn a_selected_graph_offers_data() {
     let mut app = crate::testing::windowed(app());
     let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
