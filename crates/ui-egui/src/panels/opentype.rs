@@ -563,9 +563,9 @@ mod tests {
         let path = dir.join("Folder.ttf");
         std::fs::write(&path, &bytes).unwrap();
         let db = FontDb::global();
-        let app = selected_text();
-        let uid = app.session.active().unwrap().uid;
-        assert!(db.use_document_fonts(uid, db.read_unloaded_file(&path, u64::MAX).faces));
+        // Open documents count their font users from 1.
+        let user = u64::MAX;
+        assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces));
 
         let style = CharStyle { font_family: family.into(), features: vec![FILE_NO_LIGATURE.into()], ..Default::default() };
         let mut text = TextObject::point(craft_geom::Point::ZERO, "x", style);
@@ -574,7 +574,7 @@ mod tests {
         let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
         assert!(db.bind_file_fonts(&mut text, |_| Some(&blob)));
         let (features, _) = feature_reader()(&text, &text.runs[0].style);
-        db.release_document_fonts(uid);
+        db.release_document_fonts(user);
         assert!(!features.ligatures);
     }
 

@@ -2035,24 +2035,25 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
     };
     let file =
         carried_font_pdf(CARRIED_FONT_TEXT, None, &typed_document(postscript), &build(postscript, &['H', 'i']), &"400 ".repeat(95), postscript);
+    let _fonts = crate::adding_fonts();
     let dir = vectorcraft_testkit::temp_dir("import-font-folder-precedence");
-    let path = dir.join("Folder.ttf");
     let db = FontDb::global();
-    let mut owner = Session::new();
-    owner.add_document(Document::new(1.0, 1.0), None);
-    let uid = owner.active().unwrap().uid;
+    // Open documents count their font users from 1.
+    let user = u64::MAX;
     let opts = LoadOptions::default();
     let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
     for name in [postscript, "ImportFolderPrecedenceOther-Regular"] {
+        // Each font has a file of its own: Windows can refuse to write over a file just read.
+        let path = dir.join(format!("{name}.ttf"));
         std::fs::write(&path, build(name, &['x'])).unwrap();
-        assert!(db.use_document_fonts(uid, db.read_unloaded_file(&path, u64::MAX).faces));
+        assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces), "{name}");
         let page = super::pdfimport::import(&file, &opened, &opts, true);
         let editing = load_with("carried.ai", &file, &opts);
-        db.release_document_fonts(uid);
+        db.release_document_fonts(user);
 
         let page = page.unwrap().document;
         let editing = editing.unwrap();
-        assert!(editing.editing_data);
+        assert!(editing.editing_data, "{name}");
         for doc in [&page, &editing.doc] {
             let mut kept = false;
             doc.walk(|node| {
@@ -2062,8 +2063,8 @@ fn a_document_folder_face_does_not_discard_an_imported_subset() {
             });
             assert!(kept, "{name}");
         }
+        std::fs::remove_file(path).unwrap();
     }
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -3275,11 +3276,11 @@ fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
     let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 250.0, 700.0), 0.1);
     std::fs::write(&path, build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 300.0 }]).unwrap()).unwrap();
+    let _fonts = crate::adding_fonts();
     let db = FontDb::global();
-    let mut owner = Session::new();
-    owner.add_document(Document::new(1.0, 1.0), None);
-    let uid = owner.active().unwrap().uid;
-    assert!(db.use_document_fonts(uid, db.read_unloaded_file(&path, u64::MAX).faces));
+    // Open documents count their font users from 1.
+    let user = u64::MAX;
+    assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces));
     std::fs::remove_file(path).unwrap();
 
     load::initialize_file_threads(&mut doc, false, true);
@@ -3287,7 +3288,7 @@ fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
     let mut session = Session::new();
     session.add_document(doc, None);
     let fonts = session.execute("text.fonts", &json!({})).unwrap();
-    db.release_document_fonts(uid);
+    db.release_document_fonts(user);
 
     assert_eq!(actual, parts);
     let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == family).unwrap();
