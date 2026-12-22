@@ -789,6 +789,35 @@ impl ConfinedFolder {
         let other = !self.is_for(folder) && resolve(folder).is_ok_and(|given| !same(given));
         (!other).then_some(roots)
     }
+
+    /// [`ConfinedFolder::roots_for`] for a caller confined to `here`, whose roots found `folder` at
+    /// `given`, its links followed. The saved folder is compared as text, then looked up only where
+    /// `here` allows it. When it can't be compared, the roots hold `given` alone: the folder may be
+    /// this one, so links in it lead nowhere else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_within(
+        &self,
+        folder: &str,
+        given: &std::path::Path,
+        here: &crate::file_access::AutomationRoots,
+    ) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{Access, AutomationRoots, same_folder, same_path};
+        let roots = self.roots()?;
+        let real = std::path::Path::new(&self.real);
+        if self.is_for(folder) || same_path(given, real) {
+            return Some(roots);
+        }
+        let mut compared = true;
+        // A place that was not known when the folder was set has nothing to compare.
+        for saved in [real, std::path::Path::new(&self.folder)].into_iter().filter(|p| !p.as_os_str().is_empty()) {
+            match here.locate_saved(saved, Access::Read) {
+                Some(now) if same_folder(given, &now) => return Some(roots),
+                Some(_) => {}
+                None => compared = false,
+            }
+        }
+        (!compared).then(|| AutomationRoots::reading(given))
+    }
 }
 
 /// A value a script stored with `app.preferences`, with the type it was stored as. Two real

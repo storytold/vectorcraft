@@ -2354,18 +2354,18 @@ fn start_folder(s: &Session, folder: &str, record: Option<u64>) -> FolderPending
 ///
 /// The Additional Plug-ins Folder, when a caller confined to automation roots chose it, loads only
 /// the files inside it, whoever loads it and however `folder` names it: at startup, when the person
-/// loads it again, and under roots that hold more than the folder.
+/// loads it again, and under roots that hold more than the folder. Under roots the saved folder is
+/// looked up only inside them ([`crate::ConfinedFolder::roots_within`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
-    let here = crate::file_access::current();
-    // Roots that refuse the folder itself refuse it in their own words, before it is looked up.
-    if here.as_ref().is_some_and(|here| here.check(folder, crate::file_access::Access::Read).is_err()) {
-        return start_folder_files_here(s, folder, only, record);
-    }
-    let chosen = s.prefs.plugins_folder_confined.as_ref().and_then(|c| c.roots_for(folder));
-    let roots = match (chosen, here) {
-        (Some(chosen), Some(here)) => Some(chosen.intersect(&here)),
-        (chosen, _) => chosen,
+    let saved = s.prefs.plugins_folder_confined.as_ref();
+    let roots = match crate::file_access::current() {
+        None => saved.and_then(|c| c.roots_for(folder)),
+        Some(here) => match here.check_resolved(folder, crate::file_access::Access::Read) {
+            Ok(given) => saved.and_then(|c| c.roots_within(folder, &given, &here)).map(|chosen| chosen.intersect(&here)),
+            // Roots that refuse the folder itself refuse it in their own words.
+            Err(_) => return start_folder_files_here(s, folder, only, record),
+        },
     };
     crate::file_access::confine(roots.as_ref(), || start_folder_files_here(s, folder, only, record))
 }

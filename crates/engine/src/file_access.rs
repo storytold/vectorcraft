@@ -71,6 +71,57 @@ impl Root {
             .map_err(|e| format!("cannot open the automation {kind} root `{}`: {e}", path.display()))?;
         Ok(Self { shown: crate::cmd::findfiles::plain(resolved.clone()), resolved })
     }
+
+    /// Walks the absolute `path` down from this folder, written `written` in it, to its first link.
+    /// `None` when `path` isn't inside the folder, something in it doesn't exist, or a link has taken
+    /// the place of the folder or of one above it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn walk(&self, path: &Path, written: &Path) -> Option<Walked> {
+        let mut parts = path.components();
+        if !written.components().all(|r| parts.next().is_some_and(|p| same_component(p, r))) {
+            return None;
+        }
+        // A link put in the folder's place, or above it, since it was granted leads elsewhere.
+        let above: Vec<&Path> = self.resolved.ancestors().collect();
+        for folder in above.into_iter().rev() {
+            note_lookup(folder);
+            if std::fs::symlink_metadata(folder).ok()?.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let mut at = self.resolved.clone();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::Normal(name) => at.push(name),
+                // No link leads to `at`, so its parent is the folder that holds it.
+                Component::ParentDir if at != self.resolved => {
+                    at.pop();
+                    continue;
+                }
+                _ => return None,
+            }
+            note_lookup(&at);
+            let found = std::fs::symlink_metadata(&at).ok()?;
+            if found.file_type().is_symlink() {
+                let target = std::fs::read_link(&at).ok()?;
+                return Some(Walked::Link(at.parent()?.join(target).join(parts.as_path())));
+            }
+            // Nothing is below a file, not even its parent folder as `..`.
+            if !found.is_dir() && parts.clone().next().is_some() {
+                return None;
+            }
+        }
+        Some(Walked::Place(at))
+    }
+}
+
+/// How far [`Root::walk`] came.
+#[cfg(not(target_arch = "wasm32"))]
+enum Walked {
+    /// To the end: the path has no link.
+    Place(PathBuf),
+    /// To a link: the path with the link's target in its place, not looked up.
+    Link(PathBuf),
 }
 
 impl AutomationRoots {
@@ -141,6 +192,24 @@ impl AutomationRoots {
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         let roots = self.of(access);
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+    }
+
+    /// Where `path`, saved by an earlier caller, is with its links followed, when these roots allow
+    /// looking it up. It is walked one name at a time, and a link is read, not opened: `None` when
+    /// the path, or a link in it, leads outside the roots, or when something in it doesn't exist. No
+    /// place outside the roots is asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn locate_saved(&self, path: &Path, access: Access) -> Option<PathBuf> {
+        /// The links followed at most, as many as Linux follows.
+        const MAX_LINKS: usize = 40;
+        let mut path = std::path::absolute(path).ok()?;
+        for _ in 0..=MAX_LINKS {
+            match self.of(access).iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
+                Walked::Place(place) => return Some(place),
+                Walked::Link(next) => path = next,
+            }
+        }
+        None
     }
 
     /// The folders of the kind `access`, as people read them.
@@ -784,6 +853,7 @@ pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
         return Err(format!("automation path rejected: {why}: {path}"));
     }
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
+    note_lookup(&absolute);
     // The names below the nearest existing folder, last first.
     let mut missing: Vec<OsString> = vec![];
     let mut at = absolute.as_path();
@@ -837,7 +907,39 @@ pub(crate) fn path_inside(path: &Path, root: &Path) -> bool {
 /// exist with one identity: the device and inode on Unix, the volume and file index on Windows.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
-    (inside(a, b) && inside(b, a)) || same_identity(a, b)
+    if same_path(a, b) {
+        return true;
+    }
+    note_lookup(a);
+    note_lookup(b);
+    same_identity(a, b)
+}
+
+/// Are `a` and `b`, both with their links followed, one path? Neither is looked up.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    inside(a, b) && inside(b, a)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The paths [`resolve`], [`same_folder`] and [`AutomationRoots::locate_saved`] asked the file
+    /// system about on this thread.
+    static LOOKUPS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes for the tests that the file system is asked about `path`.
+fn note_lookup(path: &Path) {
+    #[cfg(test)]
+    LOOKUPS.with(|l| l.borrow_mut().push(path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+/// The paths looked up on this thread since this was last called.
+#[cfg(test)]
+pub(crate) fn take_lookups() -> Vec<PathBuf> {
+    LOOKUPS.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
 #[cfg(unix)]
@@ -1624,6 +1726,49 @@ mod tests {
         // The tests' working directory is the crate's folder: not inside the roots.
         assert!(roots.check("a.svg", Access::Read).unwrap_err().contains("outside the read root"));
         assert!(roots.check("", Access::Read).unwrap_err().contains("path is empty"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A saved path is found inside the roots however it is written, a relative one included.
+    #[test]
+    fn a_saved_path_is_located_inside_the_roots() {
+        // The tests' working directory is the crate's folder.
+        let roots = AutomationRoots::new(&[Path::new(".")], &[]).unwrap().unwrap();
+        let src = std::fs::canonicalize("src").unwrap();
+        assert_eq!(roots.locate_saved(Path::new("src"), Access::Read), Some(src.clone()), "relative");
+        assert_eq!(roots.locate_saved(&src, Access::Read), Some(src.clone()), "resolved");
+        assert_eq!(roots.locate_saved(&Path::new("src").join("..").join("src"), Access::Read), Some(src), "with a parent part");
+        for path in ["", "..", "no-such-folder"] {
+            assert_eq!(roots.locate_saved(Path::new(path), Access::Read), None, "{path:?}");
+        }
+    }
+
+    /// Links that stay inside the roots are followed; one that leads out, and a link to itself, are not.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_path_follows_links_inside_the_roots_only() {
+        use std::os::unix::fs::symlink;
+        let (base, roots) = folders("saved-links");
+        let root = std::fs::canonicalize(base.join("in")).unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        symlink("sub", root.join("near")).unwrap();
+        symlink("../near", root.join("sub/back")).unwrap();
+        symlink(root.join("sub/back"), root.join("far")).unwrap();
+        symlink(base.join("outside"), root.join("door")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        for link in ["near", "sub/back", "far"] {
+            let found = roots.locate_saved(&root.join(link).join("deep"), Access::Read);
+            assert_eq!(found, Some(root.join("sub/deep")), "{link}");
+        }
+        for link in ["door", "loop"] {
+            assert_eq!(roots.locate_saved(&root.join(link), Access::Read), None, "{link}");
+        }
+        assert_eq!(roots.locate_saved(&root.join("a.svg/../sub"), Access::Read), None, "through a file");
+        // A link takes the root's place.
+        std::fs::create_dir_all(base.join("in2/sub")).unwrap();
+        std::fs::rename(&root, base.join("was")).unwrap();
+        symlink(base.join("in2"), &root).unwrap();
+        assert_eq!(roots.locate_saved(&root.join("sub"), Access::Read), None, "the root is now a link");
         let _ = std::fs::remove_dir_all(base);
     }
 

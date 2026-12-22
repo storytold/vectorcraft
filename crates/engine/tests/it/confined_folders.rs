@@ -135,6 +135,71 @@ fn a_plugins_folder_a_confined_client_set_follows_no_link_out_after_a_restart() 
     }
 }
 
+/// The saved plug-in folder's path is a link that now leads to another folder: a confined client
+/// can't load that folder under its own name either, as the preference leads to it.
+#[cfg(unix)]
+#[test]
+fn a_confined_client_does_not_load_the_folder_a_saved_link_now_leads_to() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("confined-link-moved");
+    let base = std::fs::canonicalize(&*dir).unwrap();
+    let (first, second, link) = (base.join("first"), base.join("second"), base.join("link"));
+    for folder in [&first, &second] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let id = "test.confined.relinked";
+    std::fs::write(second.join("relinked.wasm"), plugin(id)).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+
+    let mut s = Session::new();
+    set_confined(&mut s, &base, "pluginsFolder", &link.to_string_lossy());
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    let roots = AutomationRoots::new(&[&base], &[]).unwrap();
+    for name in [&link, &second] {
+        let loaded = confine(roots.as_ref(), || s.execute("plugin.reload", &json!({"path": name})));
+        assert!(loaded.is_err(), "loaded as {}", name.display());
+        assert!(registry::get(id).is_none(), "{}", name.display());
+    }
+    set(&mut s, "pluginsFolder", "");
+}
+
+/// A confined client that loads a plug-in folder while the saved one is outside its roots can't have
+/// the two compared: links in the folder are not followed out of it. Under roots that hold both
+/// folders they are compared, and a link to a file inside the roots is followed.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_compared_with_the_saved_one_follows_no_link_out() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("confined-folder-uncompared");
+    let base = std::fs::canonicalize(&*dir).unwrap();
+    let (root, saved_root) = (base.join("in"), base.join("out"));
+    let (mine, shelf, saved) = (root.join("mine"), root.join("shelf"), saved_root.join("saved"));
+    for folder in [&mine, &shelf, &saved] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (own, other) = ("test.confined.mine", "test.confined.shelf");
+    std::fs::write(mine.join("own.wasm"), plugin(own)).unwrap();
+    std::fs::write(shelf.join("other.wasm"), plugin(other)).unwrap();
+    std::os::unix::fs::symlink(shelf.join("other.wasm"), mine.join("link.wasm")).unwrap();
+    let installed = || [own, other].map(|id| registry::get(id).is_some());
+
+    let mut s = Session::new();
+    set_confined(&mut s, &saved_root, "pluginsFolder", &saved.to_string_lossy());
+    let mut reload = |root: &Path| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || s.execute("plugin.reload", &json!({"path": mine}))).unwrap();
+    };
+    reload(&root);
+    assert_eq!(installed(), [true, false], "the saved folder is outside the roots");
+    reload(&base);
+    assert_eq!(installed(), [true, true], "the saved folder is another one inside the roots");
+    set(&mut s, "pluginsFolder", "");
+    for id in [own, other] {
+        registry::remove(id);
+    }
+}
+
 /// A folder a confined client set is not read in a later session once its path leads to another
 /// place than when it was set. Preferences saved without the record of who set a folder, as earlier
 /// versions saved them, load and read it.

@@ -1212,8 +1212,11 @@ the suite) keep the agent to the folders you give it:
   or `pluginsFolder` set under roots stays confined after a restart of the desktop app: only fonts and plug-ins inside
   the folder are read, not ones that links in it lead to elsewhere, and nothing is read when the preferences load and the
   folder's path leads outside where it was set. `plugin.reload` and `plugin.retry` keep to this however the folder's path
-  is written. Nothing is read either when another window or an earlier version saved a different folder, so that the
-  preferences don't show who set it. Clearing the preference and setting it again without roots lifts this. The app's own folders
+  is written. Under roots, the saved folder is looked up only inside them; while the two folders can't be compared, a
+  loaded folder's links are not followed out of it. Nothing is read either when the saved record names a different folder,
+  as after another window or an earlier version saved one, so that the preferences don't show who set it. A folder without
+  a record, as earlier versions saved it, is read as before. To lift this, clear the field in Preferences, choose OK, and
+  then set the folder again; typing the same path again before choosing OK changes nothing. The app's own folders
   (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts folder) are not
   confined. These commands that act on a file there are confined: `stroke.arrowheads.edit` and
   `stroke.arrowheads.reload` refuse an arrowheads file outside the read roots, and `stroke.arrowheads.list` gives its
