@@ -321,6 +321,39 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Copy the file of `face` into the package's Fonts folder, once → its path in the package, or why
+    /// it isn't copied. A document's own font is copied only when a file of it may be read; so is a
+    /// face released since it was found.
+    fn copy_font(&mut self, db: &vectorcraft_text::FontDb, face: Option<&vectorcraft_text::FontFace>) -> std::result::Result<&str, &'static str> {
+        let f = face.ok_or("not available on this computer")?;
+        let readable = |path: &Path| !path.as_os_str().is_empty() && crate::file_access::check_read(&path.to_string_lossy()).is_ok();
+        let copies = db.document_face_paths(f.id());
+        let installed = copies.is_none() && db.face_by_id(f.id()).is_some();
+        if !installed && !f.path().is_some_and(readable) && !copies.iter().flatten().any(|path| readable(path)) {
+            return Err("the document font file is outside the allowed read scope");
+        }
+        if !f.embeddable() {
+            return Err("its licence doesn't allow embedding");
+        }
+
+        let data = f.file_data();
+        // The hash narrows the search. Matching bytes share one copy.
+        let copies = self.font_entries.entry(hash_bytes(data)).or_default();
+        let index = match copies.iter().copied().find(|&i| self.entries[i].1.as_slice() == data) {
+            Some(i) => i,
+            None => {
+                let file = packaged_name(f.path(), &f.family, &f.style, data);
+                let file = free_name(&file, &mut self.font_names);
+                let i = self.entries.len();
+                self.entries.push((format!("Fonts/{file}"), data.to_vec()));
+                copies.push(i);
+                self.fonts += 1;
+                i
+            }
+        };
+        Ok(&self.entries[index].0)
+    }
+
     /// Collects the files `doc` links. `by_name`: `doc` is a placed `.ai` or EPS file's editing
     /// data, whose links are not rewritten, so its copy finds them by name beside it. `lookup`: the
     /// document whose links (with the same paths as `doc`'s) are looked for, and where from, when
@@ -503,31 +536,13 @@ impl<'a> Collector<'a> {
                     Some((f, vectorcraft_text::FontMatch::Style)) => format!(" (shown in {} {})", f.family, f.style),
                     _ => String::new(),
                 };
-                let reason = match resolved {
-                    Some((f, _)) if f.embeddable() => {
-                        let data = f.file_data();
-                        // The hash narrows the search. Matching bytes share one copy.
-                        let copies = self.font_entries.entry(hash_bytes(data)).or_default();
-                        let index = match copies.iter().copied().find(|&i| self.entries[i].1.as_slice() == data) {
-                            Some(i) => i,
-                            None => {
-                                let file = packaged_name(f.path(), &f.family, &f.style, data);
-                                let file = free_name(&file, &mut self.font_names);
-                                let i = self.entries.len();
-                                self.entries.push((format!("Fonts/{file}"), data.to_vec()));
-                                copies.push(i);
-                                self.fonts += 1;
-                                i
-                            }
-                        };
-                        lines.push(format!("{font}{shown} → {}", self.entries[index].0));
-                        continue;
+                match self.copy_font(db, resolved.as_ref().map(|(f, _)| f.as_ref())) {
+                    Ok(path) => lines.push(format!("{font}{shown} → {path}")),
+                    Err(reason) => {
+                        lines.push(format!("{font}{shown}: {reason}, not copied"));
+                        self.skipped.push(json!({ "font": font, "reason": reason }));
                     }
-                    Some(_) => "its licence doesn't allow embedding",
-                    None => "not available on this computer",
-                };
-                lines.push(format!("{font}{shown}: {reason}, not copied"));
-                self.skipped.push(json!({ "font": font, "reason": reason }));
+                }
             }
             lines.push(String::new());
         }

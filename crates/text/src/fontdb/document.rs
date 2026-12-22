@@ -90,6 +90,11 @@ impl FontDb {
         self.read_documents().iter().any(|held| held.face.id == id)
     }
 
+    /// The paths of the copies documents use for face `id`, if it is a document face.
+    pub fn document_face_paths(&self, id: u32) -> Option<Vec<PathBuf>> {
+        self.read_documents().iter().find(|held| held.face.id == id).map(|held| held.users.values().cloned().collect())
+    }
+
     /// Whether any document faces are available.
     pub fn has_document_faces(&self) -> bool {
         !self.read_documents().is_empty()

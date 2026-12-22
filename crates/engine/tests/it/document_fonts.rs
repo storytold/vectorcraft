@@ -394,6 +394,43 @@ fn package_and_pdf_see_the_fonts_a_document_uses_from_beside_it() {
     assert!(widths.embedded().any(|name| name == "BesidePrintSans-Regular"));
 }
 
+#[test]
+fn a_prepared_package_skips_another_documents_font_outside_its_read_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let family = "Beside Restricted Package Sans";
+    let dir = TempDir::new("beside-restricted-package");
+    let bytes = font(family, "Version 1.000");
+    let (_, source) = package(&dir, "source", family, &[("Private.ttf", &bytes)]);
+    let (allowed, drawing) = package(&dir, "allowed", family, &[]);
+    let mut s = Session::new();
+    open(&mut s, &source);
+    s.execute("document.open", &json!({"path": drawing})).unwrap();
+    assert_eq!(status(&mut s, family), "exact");
+
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    let params = json!({"report": false});
+    let job = confine(Some(&roots), || s.prepare_package(&params)).unwrap();
+    let reply = job.write(&mut |_, _| Ok(())).unwrap();
+    assert_eq!(reply["fonts"], 0, "{reply}");
+    assert_eq!(reply["files"], json!(["doc.vectorcraft"]));
+    assert_eq!(
+        reply["skippedFonts"],
+        json!([{"font": format!("{family} Regular"), "reason": "the document font file is outside the allowed read scope"}])
+    );
+    let reply = s.prepare_package(&params).unwrap().write(&mut |_, _| Ok(())).unwrap();
+    assert_eq!(reply["fonts"], 1, "{reply}");
+
+    let copy = allowed.join("Fonts/Copy.ttf");
+    std::fs::write(&copy, &bytes).unwrap();
+    confine(Some(&roots), || s.execute("text.useDocumentFonts", &json!({}))).unwrap();
+    assert_eq!(files(&mut s), [copy]);
+    let job = confine(Some(&roots), || s.prepare_package(&params)).unwrap();
+    let reply = job.write(&mut |_, _| Ok(())).unwrap();
+    assert_eq!(reply["fonts"], 1, "{reply}");
+    assert_eq!(reply["skippedFonts"], json!([]));
+}
+
 /// Reverted, the document keeps the fonts; so does a batch that fails after it closed the document.
 #[test]
 fn a_revert_and_a_failed_batch_keep_the_fonts() {
