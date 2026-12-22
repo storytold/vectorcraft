@@ -761,7 +761,8 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         && let Some(dialogs) = app.dialogs()
     {
         let key = request.key.clone();
-        let picker = ColorPickerDialog::from_request(request).swatch_view(super::color_picker::swatch_view(app));
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None);
         let picker = dialogs.with(|host| host.open(picker));
         app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id) });
     }
@@ -901,6 +902,45 @@ mod tests {
             assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
             panel.app().run("edit.undo", json!({})).unwrap();
             assert_eq!(panel.app().session.active().unwrap().doc, original);
+        }
+    }
+
+    /// Line Color's picker, opened from the Properties panel and from Dimension Tool Options, draws an out-of-gamut
+    /// swatch of a CMYK document as its nearest CMYK color.
+    #[test]
+    fn line_color_pickers_draw_a_cmyk_documents_swatches_as_they_print() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            properties_section(app, ui);
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::super::host::pump(app, ui.ctx());
+            super::super::color_picker::pump(app, ui.ctx());
+        }
+
+        for options in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].clone();
+            let selected = if options { json!([]) } else { json!([made]) };
+            app.run("select.set", json!({"ids": selected})).unwrap();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 1400.0));
+            if options {
+                open(&mut panel.app()).unwrap();
+                panel.frame();
+            }
+            panel.click("Line Color");
+            panel.frame();
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(StackDialog::id)).expect("the Color Picker opens");
+            dialogs.with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+            panel.frame();
+            panel.frame();
+            assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
         }
     }
 

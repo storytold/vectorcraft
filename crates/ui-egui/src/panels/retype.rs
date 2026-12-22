@@ -107,7 +107,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::new(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.")).shade(Shade::Muted).show(ui);
     }
     if !view.searched {
-        Text::new(tl!("Select outlined text, then Find Matching Fonts.")).shade(Shade::Muted).show(ui);
+        Text::new(tl!("Select outlined text or an image, then Find Matching Fonts.")).shade(Shade::Muted).show(ui);
     } else if view.fonts.is_empty() {
         Text::new(tl!("No font matches the selected shapes.")).shade(Shade::Muted).show(ui);
     } else {
@@ -242,7 +242,7 @@ fn list(v: &View) -> Value {
 }
 
 /// `retype.find {more?, installed?}`: show the panel and list the first ten fonts matching the
-/// selected outlined text (with `installed` false, the loaded fonts only), or with `more` add the
+/// selected outlined text or placed-image lettering (with `installed` false, the loaded fonts only), or with `more` add the
 /// next five the last search found, whatever is selected now → what `retype.list` returns. The
 /// list stays as it was when the search fails.
 fn find(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {

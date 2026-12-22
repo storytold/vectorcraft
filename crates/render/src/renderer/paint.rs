@@ -32,6 +32,21 @@ impl Renderer {
         ctx.stroke_path(&screen);
     }
 
+    /// Fill effected geometry within the existing visible band when its valid device bounds
+    /// extend far beyond the view. The caller has already set paint and fill rule from the
+    /// original geometry.
+    pub(crate) fn fill_effect_path(ctx: &mut RenderContext, f: &Frame, bp: &BezPath) {
+        let control = bp.control_box();
+        if crate::node_checks::device_bounds(f.view.transform_rect_bbox(control)) && guard::needs_cut(control, f.view) {
+            #[cfg(test)]
+            SHAPES_CUT.with(|count| count.set(count.get() + 1));
+            let clipped = guard::clip_fill(bp, guard::band(f.visible, 0.0), cut_tolerance(f));
+            ctx.fill_path(&clipped);
+        } else {
+            ctx.fill_path(bp);
+        }
+    }
+
     /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
     /// glyph of live type ([`Self::outline_type`]). Both paths use the band without stroke reach
     /// when the shape extends far past the view.
