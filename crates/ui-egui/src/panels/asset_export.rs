@@ -97,11 +97,15 @@ pub(crate) fn doc_panel(app: &mut VectorcraftApp) -> Option<&mut AssetExportDoc>
     Some(app.ui.asset_export_panel.docs.entry(uid).or_default())
 }
 
+/// The asset IDs held in a document's panel selection.
+fn held_selection(app: &VectorcraftApp, uid: u64) -> &[u64] {
+    app.ui.asset_export_panel.docs.get(&uid).map(|d| d.selection.items.as_slice()).unwrap_or_default()
+}
+
 /// The assets selected in the panel that are still in the document.
 pub(crate) fn selected(app: &VectorcraftApp) -> Vec<u64> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let held = app.ui.asset_export_panel.docs.get(&st.uid).map(|d| d.selection.items.as_slice()).unwrap_or_default();
-    held.iter().copied().filter(|id| st.doc.asset(*id).is_some()).collect()
+    held_selection(app, st.uid).iter().copied().filter(|id| st.doc.asset(*id).is_some()).collect()
 }
 
 /// A selection of exactly `ids`.
@@ -206,8 +210,8 @@ impl DisplayOrder<u64> for Assets<'_> {
 impl ItemSource<u64> for Assets<'_> {}
 
 /// The tile of asset `id`: its art, name, and a 3D badge for a 3D asset.
-fn tile(st: &DocState, id: u64) -> Tile<'_> {
-    let Some(a) = st.doc.asset(id) else { return Tile::new("") };
+fn tile(st: &DocState, id: u64, at: usize) -> Tile<'_> {
+    let Some(a) = st.doc.assets.get(at).filter(|a| a.id == id).or_else(|| st.doc.asset(id)) else { return Tile::new("") };
     let mut tile = Tile::new(a.name.clone())
         .tooltip(TooltipSpec::new(format!("{}\n{}", a.name, tl!("Double-click to rename"))))
         .thumb(ThumbAspect::SQUARE, move |cx, r| paint_thumb(&cx.painter, (st.uid, st.revision), &st.doc, a, r));
@@ -666,7 +670,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 let items = Assets(&st.doc.assets);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
-                let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
+                let out = grid.show_items(ui, &items, &mut |id, item| tile(st, *id, item.at));
                 opener = Some(out.response.response.clone());
                 events = out.response.events;
             })
@@ -849,17 +853,23 @@ fn shared_settings(app: &VectorcraftApp) -> Value {
     Value::Object(settings)
 }
 
+/// All assets of the active document, in panel order.
+fn all_assets(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.active().map(|st| st.doc.assets.iter().map(|a| a.id).collect()).unwrap_or_default()
+}
+
 /// The selected assets, else all of them.
-fn sel_or_all(sel: &[u64], all: &[u64]) -> Vec<u64> {
-    if sel.is_empty() { all.to_vec() } else { sel.to_vec() }
+fn selected_or_all(app: &VectorcraftApp) -> Vec<u64> {
+    let sel = selected(app);
+    if sel.is_empty() { all_assets(app) } else { sel }
 }
 
 /// What the panel menu's rows and commands read from the active document.
 struct Facts {
     uid: u64,
     has_art: bool,
-    all: Vec<u64>,
-    sel: Vec<u64>,
+    has_assets: bool,
+    has_selected: bool,
     subfolders: bool,
     open_location: bool,
     /// The format Format Settings opens on.
@@ -883,8 +893,8 @@ impl Facts {
         Some(Facts {
             uid: st.uid,
             has_art: !st.selection.is_empty(),
-            all: st.doc.assets.iter().map(|a| a.id).collect(),
-            sel: selected(app),
+            has_assets: !st.doc.assets.is_empty(),
+            has_selected: held_selection(app, st.uid).iter().any(|id| st.doc.asset(*id).is_some()),
             subfolders: subfolders_on(saved),
             open_location: open_location(saved),
             format: screen_formats::settings_format(&screen_saved_rows(saved).0),
@@ -937,8 +947,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         let state = match (&facts, row) {
             (None, _) => CommandState::new().enabled(false),
             (Some(f), "add" | "add3D") => CommandState::new().enabled(f.has_art),
-            (Some(f), "selectAll") => CommandState::new().enabled(!f.all.is_empty()),
-            (Some(f), "remove") => CommandState::new().enabled(!f.sel.is_empty()),
+            (Some(f), "selectAll") => CommandState::new().enabled(f.has_assets),
+            (Some(f), "remove") => CommandState::new().enabled(f.has_selected),
             (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
             (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
             (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
@@ -980,7 +990,7 @@ fn menu_label(row: &str) -> &'static str {
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let name = id.strip_prefix(PREFIX)?;
     let Some(f) = Facts::of(app) else { return Some(Err(tl!("No document").to_string())) };
-    let (uid, targets) = (f.uid, sel_or_all(&f.sel, &f.all));
+    let uid = f.uid;
     let done: Result<(), String> = match name {
         "add" => {
             collect(app, None, !params["multiple"].as_bool().unwrap_or(false));
@@ -988,18 +998,22 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         }
         "add3D" => add_3d(app, None),
         "selectAll" => {
-            select(app, f.all);
+            let all = all_assets(app);
+            select(app, all);
             Ok(())
         }
         "remove" => {
-            remove_selected(app, &f.sel);
+            let sel = selected(app);
+            remove_selected(app, &sel);
             Ok(())
         }
         "exportForScreens" => {
+            let targets = selected_or_all(app);
             open_export_for_screens_assets(app, Some(&targets));
             Ok(())
         }
         "formatSettings" => {
+            let targets = selected_or_all(app);
             format_settings(app, &targets, f.format);
             Ok(())
         }
