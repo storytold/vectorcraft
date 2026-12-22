@@ -457,7 +457,7 @@ impl PluginDialog {
             Opened::Filter { doc, .. } => *doc,
             Opened::Export { document, .. } => document.map(|(uid, _)| uid),
             Opened::Generate { edit, .. } => edit.as_ref().and_then(|target| target.doc),
-            Opened::Import { .. } => None,
+            Opened::Import { .. } | Opened::Tool { .. } => None,
         }?;
         Some((self.id, uid))
     }
