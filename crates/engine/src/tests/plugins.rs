@@ -8731,6 +8731,7 @@ fn recorded_filter_selection_uses_current_ids() {
     let mut action = journal;
     crate::command_sets::strip_replay_only("plugin.run", &mut action);
     run(&mut s, "select.set", selected);
+    assert_eq!(s.replay("plugin.run", &json!({"id": id, "ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
     assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
 
     let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});

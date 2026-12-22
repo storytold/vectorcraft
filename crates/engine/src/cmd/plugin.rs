@@ -323,7 +323,8 @@ impl FilterRun {
             Some(_) if !m.params.iter().any(|(name, _)| name == "useSelection") => return Err(bad(c, "useSelection requires params")),
             _ => false,
         };
-        let scope = if ids.is_some() || use_selection { InputScope::Selection } else { declared };
+        let saved_selection = command.is_none() && super::SAVED_STEP.get() && p.get("ids").is_some_and(Value::is_null);
+        let scope = if ids.is_some() || use_selection || saved_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
         let inputs = if scope.is_selection() {
             let selected = match ids {
