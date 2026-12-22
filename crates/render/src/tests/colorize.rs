@@ -1942,6 +1942,80 @@ fn solo_plate_filtered_brush_guides_keep_cache_passes_apart() {
     );
 }
 
+/// A dynamic symbol instance paints an object of its symbol with a pattern, or paints a brushed
+/// stroke, that draws marks: in the raster of an effect around the instance they keep their color.
+#[test]
+fn solo_plate_marks_in_the_paints_of_a_dynamic_instance_keep_their_color() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Effect, Symbol, SymbolOverride};
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let fill = |name: &str| SymbolOverride { fill: Some(pattern_paint(name)), ..Default::default() };
+    let stroke = |paint: Paint| SymbolOverride { stroke: Some(paint), ..Default::default() };
+    let cases = [
+        ("fill with a missing pattern", fill("Missing")),
+        ("fill of the whole art", fill("Missing")),
+        ("fill with a marked pattern", fill("Marked")),
+        ("stroke", stroke(pattern_paint("Missing"))),
+        ("character fill", fill("Missing")),
+        ("character stroke", stroke(pattern_paint("Missing"))),
+        ("brushed stroke", stroke(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))),
+    ];
+    for (case, change) in cases {
+        let mut doc = cyan_page_with_marked_pattern((80.0, 40.0), (20, 20));
+        // Only the marks can leave anything on the Cyan plate.
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
+        let part = if case.starts_with("character") {
+            let style = CharStyle { size: 40.0, ..Default::default() };
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 34.0), "H", style))))
+        } else if case == "brushed stroke" {
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default());
+            if let NodeKind::Path { guide, .. } = &mut art.kind {
+                *guide = true;
+            }
+            let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Guides".into(), kind }]);
+            let mut appearance = Appearance::basic(Paint::None, Paint::None, 1.0);
+            appearance.stroke_mut().unwrap().brush = Some("Guides".into());
+            Node::path(doc.alloc_id(), shapes::line((15.0, 20.0).into(), (65.0, 20.0).into()), appearance)
+        } else {
+            let rect = shapes::rectangle(Rect::new(10.0, 10.0, 70.0, 30.0));
+            Node::path(doc.alloc_id(), rect, Appearance::basic(white.clone(), Paint::None, 8.0))
+        };
+        let (art, path) = if case == "fill of the whole art" {
+            (part, vec![])
+        } else {
+            let rect = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 40.0));
+            let card = Node::path(doc.alloc_id(), rect, Appearance::basic(white.clone(), Paint::None, 0.0));
+            (Node::group(doc.alloc_id(), vec![Arc::new(card), Arc::new(part)]), vec![1])
+        };
+        doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art: Arc::new(art) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path, ..change });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let opts = RenderOptions {
+            artboards: true,
+            color_single_plate: true,
+            mark_undecoded_images: true,
+            guide: ([0; 3], false),
+            ..separations(&["Cyan"])
+        };
+        let mut renderer = Renderer::new();
+        for frame in ["first", "cached"] {
+            let shown = renderer.render(&doc, 80, 40, Affine::IDENTITY, &opts);
+            let pixels = shown.pixels.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[0] < 220), "{case}: the marks show in the {frame} frame");
+            for &[r, g, b, _] in pixels {
+                let tint = r.max(g).max(b) - r.min(g).min(b);
+                assert!(tint <= 4, "{case}: the marks take no ink color in the {frame} frame: {r}, {g}, {b}");
+            }
+        }
+    }
+}
+
 #[test]
 fn solo_plate_inner_screen_guides_leave_group_artwork_unchanged() {
     let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
