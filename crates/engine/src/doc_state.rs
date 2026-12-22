@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
@@ -303,9 +301,9 @@ pub struct DocState {
     /// The document's use of fonts from the files that came with it ([`cmd::documentfonts`]); the
     /// copies of an open document share it. Not saved.
     pub(crate) document_fonts: Option<Arc<cmd::documentfonts::DocumentFonts>>,
-    /// The last Fonts folder whose search for missing fonts completed without a search limit
+    /// The folder, fonts, and versions from the last completed search for missing fonts
     /// ([`cmd::documentfonts`]). Not saved.
-    pub looked_for_document_fonts: Option<PathBuf>,
+    pub(crate) looked_for_document_fonts: Option<Arc<cmd::documentfonts::CompletedSearch>>,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -600,9 +598,9 @@ impl SameContent {
 }
 
 impl DocState {
-    /// Keep the fonts loaded for this document alive while a snapshot uses them.
+    /// Keep the document fonts used by this document alive while a snapshot uses them.
     pub fn document_fonts(&self) -> Option<Arc<cmd::documentfonts::DocumentFonts>> {
-        self.document_fonts.clone()
+        cmd::documentfonts::snapshot_fonts(self)
     }
 
     /// The document on the current history row, before any interaction preview.

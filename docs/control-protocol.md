@@ -920,8 +920,8 @@ empty), `state` (empty, `searching`, `done`, `stopped` or `failed`), `search` (t
 `chosen` (the files to add; a font's first file is chosen when the search finds it). Its buttons are Find Fonts and
 Close, with Search Fonts Folder, Find in Folder… and, once files are found, Add Fonts in the dialog.
 `canUseForDocument` (read only) is true where the dialog also has Use for This Document: there is a searchable `Fonts`
-folder next to the document. The button is hidden when that folder is the last one whose search completed
-without being cut short by a search limit.
+folder next to the document. The button is hidden when the last completed search was in that folder and covered all
+the fonts and versions the document now needs to look for.
 `ui.dialog.set {field: "useForDocument", value: true}` then
 `ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
 open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that

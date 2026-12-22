@@ -1,6 +1,7 @@
 //! Missing Fonts' Use for This Document: the fonts in the Fonts folder next to the document, used
-//! from there while the document is open (`text.useDocumentFonts`). It is offered where the folder
-//! has no completed search. The files are read off the UI thread.
+//! from there while the document is open (`text.useDocumentFonts`). It is offered when the folder
+//! can be searched and the last completed search did not cover the current folder, missing fonts,
+//! or versions. The files are read off the UI thread.
 //!
 //! Fields: `canUseForDocument` (read only: the button is there) and `useForDocument` (set it to true
 //! and confirm for the button).
@@ -24,16 +25,16 @@ const READING: &str = "Reading the fonts next to the document…";
 /// What the dialog shows and edits for Use for This Document.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Part {
-    /// The document has a Fonts folder next to it that wasn't looked in.
+    /// The document's Fonts folder can be searched for its missing fonts or versions.
     pub offered: bool,
     /// Automation asked for it.
     pub asked: bool,
 }
 
 impl Part {
-    /// Offer the action if the document's Fonts folder can be searched and hasn't been searched.
+    /// Offer the action when the current folder, fonts, or versions still need a search.
     pub fn of(st: &DocState) -> Self {
-        Self { offered: !documentfonts::looked_in_current_folder(st) && documentfonts::folder_for(st).is_some(), asked: false }
+        Self { offered: documentfonts::can_search_current_folder(st), asked: false }
     }
 
     /// Add its fields to the dialog's `fields`.

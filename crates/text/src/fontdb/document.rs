@@ -90,6 +90,11 @@ impl FontDb {
         self.read_documents().iter().any(|held| held.face.id == id)
     }
 
+    /// Whether any document faces are available.
+    pub fn has_document_faces(&self) -> bool {
+        !self.read_documents().is_empty()
+    }
+
     /// The family and style that a name given in a document ([`FontDb::canonical`]) has among the
     /// documents' own fonts, where no loaded or installed font has the name. `None` when none of
     /// them has it either.
@@ -166,10 +171,22 @@ impl FontDb {
     /// Let the document numbered `to` also use the faces `ids` of the document numbered `from`: its
     /// type is drawn in them, and they stay when `from` closes. The available fonts don't change.
     pub fn share_document_fonts(&self, from: u64, to: u64, ids: &HashSet<u32>) {
+        self.share_document_faces(Some(from), to, ids);
+    }
+
+    /// Keep the document faces `ids` available for a snapshot, regardless of who loaded them.
+    pub fn share_snapshot_fonts(&self, to: u64, ids: &HashSet<u32>) {
+        self.share_document_faces(None, to, ids);
+    }
+
+    fn share_document_faces(&self, from: Option<u64>, to: u64, ids: &HashSet<u32>) {
         for held in self.write_documents().iter_mut() {
             if ids.contains(&held.face.id)
                 && !held.users.contains_key(&to)
-                && let Some(file) = held.users.get(&from)
+                && let Some(file) = match from {
+                    Some(from) => held.users.get(&from),
+                    None => held.users.values().next(),
+                }
             {
                 held.users.insert(to, file.clone());
             }

@@ -161,6 +161,26 @@ fn the_dialog_comes_back_for_the_fonts_that_are_not_beside_the_document() {
     assert_eq!(app.run("text.documentFonts", json!({})).unwrap()["looked"], json!(false));
 }
 
+#[test]
+fn a_new_missing_font_offers_to_search_the_same_folder_again() {
+    let (before, after) = ("Besideagain A", "Besideagain B");
+    let (_root, mut app, _) = opened("again", &[before], &[after], true);
+    assert_eq!(fields(&app).unwrap()["canUseForDocument"], false);
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(host(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND))));
+    pump(&mut app);
+    app.run("text.create", json!({"x": 10, "y": 80, "text": "More type", "font": after})).unwrap();
+    crate::dialogs::missing_fonts::open_command(&mut app, None).unwrap();
+
+    assert_eq!(app.run("text.documentFonts", json!({})).unwrap()["looked"], true);
+    assert_eq!(fields(&app).unwrap()["canUseForDocument"], true);
+    ask(&app, json!(true)).unwrap();
+    confirm(&mut app);
+    assert_eq!(missing(&mut app), json!(1));
+    assert_eq!(fields(&app).unwrap()["canUseForDocument"], false);
+}
+
 /// A host that keeps each job for the test to run.
 #[derive(Default)]
 struct Held(Mutex<Vec<Box<dyn FnOnce() + Send>>>);

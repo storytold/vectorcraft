@@ -111,8 +111,8 @@ impl Drop for DocumentFonts {
 #[derive(Default)]
 pub struct Found {
     faces: Vec<Arc<FontFace>>,
-    /// The folder whose search completed without being cut short by a search limit.
-    looked: Option<PathBuf>,
+    /// The folder and targets of the search that completed within its limits.
+    looked: Option<Arc<CompletedSearch>>,
     /// Search limits, folders that weren't searched and files that weren't loaded.
     notes: Vec<String>,
 }
@@ -177,6 +177,14 @@ pub struct Search {
     rules: Option<Rules>,
 }
 
+/// What a completed search looked for in its folder.
+#[derive(Debug)]
+pub(crate) struct CompletedSearch {
+    folder: PathBuf,
+    wanted: Vec<WantedFont>,
+    versions: Vec<BTreeSet<Option<String>>>,
+}
+
 type FolderFiles = (Vec<(PathBuf, Vec<usize>)>, bool, u64);
 
 /// How far the search for one font is.
@@ -208,7 +216,18 @@ pub fn folder_for(st: &DocState) -> Option<PathBuf> {
 
 /// Whether a search completed for the document's current Fonts folder.
 pub fn looked_in_current_folder(st: &DocState) -> bool {
-    st.looked_for_document_fonts.as_ref().is_some_and(|looked| folder_for(st).as_ref() == Some(looked))
+    st.looked_for_document_fonts.as_ref().is_some_and(|looked| folder_for(st).as_ref() == Some(&looked.folder))
+}
+
+/// Whether the current folder can be searched for missing fonts or versions.
+pub fn can_search_current_folder(st: &DocState) -> bool {
+    let Some(folder) = folder_for(st) else { return false };
+    let Some(looked) = st.looked_for_document_fonts.as_ref().filter(|looked| looked.folder == folder) else { return true };
+    let search = Search::new(&st.doc, folder, None);
+    search.truncated
+        || search.wanted.iter().zip(&search.versions).any(|(font, versions)| {
+            !looked.wanted.iter().zip(&looked.versions).any(|(old_font, old_versions)| font == old_font && versions.is_subset(old_versions))
+        })
 }
 
 /// The Fonts folder next to the file `beside`, absolute: a folder, not a link to one, that may be
@@ -343,7 +362,8 @@ impl Search {
             found.notes.push(format!("unreadable entries in the document's Fonts folder: {unreadable}"));
         }
         if !cut_short && !self.truncated && unreadable == 0 {
-            found.looked = searched.cloned();
+            found.looked = searched
+                .map(|folder| Arc::new(CompletedSearch { folder: folder.clone(), wanted: self.wanted.clone(), versions: self.versions.clone() }));
         }
         failed.sort();
         for (path, why) in failed.iter().take(NAMED_FILES) {
@@ -447,9 +467,9 @@ fn hold(held: &mut Option<Arc<DocumentFonts>>, faces: Vec<Arc<FontFace>>) {
     });
 }
 
-/// What [`load`] gives: the document's use of the fonts loaded, the folder whose search completed,
+/// What [`load`] gives: the document's use of the fonts loaded, the completed search,
 /// and notes on files that weren't loaded and fonts drawn from another file.
-pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<PathBuf>, Vec<String>);
+pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<Arc<CompletedSearch>>, Vec<String>);
 
 /// Load the fonts `d`, read from the file `beside` and not open yet, lacks. It may run on another
 /// thread; open documents are laid out again at the next [`Session::poll_fonts`].
@@ -494,20 +514,41 @@ pub(crate) fn hand_over(docs: &mut [DocState], closing: usize) {
         if i == closing || ids.is_empty() {
             continue;
         }
-        let own = st.document_fonts.as_ref().map(|held| db.document_faces_of(held.user)).unwrap_or_default();
-        let has_own = |face: &FontFace| own.iter().any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style));
-        let drawn: HashSet<u32> = used_fonts(&st.doc)
-            .iter()
-            .filter_map(|(family, style, version)| {
-                let face = db.face_version(family, style, version.as_deref())?;
-                let named = version.as_ref() == Some(&face.version);
-                (ids.contains(&face.id()) && (named || !has_own(&face))).then(|| face.id())
-            })
-            .collect();
+        let drawn = drawn_document_faces(st, true, |id| ids.contains(&id));
         if !drawn.is_empty() {
             DocumentFonts::extend(&mut st.document_fonts, |db, to| db.share_document_fonts(from.user, to, &drawn));
         }
     }
+}
+
+/// Keep the document's own faces and any other documents' faces its type needs.
+pub(crate) fn snapshot_fonts(st: &DocState) -> Option<Arc<DocumentFonts>> {
+    let mut held = st.document_fonts.clone();
+    let db = FontDb::global();
+    if db.has_document_faces() {
+        let drawn = drawn_document_faces(st, false, |id| db.is_document_face(id));
+        if !drawn.is_empty() {
+            DocumentFonts::extend(&mut held, |db, to| db.share_snapshot_fonts(to, &drawn));
+        }
+    }
+    held
+}
+
+/// The eligible faces drawn by the document that it does not hold by ID. When `prefer_own` is
+/// set, a face of the same family and style suffices unless the type names the drawn version.
+fn drawn_document_faces(st: &DocState, prefer_own: bool, eligible: impl Fn(u32) -> bool) -> HashSet<u32> {
+    let db = FontDb::global();
+    let own = st.document_fonts.as_ref().map(|held| db.document_faces_of(held.user)).unwrap_or_default();
+    let has_own = |face: &FontFace| own.iter().any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style));
+    used_fonts(&st.doc)
+        .iter()
+        .filter_map(|(family, style, version)| {
+            let face = db.face_version(family, style, version.as_deref())?;
+            let id = face.id();
+            let named = version.as_ref() == Some(&face.version);
+            (eligible(id) && (!prefer_own || named || !has_own(&face)) && own.iter().all(|f| f.id() != id)).then_some(id)
+        })
+        .collect()
 }
 
 /// The fonts `held` uses.
@@ -588,9 +629,15 @@ mod tests {
 
         s.execute("file.new", &json!({})).unwrap();
         Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
+        let snapshot = s.doc().unwrap().document_fonts();
+        assert!(s.doc().unwrap().document_fonts.is_none());
         assert!(s.close_document(0));
         let result = s.execute("text.documentFonts", &json!({})).unwrap();
         assert_eq!(result["fonts"][0]["family"], family);
+        assert!(s.close_document(0));
+        assert!(FontDb::global().has_family(family), "the snapshot still uses the font");
+        drop(snapshot);
+        assert!(!FontDb::global().has_family(family), "the snapshot released the font");
     }
 
     #[test]
@@ -666,6 +713,36 @@ mod tests {
         assert!(!looked_in_current_folder(s.doc().unwrap()));
     }
 
+    #[test]
+    fn a_new_version_offers_to_search_the_same_folder_again() {
+        let dir = vectorcraft_testkit::TempDir::new("document-font-new-version");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": "Beside Version Search"})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+        let uid = st.uid;
+        let found = Search::of(st, None).unwrap().read_until(None, 0);
+        apply(&mut s, uid, found).unwrap();
+        assert!(!can_search_current_folder(s.doc().unwrap()));
+
+        let st = s.doc_mut().unwrap();
+        Arc::make_mut(&mut st.doc).edit_nodes_where(
+            |n| matches!(&n.kind, NodeKind::Text(_)),
+            |n| {
+                if let NodeKind::Text(t) = &mut n.kind {
+                    t.runs[0].style.font_version = Some("Version 2.000".into());
+                }
+            },
+        );
+        assert!(looked_in_current_folder(st));
+        assert!(can_search_current_folder(st));
+        let found = Search::of(st, None).unwrap().read_until(None, 0);
+        apply(&mut s, uid, found).unwrap();
+        assert!(!can_search_current_folder(s.doc().unwrap()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_entries_leave_the_folder_search_incomplete() {
@@ -689,7 +766,7 @@ mod tests {
             assert!(found.looked.is_none());
             assert_eq!(found.notes, ["unreadable entries in the document's Fonts folder: 1"]);
         } else {
-            assert_eq!(found.looked.as_deref(), Some(dir.to_path_buf().as_path()));
+            assert_eq!(found.looked.as_ref().map(|looked| looked.folder.as_path()), Some(dir.to_path_buf().as_path()));
         }
     }
 
@@ -721,7 +798,7 @@ mod tests {
         assert!(late.looked.is_none());
         let whole = search.read_until(None, 0);
         assert_eq!((whole.faces.len(), whole.notes), (1, vec![]));
-        assert_eq!(whole.looked, Some(dir.to_path_buf()));
+        assert_eq!(whole.looked.as_ref().map(|looked| looked.folder.as_path()), Some(dir.to_path_buf().as_path()));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::findfiles::real_path;
 use vectorcraft_testkit::TempDir;
-use vectorcraft_text::test_fonts::named_copy;
+use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
 /// A font named `family`, Regular. Its glyphs are Inter's, so type set in it is wider than in the
 /// font that stands in for a missing one.
@@ -214,6 +214,34 @@ fn of_two_files_of_one_name_the_reply_says_which_is_used() {
     let r = s.execute("text.documentFonts", &json!({})).unwrap();
     assert_eq!(r["fonts"], json!([{"family": family, "style": "Regular", "file": two}]), "{r}");
     assert_eq!(status(&mut s, family), "exact");
+}
+
+#[test]
+fn snapshots_keep_the_drawn_face_when_the_document_has_its_own() {
+    let family = "Beside Snapshot Sans";
+    let dir = TempDir::new("beside-snapshot");
+    let (_, first) = package(&dir, "first", family, &[("One.ttf", &font(family, "Version 1.000"))]);
+    let (two, second) = package(&dir, "second", family, &[("Two.ttf", &font(family, "Version 2.000"))]);
+    let own_file = two.join("Fonts").join("Two.ttf");
+    let db = FontDb::global();
+    let drawn_id = || db.face_version(family, "Regular", None).unwrap().id();
+    let mut s = Session::new();
+    open(&mut s, &first);
+    let first_id = drawn_id();
+    open(&mut s, &second);
+    let second_id = db.face_version(family, "Regular", Some("Version 2.000")).unwrap().id();
+    assert_ne!(first_id, second_id);
+    assert_eq!(drawn_id(), first_id);
+
+    let snapshot = s.doc().unwrap().document_fonts().unwrap();
+    let other_snapshot = s.doc().unwrap().document_fonts().unwrap();
+    assert!(s.close_document(0));
+    assert_eq!(files(&mut s), [own_file]);
+    assert_eq!(drawn_id(), first_id);
+    drop(snapshot);
+    assert_eq!(drawn_id(), first_id);
+    drop(other_snapshot);
+    assert_eq!(drawn_id(), second_id);
 }
 
 /// Let the type of the document `doc` name `version` of its font, and save it.
