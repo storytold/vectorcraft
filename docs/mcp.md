@@ -21329,7 +21329,8 @@ schema, defaults). `plugin.list`'s `failed` lists the plug-in files that didn't 
 together (`runtime` and `script` in its entry); it runs in an interpreter of its own with no file, command or clock
 access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, ids?}` runs an object filter on paths and compound paths.
 When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
-unselected artwork. Pass explicit `ids` to limit the run to specific objects. The default scope is the selection. A run is one
+unselected artwork. Pass explicit `ids` to limit the run to specific objects. Every scope excludes artwork on locked artboards.
+If all supplied IDs are on locked artboards, the filter receives no objects. The default scope is the selection. A run is one
 undo step. It may change, delete or add objects, and the result is selected. A run that changes no object and no kept
 data records no undo step and leaves the document unmodified. The result is `{plugin, ids, notice?, pluginName?}`.
 `notice` is the text the filter's output reports in its `notice` key, escaped and cut at 200 characters

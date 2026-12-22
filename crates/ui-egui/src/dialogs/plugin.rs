@@ -851,7 +851,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// with, headed `heading`: the rows at `values`, with a live Preview for a light filter. Where
 /// filters run in workers (the web build) the dialog has no Preview: a preview would run the plug-in
 /// on the page. A command's dialog runs on its objects when given, and only on its document
-/// ([`CommandRun`]).
+/// ([`FilterTarget`]).
 fn open_filter(
     app: &mut VectorcraftApp,
     plugin: &Plugin,
