@@ -410,6 +410,7 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
+        let masks = std::mem::take(&mut self.masks);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -420,6 +421,7 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        self.masks = masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);

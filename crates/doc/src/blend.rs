@@ -62,6 +62,9 @@ use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
 use crate::text::TextObject;
 
 mod contours;
+mod keys;
+
+pub use keys::rekeyed_spec;
 
 // =====================================================================================
 // Colour / paint interpolation
@@ -5765,6 +5768,42 @@ pub fn pin_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Vec<
     Some((path, anchors?))
 }
 
+/// Where an original displayed anchor sits after pinning inserts new anchors.
+pub fn pinned_anchor(mut index: usize, splits: &[(usize, f64, bool)]) -> usize {
+    for &(inserted, _, _) in splits {
+        if index >= inserted {
+            index = index.saturating_add(1);
+        }
+    }
+    index
+}
+
+/// A pinned spine and the index changes from the displayed outline.
+pub struct EditableSpine {
+    pub path: PathData,
+    pub anchors: Vec<usize>,
+    /// Inserted anchor index, parameter on the current segment and whether it was a line, in insertion order.
+    pub splits: Vec<(usize, f64, bool)>,
+    pub anchor_count: usize,
+    pub segment_count: usize,
+}
+
+/// The spine used by an edit, with ordered splits of the displayed segments. A blend whose
+/// displayed spine is already pinned has no splits, even if its saved spine differs.
+pub fn pin_spine_for_edit(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<EditableSpine> {
+    let (displayed, pinned) = blend_spine(keys, spec)?;
+    let original = displayed.subpaths.first()?;
+    let (anchor_count, segment_count) = (original.anchors.len(), original.segment_count());
+    let Some(pinned) = pinned else {
+        let mut path = displayed;
+        let mut splits = Vec::new();
+        let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
+        open_at_start(path.subpaths.first_mut()?, &mut anchors);
+        return Some(EditableSpine { path, anchors, splits, anchor_count, segment_count });
+    };
+    Some(EditableSpine { path: displayed, anchors: pinned, splits: Vec::new(), anchor_count, segment_count })
+}
+
 /// Do `keys` sit where a spine from Replace Spine spreads them: evenly along `spine` by arc length
 /// (within a hundredth of a point, as [`SpreadLengths::anchor_at_length`] matches anchors)?
 fn keys_spread_along(keys: &[Arc<Node>], spine: &Spine) -> bool {
@@ -5799,13 +5838,22 @@ fn spread_anchors(path: &mut PathData, k: usize) -> Option<Vec<usize>> {
 }
 
 /// [`spread_anchors`], calling `work` for each step of work it does.
-fn spread_anchors_with(path: &mut PathData, k: usize, mut work: impl FnMut(SpreadWork)) -> Option<Vec<usize>> {
+fn spread_anchors_with(path: &mut PathData, k: usize, work: impl FnMut(SpreadWork)) -> Option<Vec<usize>> {
+    spread_anchors_recording(path, k, work, &mut |_, _, _| {})
+}
+
+fn spread_anchors_recording(
+    path: &mut PathData,
+    k: usize,
+    mut work: impl FnMut(SpreadWork),
+    split_at: &mut impl FnMut(usize, f64, bool),
+) -> Option<Vec<usize>> {
     let sp = path.subpaths.first_mut()?;
     let lengths = SpreadLengths::new(sp, &mut work);
     let total = lengths.total().filter(|t| t.is_finite())?;
     let targets = (1..k.saturating_sub(1)).map(|i| total * i as f64 / (k - 1) as f64);
     let mut out = vec![0usize];
-    out.extend(anchors_at_lengths(sp, lengths, targets, &mut work)?);
+    out.extend(anchors_at_lengths(sp, lengths, targets, &mut work, split_at)?);
     out.push(if sp.closed { 0 } else { sp.anchors.len().saturating_sub(1) });
     Some(out)
 }
@@ -5818,11 +5866,12 @@ fn anchors_at_lengths(
     mut lengths: SpreadLengths,
     targets: impl IntoIterator<Item = f64>,
     work: &mut impl FnMut(SpreadWork),
+    split_at: &mut impl FnMut(usize, f64, bool),
 ) -> Option<Vec<usize>> {
     let mut split = sp.clone();
     let mut out = Vec::new();
     for s in targets {
-        out.push(lengths.anchor_at_length(&mut split, s, work)?);
+        out.push(lengths.anchor_at_length(&mut split, s, work, split_at)?);
     }
     *sp = split;
     Some(out)
@@ -5947,7 +5996,13 @@ impl SpreadLengths {
     /// (the first one when none does), found by a binary search. `None`, leaving `sp` as it was,
     /// when `s` or the arc length at the end of the segment is not finite, or when `sp` flattens
     /// to fewer than two points.
-    fn anchor_at_length(&mut self, sp: &mut SubPath, s: f64, work: &mut impl FnMut(SpreadWork)) -> Option<usize> {
+    fn anchor_at_length(
+        &mut self,
+        sp: &mut SubPath,
+        s: f64,
+        work: &mut impl FnMut(SpreadWork),
+        split_at: &mut impl FnMut(usize, f64, bool),
+    ) -> Option<usize> {
         if !s.is_finite() {
             return None;
         }
@@ -5981,7 +6036,9 @@ impl SpreadLengths {
         if !t.is_finite() {
             return None;
         }
+        let line = sp.segment_is_line(seg);
         let at = sp.insert_anchor(seg, t);
+        split_at(at, t, line);
         work(SpreadWork::Segment);
         work(SpreadWork::Segment);
         let halves = [self.flatten(sp, seg), self.flatten(sp, seg + 1)];
@@ -6058,12 +6115,16 @@ impl Rail {
         let stops = match anchors {
             Some(ka) => {
                 let mut v: Vec<f64> = Vec::with_capacity(k);
+                let mut used = HashSet::new();
                 for a in ka {
                     let mut s = spine.anchor_length(a).unwrap_or(0.0);
-                    // On a closed spine the key back at the start sits at its far end.
+                    let back = !used.insert(a);
+                    // On a closed spine the key back at the start sits at its far end. One on an
+                    // anchor of its own in the same place sits there with the key before it.
                     if spine.closed
                         && let Some(prev) = v.last()
                         && s <= *prev + 1e-9
+                        && (back || s < *prev - 1e-9)
                     {
                         s += total;
                     }
@@ -11426,12 +11487,12 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY] {
             let mut split = sp.clone();
             let lengths = SpreadLengths::new(&split, &mut |_| {});
-            assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0, bad], &mut |_| {}), None);
+            assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0, bad], &mut |_| {}, &mut |_, _, _| {}), None);
             assert_eq!(split, sp);
         }
         let mut split = sp.clone();
         let lengths = SpreadLengths::new(&split, &mut |_| {});
-        assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0], &mut |_| {}), Some(vec![1, 2]));
+        assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0], &mut |_| {}, &mut |_, _, _| {}), Some(vec![1, 2]));
         assert_eq!(split.anchors.len(), 4);
     }
 

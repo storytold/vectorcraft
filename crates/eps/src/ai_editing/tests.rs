@@ -9569,6 +9569,47 @@ fn mask_art_links_in_unused_definitions_are_not_reported_lost() {
     assert!(tile.extras().graphic_style.is_some(), "the pattern's mask art keeps its link");
 }
 
+#[test]
+fn paths_and_compound_paths_keep_an_editable_solid_paint_stack() {
+    let mut fill = FillLayer::new(solid(Color::rgb(0.0, 0.0, 1.0)));
+    fill.visible = false;
+    let appearance = Appearance {
+        items: vec![
+            AppearanceItem::Fill(FillLayer::new(black_fill())),
+            AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(1.0, 0.0, 0.0)), 6.0)),
+            AppearanceItem::Fill(fill),
+            AppearanceItem::Stroke(StrokeLayer::new(solid(Color::WHITE), 2.0)),
+        ],
+        ..Appearance::default()
+    };
+    for (compound, linked) in [(false, true), (true, false)] {
+        let (got, warnings, program) = read_one(|doc| {
+            let mut n = if compound {
+                let mut n = ring(doc, appearance.clone());
+                let NodeKind::Compound { rule, .. } = &mut n.kind else { panic!("compound ring") };
+                *rule = FillRule::NonZero;
+                n
+            } else {
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), appearance.clone())
+            };
+            if linked {
+                let mut style = vectorcraft_doc::GraphicStyle::new("Solid Stack", appearance.clone());
+                style.id = 7;
+                doc.graphic_styles.push(style);
+                n.extras_mut().graphic_style = Some(7);
+            }
+            n
+        });
+        assert_eq!(matches!(got.kind, NodeKind::Compound { .. }), compound);
+        assert!(matches!(got.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        assert!(got.appearance.approx_eq(&appearance), "{:?}", got.appearance);
+        assert_eq!(got.extras().graphic_style.is_some(), linked, "{warnings:?}");
+        if linked {
+            assert!(program.contains("1 (Solid Stack) XW"), "{program}");
+        }
+    }
+}
+
 /// A compound path filled by the non-zero rule keeps its effects, its gradient fill and its link to
 /// a graphic style.
 #[test]
@@ -9647,14 +9688,22 @@ fn a_link_left_out_warns() {
         n.extras_mut().graphic_style = Some(id);
         n
     };
-    // A style of two fills: a path isn't read with it.
-    let (warned, back) = warns(&|doc, id| {
-        let ap = doc.graphic_style_by_id(id).unwrap().appearance.clone();
-        linked(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap), id)
-    });
-    assert!(warned);
-    assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
-    assert!(back.graphic_style("Layered").is_some());
+    // The solid stack fits the panel and a non-zero path. Its style does not carry an
+    // even-odd path's fill rule, so only that path loses the link and warns.
+    for (rule, kept) in [(FillRule::NonZero, true), (FillRule::EvenOdd, false)] {
+        let (warned, back) = warns(&|doc, id| {
+            let ap = doc.graphic_style_by_id(id).unwrap().appearance.clone();
+            let mut path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
+            if let NodeKind::Path { rule: fill_rule, .. } = &mut path.kind {
+                *fill_rule = rule;
+            }
+            linked(path, id)
+        });
+        assert_eq!(warned, !kept, "{rule:?}");
+        let linked = back.layers[0].children().unwrap()[0].extras().graphic_style.and_then(|id| back.graphic_style_by_id(id));
+        assert_eq!(linked.map(|style| style.name.as_str()), kept.then_some("Layered"), "{rule:?}");
+        assert!(back.graphic_style("Layered").is_some());
+    }
     // An image, a symbol instance and a knockout shape are never written with a style.
     let (warned, _) = warns(&|doc, _| {
         let art = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
@@ -13991,6 +14040,52 @@ fn a_large_canvas_path_keeps_its_stroke_weight_and_dashes_read_alone() {
     let dash = st.dash.unwrap();
     assert!(dash.pattern.len() == 2 && (dash.pattern[0] - 12.0).abs() < 1e-6 && (dash.pattern[1] - 4.5).abs() < 1e-6, "{dash:?}");
     assert!((dash.offset - 3.0).abs() < 1e-6, "{dash:?}");
+}
+
+/// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
+/// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
+/// of a linked opacity mask.
+#[test]
+fn large_canvas_graph_design_copies_keep_their_unlinked_masks() {
+    // GUARDS: the graph's scale to 1/10 also scaled these masks, which the reader leaves at the
+    // size they are written at.
+    let (on_layer, in_mask) = (Rect::new(20.0, 20.0, 40.0, 60.0), Rect::new(120.0, 30.0, 160.0, 70.0));
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let graph = |doc: &mut Document, r: Rect| {
+        let mut copy = square(doc, r, Color::gray(0.5));
+        for _ in 0..2 {
+            let mut mask = OpacityMask::new(copy, true);
+            mask.linked = false;
+            copy = square(doc, r, Color::gray(0.5));
+            copy.extras_mut().mask = Some(Box::new(mask));
+        }
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = group(doc, vec![copy], false);
+        graph.extras_mut().graph = Some(Box::default());
+        graph
+    };
+    let drawn = graph(&mut doc, on_layer);
+    let masking = graph(&mut doc, in_mask);
+    let mut masked = square(&mut doc, Rect::new(110.0, 20.0, 170.0, 80.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(masking, true)));
+    put(&mut doc, drawn);
+    put(&mut doc, masked);
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (back, notes) = crate::ai_alone_on_page(&p.data, (20_000.5, 100.0), 1.0, crate::NameEncoding::default()).unwrap();
+    // Each object with an unlinked mask, and the mask's art.
+    let mut pairs = vec![];
+    for layer in &back.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+            if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.linked) {
+                pairs.push([n, &*mask.art].map(|n| n.geometric_bounds().unwrap()));
+            }
+        });
+    }
+    let same = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-2);
+    for want in [on_layer, in_mask] {
+        let found = pairs.iter().filter(|pair| pair.iter().all(|r| same(*r, want))).count();
+        assert_eq!(found, 2, "{want:?}: {pairs:?} {notes:?}");
+    }
 }
 
 /// The record is written in the order the reader reads it: on `%_` lines the group holding the
