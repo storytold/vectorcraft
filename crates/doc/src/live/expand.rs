@@ -328,7 +328,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         } else {
             0
         };
-        let unlinked = n.extras().mask.as_ref().filter(|m| !m.linked).map_or(0, |m| m.art.count_with_masks());
+        let unlinked = n.extras().mask.as_ref().filter(|m| !m.linked && !w.hooks.without_masks).map_or(0, |m| m.art.count_with_masks());
         if !reserve(usize::from(!n.is_ruler_guide()) + members + unlinked) {
             return None;
         }
@@ -1413,6 +1413,46 @@ mod tests {
             assert!(expand_live_hooks(&envelope, hooks).is_empty());
             assert_eq!(refused.get(), Some(if preserve_shape == PreserveShape::Transparency { 2 } else { 3 }));
         }
+    }
+
+    #[test]
+    fn print_envelope_charges_unlinked_masks_only_when_retained() {
+        let shape = |id| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut envelope = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content: vec![shape(2)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 30.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 50.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let charge = |envelope: &Node, without_masks| {
+            let charged = Cell::new(0);
+            let reserve = |nodes| {
+                charged.set(charged.get() + nodes);
+                true
+            };
+            let art = expand_live_hooks(envelope, Hooks { reserve: Some(&reserve), without_masks, ..Default::default() });
+            assert_eq!(art.len(), 1);
+            charged.get()
+        };
+        let baseline = charge(&envelope, false);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("expected an envelope") };
+        let mut mask = crate::OpacityMask::new(Node::group(NodeId(3), vec![shape(4), shape(5), shape(6)]), true);
+        mask.linked = false;
+        Arc::make_mut(&mut content[0]).extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(charge(&envelope, true), baseline);
+        assert!(charge(&envelope, false) > baseline);
     }
 
     #[test]
