@@ -186,9 +186,9 @@ pub struct Renderer {
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
-    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
-    /// that `geom`'s bounds of objects holding a placed document were measured at (see
-    /// [`Self::check_symbols`]).
+    /// The number for what placed documents could show
+    /// ([`vectorcraft_doc::placed_document::reads_state`]) when `geom`'s bounds of objects holding
+    /// one were measured (see [`Self::check_symbols`]).
     placed_reads: u64,
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).

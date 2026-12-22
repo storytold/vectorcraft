@@ -122,7 +122,7 @@ impl<'a> Reader<'a> {
             NodeKind::PlacedDocument(p) => {
                 // The art of the file it shows; a file that can't be read shows its preview in its
                 // box, which may be rotated.
-                if vectorcraft_doc::placed_document::read_cached(p).is_none() {
+                if p.art_read(Some(self.doc)).0.is_none() {
                     return self.polygon(&p.corners());
                 }
                 let art = vectorcraft_render::effects::expand_live_deep(Some(self.doc), n);

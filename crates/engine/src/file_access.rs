@@ -37,6 +37,8 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use vectorcraft_doc::placed_document::ReadAccess;
+
 /// Read access or write access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -230,8 +232,16 @@ impl Drop for Restore {
     }
 }
 
+/// Tells the document model that what this thread may read has just changed, for as long as the
+/// answer is kept: to every file, or to the files that the roots and the script gate allow.
+fn changed_reads() -> ReadAccess {
+    let ungated = GATE_READS_EXEMPT.with(std::cell::Cell::get) || !in_script_command();
+    if ungated && current().is_none() { ReadAccess::every_file() } else { ReadAccess::some_files() }
+}
+
 fn with_scope<T>(scope: Option<Scope>, f: impl FnOnce() -> T) -> T {
     let _restore = Restore(SCOPE.with(|s| s.replace(scope)));
+    let _reads = changed_reads();
     f()
 }
 
@@ -273,6 +283,7 @@ impl Drop for RestoreExempt {
 
 fn with_gate_reads_exempt<T>(exempt: bool, f: impl FnOnce() -> T) -> T {
     let _restore = RestoreExempt(GATE_READS_EXEMPT.with(|e| e.replace(exempt)));
+    let _reads = changed_reads();
     f()
 }
 
@@ -514,6 +525,7 @@ impl Drop for RestoreGate {
 
 fn with_gate<T>(gate: Option<Arc<ScriptGate>>, f: impl FnOnce() -> T) -> T {
     let _restore = RestoreGate(GATE.with(|g| g.replace(gate)));
+    let _reads = changed_reads();
     f()
 }
 
@@ -1261,6 +1273,44 @@ mod tests {
         assert_eq!(scope.read_unless(&path, 16, |r| r == real), Ok((real.clone(), None)));
         assert_eq!(scope.read_unless(&path, 64, |_| false).map(|(_, b)| b.map(|b| b.len())), Ok(Some(64)));
         assert_eq!(scope.read_unless(&base.join("outside/secret.svg"), 64, |_| true), Err(ScriptRead::Refused));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// What was chosen for a caller by the files it may read is chosen again wherever that changes:
+    /// the document model's number for the access is another in each, and as before after it. It is
+    /// the same wherever every file may be read, as in one frame of the app after another.
+    #[test]
+    fn a_change_of_scope_or_gate_is_another_read_access() {
+        use vectorcraft_doc::placed_document::read_access;
+        let (base, roots) = folders("read-access");
+        let outside = read_access();
+        let confined = confine(Some(&roots), read_access);
+        assert_ne!(confined, outside);
+        assert_ne!(confine(Some(&roots), read_access), confined, "entered again");
+        assert_eq!(confine(None, read_access), outside, "nothing changes");
+        let every_file = unconfined(read_access);
+        assert_eq!(unconfined(read_access), every_file, "every file, as before");
+        confine(Some(&roots), || {
+            let here = read_access();
+            assert_ne!(here, every_file);
+            assert_ne!(with_gate(None, read_access), here);
+            assert_ne!(app_folder_read(read_access), every_file, "the roots still apply");
+            assert_eq!(unconfined(read_access), every_file);
+            assert_eq!(read_access(), here, "back in the roots");
+        });
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in")),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        with_script_gate(gate, || {
+            assert_ne!(read_access(), every_file, "a script's command");
+            assert_eq!(unconfined(read_access), every_file, "reads exempt from its gate");
+        });
+        assert_eq!(read_access(), outside);
         let _ = std::fs::remove_dir_all(base);
     }
 

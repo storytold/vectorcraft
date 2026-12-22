@@ -432,13 +432,14 @@ impl Renderer {
     }
 
     /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
-    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// placed file has been read or let go, or the files this thread may read have changed, since
+    /// the last check ([`vectorcraft_doc::placed_document::reads_state`]), along with kept live expansions
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
     /// apply to bounds kept for a pass over artboards.
     pub(crate) fn check_reads_and_fonts(&mut self) {
-        let reads = vectorcraft_doc::placed_document::reads_revision();
+        let reads = vectorcraft_doc::placed_document::reads_state();
         if reads != self.placed_reads {
             self.placed_reads = reads;
             self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));

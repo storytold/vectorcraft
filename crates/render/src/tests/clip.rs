@@ -3029,6 +3029,7 @@ fn retained_result_filter_remeasures_changed_placed_art() {
             xf: Affine::IDENTITY,
             placement: Default::default(),
         };
+        d.images.insert(file.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
         let placed = Arc::new(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(file.clone()))));
         let mut group = Node::group(d.alloc_id(), vec![placed]);
         group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
