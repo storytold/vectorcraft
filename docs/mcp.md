@@ -21348,6 +21348,7 @@ Every scope excludes artwork on locked artboards. A selection run, including one
 while it remains selected on a locked artboard. The default scope is the selection. A run is one
 undo step. It may change, delete or add objects, and the result is selected. A run that changes no object and no kept
 data records no undo step and leaves the document unmodified. The result is `{plugin, ids, notice?, pluginName?}`.
+If a background filter's targets become ineligible before it finishes, the app discards its result.
 `notice` is the text the filter's output reports in its `notice` key, escaped and cut at 200 characters
 ([plug-ins](plugins.md#output)); it is returned only when the output was applied, with `pluginName`, the manifest name
 of the plug-in that ran, and the desktop app shows it in the status bar after that name. A filter whose manifest lists `inputs`

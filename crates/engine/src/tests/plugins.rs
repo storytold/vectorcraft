@@ -8715,6 +8715,9 @@ fn document_filter_excludes_new_art_on_locked_artboards() {
     let explicit = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [art.0]})).unwrap();
     assert!(scoped.inputs().is_empty());
     assert_eq!(explicit.inputs(), &[art]);
+    assert!(explicit.current(&s));
+    run(&mut s, "select.none", json!({}));
+    assert!(!explicit.current(&s));
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

@@ -217,6 +217,8 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// Objects whose editability depends on retaining newly drawn art on locked artboards.
+    locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
@@ -379,6 +381,17 @@ impl FilterRun {
         } else {
             Vec::new()
         };
+        let locked_new_art = if scope.is_selection() && !st.selection.new_art.is_empty() {
+            let locks = st.doc.locked_artboards();
+            inputs
+                .iter()
+                .filter_map(|&id| st.doc.layer_object(id))
+                .filter(|node| st.selection.new_art.contains(&node.id) && locks.overlaps(node))
+                .map(|node| node.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let parent = st.insertion_parent();
         let bounds = st.doc.bounds_of(&inputs, false);
         let board = bounds.and_then(|b| st.doc.artboard_at(b.center())).and_then(|i| st.doc.artboards.get(i)).or(st.doc.artboards.first());
@@ -427,6 +440,7 @@ impl FilterRun {
             input,
             params,
             inputs,
+            locked_new_art,
             read_only,
             parent,
             document,
@@ -466,6 +480,7 @@ impl FilterRun {
                 (st.uid, st.revision) == self.document
                     && (!self.has_scoped_input() || (st.isolation == self.isolation && st.insertion_parent() == self.parent))
                     && (self.scope != InputScope::ActiveLayer || st.current_layer() == self.active_layer)
+                    && self.locked_new_art.iter().all(|id| st.selection.new_art.contains(id))
             })
     }
 
