@@ -449,8 +449,8 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let from = supplied_from.or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     // Art that a blend turns is measured with the rounding of the turn.
-    let placements: HashMap<_, _> =
-        if is_drawn(p) { drawn_transforms(&s.doc()?.doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+    let drawn = is_drawn(p);
+    let placements: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let mut turned = !placements.is_empty();
     let src = match from {
         None => {
