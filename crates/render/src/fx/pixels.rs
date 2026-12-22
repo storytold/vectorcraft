@@ -699,7 +699,7 @@ impl Renderer {
         let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
         });
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -1277,7 +1277,7 @@ impl Renderer {
         self.set_bitmap_work(before);
         self.rasterize_band = band;
         let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| draw(r, opts));
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((
             symbols.max(live_work.0),

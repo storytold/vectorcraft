@@ -341,45 +341,61 @@ impl BandPixels {
 
     /// Whether a pass with these charges has room for `charge`.
     pub(crate) fn admits(&self, charge: &Self) -> bool {
-        let mut pixels = if self.coverage_pass { charge.own } else { charge.own.saturating_add(charge.repeated) };
-        // The tiles of `charge` that a coverage pass counts: it can hold a tile in both opacity modes.
-        let mut counted: Vec<(TileId, u64)> = vec![];
-        for (draw, c) in &charge.shared {
-            let cost = self.cost(c);
-            if cost == 0 || self.shared.contains_key(draw) || self.holds_other_mode(c) {
-                continue;
-            }
-            if let Some(tile) = c.tile.filter(|_| self.coverage_pass) {
-                if counted.iter().any(|(t, n)| t.art == tile.art && t.coverage != tile.coverage && *n == c.pixels) {
-                    continue;
-                }
-                counted.push((tile, c.pixels));
-            }
-            pixels = pixels.saturating_add(cost);
-        }
+        let pixels = if self.coverage_pass && charge.shared.keys().all(|draw| self.shared.contains_key(draw)) {
+            charge.own
+        } else if self.coverage_pass {
+            // Which tiles count depends on the draws of `charge` before them.
+            let mut after = self.clone();
+            after.add(charge, true, &BTreeSet::new());
+            after.charged().saturating_sub(self.charged())
+        } else {
+            let new = charge.shared.iter().filter(|(draw, _)| !self.shared.contains_key(*draw));
+            new.fold(charge.own.saturating_add(charge.repeated), |sum, (_, draw)| sum.saturating_add(self.cost(draw)))
+        };
         pixels == 0 || pixels <= self.left()
     }
 
     /// Whether this pass can reuse every shared draw in `charge` free.
     pub(crate) fn holds(&self, charge: &Self) -> bool {
-        charge.shared.iter().all(|(draw, c)| self.shared.contains_key(draw) || self.holds_other_mode(c))
+        let mut new = charge.shared.iter().filter(|(draw, _)| !self.shared.contains_key(*draw)).peekable();
+        if new.peek().is_none() {
+            return true;
+        }
+        if !self.coverage_pass {
+            return false;
+        }
+        let mut after = self.clone();
+        new.all(|(draw, c)| {
+            let free = after.holds_other_mode(c);
+            after.shared.insert(*draw, SharedCharge { repeats: true, ..*c });
+            free
+        })
     }
 
-    /// Whether this is a coverage pass that has drawn `tile` in the other opacity mode, with a charge
-    /// that `matches`, and counts the pixels of one of the tile's draws.
+    /// Whether this is a coverage pass that has drawn `tile` in the other opacity mode only, with a
+    /// charge that `matches`, and counts the pixels of one of those draws. A tile drawn again in the
+    /// same mode, as when the tile cache no longer holds it, is a new draw that counts in full.
     pub(crate) fn drew_other_mode(&self, tile: TileId, matches: impl Fn(&SharedCharge) -> bool) -> bool {
-        let same_art = || self.shared.values().filter_map(|c| c.tile.filter(|t| t.art == tile.art).map(|t| (t, c)));
-        self.coverage_pass && same_art().any(|(t, c)| t.coverage != tile.coverage && matches(c)) && same_art().any(|(_, c)| !c.repeats)
+        if !self.coverage_pass || self.drew_tile(tile) {
+            return false;
+        }
+        let other_mode = || self.shared.values().filter(|c| c.tile.is_some_and(|t| t.art == tile.art));
+        other_mode().any(matches) && other_mode().any(|c| !c.repeats)
+    }
+
+    /// Whether these charges hold a draw of `tile` in its own opacity mode.
+    fn drew_tile(&self, tile: TileId) -> bool {
+        self.shared.values().any(|c| c.tile == Some(tile))
     }
 
     /// Whether this is a coverage pass that counts the tile of `charge`, drawn with the same bands in
-    /// the other opacity mode.
+    /// the other opacity mode only.
     fn holds_other_mode(&self, charge: &SharedCharge) -> bool {
         charge.tile.is_some_and(|tile| self.drew_other_mode(tile, |other| other.pixels == charge.pixels))
     }
 
     /// The charges that drawing `tile` starts with. In a coverage pass that has drawn it in the
-    /// other opacity mode, the pixels of that draw are free, so both draws have room for the same
+    /// other opacity mode only, the pixels of that draw are free, so both draws have room for the same
     /// images.
     pub(crate) fn tile_start(&self, tile: TileId) -> Self {
         let mut start = self.clone();
@@ -412,7 +428,7 @@ impl BandPixels {
     }
 
     /// Add `charge`, counting each shared draw once, preserving the nested repeats, and when
-    /// `waived` in a coverage pass, counting the live and coverage tiles of a pattern once.
+    /// `waived` in a coverage pass, counting the first live and coverage tiles of a pattern once.
     fn add(&mut self, charge: &Self, waived: bool, repeats: &BTreeSet<u64>) {
         self.reserve(charge.own);
         self.repeated = self.repeated.saturating_add(charge.repeated);
@@ -430,6 +446,29 @@ impl BandPixels {
     fn repeat(&mut self) {
         self.repeated = self.repeated.saturating_add(std::mem::take(&mut self.own));
         self.shared.values_mut().for_each(|draw| draw.repeats = true);
+    }
+
+    /// Count the tiles that a Bitmap's live pass with these charges, inside the coverage pass `start`,
+    /// drew again in the same opacity mode. A redraw is still a repeat when it matches a tile of the
+    /// same art and pixels that the Bitmap's coverage pass drew and `counted`, the charges after that
+    /// pass, counts. Each such tile matches one live draw, including the first draw of a tile.
+    /// A draw is also a redraw if `counted` holds the tile in its own opacity mode.
+    fn count_redraws(&mut self, start: &Self, counted: &Self) {
+        let new = counted.shared.iter().filter(|(draw, c)| !c.repeats && !start.shared.contains_key(*draw) && !self.shared.contains_key(*draw));
+        let mut matches: Vec<(u64, u64)> = new.filter_map(|(_, c)| Some((c.tile?.art, c.pixels))).collect();
+        let mut drawn: Vec<TileId> = vec![];
+        for (draw, charge) in &mut self.shared {
+            let Some(tile) = charge.tile.filter(|_| !counted.shared.contains_key(draw)) else { continue };
+            let first = !counted.drew_tile(tile) && !drawn.contains(&tile);
+            if first {
+                drawn.push(tile);
+            }
+            if let Some(i) = matches.iter().position(|m| *m == (tile.art, charge.pixels)) {
+                matches.swap_remove(i);
+            } else if !first {
+                charge.repeats = false;
+            }
+        }
     }
 
     /// Count the shared draws that are not pattern tiles outside `shared`.
@@ -539,23 +578,28 @@ impl Renderer {
     }
 
     /// Restore the charges in `start` and add those of both `passes` of a transparent Bitmap. Inside
-    /// the coverage pass of another Bitmap, the live pass does not count.
-    pub(super) fn charge_bitmap_passes(&mut self, start: BandPixels, passes: BitmapPasses, [first, second]: [BandPixels; 2]) {
-        self.band_pixels = start;
-        let drawn = match passes {
-            BitmapPasses::Inks => [first, second],
-            BitmapPasses::Coverage => {
-                let mut live = first;
-                live.repeat();
-                // A draw that both passes hold is charged by the coverage pass, so it counts.
-                [second, live]
-            }
-        };
-        for mut charge in drawn {
+    /// the coverage pass of another Bitmap, the live pass counts only tiles that it alone drew again.
+    pub(super) fn charge_bitmap_passes(&mut self, start: &BandPixels, passes: BitmapPasses, [first, second]: [BandPixels; 2]) {
+        let charge_pass = |r: &mut Self, mut charge: BandPixels| {
             for draw in charge.shared.values_mut() {
                 draw.paired |= passes as u8;
             }
-            self.replay_band_pixels(&charge);
+            r.replay_band_pixels(&charge);
+        };
+        self.band_pixels = start.clone();
+        match passes {
+            BitmapPasses::Inks => {
+                charge_pass(self, first);
+                charge_pass(self, second);
+            }
+            BitmapPasses::Coverage => {
+                // A draw that both passes hold is charged by the coverage pass, so it counts.
+                charge_pass(self, second);
+                let mut live = first;
+                live.repeat();
+                live.count_redraws(start, &self.band_pixels);
+                charge_pass(self, live);
+            }
         }
     }
 
