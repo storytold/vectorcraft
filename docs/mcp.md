@@ -9650,6 +9650,24 @@ effect's `material` object. The native format keeps the referenced image resourc
 
 See [the material library](three-d.md#material-library) for the file and rendering limits.
 
+## AmbientCG material source (desktop)
+
+- `material.source.search {query,offset?,consent:true}` reads one page of the external CC0 catalog. It returns
+  material IDs, titles, credit URLs, available texture resolutions and sizes, and a next-page offset.
+- `material.source.preview {assetId,consent:true}` returns the selected material's preview as `dataBase64`.
+- `material.source.install {assetId,variant,consent:true}` downloads the selected JPG or PNG texture archive,
+  validates its maps and adds it to the active document as an editable material. Variants are `1K-JPG`, `1K-PNG`,
+  `2K-JPG`, `2K-PNG`, `4K-JPG` and `4K-PNG` when the catalog offers them within the file-size limit.
+  In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
+  session, `material.export {name,format:zip,path}` saves the same portable library package.
+  Recorded download steps require a new explicit download. Import the local archive for offline playback.
+- `material.source.import {assetId,title,path | dataBase64}` imports an already downloaded texture ZIP with ambientCG
+  source credit. It contacts no network endpoint. `path` names a ZIP in the read folders. Use it for an archive that is too
+  large to send as `dataBase64` in one request.
+
+Search, preview and install send requests only after explicit consent and use the public ambientCG material
+source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+
 ## 3D object type
 
 `effect.setParams {index: int, threeDType: "plane" | "extrude" | "revolve" | "inflate", params?, item?, ids?, aligned?}`

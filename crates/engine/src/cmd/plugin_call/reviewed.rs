@@ -804,6 +804,12 @@ pub(super) const DENIED: &[&str] = &[
     "connector.get",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.install",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.preview",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.search",
     "object.blend.createSpine",
     "object.blend.options",
     "object.liquify",
