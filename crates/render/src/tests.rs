@@ -78,11 +78,27 @@ fn raster_size_limits() {
     assert!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64 + 1.0, 1.0), 1.0).is_err());
     let side = f64::from(MAX_RASTER_SIDE);
     assert!(raster_size(Rect::new(0.0, 0.0, side, side), 1.0).is_err(), "each side fits, the total does not");
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(raster_size(Rect::new(0.0, 0.0, 25_106.0, 18_000.0), 1.0), Ok((25_106, 18_000)), "a 60 inch print at 300 ppi");
     assert!(raster_size(r, f64::NAN).is_err());
     assert!(raster_size(r, f64::INFINITY).is_err());
     assert!(raster_size(r, 0.0).is_err());
+}
+
+/// The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_raster_that_does_not_fit_the_memory_is_refused() {
+    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_limit, raster_pixel_limit};
+    let check = |(w, h), gib: Option<u64>, peak| check_raster_limit(w, h, raster_pixel_limit(gib.map(|g| g << 30), peak));
+    // A 60 inch print at 300 ppi, 452 megapixels.
+    let print = (25_106, 18_000);
+    assert!(check(print, Some(8), EXPORT_PEAK_BYTES).unwrap_err().contains("megapixels"));
+    assert!(check(print, None, EXPORT_PEAK_BYTES).is_err(), "unknown memory");
+    assert_eq!(check(print, Some(16), EXPORT_PEAK_BYTES), Ok(()));
+    assert!(check(print, Some(16), PSD_PEAK_BYTES).is_err(), "a PSD needs more");
+    assert_eq!(check(print, Some(32), PSD_PEAK_BYTES), Ok(()));
+    // No memory lifts the ceiling, and what every computer could export before still passes.
+    assert!(check((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024), EXPORT_PEAK_BYTES).is_err());
+    assert_eq!(check((16_384, 16_384), Some(2), PSD_PEAK_BYTES), Ok(()));
 }
 
 #[test]

@@ -410,6 +410,7 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
     check_size(width, height)?;
+    crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
     let slices = slices(doc, region, scale, (width, height))?;
     let ro = opts.render_options(RasterFormat::Psd);
     let (mut merged, mut alpha) = {
