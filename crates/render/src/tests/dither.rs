@@ -134,6 +134,8 @@ fn a_dithered_gradient_without_stops_draws_nothing_and_samples_nothing() {
         let bytes = dither::grid_bytes_after(|| r = Some(render(&d, Affine::IDENTITY)));
         assert_eq!(bytes, 0, "{kind:?}: no grid is sampled");
         let r = r.unwrap();
+        assert_eq!((r.width, r.height), (W, H));
+        assert_eq!(r.pixels.len(), (W * H * 4) as usize);
         assert!((0..H).all(|y| (0..W).all(|x| r.pixel(x, y) == [255, 255, 255, 255])), "{kind:?}: nothing is drawn");
     }
 }
