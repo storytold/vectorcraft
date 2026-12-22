@@ -1864,7 +1864,15 @@ Point selection with `index: null` clears the mark even after the frame paint ce
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
 selected point's displayed frame and row; it refuses a mark on a different paint kind. Frame points remain while dragged
-inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
+inside the frame or its painted stroke. A saved edit of selected frames (`paint.setFill`, `paint.setStroke`,
+`paint.none`, `paint.setGradientGeom`, the freeform edits, `appearance.setItem` and `transparency.set`) replays on the
+type paths of the text frames selected then, also when they are selected as objects, and keeps the row it edited. It
+is refused without editing when anything else, or nothing, is selected, and a missing row leaves typing in progress as
+it is. A freeform point edit without `index` keeps the point and row it edited. Recorded with one frame selected, it
+needs one frame; recorded with several, it edits the frame at the same place in the selection.
+The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
+`typePath: objectId` keeps that id, and still needs that type path selected.
+With `aligned: true` and an explicit `item`, fill, stroke, gradient,
 and recoloring edits resolve the same paint kind and rank in each frame. Frames without that row
 are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
 commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
