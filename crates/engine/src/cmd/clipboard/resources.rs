@@ -163,6 +163,10 @@ fn node_refs(n: &Node, f: Visit) {
                     if let Some(s) = &r.style.style_name {
                         f(Ref::Name(Res::CharStyle, s));
                     }
+                    // An inline graphic shows a symbol's art.
+                    if let Some(inline) = &r.inline {
+                        f(Ref::Name(Res::Symbol, &inline.symbol));
+                    }
                 }
                 for s in t.para_styles().filter_map(|pa| pa.style_name.as_ref()) {
                     f(Ref::Name(Res::ParaStyle, s));
@@ -886,6 +890,9 @@ impl Relink {
                     self.paint(&mut r.style.stroke);
                     if let Some(s) = &mut r.style.style_name {
                         self.name(Res::CharStyle, s);
+                    }
+                    if let Some(inline) = &mut r.inline {
+                        self.name(Res::Symbol, &mut inline.symbol);
                     }
                 }
                 // Lines break anew when a paragraph's set takes other characters or Hard.
