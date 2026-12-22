@@ -13,6 +13,7 @@ use super::{
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
@@ -1483,8 +1484,8 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
-/// Does a gradient in `doc` mix a spot ink with another ink, at a stop or between its stops? It
-/// loses that mix once its stops are unlinked.
+/// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
+/// a stop or between its stops? It loses that mix once its stops are unlinked.
 fn gradients_mix_inks(doc: &Document) -> bool {
     let spots = doc.spot_ink_names();
     // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
@@ -1502,7 +1503,11 @@ fn gradients_mix_inks(doc: &Document) -> bool {
         inks.len() > 1
     };
     let mut found = false;
-    doc.walk(|n| found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient))));
+    for layer in &doc.layers {
+        walk_with_masks(layer, &mut |n| {
+            found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient)));
+        });
+    }
     found
 }
 
@@ -1558,7 +1563,37 @@ pub(crate) fn join_and(items: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadingEps, readable_eps};
+    use super::super::Swatch;
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_color::gradient::{GradientKind, GradientPaint, GradientStop};
+
+    /// A gradient between two spot inks counts where an object paints with it and where the art of
+    /// the object's opacity mask does.
+    #[test]
+    fn a_masks_gradient_between_spot_inks_mixes_inks() {
+        let gradient = |to: &str| {
+            let stop =
+                |offset: f32, ink: &str| GradientStop { swatch: Some(ink.into()), ..GradientStop::new(offset, Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+            let stops = vec![stop(0.0, "Harbor"), stop(1.0, to)];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let object = |id: u64, fill: Paint| Node::path(NodeId(id), PathData::default(), Appearance::basic(fill, Paint::None, 1.0));
+        let mixes = |fill: Paint, mask: Option<Paint>| {
+            let mut doc = Document::new(100.0, 100.0);
+            for name in ["Harbor", "Berry"] {
+                doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            let mut node = object(100, fill);
+            node.extras_mut().mask = mask.map(|paint| Box::new(OpacityMask::new(object(101, paint), true)));
+            doc.layers.push(Arc::new(node));
+            gradients_mix_inks(&doc)
+        };
+        let black = || Paint::solid(Color::BLACK);
+        assert!(mixes(gradient("Berry"), None), "an object's gradient");
+        assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
+        assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+    }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.
     #[test]
