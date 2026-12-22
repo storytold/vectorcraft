@@ -340,6 +340,7 @@ impl Writer<'_> {
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
         // without room for it, or for all the art, there is no definition.
         let (art_start, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         if !self.take_objects(1) {
             self.defining_symbols.pop();
             self.keep_since(before);
@@ -437,6 +438,11 @@ impl Writer<'_> {
             self.give_back(art_start, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            // The stories of the type in the art taken out go with it, unless a definition written
+            // since, which stays, may name some of them.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
             self.keep_since(before);
             return false;
         }

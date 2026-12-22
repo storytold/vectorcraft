@@ -74,6 +74,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
+        super::snapping_presets::COMMAND => p.get("preset").and_then(Value::as_str) == Some(super::snapping_presets::current(v)),
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -213,6 +214,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)
@@ -603,7 +605,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
         "links.editOriginal" => document_shown() && crate::place::selection_can_edit_original(app),
         "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
-        "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
+        "ui.placementOptionsDialog" => document_shown() && !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => document_shown() && crate::dialogs::relink::can_ask(app) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => document_shown(),

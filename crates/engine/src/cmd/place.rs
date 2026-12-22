@@ -302,7 +302,7 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
     let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(d.artboards.first().map(|a| a.rect));
     let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
-    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = d.layers.first().map(|l| l.id);
     d.insert(layer, usize::MAX, node)?;
     d.title = fileio::file_name(name);
@@ -336,7 +336,7 @@ fn load_into(
         if comp_given {
             return Err(bad(cmd, LAYER_COMP_ONLY));
         }
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
@@ -348,7 +348,7 @@ fn load_into(
     if !fileio::importer::built_in(format, &src.bytes)
         && let Some(plugin) = fileio::importer::for_place(src.name)
     {
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     let Some(format) = format else {
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
@@ -604,10 +604,15 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 
 /// The file `src` (named `name`) holding `bytes`, read by importer plug-in `plugin` with `p`'s
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
-/// box is the bounds of what they draw. It is embedded: an importer reads the file once, so there is
-/// nothing to link to.
-fn plugin_art(name: String, src: &str, bytes: &[u8], plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, bytes, plugin, p, cmd)?;
+/// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
+fn plugin_art(
+    name: String,
+    src: &fileio::importer::PlaceSource<'_, '_>,
+    plugin: &vectorcraft_plugins::Plugin,
+    p: &Value,
+    cmd: &str,
+) -> Result<Loaded> {
+    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes = art_of(layer_art(&layers));
     let natural = shown_bounds(&doc.symbol_boxes(), &nodes)
@@ -885,9 +890,11 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
-/// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
-pub(crate) fn transformed(mut node: Node, m: Affine) -> Node {
-    node.transform(m, Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() });
+/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
+/// opacity masks go along.
+pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() };
+    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
     adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
     node
 }
@@ -1369,7 +1376,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
-        let mut node = transformed(build(d, loaded, link)?, m);
+        let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }

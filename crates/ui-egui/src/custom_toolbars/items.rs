@@ -189,24 +189,15 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
-/// The engine commands a toolbar saved by an earlier version can hold that write no file when a
-/// click runs them without a path, each with the command that opens its dialog.
-const SAVED_WITHOUT_A_PATH: [(&str, &str); 6] = [
-    ("cut.export", "ui.cutDialog"),
-    ("document.exportForScreens", "file.exportForScreens"),
-    ("swatch.library.save", "ui.saveSwatchLibrary"),
-    ("graphicStyle.saveLibrary", "ui.saveGraphicStyleLibrary"),
-    ("brush.saveLibrary", "ui.saveBrushLibrary"),
-    ("symbol.saveLibrary", "ui.saveSymbolLibrary"),
-];
-
-/// The id a button saved as `id` loads with: that of its dialog's command for an export or a save of
-/// [`SAVED_WITHOUT_A_PATH`], and [`current_id`] for any other.
-pub(super) fn loaded_id(id: &str) -> String {
-    match SAVED_WITHOUT_A_PATH.iter().find(|(saved, _)| *saved == id) {
-        Some((_, dialog)) => (*dialog).to_string(),
-        None => current_id(id),
-    }
+/// The id of the button saved as `id`: that of the command that asks for the values of a command a
+/// click can't run without them ([`shortcut_editor::stand_in`]), when a toolbar can hold that
+/// command, and [`current_id`] for any other. A Save Swatch Library… button saved as
+/// `swatch.library.save` opens the Save Swatch Library dialog.
+pub(crate) fn saved_id(id: &str) -> String {
+    shortcut_editor::stand_in(id)
+        .map(|c| current_id(&crate::keymap::entry_key(&c)))
+        .filter(|stand_in| can_hold(stand_in))
+        .unwrap_or_else(|| current_id(id))
 }
 
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.

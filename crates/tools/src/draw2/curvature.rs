@@ -709,6 +709,12 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.hover = None;
+            self.snap.clear();
+        }
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let active = self.active(cx);
@@ -791,6 +797,7 @@ impl Tool for CurvatureTool {
             }
             PointerKind::Up => {
                 self.snap.clear();
+                self.hover = None;
                 match self.drag.take() {
                     Some((_, _, true)) => vec![Action::Commit],
                     _ => vec![],

@@ -303,6 +303,12 @@ pub(crate) struct Scene<'a> {
     max_body: usize,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// How many paths, compound paths, type objects and images the page holds so far, a clipping
+    /// path's region not counted.
+    painted: usize,
+    /// The art being written has the copies of distorted Repeaters in groups
+    /// ([`vectorcraft_effects::UndistortedCopies::Groups`]).
+    undistorted_groups: bool,
     /// The document is a separation's plate: every color is the gray of one ink's coverage
     /// ([`Self::on_plate`]).
     plate: bool,
@@ -347,6 +353,8 @@ impl<'a> Scene<'a> {
             pending: 0,
             max_body: MAX_BODY,
             nest: 0,
+            painted: 0,
+            undistorted_groups: false,
             plate: false,
             keep_below: false,
             overprinting: false,
@@ -621,6 +629,7 @@ impl<'a> Scene<'a> {
         }
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
+        let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -689,24 +698,51 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+                let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                self.undistorted_groups = groups;
+                if copies == vectorcraft_effects::UndistortedCopies::All {
+                    self.warn_undistorted(painted);
                 }
             }
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
+        match n.kind {
+            NodeKind::Group { .. } if self.undistorted_groups && vectorcraft_effects::is_undistorted_group(n) => self.warn_undistorted(painted),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) if self.size() > size => {
+                self.painted = painted + 1;
+            }
+            _ => {}
+        }
         if self.size() > self.max_body {
+            self.painted = painted;
             self.body.truncate(was);
             self.unplace(placed);
             self.forget_codes(codes);
             self.forget_glyphs(glyphs);
+            if !warned {
+                self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// Report a Repeater written without its distortion when the page holds some of its copies, which
+    /// were written after the first `painted` objects ([`Self::painted`]). [`Self::node`] takes the
+    /// report back together with the copies.
+    fn warn_undistorted(&mut self, painted: usize) {
+        if self.painted > painted {
+            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+        }
+    }
+
+    /// Whether a Repeater written without its distortion was reported already.
+    fn warned_undistorted(&self) -> bool {
+        self.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
     }
 
     /// Take the glyphs `used` gained after its first `n` back out of it.

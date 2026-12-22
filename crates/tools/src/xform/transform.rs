@@ -32,6 +32,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
 use crate::drawn::{shown_selection, transform_on_canvas};
+use crate::guides::level::{LevelSettings, LevelSnap, LevelTurn};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
 use crate::select::{matrix_json, selection_bounds, selection_box};
@@ -104,6 +105,15 @@ struct Drag {
     /// How the last drag event snapped to the angle ticks, to work out the transform again at the
     /// release.
     ticks: TickSnap,
+    /// Stores the last drag sample's level snapping distances if level guides were on at that sample.
+    level_settings: Option<LevelSettings>,
+    /// Smart Guides, the grid or pixels pulled the pointer at the last drag event, which keeps the
+    /// levels ([`TransformTool::level`]) from pulling the turn, to work out the transform again at
+    /// the release.
+    pulled: bool,
+    /// The backquote key was down at the last drag event: the drag turned only pattern tiles, which
+    /// the levels do not pull.
+    backquote: bool,
 }
 
 /// How near (in screen pixels) a press must be to the reference point to drag the point itself.
@@ -145,7 +155,7 @@ impl BoxAxes {
 
 /// The pointer drag [`TransformTool::solve`] turns into a transform.
 #[derive(Clone, Copy)]
-struct SolveDrag {
+struct SolveDrag<'a> {
     start: Point,
     p: Point,
     /// The pointer's own movement since the press, before snapping (#6324).
@@ -154,6 +164,8 @@ struct SolveDrag {
     bounds: Rect,
     /// How a Rotate drag snaps to the angle ticks ([`rotate_for_drag_ticked`]).
     ticks: TickSnap,
+    /// The levels a Rotate drag snaps to ([`rotate_for_drag_ticked`]); `None` snaps to none.
+    level: Option<LevelTurn<'a>>,
 }
 
 /// The first point of a Reflect axis set by a click, waiting for the second point, with the
@@ -190,6 +202,12 @@ pub struct TransformTool {
     /// What the dragged reference point snaps to, and the options it was gathered for
     /// ([`TransformTool::snap_dragged_point`]).
     point_snap: Option<(PointSnapOptions, PointSnap)>,
+    /// The levels a Rotate drag snaps to (Level Guides While Rotating), gathered when the drag
+    /// begins from the anchors it turns.
+    level: Option<LevelSnap>,
+    /// With anchors selected with Direct Selection, the levels of the whole objects, which an Alt
+    /// drag copies and turns.
+    copy_level: Option<LevelSnap>,
 }
 
 /// The options a dragged reference point's targets are gathered with
@@ -198,7 +216,7 @@ pub struct TransformTool {
 struct PointSnapOptions {
     /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
     /// the templates hidden.
-    view: [bool; 7],
+    view: [bool; 8],
     /// The Smart Guides and the Snap to Point distance.
     tolerances: [f64; 2],
     /// How the lines and labels that show where it lands are drawn.
@@ -256,6 +274,8 @@ impl TransformTool {
             hover: vec![],
             snap: None,
             point_snap: None,
+            level: None,
+            copy_level: None,
         }
     }
 
@@ -330,7 +350,7 @@ impl TransformTool {
     /// and Shift's 45° steps start from the box's axes. A Reflect axis drawn by the drag is the
     /// line the pointer draws on the page.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
-        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE });
+        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None });
         (m, self.label(a, b))
     }
 
@@ -362,12 +382,12 @@ impl TransformTool {
     /// (Scale), or the angle of the shear axis (0 horizontal, 90 vertical) and the shear angle as
     /// `object.shear` takes it (Shear).
     fn solve(&self, angle: f64, o: Point, d: SolveDrag) -> (Affine, f64, f64) {
-        let SolveDrag { start, p, moved, shift, bounds, ticks } = d;
+        let SolveDrag { start, p, moved, shift, bounds, ticks, level } = d;
         let frame = OrientedBox { angle, rect: Rect::ZERO };
         let local = |v: Vec2| frame.to_doc().inverse() * v.to_point();
         match self.kind {
             TransformKind::Rotate => {
-                let (a, deg) = rotate_for_drag_ticked(o, start, p, shift, ticks);
+                let (a, deg) = rotate_for_drag_ticked(o, start, p, shift, ticks, level);
                 (a, deg, 0.0)
             }
             TransformKind::Reflect => {
@@ -466,6 +486,7 @@ impl TransformTool {
         self.readout = None;
         self.snap = None;
         self.point_snap = None;
+        (self.level, self.copy_level) = (None, None);
         self.hover.clear();
         self.drag.take()
     }
@@ -477,7 +498,16 @@ impl TransformTool {
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
         let options = PointSnapOptions {
-            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible, cx.hide_templates],
+            view: [
+                cx.smart_guides,
+                cx.snap_to_point,
+                cx.snap_to_grid,
+                cx.grid_overrides_snap_targets(),
+                pixels,
+                cx.guides,
+                cx.guides_visible,
+                cx.hide_templates,
+            ],
             tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
             style: GuideStyle::of(cx),
         };
@@ -504,6 +534,13 @@ impl Tool for TransformTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some_and(|d| d.began)
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.hover.clear();
+            self.axis_to = None;
+        }
     }
 
     fn readout(&self, _cx: &ToolContext) -> Option<Readout> {
@@ -539,6 +576,9 @@ impl Tool for TransformTool {
                     revision: cx.revision,
                     pivot,
                     ticks: TickSnap::NONE,
+                    level_settings: None,
+                    pulled: false,
+                    backquote: false,
                 });
                 vec![]
             }
@@ -562,6 +602,9 @@ impl Tool for TransformTool {
                         let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
                         self.snap =
                             Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
+                        let rotate = self.kind == TransformKind::Rotate;
+                        self.level = if rotate { LevelSnap::begin(cx, true) } else { None };
+                        self.copy_level = if rotate && d.axes.anchors { LevelSnap::begin(cx, false) } else { None };
                         out.push(Action::Begin(self.kind.label().into()));
                     }
                 }
@@ -579,10 +622,23 @@ impl Tool for TransformTool {
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
                 let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                // The levels do not pull such a pointer either, but their lines still show when the
+                // turn lies level. A backquote drag, which turns only pattern tiles, gets neither.
+                // With anchors selected, an Alt drag turns a copy of the whole objects.
+                let levels = if ev.mods.alt && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
+                let level = levels.filter(|_| !hit && !ev.backquote);
+                // Release can change which anchors turn or switch from pattern tiles to artwork.
+                let sample = levels.or(self.level.as_ref()).or(self.copy_level.as_ref()).and_then(|l| l.at(cx));
+                d.level_settings = sample.map(LevelTurn::settings);
                 let angle = d.axes.angle_for(ev.mods.alt, ev.backquote);
-                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks };
+                let turn = sample.filter(|_| level.is_some());
+                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks, level: turn };
                 let (m, a, b) = self.solve(angle, d.origin, drag);
+                if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote)) {
+                    self.hover.extend(level.overlays(cx, d.origin, a));
+                }
                 (d.last, d.pointer, d.shift, d.moved, d.ticks) = (m, p, ev.mods.shift, moved, ticks);
+                (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
@@ -597,6 +653,8 @@ impl Tool for TransformTool {
                     Some(d) if d.began && d.pivot => Some(self.snap_dragged_point(cx, p).0),
                     _ => None,
                 };
+                // The levels end with the drag, but its release may work out the turn again.
+                let (level, copy_level) = (self.level.take(), self.copy_level.take());
                 let Some(d) = self.end_drag() else { return vec![] };
                 if let Some(released) = released {
                     // The reference point dragged to a new place, for the selection as it is. A
@@ -609,12 +667,25 @@ impl Tool for TransformTool {
                 } else if d.began {
                     // The Alt and backquote states at release decide whether the result is a copy
                     // or moves only pattern tiles, and with anchors selected, whether it acts
-                    // along the box or the page.
-                    let m = if d.axes.anchors {
+                    // along the box or the page, and so which levels pull the turn. A backquote
+                    // state that changed at the release changes whether the levels pull it, so the
+                    // turn is worked out again.
+                    let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
+                    let levels = if ev.mods.alt && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
+                    let level = levels.filter(|_| !d.pulled && !ev.backquote);
+                    let m = if d.axes.anchors || level_changed {
                         self.solve(
                             d.axes.angle_for(ev.mods.alt, ev.backquote),
                             d.origin,
-                            SolveDrag { start: d.pick, p: d.pointer, moved: d.moved, shift: d.shift, bounds: d.bounds, ticks: d.ticks },
+                            SolveDrag {
+                                start: d.pick,
+                                p: d.pointer,
+                                moved: d.moved,
+                                shift: d.shift,
+                                bounds: d.bounds,
+                                ticks: d.ticks,
+                                level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
+                            },
                         )
                         .0
                     } else {
@@ -641,7 +712,15 @@ impl Tool for TransformTool {
                     let (m, _, _) = self.solve(
                         d.axes.angle_for(copy, ev.backquote),
                         first,
-                        SolveDrag { start: first, p: d.point, moved: d.point - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
+                        SolveDrag {
+                            start: first,
+                            p: d.point,
+                            moved: d.point - first,
+                            shift: ev.mods.shift,
+                            bounds: d.bounds,
+                            ticks: TickSnap::NONE,
+                            level: None,
+                        },
                     );
                     vec![Action::Begin(self.kind.label().into()), preview(cx, m, copy, ev.backquote), Action::Commit]
                 } else {
@@ -1058,6 +1137,96 @@ mod tests {
         assert!((turn_of(&up[0]) - 30.0).abs() < 1e-9, "{up:?}");
     }
 
+    /// #13044: with Smart Guides › Level Guides While Rotating on, a Rotate drag that comes near
+    /// putting a side of the selected triangle level takes that turn and shows a line through the
+    /// side, at the release too, the release of direct-selected anchors included. Off, the turn
+    /// follows the pointer and no line shows.
+    #[test]
+    fn a_rotate_drag_snaps_to_a_level_with_the_preference_on() {
+        let (d, id) = doc_with_tilted_triangle();
+        let p = paint();
+        let level = -(30f64.atan2(100.0).to_degrees());
+        let whole = {
+            let mut s = Selection::default();
+            s.add(id);
+            s
+        };
+        let mut anchors = whole.clone();
+        anchors.anchors.insert(id, [(0, 0), (0, 1), (0, 2)].into());
+        for (s, on, want, lines) in [(&whole, true, level, 1), (&anchors, true, level, 1), (&whole, false, -16.0, 0)] {
+            let c = ToolContext { rotation_level_guides: on, ..cx(&d, s, &p) };
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let pivot = t.reference_point(&c).unwrap_or_else(|| panic!("a reference point"));
+            let (from, to) = (pivot + Vec2::new(80.0, 0.0), pivot + Vec2::from_angle(-16f64.to_radians()) * 80.0);
+            assert!(t.pointer(&c, &ev(PointerKind::Down, from.x, from.y)).is_empty());
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(drag[0], Action::Begin("Rotate".into()));
+            assert!((turn_of(&drag[1]) - want).abs() < 1e-9, "{on}: {drag:?}");
+            assert_eq!(tick_count(&t.overlays(&c), &c), lines, "{on}");
+            let up = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y));
+            assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+            assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{on}: {up:?}");
+            assert_eq!(tick_count(&t.overlays(&c), &c), 0, "{on}");
+        }
+        // With one anchor selected, a drag turns that anchor alone, which has nothing to level; an
+        // Alt drag turns a copy of the whole triangle, whose sides level, at the release too.
+        let mut one = whole.clone();
+        one.anchors.insert(id, [(0, 1)].into());
+        let c = ToolContext { rotation_level_guides: true, ..cx(&d, &one, &p) };
+        for (alt, want) in [(false, -16.0), (true, level)] {
+            let mods = Mods { alt, ..Mods::default() };
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let pivot = t.reference_point(&c).unwrap_or_else(|| panic!("a reference point"));
+            let (from, to) = (pivot + Vec2::new(80.0, 0.0), pivot + Vec2::from_angle(-16f64.to_radians()) * 80.0);
+            assert!(t.pointer(&c, &ev(PointerKind::Down, from.x, from.y)).is_empty());
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+            assert!((turn_of(&drag[1]) - want).abs() < 1e-9, "{alt}: {drag:?}");
+            let up = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods));
+            assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{alt}: {up:?}");
+        }
+        // The backquote key turns only pattern tiles, which the levels do not pull: pressed or let
+        // go at the release, it decides the turn the release applies.
+        let c = ToolContext { rotation_level_guides: true, ..cx(&d, &whole, &p) };
+        for (drag_backquote, want) in [(false, -16.0), (true, level)] {
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let pivot = t.reference_point(&c).unwrap_or_else(|| panic!("a reference point"));
+            let (from, to) = (pivot + Vec2::new(80.0, 0.0), pivot + Vec2::from_angle(-16f64.to_radians()) * 80.0);
+            assert!(t.pointer(&c, &ev(PointerKind::Down, from.x, from.y)).is_empty());
+            t.pointer(&c, &PointerEvent { backquote: drag_backquote, ..ev(PointerKind::Drag, to.x, to.y) });
+            let up = t.pointer(&c, &PointerEvent { backquote: !drag_backquote, ..ev(PointerKind::Up, to.x, to.y) });
+            assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+            assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{drag_backquote}: {up:?}");
+        }
+    }
+
+    /// A release that works the turn out again snaps with the zoom and preferences of the last drag
+    /// sample: a zoom at the release keeps the level, and guides off at the sample keep it off.
+    #[test]
+    fn rotate_release_reuses_the_last_drag_sample_level_settings() {
+        let (d, id) = doc_with_tilted_triangle();
+        let p = paint();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0), (0, 1), (0, 2)].into());
+        let on = ToolContext { rotation_level_guides: true, ..cx(&d, &s, &p) };
+        let off = ToolContext { rotation_level_guides: false, ..cx(&d, &s, &p) };
+        let zoomed = ToolContext { rotation_level_guides: true, zoom: 10.0, ..cx(&d, &s, &p) };
+        let level = -30f64.atan2(100.0).to_degrees();
+        for (sample, release, want) in [(&on, &zoomed, level), (&off, &on, -16.0)] {
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            let pivot = t.reference_point(&on).unwrap();
+            let from = pivot + Vec2::new(80.0, 0.0);
+            let to = pivot + Vec2::from_angle(-16f64.to_radians()) * 80.0;
+            t.pointer(&on, &ev(PointerKind::Down, from.x, from.y));
+            t.pointer(&on, &ev(PointerKind::Drag, to.x, to.y));
+            let drag = t.pointer(sample, &ev(PointerKind::Drag, to.x, to.y));
+            let up = t.pointer(release, &ev(PointerKind::Up, to.x, to.y));
+            assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+            assert!((turn_of(&drag[0]) - want).abs() < 1e-9, "{drag:?}");
+            assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{up:?}");
+        }
+    }
+
     /// #11385: the Rotate tool turns a single live triangle about the point it was drawn about,
     /// where its centre point is, not about the middle of its bounding box (15 pt higher). The
     /// Scale tool keeps the box's middle.
@@ -1304,6 +1473,11 @@ mod tests {
         // Hovering a corner labels it before the click.
         t.pointer(&c, &ev(PointerKind::Move, 199.0, 101.0));
         assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, p, .. } if text == "anchor" && *p == Point::new(200.0, 100.0))));
+        t.hover_ended(&c);
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })), "idle anchor labels clear off canvas");
+        assert_eq!(t.reference_point(&c), Some(Point::new(150.0, 150.0)), "the chosen reference remains");
+        t.pointer(&c, &ev(PointerKind::Move, 199.0, 101.0));
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })), "anchor labels return on reentry");
         t.pointer(&c, &ev(PointerKind::Move, 175.0, 120.0));
         assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })));
         // Snapping off: the point stays where it was clicked.
@@ -1765,6 +1939,11 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Move, 200.0, 260.0));
         let line = Overlay::Line { a: Point::new(100.0, 100.0), b: Point::new(200.0, 260.0), color: super::super::CYAN, dashed: true };
         assert!(t.overlays(&c).contains(&line), "{:?}", t.overlays(&c));
+        t.hover_ended(&c);
+        assert!(!t.overlays(&c).contains(&line), "the axis preview disappears off canvas");
+        assert!(t.ends_on_escape(&c), "the first click still establishes an unfinished axis");
+        t.pointer(&c, &ev(PointerKind::Move, 200.0, 260.0));
+        assert!(t.overlays(&c).contains(&line), "the preview returns on reentry");
         let m = reflected(&click(&mut t, &c, 200.0, 200.0, none), false);
         for fixed in [Point::new(100.0, 100.0), Point::new(200.0, 200.0), Point::new(300.0, 300.0)] {
             assert!((m * fixed).distance(fixed) < 1e-9, "{m:?}");
