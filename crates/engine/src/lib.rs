@@ -131,6 +131,9 @@ pub struct Session {
     pub clipboard: Clipboard,
     /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
     pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
+    /// The Repeater made, changed or released last, whose settings a new Repeater starts from
+    /// with [`Prefs::repeater_last_settings`] on; not saved.
+    pub(crate) repeater_last: Option<cmd::repeater::last::LastRepeater>,
     /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.

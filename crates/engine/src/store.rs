@@ -261,11 +261,21 @@ pub(crate) fn is_link_entry(m: &std::fs::Metadata) -> bool {
     m.file_type().is_symlink() || reparse_point(m)
 }
 
-/// The content of `path` when it is a plain file of at most `max` bytes. The file is opened without
-/// following a link at `path` (on Windows a junction or other reparse point is opened itself), and
-/// its kind and bytes are read from that open file, so a link put at `path` after an earlier check
-/// is refused with [`NOT_PLAIN`] rather than read.
+/// The content of `path` when it is a plain file of at most `max` bytes, opened as [`open_plain`]
+/// opens it. Its bytes are read from that open file.
 pub(crate) fn read_capped_plain(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![];
+    open_plain(path)?.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(too_large(max));
+    }
+    Ok(bytes)
+}
+
+/// `path` opened for reading when it is a plain file. The file is opened without following a link at
+/// `path` (on Windows a junction or other reparse point is opened itself), and its kind is that of
+/// the open file, so a link put at `path` after an earlier check is refused with [`NOT_PLAIN`].
+pub(crate) fn open_plain(path: &Path) -> Result<std::fs::File, String> {
     let file = open_no_link(path).map_err(|e| match std::fs::symlink_metadata(path) {
         Ok(m) if !m.file_type().is_file() || reparse_point(&m) => NOT_PLAIN.to_string(),
         _ => e.to_string(),
@@ -274,12 +284,7 @@ pub(crate) fn read_capped_plain(path: &Path, max: u64) -> Result<Vec<u8>, String
     if !m.file_type().is_file() || reparse_point(&m) {
         return Err(NOT_PLAIN.to_string());
     }
-    let mut bytes = vec![];
-    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > max {
-        return Err(too_large(max));
-    }
-    Ok(bytes)
+    Ok(file)
 }
 
 /// `path` opened for reading, without following a link there. A pipe put in its place does not hold
