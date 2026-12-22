@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use vectorcraft_doc::pattern::place_art;
 use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -341,47 +342,14 @@ pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     // Instances draw the art's strokes at their stored width, and the art of unlinked opacity
     // masks, which `Node::transform` leaves alone, at the natural size too.
     let mut art = (*sym.art).clone();
-    art.transform(natural, false);
-    transform_unlinked_masks(&mut art, natural);
+    place_art(&mut art, natural, false);
     let mut snapped = false;
     if !snap_art(&mut art, &mut snapped) {
         return (false, false);
     }
-    let inverse = natural.inverse();
-    art.transform(inverse, false);
-    transform_unlinked_masks(&mut art, inverse);
+    place_art(&mut art, natural.inverse(), false);
     sym.art = Arc::new(art);
     (true, snapped)
-}
-
-/// Transform the art of every unlinked opacity mask in `n` by `xf`, in the art of other masks
-/// too. Only what holds such a mask is copied for editing.
-fn transform_unlinked_masks(n: &mut Node, xf: Affine) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && holds_unlinked_mask(&m.art, !m.linked)
-    {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
-            art.transform(xf, false);
-        }
-        transform_unlinked_masks(art, xf);
-    }
-    if let Some(children) = n.children_mut() {
-        for c in children.iter_mut() {
-            if holds_unlinked_mask(c, false) {
-                transform_unlinked_masks(Arc::make_mut(c), xf);
-            }
-        }
-    }
-}
-
-/// Whether `n` is the art of an unlinked mask (`unlinked`), or it or an object in it, in the art of
-/// its masks too, has an unlinked opacity mask.
-fn holds_unlinked_mask(n: &Node, unlinked: bool) -> bool {
-    unlinked
-        || n.extras().mask.as_ref().is_some_and(|m| holds_unlinked_mask(&m.art, !m.linked))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_unlinked_mask(c, false)))
 }
 
 /// Snap every path and compound path in `n` ([`can_align`]) with [`snap_object`], the art of
@@ -808,6 +776,12 @@ fn snapped_values(values: impl Iterator<Item = f64>, half: bool) -> Vec<(f64, f6
 /// whole point below it, so that switching between the two returns a coordinate to where it was.
 fn nearest(v: f64, half: bool) -> f64 {
     if half { (v + EPS).floor() + 0.5 } else { (v - 0.5 - EPS).ceil() }
+}
+
+/// The coordinate where [`nearest`] changes at the given half-point index. Even indices are
+/// crossings for half-point snapping and odd indices are crossings for whole-point snapping.
+pub(super) fn snap_crossing(half: f64) -> f64 {
+    half / 2.0 + if half % 2.0 == 0.0 { -EPS } else { EPS }
 }
 
 /// Where coordinate `v` snaps to, from [`snapped_values`] (`v` itself when it is not listed). A

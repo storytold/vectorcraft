@@ -257,6 +257,7 @@ pub(crate) const SELECTS_GIVEN_IDS: &[&str] = &[
     "object.reflect",
     "object.rotate",
     "object.scale",
+    "object.setLength",
     "object.shear",
     "object.ungroup",
 ];

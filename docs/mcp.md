@@ -14456,6 +14456,34 @@ and shears by its tangent, so 120 slants as -60. An angle of 0 or ±180 (within 
 VectorCraft's own rule, for ±90 and ±270 (within 1e-9 degrees), which have no finite shear; nothing moves and no undo
 step is recorded.
 
+## Path length
+
+`object.setLength {length: 500}` scales the selection evenly and answers `{ids, length}` with the measured outline
+length. It reaches the requested length within one millionth of it or 0.00001 pt, whichever is greater.
+Document Info uses the same outline measure for selected objects. The total counts compound paths' pieces and the
+paths in groups, blends, envelopes and repeats, including hidden, locked and clipping paths. Guides, type, images,
+symbols, strokes and effects add no length. A selected layer adds no length and stays in place. A path selected inside
+a compound path or group is measured and scaled on its own.
+
+`origin` is the page point the selection scales about. By default, the bounding box center stays in place, with
+selected ruler guides that scale with the objects included in the box. `copy`, `strokes`, `corners`, `patterns`,
+`symbolArtStrokes` and `drawn` work as in `object.scale`. With `corners` false, absolute radii stay and relative radii
+scale with the shape. With `copy`, a matching length still makes copies and adds an undo step. Without `copy`,
+paths that already have the length stay as they are, without an undo step.
+
+The command returns an error and changes nothing for a length under 0.01 pt, a selection without a measurable path,
+a path with only some anchors or segments selected, or a length the scale search cannot reach within tolerance, as when
+edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
+
+Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
+Transform panel's reference point. A refused value is reported in the status bar. The field is disabled, with the
+reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}
+{"name":"run_command","arguments":{"command":"window.panel","params":{"panel":"pathLength"}}}
+```
+
 ## Glyph bounds for type
 
 The bounding box normally measures point type by its em box, which leaves room above and below the letters for
@@ -16555,12 +16583,12 @@ Repeated and discarded band work, including the extra ink pass for a transparent
 one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
 Exports, print jobs, Flatten Transparency, Expand Appearance, and Object › Rasterize report a warning when the band
 planner hits a limit, an opacity mask is incomplete, or a work allowance forces the image to use the surrounding drawing's resolution.
-An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for art over the artboards or areas it writes or
-prints, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers and
-sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them, or the appearance of a layer above
-them draws them into its image. A PDF or EPS that flattens transparency also counts the art that overlaps the art over
-each page, and counts the whole document when that overlap keeps growing after 16 rounds.
-This includes art within one flattener pixel of that art.
+An SVG, PDF, EPS, EMF, WMF or PICT export or a print job reports it only for the images it writes or prints for its
+artboards or areas, leaving out symbols and patterns that nothing else in the document names; a PDF also leaves out layers
+and sublayers that don't print unless `includeNonPrinting` or `createLayers` writes them. PDF pages and vector print pages
+write the objects within 1 pt of their area, and so do EPS pages when stroke trimming is off, so an image that starts
+less than 1 pt past the edge counts there unless stroke trimming leaves its art out of the PDF first. A PDF or EPS that flattens transparency counts the flattened images on its
+pages, not the art outside a page that the flattener prepares with them.
 A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
 The drawing can use a lower resolution for very large art, and a finer grid when an export smooths edges with Art
 Optimized anti-aliasing. Image pixels no wider than a pixel of that drawing show the art as drawn in the image's color
@@ -17552,9 +17580,14 @@ visible type that fits its frame or path, on the layers `printLayers` picks, on 
 that print, and the type in the symbols, patterns, scatter brushes, opacity masks and placed documents of the art that
 prints. The warnings also give the ids of the area type and type on a path that print and whose text doesn't fit
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
-see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
-and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). Both commands say once when an
+image that prints can't be decoded or isn't in the document. `file.print` doesn't say it of a JPEG whose data the
+PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
+doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
+pattern tiles, without working out which images the flattener draws. When memory is too short to decode an image while
+a raster effect is rendered, `file.print` can leave the image out of the effect without a warning. The warnings of
+`file.print` and `print.preview` list what the job leaves out of the document or prints differently first (art outside
+the imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
 Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
 fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
