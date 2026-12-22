@@ -751,6 +751,52 @@ fn nested_knockout_groups_define_each_mask_once() {
     }
 }
 
+/// The masks inside a symbol definition or a pattern tile belong to that definition: a knockout
+/// group beside an instance of the symbol, or beside an object with the pattern, keeps one mask
+/// and one knockout shape. The knockout shape around them draws the definition again without
+/// writing it, so it comes to the masks of the group first.
+#[test]
+fn masks_in_a_shared_definition_are_not_those_of_the_art_beside_it() {
+    fn knockout_group(d: &mut Document, lower: Node, upper: Rect) -> Node {
+        let mut top = rect(d, upper, [250, 250, 0]);
+        top.opacity = 0.5;
+        let mut group = Node::group(d.alloc_id(), vec![lower.into(), top.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        group
+    }
+    for definition in ["<symbol ", "<pattern "] {
+        let mut d = Document::new(120.0, 120.0);
+        let lower = rect(&mut d, Rect::new(2.0, 2.0, 18.0, 18.0), [200, 0, 0]);
+        let shared = knockout_group(&mut d, lower, Rect::new(6.0, 6.0, 14.0, 14.0));
+        let first = if definition == "<symbol " {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: shared.into() });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::translate((30.0, 30.0)) })
+        } else {
+            // One copy of the art covers the tile.
+            let mut tiles = vectorcraft_doc::PatternDef::new("Tiles", vec![shared.into()]);
+            tiles.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+            d.patterns.push(tiles);
+            let mut tiled = rect(&mut d, middle(30.0), [0; 3]);
+            tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+            tiled
+        };
+        let lower = rect(&mut d, middle(10.0), [0, 160, 0]);
+        let beside = knockout_group(&mut d, lower, middle(5.0));
+        let mut upper = Node::group(d.alloc_id(), vec![first.into(), beside.into()]);
+        upper.knockout = vectorcraft_doc::Knockout::Off;
+        let square = rect(&mut d, middle(40.0), [0, 0, 200]);
+        let mut outer = Node::group(d.alloc_id(), vec![square.into(), upper.into()]);
+        outer.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, outer);
+        let svg = export(&d, &ExportOptions::default());
+        assert_sound_ids(&svg);
+        assert_eq!(svg.matches(definition).count(), 1, "{svg}");
+        // One each for the definition's group, the group beside it and the outer group.
+        assert_eq!(svg.matches("<mask ").count(), 3, "{definition}:\n{svg}");
+        assert_eq!(svg.matches("<g id=\"knockout-art-").count(), 3, "{definition}:\n{svg}");
+    }
+}
+
 /// The knockout shape of a nested knockout group covers what the group paints: where the outer
 /// squares pass under it, only the group itself shows, at its own opacity, as on the canvas.
 #[test]
