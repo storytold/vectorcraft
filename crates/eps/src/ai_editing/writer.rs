@@ -1063,8 +1063,7 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-            let copies = vectorcraft_effects::undistorted_copies(self.doc, n, written, &g);
+            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;

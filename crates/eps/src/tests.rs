@@ -1532,11 +1532,35 @@ pub(crate) fn after_a_path(d: &mut Document, n: Node) -> Node {
     Node::new(d.alloc_id(), NodeKind::Repeat(spec))
 }
 
+/// A placed document, read as `key`, whose art is a black path in a group with a geometry effect and
+/// then `n`.
+pub(crate) fn placed_after_an_effect(d: &mut Document, key: &str, n: Node) -> Node {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(black)]);
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+    let art = Node::group(d.alloc_id(), vec![Arc::new(moved), Arc::new(n)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (Document::new(200.0, 200.0), art, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    d.images.insert(placed.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
 /// The page reports a Repeater written without its distortion only when it holds art of one: not
 /// when that art, or the object that the Repeater is in, is taken back at the page limit.
 #[test]
 fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
-    for what in ["alone", "clipped", "in a clipping group", "after a path in a Grid Repeat"] {
+    for what in ["alone", "clipped", "in a clipping group", "after a path in a Grid Repeat", "after a group with an effect in a placed document"] {
         let d = doc_with(|d| {
             let mut n = distorted_repeater(d);
             match what {
@@ -1550,6 +1574,7 @@ fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
                     n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
                 }
                 "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                "after a group with an effect in a placed document" => n = placed_after_an_effect(d, "eps-repeater-page-limit", n),
                 _ => {}
             }
             vec![n]

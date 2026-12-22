@@ -1830,6 +1830,16 @@ fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
     assert!(!left(bake_document(&d).unwrap()), "the Repeater is baked");
     assert!(left(with_repeater_allowance(0, || bake_document(&d)).unwrap()), "the Repeater does not fit");
     assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None, "the allowance ends with the call");
+    // An empty group has no size to lay out, so a Repeater of one makes no copies.
+    let mut empty = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut empty.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(Node::group(NodeId(901), vec![]));
+    assert!(spec.distorted() && spec.transforms(None).is_empty());
+    let one_level = WrittenArt { nested: false, ..shown };
+    for n in [grid(empty.clone()), empty] {
+        assert!(!found(&Document::new(0.0, 0.0), &n), "a Repeater that makes no copies");
+        assert!(!holds_distorted_repeater(&Document::new(0.0, 0.0), &n, one_level), "a Repeater that makes no copies, one level at a time");
+    }
 }
 
 /// Symbols in a Grid Repeat stay in its copies, where the writer looks through them itself. An

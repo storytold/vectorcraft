@@ -1521,12 +1521,15 @@ fn wrap_bounds_doc() -> Document {
 /// the opacity mask that holds it is written.
 #[test]
 fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
-    for what in ["alone", "clipped", "after a path in a Grid Repeat", "in an opacity mask"] {
+    for what in ["alone", "clipped", "after a path in a Grid Repeat", "after a group with an effect in a placed document", "in an opacity mask"] {
         let mut doc = Document::new(200.0, 200.0);
         let mut n = crate::tests::distorted_repeater(&mut doc);
         match what {
             "clipped" => crate::tests::clip_copies(&mut n),
             "after a path in a Grid Repeat" => n = crate::tests::after_a_path(&mut doc, n),
+            "after a group with an effect in a placed document" => {
+                n = crate::tests::placed_after_an_effect(&mut doc, "ai-repeater-object-limit", n);
+            }
             "in an opacity mask" => {
                 // The path after it in the mask can be the one that does not fit.
                 let [last, mut masked] = [(); 2].map(|()| square(&mut doc, Rect::new(50.0, 60.0, 150.0, 100.0), Color::BLACK));

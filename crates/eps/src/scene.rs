@@ -698,8 +698,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                let copies = vectorcraft_effects::undistorted_copies(self.doc, n, written, &g);
+                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
                 let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
