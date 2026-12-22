@@ -20922,19 +20922,24 @@ These are similar fonts, not identified ones: the lettering may be in another fo
 After Find Matching Fonts, when no font here matches every shape, the Retype panel runs this search in the background
 and lists up to ten of these fonts under Similar fonts you can download, with their source, license and size. Download
 gets a font and installs it for every Craft app, with the same consent as in the Missing Fonts dialog, and Apply then
-sets it on the live text selected. Nothing is requested before Download is pressed. `retype.list` returns the list as
+sets it on the live text selected. The search makes no request. A download starts when the person presses Download or,
+once the person has turned font downloads on, when automation runs `retype.downloadFont`. `retype.list` returns the list as
 `similar`: `{searching, truncated, fonts: [{family, style, likeness, source, license, size, state, error}], downloadAccess,
 downloading, downloadProgress, error}`. `searching` stays true until the search finishes and its results have been
 looked up in the font list. The panel announces the search and how many fonts it found, and reports when shapes went
 uncompared (`similar.truncated`). `state` is `offered`, `installed` or `failed`, and `error` in a row is why its last
-download failed. `downloadAccess` is `on`, `notChosen` or `off`, and empty where fonts can't be downloaded: then no
-search runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search failed, why
-the last download did not start or why the font list can't be read.
+download failed. `downloadAccess` is `on`, `notChosen` or `off` after a search in which no font here matched every
+shape. It is empty before the first search, after a reset, when a font here matches every shape, and where fonts can't
+be downloaded, so an empty value alone doesn't mean that downloads are unavailable. In the last two cases no search for
+similar fonts runs. `downloadProgress` is `{done, total}` in bytes or null, and the outer `error` is why the search
+failed, why the last download did not start or why the font list can't be read.
 
 `retype.downloadFont {family, style}` downloads a font listed under `similar`, and `retype.stopDownload {}` stops that
-download. Both return what `retype.list` returns while the download goes on in the background. A font not listed is an
-error, and so is a download while another one runs, while downloads are off or not chosen yet (only the person can turn
-them on), or when automation is limited to its roots. `retype.reset` clears the list and leaves a running download alone.
+download. Both return what `retype.list` returns while the download goes on in the background. The download starts in a
+later frame. When a listed font is already installed as the command runs, the command succeeds without a download, and the
+font's `state` is `installed`. A font not listed is an error, and so is a download while another one runs, while downloads
+are off or not chosen yet (only the person can turn them on), or when automation is limited to its roots. `retype.reset`
+clears the list and leaves a running download alone.
 In the web build `type.retypeSimilar` and both commands are errors, and `similar` is empty.
 
 ```json

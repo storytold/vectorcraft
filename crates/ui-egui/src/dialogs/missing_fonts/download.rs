@@ -1,14 +1,15 @@
 //! The Missing Fonts dialog's downloads: which of the document's fonts the font list has, with their source and
 //! license, and Download for one or all of them ([`crate::font_downloads`]). The list is built into the app, so the
-//! dialog requests nothing before Download is pressed. Closing the dialog stops its download.
+//! dialog requests nothing before a download starts: with Download or, once the person has turned downloads on, with
+//! automation's `download`. Closing the dialog stops its download.
 //!
 //! Fields: `downloadable` (`{family, style, source, license, size}` of each font that can be downloaded),
 //! `downloadAccess` (`on`, `notChosen`, `off`, or empty where there is no font store), `downloadState` (empty,
 //! `reading`, `downloading` or `stopping`), `downloadProgress` (`{done, total}` in bytes, while it runs),
-//! `downloadErrors` (`{family, style, error}` of each font the last download failed for), `downloadError` (why the last
-//! one did not start or why the font list can't be read), `download` (set it and confirm to download: `true` for
-//! every font that can be, or an array of `{family, style}`) and `stopDownload` (set it and confirm to stop the
-//! download). Both action fields read `false` when unset.
+//! `downloadErrors` (`{family, style, error}` of each font the last download failed for), `downloadError` (why the
+//! dialog's last Download or Turn On Font Downloads was refused, or else why the font list can't be read), `download`
+//! (set it and confirm to download: `true` for every font that can be, or an array of `{family, style}`) and
+//! `stopDownload` (set it and confirm to stop the download). Both action fields read `false` when unset.
 
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;

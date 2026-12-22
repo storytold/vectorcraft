@@ -924,9 +924,10 @@ Find Font opens (dialog `findFont`) with the first missing font selected. `ui.di
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
 `searchFolder`, also when the search doesn't start. The fields change as frames draw the dialog; `text.findFontFiles
 {}` reports the search directly. `ui.dialog.confirm` without `discard`, `searchFolder` or one of the download's fields
-below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. `ui.dialog.cancel`
-(Close) closes it and stops its search and its download. After Find Fonts or Close, the dialog doesn't open again for
-that open.
+below is Add Fonts: it copies the files in `chosen` (`text.addFontFiles`) and closes the dialog. It returns an error, adds
+no file and leaves the dialog open when `chosen` is empty, and while the dialog's search or download runs. Wait for the
+download to end, or stop it (`stopDownload` below), and confirm again. `ui.dialog.cancel` (Close) closes it and stops
+its search and its download. After Find Fonts or Close, the dialog doesn't open again for that open.
 
 In the desktop app the dialog also downloads missing fonts into the font store the Craft apps share. These rules are
 VectorCraft's own. It looks each missing font up in the font list built into the app, by its exact family and style or
@@ -934,13 +935,19 @@ its PostScript name, and offers no similar family. The lookup makes no network r
 lists `[{family, style, source, license, size}]`, with `size` in bytes. `downloadAccess` is `on`, `notChosen` or `off`.
 It is empty only where there is no font store. `downloadState` is empty, `reading`, `downloading` or `stopping`.
 `downloadProgress` reports `{done, total}` in bytes while a download runs. `downloadErrors` lists the fonts the last
-download failed for as `[{family, style, error}]`. `downloadError` says why the last download could not start or why
-the font list could not be read.
+download failed for as `[{family, style, error}]`. `downloadError` says why the dialog's last Download or Turn On Font
+Downloads was refused, or else why the font list could not be read. When `ui.dialog.confirm` returns an error, only its
+reply gives the reason, and `downloadError` stays as it was. A confirm that succeeds starts the download in the next
+frame. When it can't start then, for example because font downloads were turned off meanwhile, `downloadError` says why.
+Fonts that became available meanwhile are not downloaded: when that is all of those asked for, no download starts and
+there is no `downloadError`.
 
 `download` and `stopDownload` read `false` when unset. Setting one to request an action clears the other.
 A refused confirm clears `download` and `stopDownload`.
 `ui.dialog.set {field: "download", value}` then `ui.dialog.confirm` requests every font in `downloadable`
-(`value: true`) or the named fonts (`value: [{family, style}]`). Naming a font outside `downloadable` returns an error.
+(`value: true`) or the named fonts (`value: [{family, style}]`). `ui.dialog.set` returns an error for a font outside
+`downloadable`, and for `true` while `downloadable` is empty, as it is until the font list has been read. Before setting
+`true`, wait until `downloadState` is no longer `reading` and check that `downloadable` lists a font.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
 returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open
