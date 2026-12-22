@@ -144,7 +144,10 @@ fn shown_figure(app: &VectorcraftApp) -> Option<usize> {
 /// counts, as in [`edit`]. There, and with the Selection tool, a run with no text (an empty
 /// frame's) counts only when no run has text.
 fn shown_flag(app: &VectorcraftApp, flag: Flag) -> Option<bool> {
-    let features = feature_reader();
+    shown_flag_with_reader(app, flag, &feature_reader())
+}
+
+fn shown_flag_with_reader(app: &VectorcraftApp, flag: Flag, features: &impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool)) -> Option<bool> {
     shown(app, |t, s| flag.get(&features(t, s).0))
 }
 
@@ -307,8 +310,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
     // A row whose characters differ shows a dash, and a click turns the feature on for all of them.
     // A secondary click keeps the text selection and opens that row's menu.
+    // The selection and its text stay unchanged until the choice is applied after all rows draw.
+    let features = feature_reader();
     for (label, flag) in rows() {
-        let shown = shown_flag(app, flag);
+        let shown = shown_flag_with_reader(app, flag, &features);
         let out = Checkbox::new(Bind::given(mixed(shown))).label(label).show(ui);
         if let Some(on) = out.events.committed() {
             change = Some(Change::Toggle(flag, *on));
@@ -319,7 +324,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             change = Some(c);
         }
     }
-    let sets = set_entries(app, &st);
+    let sets = set_entries(app, &st, &features);
     let opener = Button::new(tl!("Stylistic Sets")).enabled(!sets.is_empty()).show(ui);
     Menu::new(tl!("Stylistic Sets")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         for (set, flag, on) in &sets {
@@ -380,12 +385,16 @@ fn set_tag(set: &StylisticSet) -> Option<&'static str> {
 /// not the text, decides which numbered sets can be offered. Each set is an independent feature,
 /// so the menu permits several at once. A font's own label wins over the numbered fallback. See
 /// the public Stylistic Sets help page. A set is checked when every character has it.
-fn set_entries(app: &VectorcraftApp, st: &CharStyle) -> Vec<(StylisticSet, Flag, bool)> {
+fn set_entries(
+    app: &VectorcraftApp,
+    st: &CharStyle,
+    features: &impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool),
+) -> Vec<(StylisticSet, Flag, bool)> {
     offered_sets(st)
         .into_iter()
         .filter_map(|set| {
             let flag = Flag::Extra(set_tag(&set)?);
-            let on = shown_flag(app, flag) == Some(true);
+            let on = shown_flag_with_reader(app, flag, features) == Some(true);
             Some((set, flag, on))
         })
         .collect()
@@ -469,7 +478,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let style = text_style(app);
     let has = style.is_some();
     states.set(CommandRef::new(RESET), CommandState::new().enabled(has).title(tl!("Reset OpenType Features")));
-    let sets = style.map(|(st, _)| set_entries(app, &st)).unwrap_or_default();
+    let features = feature_reader();
+    let sets = style.map(|(st, _)| set_entries(app, &st, &features)).unwrap_or_default();
     for (set, flag, on) in &sets {
         if let Some(tag) = flag.tag() {
             states.set(toggle_ref(tag), CommandState::new().title(set_label(set)).checked(*on).enabled(true));
@@ -482,7 +492,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         states.set(CommandRef::new(METRICS), CommandState::new().title(tl!("Proportional Metrics")).checked(on).enabled(has));
         for (label, flag) in east_asian_items() {
             if let Some(tag) = flag.tag() {
-                let on = shown_flag(app, flag) == Some(true);
+                let on = shown_flag_with_reader(app, flag, &features) == Some(true);
                 states.set(toggle_ref(tag), CommandState::new().title(label).checked(on).enabled(has));
             }
         }
@@ -875,7 +885,7 @@ mod tests {
     fn the_panel_menu_stylistic_sets_submenu_turns_sets_on_and_off() {
         let mut app = selected_text();
         let Some((st, _)) = text_style(&app) else { panic!("no text style") };
-        let sets = set_entries(&app, &st);
+        let sets = set_entries(&app, &st, &feature_reader());
         // With the bundled fonts, the text's face offers sets. Without them, an installed face may.
         assert!(!cfg!(feature = "bundled-fonts") || !sets.is_empty(), "the bundled face of the text offers stylistic sets");
         // The submenu lists the `ss01` to `ss20` sets that the text's face offers, read here from
