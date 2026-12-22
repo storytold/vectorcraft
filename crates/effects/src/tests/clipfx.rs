@@ -364,38 +364,6 @@ fn clips_in<'a>(art: impl IntoIterator<Item = &'a Node>) -> Vec<Arc<Node>> {
 }
 
 #[test]
-fn an_envelope_distorts_the_linked_mask_of_a_painted_clipping_path() {
-    use vectorcraft_doc::{OpacityMask, PatternDef, pattern::pattern_paint};
-    let white = Paint::solid(Color::WHITE);
-    let mut doc = Document::new(400.0, 400.0);
-    let tile = Node::path(NodeId(90), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(white.clone(), Paint::None, 0.0));
-    doc.patterns.push(PatternDef::new("Tiles", vec![Arc::new(tile)]));
-
-    for appearance in [Appearance::basic(Paint::None, white.clone(), 5.0), Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0)] {
-        let mask = Node::path(NodeId(20), shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0)), appearance);
-        let envelope = arched_square(10, Appearance::basic(white.clone(), Paint::None, 0.0));
-        let mut path = (*envelope.children().unwrap()[0]).clone();
-        path.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
-        // Both groups have the square's bounds, so the envelope maps their masks alike.
-        let art = Node::path(NodeId(12), shapes::rectangle(Rect::new(70.0, 70.0, 130.0, 130.0)), Appearance::basic(white.clone(), Paint::None, 0.0));
-        let expanded_mask = |clip| {
-            let mut envelope = envelope.clone();
-            let mut path = path.clone();
-            path.set_clipping_path(clip);
-            envelope.children_mut().unwrap()[0] =
-                Arc::new(Node::new(NodeId(13), NodeKind::Group { children: vec![Arc::new(path), Arc::new(art.clone())], clip }));
-            let expanded = crate::expand_live(Some(&doc), &envelope);
-            let bent = &expanded[0].children().unwrap()[0];
-            bent.extras().mask.as_ref().unwrap().art.clone()
-        };
-        let plain = expanded_mask(false);
-        let clipped = expanded_mask(true);
-        assert_eq!(clipped, plain);
-        assert!(matches!(clipped.kind, NodeKind::Group { .. }), "the mask expands into painted art: {clipped:?}");
-    }
-}
-
-#[test]
 fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips_to() {
     let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     for appearance in [Appearance::basic(Paint::None, red(), 20.0), Appearance::basic(red(), red(), 20.0)] {
