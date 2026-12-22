@@ -3,7 +3,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, Symbol, SymbolNineSlice};
+use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
 
 use crate::fx::renderer::silhouettes;
 use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
@@ -240,6 +240,71 @@ fn a_raster_moved_with_its_object_charges_its_symbols_once() {
         draw(&mut r, &at(13.5), 1_000, &live);
         assert_eq!(r.symbol_nodes, still, "{effects:?}: so does one that compares the content");
     }
+}
+
+/// An instance with effects of its own that is placed through 9-slice guides is charged by the most
+/// objects placing its art can make, not by the symbol's own objects, whether its reshaped art is
+/// new or kept. At its natural size, or with its art recolored so that no part of it is clipped,
+/// it is charged by the objects it holds.
+#[test]
+fn a_nine_slice_instance_with_effects_needs_the_room_of_its_placed_art() {
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let sliced = Affine::translate((10.0, 10.0)) * Affine::scale_non_uniform(2.0, 1.5);
+    for effect in [("distort.roughen", json!({})), shadow()] {
+        let mut base = doc();
+        Arc::make_mut(&mut base.symbols[0].art).appearance = Appearance::basic(gradient.clone(), Paint::None, 0.0).into();
+        base.set_symbol_nine_slice("Square", Some(SymbolNineSlice::default()));
+        let most = base.symbol_slice_map("Square", sliced).unwrap().most_placed(&base.symbols[0].art, &base);
+        assert!(most > 1, "a gradient square is drawn in clip groups, one for each cell");
+        let natural = Affine::translate((10.0, 10.0));
+        assert!(base.symbol_slice_map("Square", natural).is_none());
+        for (case, xf, recolored, need) in [("sliced", sliced, false, most), ("recolored", sliced, true, 1), ("natural size", natural, false, 1)] {
+            let case = format!("{}, {case}", effect.0);
+            let mut d = base.clone();
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+            n.appearance.effects = vec![Effect { id: effect.0.into(), params: effect.1.clone(), visible: true }];
+            if recolored {
+                n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+            }
+            let layer = Some(d.layers[0].id);
+            d.insert(layer, usize::MAX, n).unwrap();
+            let mut r = Renderer::new();
+            let first = draw(&mut r, &d, need, &plain());
+            assert!(first.pixels.iter().any(|&v| v != 0), "{case}: the instance fits");
+            assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "{case}: and takes all {need} objects");
+            let again = draw(&mut r, &d, need, &plain());
+            assert!(again.pixels == first.pixels, "{case}: the kept art draws the same");
+            assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "{case}: and is charged the same");
+            let mut fresh = Renderer::new();
+            for r in [&mut fresh, &mut r] {
+                let short = draw(r, &d, need - 1, &plain());
+                assert!(!short.pixels.is_empty());
+                assert!(short.pixels.iter().all(|&v| v == 0), "{case}: no room for the instance");
+                assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES - (need - 1), "{case}: nothing is charged");
+            }
+        }
+    }
+}
+
+/// Charging many 9-slice instances with effects in one frame reads the symbol list and measures the
+/// symbol's art once.
+#[test]
+fn charging_nine_slice_instances_with_effects_measures_their_symbol_once() {
+    let mut d = doc();
+    d.set_symbol_nine_slice("Square", Some(SymbolNineSlice::default()));
+    let mut r = Renderer::new();
+    let symbols = d.symbol_boxes().quick();
+    let before = vectorcraft_doc::symbols_read();
+    for i in 1..=50_u32 {
+        let xf = Affine::scale_non_uniform(1.0 + f64::from(i), 2.0);
+        let mut n = Node::new(NodeId(1_000), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+        n.appearance.effects = vec![Effect { id: "distort.roughen".into(), params: json!({}), visible: true }];
+        assert!(symbols.slice_map("Square", xf).is_some());
+        assert!(r.charge_fx_instance(&symbols, &n));
+    }
+    let read = vectorcraft_doc::symbols_read() - before;
+    assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+    assert_eq!(symbols.art_measured(), 1);
 }
 
 /// A 9-slice instance whose placed art is kept from an earlier frame needs the same room as one
