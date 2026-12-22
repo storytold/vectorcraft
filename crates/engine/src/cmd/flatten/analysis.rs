@@ -429,6 +429,11 @@ impl Scratch {
                     if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                         return c.clone();
                     }
+                    if self.inspecting && boundary && i + 1 == ch.len() {
+                        let mut unpainted = (**c).clone();
+                        unpainted.appearance.items.clear();
+                        return Arc::new(unpainted);
+                    }
                     self.preserve_strokes = preserve_strokes || (clips && i == 0) || (boundary && i + 1 == ch.len());
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };

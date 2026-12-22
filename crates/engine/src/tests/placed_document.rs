@@ -5077,8 +5077,8 @@ fn see_through_brushes_enveloped_in_a_pattern_tile_are_flattened() {
     }
 }
 
-/// See-through brush art counts in the copies of a Repeat, but not on the boundary of a Repeater,
-/// which is not painted.
+/// See-through brush art counts in the copies of a Repeat, but not on the boundary of a Repeater or
+/// in its pattern fill, which are not painted.
 #[test]
 fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -5092,7 +5092,12 @@ fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
         let copied = Arc::new(d.node(id).unwrap().clone());
         let spec = if repeater {
             let area = shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 250.0));
-            let boundary = pale_brushed(d, if pale_boundary { 0.5 } else { 1.0 }, area);
+            let mut boundary = pale_brushed(d, if pale_boundary { 0.5 } else { 1.0 }, area);
+            let stroke = Node::path(d.alloc_id(), shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()), (*boundary.appearance).clone());
+            let tile = in_envelope(d, stroke);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() });
+            boundary.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
             vectorcraft_doc::RepeatSpec::repeater(vec![copied], Arc::new(boundary))
         } else {
             vectorcraft_doc::RepeatSpec::grid(vec![copied], 2.0, 2.0)
