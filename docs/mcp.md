@@ -7645,8 +7645,10 @@ command whose item ends in … opens its dialog, and the button is dimmed while 
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
-with the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
-own.
+with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
+that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
+one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -13963,26 +13965,45 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `stroke.set`, `layer.setProps`, `object.align`, `object.distribute`, `swatch.delete`, `swatch.move`,
   `swatch.spotOptions`, `edit.colors.adjustBalance`, `swatch.library.load`, `graphicStyle.loadLibrary`,
   `symbol.loadLibrary`, `brush.loadLibrary`, `dataset.import`, `variable.loadLibrary`, `charStyle.load`,
-  `paraStyle.load`, `textStyle.loadAll` and `svgFilter.import`;
+  `paraStyle.load`, `textStyle.loadAll`, `svgFilter.import`, `swatch.library.save`, `graphicStyle.saveLibrary`,
+  `brush.saveLibrary` and `symbol.saveLibrary`;
+- `document.exportForScreens`, which without a param writes no file and replaces the export settings the document
+  remembers with empty ones, a change that is not an undo step;
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
-  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `artboard.align`,
-  `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-  `attributes.set`, `brush.move`, `css.export`, `dimension.create`, `document.export`, `document.exportDxf`,
-  `document.exportEps`, `document.exportForWeb`, `document.exportPdf`, `document.save`, `document.setup`,
-  `edit.undoGroup.begin`, `edit.undoGroup.end`, `eyedropper.setOptions`, `file.package`, `library.createGroup`,
+  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
+  `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `dimension.create`, `document.export`,
+  `document.exportDxf`, `document.exportEps`, `document.exportForWeb`, `document.exportForWeb.saveColorTable`,
+  `document.exportPdf`, `document.save`, `document.setup`, `edit.undoGroup.begin`, `edit.undoGroup.end`,
+  `eyedropper.setOptions`, `file.info.saveTemplate`, `file.package`, `library.createGroup`,
   `links.placementOptions`, `links.unembed`, `livePaint.gapOptions`, `object.blend.createSpine`,
   `object.blend.setEasing`, `object.intertwine.arrange`, `object.objectsOnPath.options`, `object.puppetWarp.pins`,
-  `object.setBounds`, `object.setLiveShape`, `object.setOverprint`, `object.setProps`, `object.slice.select`,
-  `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`, `paint.setStroke`, `perspective.grid.define`,
-  `perspective.grid.set`, `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`,
-  `stroke.setAdvanced`, `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle` and `type.ruby`;
+  `object.repeater.geometry.apply`, `object.setBounds`, `object.setLiveShape`, `object.setOverprint`,
+  `object.setProps`, `object.slice.select`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`,
+  `paint.setStroke`, `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
+  `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`, `stroke.setAdvanced`,
+  `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle`, `threeD.mapArt` and `type.ruby`;
 - `symbol.new`, which the Symbols panel's New Symbol button and its New Symbol… menu item run through the Symbol
   Options dialog.
 
 They list such a command while the user has changed its shortcut (`overridden: true` in `shortcuts.list`), and
 `shortcuts.set` can change or clear it. When every menu bar item that runs a command gives it the same params, a
 shortcut for that command runs what a click on the item runs: Object › Path › Clean Up…, Print Ink Fixes… and Edit ›
-Find and Replace… open their dialogs.
+Find and Replace… open their dialogs. When another command asks for the values that such a command needs, a shortcut on
+the command that needs them runs the one that asks: `swatch.library.save` opens Save Swatch Library,
+`swatch.library.load` asks for a file, `document.exportPdf` opens Save PDF, `document.exportDxf` opens Export As on
+DXF, `document.save` runs File › Save, and `links.unembed` asks where to write the selected embedded images (the web
+downloads them). When the command that asks is not available, nothing opens and the status bar says why. While the
+Home screen covers the document, a shortcut on a command that acts on the document does nothing. A shortcut on any
+other command that these two lists name, such as `object.align`, runs nothing, and the status bar says that the
+command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+`edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
+`perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
+
+`ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
+The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
+asks before an extension added to the name typed for one image replaces a file. On the web it downloads copies, and the
+images stay embedded.
 
 A command without a menu path of its own is listed when an item of the menu bar runs it with no params, or when every
 item that runs it gives it the same params. It is listed in the group named by the first part of its id. These
