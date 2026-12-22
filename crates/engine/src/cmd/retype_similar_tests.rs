@@ -83,6 +83,22 @@ fn a_word_in_one_path_is_read_letter_by_letter() {
 }
 
 #[test]
+fn overlapping_bars_stay_together_and_a_kerned_neighbor_stays_separate() {
+    let bar = Rect::new(0.0, 8.0, 20.0, 13.0).to_path(0.1);
+    let stem = Rect::new(8.0, 0.0, 13.0, 30.0).to_path(0.1);
+    let neighbor = kurbo::Ellipse::new((28.0, 15.0), (10.0, 15.0), 0.0).to_path(0.1);
+    let mut glyph = bar.clone();
+    glyph.extend(stem.clone());
+    let mut compound = bar;
+    compound.extend(neighbor.clone());
+    compound.extend(stem);
+    let expected = [LetterShape::of(&glyph, true).unwrap(), LetterShape::of(&neighbor, true).unwrap()];
+    let (read, truncated) = letters(&[piece(1, compound, None)]).unwrap();
+    assert!(!truncated);
+    assert_eq!(read, expected);
+}
+
+#[test]
 fn a_compound_past_the_group_limit_is_measured_whole_and_truncated() {
     let mut path = BezPath::new();
     for x in 0..257 {
@@ -166,6 +182,15 @@ fn a_wide_rectangle_above_the_word_does_not_take_its_letters_as_marks() {
     s.execute("select.set", &json!({"ids": [rectangle, letters]})).unwrap();
     let found = search(&s, &away());
     assert_eq!(found.first().map(|f| f.family.as_str()), Some("Sans Elsewhere"), "{found:?}");
+}
+
+#[test]
+fn a_tall_thin_rule_does_not_take_a_letter_as_a_mark() {
+    let rule = Rect::new(0.0, -185.0, 20.0, 0.0).to_path(0.1);
+    let letter = |x| kurbo::Ellipse::new((x, 25.0), (10.0, 20.0), 0.0).to_path(0.1);
+    let (read, truncated) = letters(&[piece(1, rule, None), piece(2, letter(10.0), None), piece(3, letter(50.0), None)]).unwrap();
+    assert!(!truncated);
+    assert_eq!(read.len(), 2);
 }
 
 #[test]

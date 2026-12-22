@@ -128,6 +128,39 @@ struct Part {
     traced: bool,
 }
 
+/// Rejoin overlapping contours of the same glyph, within the splitter's group limit.
+fn join_overlapping_groups(mut groups: Vec<BezPath>) -> Result<Vec<BezPath>> {
+    groups.retain(BezPath::is_finite);
+    let bounds: Vec<_> = groups.iter().map(|path| path.bounding_box()).collect();
+    let mut parents: Vec<_> = (0..groups.len()).collect();
+    let root = |parents: &[usize], mut i: usize| {
+        while parents[i] != i {
+            i = parents[i];
+        }
+        i
+    };
+    for (i, a) in bounds.iter().enumerate() {
+        cancel::check()?;
+        for (j, b) in bounds[..i].iter().enumerate() {
+            let overlap = a.intersect(*b);
+            if overlap.height() > 0.0 && overlap.width() > 0.0 && overlap.width() >= a.width().min(b.width()) * 0.5 {
+                let (left, right) = (root(&parents, j), root(&parents, i));
+                parents[left.max(right)] = left.min(right);
+            }
+        }
+    }
+    // Append in the original order, keeping each glyph at its first group's position.
+    for i in 0..groups.len() {
+        cancel::check()?;
+        let first = root(&parents, i);
+        if first != i {
+            let path = std::mem::take(&mut groups[i]);
+            groups[first].extend(path);
+        }
+    }
+    Ok(groups.into_iter().enumerate().filter_map(|(i, path)| (parents[i] == i).then_some(path)).collect())
+}
+
 /// How the letters of `pieces` look: compound paths of several letters split, dots and accents put
 /// with their letters, and what says nothing about a font left out. A cancel stops it between shapes.
 fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
@@ -140,6 +173,7 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
         let (groups, split_limited) = if from_image { (vec![], false) } else { split_groups_with_limit(&piece.path, &mut budget) };
         truncated |= split_limited;
         let whole = groups.is_empty().then(|| piece.path.clone());
+        let groups = join_overlapping_groups(groups)?;
         for path in groups.into_iter().chain(whole) {
             let bounds = path.bounding_box();
             if bounds.width() > 0.0 && bounds.height() > 0.0 && path.is_finite() {
@@ -175,10 +209,14 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
 /// Join each outlined dot and accent to the nearest far taller outlined part right above or below it.
 /// The letters traced from images are already grouped.
 fn with_marks(parts: Vec<Part>) -> Result<Vec<Part>> {
+    let mut heights: Vec<_> = parts.iter().filter(|p| !p.plain && !p.traced).map(|p| p.bounds.height()).collect();
+    heights.sort_by(f64::total_cmp);
+    let quartile = (heights.len() * 3 / 4).min(heights.len().saturating_sub(1));
+    let max_plain_height = 2.0 * heights.get(quartile).copied().unwrap_or(f64::INFINITY);
     let letter_of = |mark: &Rect| {
         let near = |(at, part): (usize, &Part)| {
             let b = part.bounds;
-            if part.traced || (part.plain && b.width() > b.height() * 0.5) {
+            if part.traced || (part.plain && (b.width() > b.height() * 0.5 || b.height() > max_plain_height)) {
                 return None;
             }
             let gap = (b.y0 - mark.y1).max(mark.y0 - b.y1);

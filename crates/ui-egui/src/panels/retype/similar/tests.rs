@@ -125,6 +125,21 @@ fn the_fonts_found_are_listed_with_where_they_come_from_and_nothing_is_requested
 }
 
 #[test]
+fn a_font_that_is_no_longer_installed_is_offered_again() {
+    let store = Fake::new(Access::On);
+    let mut app = listed(&store, &[("Zz Static", "Bold")]);
+    let row = &mut app.similar_fonts.rows[0];
+    assert!(!here(&row.font));
+    row.state = State::Installed;
+    assert_eq!(similar(&mut app)["fonts"][0]["state"], "installed");
+    app.similar_fonts.font_generation = None;
+
+    poll(&mut app);
+
+    assert_eq!(similar(&mut app)["fonts"][0]["state"], "offered");
+}
+
+#[test]
 fn the_last_download_button_scrolls_into_view_in_a_short_panel() {
     let store = Fake::new(Access::On);
     let fonts = [

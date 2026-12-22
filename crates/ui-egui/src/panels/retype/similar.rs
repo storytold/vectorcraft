@@ -79,6 +79,7 @@ pub(crate) struct Similar {
     /// Whether a search returned results successfully since the last reset.
     searched: bool,
     rows: Vec<Row>,
+    font_generation: Option<u64>,
     /// Whether this search can offer font downloads.
     has_store: bool,
     /// The window's focus on the last poll.
@@ -172,8 +173,27 @@ pub(super) fn look(app: &mut VectorcraftApp) {
     }
 }
 
-/// Takes what the search found, looks it up in the font list and starts the download asked for (each frame).
+/// Picks up search results and download requests and keeps row availability current.
 pub(crate) fn poll(app: &mut VectorcraftApp) {
+    poll_pending(app);
+    let similar = &mut app.similar_fonts;
+    if similar.rows.is_empty() {
+        return;
+    }
+    let generation = FontDb::global().generation();
+    if similar.font_generation != Some(generation) {
+        similar.font_generation = Some(generation);
+        for row in &mut similar.rows {
+            if here(&row.font) {
+                row.state = State::Installed;
+            } else if row.state == State::Installed {
+                row.state = State::Offered;
+            }
+        }
+    }
+}
+
+fn poll_pending(app: &mut VectorcraftApp) {
     if let Some(ctx) = &app.ui_ctx {
         let focused = ctx.input(|i| i.focused);
         // Another app may have changed the shared setting.
@@ -219,7 +239,11 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             return;
         }
     };
-    let listed = std::mem::take(&mut app.similar_fonts.found).into_iter().filter_map(|f| {
+    let found = std::mem::take(&mut app.similar_fonts.found);
+    if !found.is_empty() {
+        app.similar_fonts.font_generation = None;
+    }
+    let listed = found.into_iter().filter_map(|f| {
         let font = Font { family: f.family, style: f.style };
         let offer = font_downloads::offer(&index, &font)?;
         Some(Row { font, offer, likeness: f.likeness, state: State::Offered })
@@ -466,6 +490,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             app.similar_fonts.download_focus = focus.map(|id| (font, id));
         }),
         Ask::Apply(font) => {
+            if !here(&font) {
+                if let Some(row) = app.similar_fonts.row(&font) {
+                    row.state = State::Offered;
+                }
+                ui.ctx().request_repaint();
+                return;
+            }
             let event = EditEvent::set(Mixed::Mixed, font.family.clone(), font.family.as_str().into(), None);
             crate::font_menu::apply_family(app, event, Some(font.style));
             Ok(())
