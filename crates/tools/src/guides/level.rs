@@ -416,6 +416,7 @@ mod tests {
             source: Some(DimensionSource::Segment { edge: SegmentRef { node: art, subpath: 0, segment: 0 } }),
             orientation: Orientation::Horizontal,
             moved: None,
+            inks: Default::default(),
         };
         recipe.resolve(&d).unwrap();
         let (from, to) = recipe.line_ends();
