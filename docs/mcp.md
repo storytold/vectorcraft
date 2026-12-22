@@ -23154,9 +23154,10 @@ A branch with matching end caps remains one editable path. Different free-end ca
 at a straight, constant-width seam; this requires a visible, opaque solid fill. Insufficient room for a safe seam
 refuses the command, as does a square cap opposite an unclassified end on a uniform-width stroke. Recovered ends are
 placed so that the stroke ends at the source's faces at the width it uses. Corners need separated straight runs and
-enough samples to distinguish a point from rounding. Width is the mean recovered diameter. With `variableWidth` true, an open stroke instead keeps a
-width profile measured from its path to the source outline, separately on each side, so the stroke follows bends,
-corners and junctions within about the tolerance. A free end with no recovered square or round face then runs on to
+enough samples to distinguish a point from rounding. Width is the mean recovered diameter. With `variableWidth` true,
+an open stroke instead keeps a width profile measured from its path to the source outline, separately on each side, so
+the stroke follows bends, corners and junctions within about the tolerance. A side with no outline within 2.5 inscribed
+radii plus two mask cells, as where another arm begins, uses the inscribed radius. A free end with no recovered square or round face then runs on to
 the outline and its profile closes there. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.

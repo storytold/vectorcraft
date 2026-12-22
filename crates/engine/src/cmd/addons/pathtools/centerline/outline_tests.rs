@@ -107,7 +107,10 @@ fn a_sparse_profile_keeps_steps_and_drops_points_its_curve_passes() {
     // Each side of a step too small to keep is still held to the slack.
     let small_step = [(0.0, 1.0, 1.0), (0.5, 1.9, 1.0), (0.5, 2.8, 1.0), (1.0, 1.0, 1.0)];
     let profile = sparse_profile(&small_step, 1.0).unwrap();
-    assert!((profile.at(0.5).0 - 2.8).abs() <= 1.0, "{:?}", profile.points);
+    let left = profile.at(0.5).0;
+    for measured in [1.9, 2.8] {
+        assert!((left - measured).abs() <= 1.0, "{:?}", profile.points);
+    }
 }
 
 #[test]
@@ -222,6 +225,23 @@ fn crossings_past_the_command_limit_are_refused() {
     let error = mask::sample(&square, FillRule::NonZero, Point::ORIGIN, 1.0, (10, 10), &mut work).unwrap_err().to_string();
     assert!(error.contains("work limit exceeded; raise tolerance"), "{error}");
     assert_eq!(work.crossings, mask::MAX_CROSSINGS + 1, "the work stops at the edge that passes the limit");
+}
+
+#[test]
+fn a_closed_triangle_counts_three_pieces() {
+    let triangle = path("M0,0 L10,0 L0,10 Z");
+    let mut work = mask::Work::default();
+    mask::sample(&triangle, FillRule::NonZero, Point::ORIGIN, 1.0, (10, 10), &mut work).unwrap();
+    assert_eq!(work.pieces, 3);
+}
+
+#[test]
+fn a_curve_stops_counting_pieces_at_the_command_limit() {
+    let outline = path("M0,0 C0,10 10,10 10,0 Z");
+    let mut work = mask::Work { pieces: mask::MAX_PIECES - 1, ..mask::Work::default() };
+    let error = mask::sample(&outline, FillRule::NonZero, Point::ORIGIN, 1.0, (10, 10), &mut work).unwrap_err().to_string();
+    assert!(error.contains("work limit exceeded"), "{error}");
+    assert_eq!(work.pieces, mask::MAX_PIECES + 1);
 }
 
 #[test]

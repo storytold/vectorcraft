@@ -277,6 +277,9 @@ pub(super) fn leaves_ink(ink: &mut Ink<'_, impl FnMut() -> bool>, line: &Centerl
 
 /// Measure `line.sides`.
 pub(super) fn follow(ink: &mut Ink<'_, impl FnMut() -> bool>, line: &mut CenterlineBranch) -> Result<(), crate::TraceError> {
+    if !line.width.is_finite() || line.width <= 0.0 {
+        return Err(crate::TraceError::Decode("invalid centerline width".into()));
+    }
     let Some(sub) = line.path.subpaths.first().filter(|sub| !sub.closed && sub.anchors.len() >= 2) else { return Ok(()) };
     let curves = (0..sub.segment_count()).map(|i| sub.segment(i));
     let length: f64 = curves.clone().map(|c| c.arclen(1e-3)).sum();

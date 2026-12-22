@@ -127,12 +127,14 @@ fn edges(path: &PathData, to_cells: Affine, height: usize, work: &mut Work) -> R
             if let PathEl::MoveTo(p) = el {
                 (start, at) = (p, p);
             } else if el == PathEl::ClosePath {
-                within = add(at, start);
-                at = start;
+                if at != start {
+                    within = add(at, start);
+                    at = start;
+                }
             } else {
                 kurbo::flatten([PathEl::MoveTo(at), el], FLATNESS, |piece| {
-                    if let PathEl::LineTo(p) = piece {
-                        within &= add(at, p);
+                    if within && let PathEl::LineTo(p) = piece {
+                        within = add(at, p);
                         at = p;
                     }
                 });

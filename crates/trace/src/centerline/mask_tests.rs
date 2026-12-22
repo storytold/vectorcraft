@@ -17,6 +17,18 @@ fn rectangle_centerline_runs_through_its_middle_with_its_thickness() {
 }
 
 #[test]
+fn following_the_outline_refuses_invalid_centerline_widths() {
+    let shape = mask(120, 40, |x, y| (10..110).contains(&x) && (12..28).contains(&y));
+    let mut lines = mask_centerlines(&shape, 120, 40, 0.5, 0.0).unwrap();
+    assert_eq!(lines.len(), 1);
+    for width in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        lines[0].width = width;
+        let result = super::follow_outline(&mut lines, &shape, 120, || false);
+        assert!(matches!(result, Err(crate::TraceError::Decode(message)) if message == "invalid centerline width"), "width {width}");
+    }
+}
+
+#[test]
 fn t_junction_keeps_its_three_arms() {
     let shape = mask(100, 100, |x, y| ((10..90).contains(&x) && (10..26).contains(&y)) || ((42..58).contains(&x) && (10..90).contains(&y)));
     let lines = mask_centerlines(&shape, 100, 100, 0.5, 0.0).unwrap();
