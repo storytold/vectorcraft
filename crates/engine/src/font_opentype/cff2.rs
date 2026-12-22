@@ -170,6 +170,7 @@ fn variations(
     master: Option<(&BTreeMap<u8, Design>, AxisRegion)>,
     regions: &mut Regions,
     glyph: &mut Glyph,
+    mut carets: Option<&mut AdvanceVariations>,
 ) -> Result<(), String> {
     for &combination in base.keys() {
         if master.is_none() && combination == 0 {
@@ -194,19 +195,32 @@ fn variations(
             // CFF2 provides the actual side bearings from the interpolated outline.
             delta.metrics[1..].fill(0);
         }
-        if delta.metrics == [0; 3] && delta.points.iter().all(|&point| point == 0) {
+        let has_outline_delta = delta.points.iter().any(|&point| point != 0);
+        let has_glyph_delta = delta.metrics != [0; 3] || has_outline_delta;
+        // GDEF can use a zero-advance region to round proportional caret positions.
+        let caret_region = carets.is_some() && combination & SLANT_AXIS == 0;
+        if !caret_region && !has_glyph_delta {
             continue;
         }
         let axes = region(plan, master.map(|(_, weight)| weight), combination);
-        let index = regions.index(axes)?;
         let metric = |index| i16::try_from(delta.metrics[index]).map_err(|_| "A CFF2 metric delta is out of range.".to_owned());
-        glyph.variations.push(GlyphVariation {
-            region: index,
-            outline_deltas: if delta.points.iter().all(|&point| point == 0) { Vec::new() } else { delta.commands()? },
-            advance_delta: metric(0)?,
-            left_bearing_delta: metric(1)?,
-            right_bearing_delta: metric(2)?,
-        });
+        let advance_delta = metric(0)?;
+        if let Some(carets) = carets.as_deref_mut().filter(|_| caret_region) {
+            let coordinates = axes
+                .iter()
+                .map(|axis| RegionAxisCoordinates::new(F2Dot14::from_bits(axis.start), F2Dot14::from_bits(axis.peak), F2Dot14::from_bits(axis.end)))
+                .collect();
+            carets.push((coordinates, advance_delta));
+        }
+        if has_glyph_delta {
+            glyph.variations.push(GlyphVariation {
+                region: regions.index(axes)?,
+                outline_deltas: if has_outline_delta { delta.commands()? } else { Vec::new() },
+                advance_delta,
+                left_bearing_delta: metric(1)?,
+                right_bearing_delta: metric(2)?,
+            });
+        }
     }
     Ok(())
 }
@@ -220,14 +234,15 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
     let mut glyphs = vec![Glyph { outline: design(&missing, 600, 0)?.commands()?, variations: Vec::new() }];
     let space = designs(&BezPath::new(), plan.font_metrics.space_advance, enabled)?;
     let mut space_glyph = Glyph::default();
-    variations(plan, &space, None, &mut regions, &mut space_glyph)?;
+    variations(plan, &space, None, &mut regions, &mut space_glyph, None)?;
     glyphs.push(space_glyph);
     let mut caret_variations = BTreeMap::new();
     for (&character, (path, advance)) in letters.iter() {
         let outline = authored_outline(path, plan.bearing_offset(character)).map_err(|error| format!("{error}\n{character}"))?;
         let base = designs(&outline, *advance, enabled).map_err(|error| format!("{error}\n{character}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
-        variations(plan, &base, None, &mut regions, &mut glyph)?;
+        let mut carets = plan.ligature_carets.contains_key(&character).then(Vec::new);
+        variations(plan, &base, None, &mut regions, &mut glyph, carets.as_mut())?;
         if let Some(&heavy) = plan.masters.get(&character) {
             let mut add_master = |master, weight| {
                 let (master_path, master_advance) = &letters[&master];
@@ -239,7 +254,8 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
                 }
                 let width = if plan.anchors.attaches(character) { *advance } else { *master_advance };
                 let design = designs(&master_outline, width, enabled)?;
-                variations(plan, &base, Some((&design, weight)), &mut regions, &mut glyph).map_err(|error| format!("{error}\n{character}={master}"))
+                variations(plan, &base, Some((&design, weight)), &mut regions, &mut glyph, carets.as_mut())
+                    .map_err(|error| format!("{error}\n{character}={master}"))
             };
             let mut start = normalized_weight(400);
             if let Some(intermediate) = plan.intermediate_masters.get(&character) {
@@ -251,26 +267,8 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
             let peak = normalized_weight(900);
             add_master(heavy, weight_region(start, peak, peak))?;
         }
-        if plan.ligature_carets.contains_key(&character) {
-            let slant_axis = plan.slant_axis.then_some(usize::from(!plan.masters.is_empty()) + usize::from(plan.width_axis));
-            let advances = glyph
-                .variations
-                .iter()
-                .filter_map(|variation| {
-                    let axes = &regions.axes[usize::from(variation.region)];
-                    if slant_axis.is_some_and(|axis| axes[axis].peak != 0) {
-                        return None;
-                    }
-                    let region = axes
-                        .iter()
-                        .map(|axis| {
-                            RegionAxisCoordinates::new(F2Dot14::from_bits(axis.start), F2Dot14::from_bits(axis.peak), F2Dot14::from_bits(axis.end))
-                        })
-                        .collect();
-                    Some((region, variation.advance_delta))
-                })
-                .collect();
-            caret_variations.insert(character, advances);
+        if let Some(carets) = carets {
+            caret_variations.insert(character, carets);
         }
         glyphs.push(glyph);
     }
@@ -278,7 +276,7 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         let path = authored_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?;
         let base = designs(&path, *advance, enabled).map_err(|error| format!("{error}\n{name}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
-        variations(plan, &base, None, &mut regions, &mut glyph)?;
+        variations(plan, &base, None, &mut regions, &mut glyph, None)?;
         glyphs.push(glyph);
     }
     let encode = if plan.slant_axis || !plan.masters.is_empty() { craft_font_cff2::encode_advance_only } else { craft_font_cff2::encode };

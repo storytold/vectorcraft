@@ -4413,6 +4413,34 @@ mod tests {
     }
 
     #[test]
+    fn variable_otf_carets_correct_proportions_in_a_zero_advance_region() -> Result<(), String> {
+        let rect = |advance| (Rect::new(0., 0., 4., 650.).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('f', rect(9)), ('i', rect(9)), ('ﬁ', rect(9)), ('W', rect(7))]);
+        Features {
+            ligatures: "fffi=ﬁ".into(),
+            ligature_carets: "ﬁ=2+3+4".into(),
+            weight_masters: "ﬁ=W".into(),
+            width_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "otf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ligature")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 900.)]));
+        let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 900")?;
+        assert_eq!(face.advance(gid), 5.);
+        assert!(caret_positions_fit(carets.iter().copied(), 5.));
+        for (caret, base) in carets.into_iter().zip([2., 3., 4.]) {
+            let target = base * 5. / 9.;
+            assert!((caret - target).abs() <= 1., "caret {caret}, target {target}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn caret_variation_deltas_correct_proportional_error_in_a_zero_advance_region() {
         let axis = |peak| RegionAxisCoordinates::new(F2Dot14::ZERO, F2Dot14::from_f32(peak), F2Dot14::from_f32(peak));
         let tuples = [

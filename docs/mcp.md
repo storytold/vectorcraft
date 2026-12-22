@@ -760,7 +760,8 @@ fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
 CFF2 cubic outlines and requires matching cubic commands in its weight masters.
 Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
 font units and reports detected changes in fill or winding. Rounding can
-change small gaps and overlaps.
+change small gaps and overlaps. Ligature carets follow changes in advance
+across the weight and width axes.
 All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
