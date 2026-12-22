@@ -1589,7 +1589,12 @@ where
     instances
         .iter()
         .filter_map(|instance| Some((sources.footprint(instance)?, pad(instance))))
-        .map(|((m, bounds), (x, y))| (to_frame * m).transform_rect_bbox(bounds).inflate(x, y))
+        .map(|((m, bounds), (x, y))| {
+            let fitted = (to_frame * m).transform_rect_bbox(bounds);
+            // A source far from its copy can overflow in the frame although the copy does not.
+            let fitted = if fitted.is_finite() { fitted } else { to_frame.transform_rect_bbox(m.transform_rect_bbox(bounds)) };
+            fitted.inflate(x, y)
+        })
         .reduce(|a, b| a.union(b))
 }
 
@@ -2482,9 +2487,27 @@ impl RepeatSpec {
                 return estimate();
             }
             let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
-            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+            let mut copy = copy.map(|b| b + offset);
+            if copy.is_some_and(|b| !b.is_finite()) {
+                copy = self.placed_copy_bounds(RepeatInstance { color, ..*instance }, symbols, to_frame, visual);
+                if symbols.geometric_work_limit_hit() {
+                    return estimate();
+                }
+            }
+            bounds = craft_geom::union_opt(bounds, copy);
         }
         bounds
+    }
+
+    /// The bounds in `to_frame` of the copy at `instance`, measured where it draws. Measuring one
+    /// source or copy and moving its box to the others can overflow on the way, although the
+    /// copies draw at finite coordinates. Charged to the shared measurement allowance: `None` when
+    /// it runs out.
+    fn placed_copy_bounds(&self, instance: RepeatInstance, symbols: &SymbolBoxes<'_>, to_frame: Affine, visual: bool) -> Option<Rect> {
+        let art = self.instance_art(instance.source);
+        let work = art.iter().fold(0_u64, |work, node| work.saturating_add(crate::symbols::copy_measurement_cost(node, true)));
+        symbols.charge_repeat_measurement(work)?;
+        self.copy(instance, false).bounds_in_frame(symbols, to_frame, visual)
     }
 
     /// The bounds of all instances of a source measuring `source`, each placed by its transform
@@ -2697,7 +2720,18 @@ impl RepeatSpec {
                 return estimate(&instances, choices.as_ref());
             }
             let offset = to_frame * Point::new(x, y) - to_frame * Point::ZERO;
-            bounds = craft_geom::union_opt(bounds, copy.map(|b| b + offset));
+            let mut copy = copy.map(|b| b + offset);
+            if copy.is_some_and(|b| !b.is_finite()) {
+                // Only an exact measurement has an allowance that limits measuring copies one at a time.
+                if !exact {
+                    return estimate(&instances, choices.as_ref());
+                }
+                copy = self.placed_copy_bounds(RepeatInstance { color: None, ..*instance }, symbols, to_frame, visual);
+                if symbols.geometric_work_limit_hit() {
+                    return estimate(&instances, choices.as_ref());
+                }
+            }
+            bounds = craft_geom::union_opt(bounds, copy);
         }
         bounds
     }
@@ -4126,6 +4160,34 @@ mod tests {
         (grid.copy_rotation, grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation) = (0.0, true, 90.0);
         grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         assert_estimates_hold_the_copies(&doc, &template, "a tone turn");
+    }
+
+    #[test]
+    fn measured_copies_stay_finite_in_a_frame_where_their_source_overflows() {
+        let doc = Document::new(200.0, 200.0);
+        let far = sq(1000.0, 0.0, 10.0);
+        let to_frame = Affine::scale(1e306);
+        for (case, mut repeat) in [("a Template", template_of(&far, 10.0, 10.0)), ("a Grid layout", laid_out_as(RepeaterGeometry::Grid, far))] {
+            for turn in [0.0, 90.0] {
+                let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+                grid.copy_rotation = turn;
+                let exact = doc.symbol_boxes().with_exact_geometry();
+                let copies = repeat.expand(Some(&doc));
+                let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+                assert!(has_finite_size(&drawn), "{case}, turned {turn}: {drawn:?}");
+                let measured = repeat.bounds_in_frame(&exact, to_frame, false).unwrap();
+                assert!(!exact.geometric_work_limit_hit());
+                // Coordinates this large round to about 1e290.
+                let near = |a: Rect, b: Rect| a.inflate(1e294, 1e294).contains_rect(b);
+                assert!(
+                    has_finite_size(&measured) && near(measured, drawn) && near(drawn, measured),
+                    "{case}, turned {turn}: {measured:?} {drawn:?}"
+                );
+                // A quick measurement has no allowance to measure each copy, so it gives the placed boxes.
+                let quick = repeat.bounds_in_frame(&doc.symbol_boxes(), to_frame, false).unwrap();
+                assert!(has_finite_size(&quick) && near(quick, drawn), "{case}, turned {turn}: {quick:?} {drawn:?}");
+            }
+        }
     }
 
     #[test]
