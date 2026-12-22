@@ -1442,6 +1442,11 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// Whether any track can draw a pattern brush's start or end tile.
+pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
+    warp::pattern_has_open_tracks(bp)
+}
+
 /// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
 /// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
 /// interpolate between the two values using the pen at the start of the track, and Random uses

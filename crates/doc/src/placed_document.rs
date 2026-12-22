@@ -195,11 +195,12 @@ impl PlacedDocument {
     }
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`.
+    /// `prefix`. Its unlinked opacity masks move with it: the canvas draws the file's art and masks
+    /// together, under the placement.
     fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = (*e.art).clone();
         rename_resources(&mut g, prefix, brush_owner);
-        g.transform(m, true);
+        crate::pattern::place_art(&mut g, m, true);
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
         g
@@ -262,29 +263,33 @@ pub fn mounted_source_xf(n: &Node, xf: Affine, origin: craft_geom::Vec2) -> Opti
 }
 
 /// Rebase artwork materialized from a definition after its geometry has entered the mounted
-/// coordinate space. Its document-anchored patterns and unlinked masks still use the source space.
+/// coordinate space. Its document-anchored patterns and the masks that did not move with it
+/// ([`crate::pattern::MaskScope`]) still use the source space.
 pub fn rebase_materialized_art(art: &mut Node, origin: craft_geom::Vec2) {
     if origin == craft_geom::Vec2::ZERO {
         return;
     }
-    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling) {
+    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
+        let scope = outer.at(n);
         crate::pattern::transform_pattern_paints(n, translate);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
             g.pattern_transform = translate * g.pattern_transform;
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
-            if mask.linked {
-                rebase(art, translate, scaling);
+            if moved {
+                rebase(art, translate, scaling, scope.mask_art());
             } else {
                 crate::pattern::place_art(art, translate, scaling);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            rebase(Arc::make_mut(child), translate, scaling);
+            rebase(Arc::make_mut(child), translate, scaling, scope);
         }
     }
-    rebase(art, Affine::translate(-origin), crate::Scaling { patterns: true, ..Default::default() });
+    let scaling = crate::Scaling { patterns: true, ..Default::default() };
+    rebase(art, Affine::translate(-origin), scaling, crate::pattern::MaskScope::default());
 }
 
 /// The names the resources of the art stored under `key` take in a prepared document.
@@ -1417,6 +1422,82 @@ mod tests {
         let hooks = crate::live::Hooks { reserve: Some(&charge), ..hooks };
         assert_eq!(crate::live::expand_live_hooks(&node, hooks), placement.art_in(&node, Some(&doc)));
         assert_eq!(left.get(), 0);
+    }
+
+    /// Art that has moved into a mounted file's space with its masks keeps them; the unlinked mask
+    /// that stayed behind takes the move. A graph's copy of a design moved with its unlinked mask.
+    #[test]
+    fn rebasing_leaves_the_masks_that_moved_with_a_graph() {
+        let square = |id| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+            Node::path(NodeId(id), shape, crate::Appearance::default())
+        };
+        for in_graph in [true, false] {
+            let mut mask = crate::OpacityMask::new(square(3), true);
+            mask.linked = false;
+            let mut copy = square(2);
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut art = Node::group(NodeId(1), vec![Arc::new(copy)]);
+            art.extras_mut().graph = in_graph.then(Box::default);
+            let origin = craft_geom::Vec2::new(-30.0, 0.0);
+            art.transform(Affine::translate(-origin), false);
+            rebase_materialized_art(&mut art, origin);
+            let copy = &art.children().unwrap()[0];
+            let moved = Some(Rect::new(35.0, 5.0, 45.0, 15.0));
+            assert_eq!(copy.geometric_bounds(), moved, "in a graph {in_graph}");
+            assert_eq!(copy.extras().mask.as_ref().unwrap().art.geometric_bounds(), moved, "in a graph {in_graph}");
+        }
+    }
+
+    /// Every opacity mask in the file's art, linked or not and at any depth, takes the placement once,
+    /// its strokes and pattern tiles included.
+    #[test]
+    fn placed_art_moves_and_scales_unlinked_opacity_masks_with_it() {
+        let placement = placed("unlinked-masks");
+        let square = |id| {
+            let look = crate::Appearance::basic(crate::pattern::pattern_paint("Tile"), Paint::solid(vectorcraft_color::Color::WHITE), 1.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)), look)
+        };
+        for links in [[true, true], [true, false], [false, true], [false, false]] {
+            let mut art = square(3);
+            for (linked, id) in links.into_iter().zip([2, 1]) {
+                let mut masked = square(id);
+                let mut mask = crate::OpacityMask::new(art, true);
+                mask.linked = linked;
+                masked.extras_mut().mask = Some(Box::new(mask));
+                art = masked;
+            }
+            let source = Document::new(40.0, 20.0);
+            let read = Arc::new(ReadDocument {
+                key: placement.key.clone(),
+                preview: false,
+                bytes: Arc::new(vec![]),
+                frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+                art: Arc::new(Node::group(NodeId(0), vec![Arc::new(art)])),
+                doc: Arc::new(source),
+            });
+            let mut doc = Document::new(100.0, 100.0);
+            Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
+            let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placement.clone())));
+            let shown = placement.art_in(&node, Some(&doc));
+            let mut n = shown[0].children().unwrap()[0].as_ref();
+            let mut masks = 0;
+            loop {
+                assert_eq!(n.geometric_bounds(), Some(Rect::new(20.0, 20.0, 40.0, 40.0)), "{links:?}, mask {masks}");
+                assert_eq!(n.appearance.stroke().unwrap().width, 2.0, "{links:?}, mask {masks}: the stroke scales with the placement");
+                let Some(Paint::Pattern { xf, .. }) =
+                    n.appearance.items.iter().map(AppearanceItem::paint).find(|p| matches!(p, Paint::Pattern { .. }))
+                else {
+                    panic!("the pattern fill")
+                };
+                assert_eq!(*xf, Affine::translate((10.0, 10.0)) * Affine::scale(2.0), "{links:?}, mask {masks}: tiles move once");
+                let Some(mask) = n.extras().mask.as_ref() else { break };
+                n = &mask.art;
+                masks += 1;
+            }
+            assert_eq!(masks, 2);
+        }
     }
 
     /// Nested open checks skip both new and cached art, and restore ordinary reads afterward.

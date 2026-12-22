@@ -136,10 +136,11 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]) and the most objects
+    /// placing it could make ([`vectorcraft_doc::NineSliceMap::most_placed`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    pub(crate) slice: Option<(vectorcraft_doc::NineSliceMap, u64)>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew

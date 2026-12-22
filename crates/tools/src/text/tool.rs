@@ -682,7 +682,7 @@ impl Tool for TypeTool {
         let line = |a, b| Some((page(a)?, page(b)?));
         let caret_line = |at| {
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
-            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false })
+            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false, at })
         };
         // Frame / baseline path of the edited object.
         let frame: Option<BezPath> = match &t.kind {
@@ -719,7 +719,7 @@ impl Tool for TypeTool {
             o.extend(primary);
             if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
                 if let Some((a, b)) = line(top, bottom) {
-                    o.push(Overlay::TextCaret { a, b, dashed: true });
+                    o.push(Overlay::TextCaret { a, b, dashed: true, at });
                 }
                 let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
                 let d = bottom - top;
@@ -728,7 +728,7 @@ impl Tool for TypeTool {
                     && let Some((a, b)) = line(top, toward)
                     && (b - a).hypot2() > 1e-12
                 {
-                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false });
+                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false, at });
                 }
             }
         } else {

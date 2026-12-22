@@ -19,6 +19,11 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             true
         }
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => crate::freeform::set_freeform_paint(ctx, g, bounds, f.ink),
+        // Diamond gradients are painted as pixels. Every original stop appears in the expanded
+        // stops, so an empty source can be rejected here without preparing unused vector stops.
+        Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond => {
+            !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false)
+        }
         Paint::Gradient(g) => {
             // A gradient that repeats or reflects: one run of its stops over its period, which
             // the renderer extends past both ends.
@@ -57,8 +62,6 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
                     let turn = if spread { std::f32::consts::TAU / g.gradient.repeat_count() as f32 } else { std::f32::consts::TAU };
                     peniko::Gradient::new_sweep((0.0, 0.0), 0.0, turn).with_stops(stops.as_slice())
                 }
-                // peniko has no diamond gradient: it is drawn as pixels, as a dithered fill is.
-                GradientKind::Diamond => return crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false),
                 _ => {
                     ctx.reset_paint_transform();
                     let (s, e) =
