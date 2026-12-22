@@ -1287,6 +1287,25 @@ impl Session {
         self.sync_front_profiles();
     }
 
+    fn restore_drag_selection_paints(&mut self, uid: u64, it: &crate::Interaction, paint: &vectorcraft_tools::PaintDefaults) {
+        // A selection command loaded the paints of the selection it made into the fill and stroke
+        // proxies. The drag goes on with its own selection, so they show its paints again.
+        if !it.dialog
+            && self.paint != *paint
+            && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
+        {
+            let own = drag_selection(&it.selection, &st.doc);
+            if st.selection != own {
+                let made = std::mem::replace(&mut st.selection, own);
+                self.inherit_new_art();
+                self.load_selection_paints();
+                if let Some(st) = self.active_mut() {
+                    st.selection = made;
+                }
+            }
+        }
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
     /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
@@ -1323,22 +1342,7 @@ impl Session {
         else {
             return;
         };
-        // A selection command loaded the paints of the selection it made into the fill and stroke
-        // proxies. The drag goes on with its own selection, so they show its paints again.
-        if !it.dialog
-            && self.paint != paint
-            && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
-        {
-            let own = drag_selection(&it.selection, &st.doc);
-            if st.selection != own {
-                let made = std::mem::replace(&mut st.selection, own);
-                self.inherit_new_art();
-                self.load_selection_paints();
-                if let Some(st) = self.active_mut() {
-                    st.selection = made;
-                }
-            }
-        }
+        self.restore_drag_selection_paints(uid, &it, &paint);
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
