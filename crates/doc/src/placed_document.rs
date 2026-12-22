@@ -309,29 +309,33 @@ pub fn mounted_source_xf(n: &Node, xf: Affine, origin: craft_geom::Vec2) -> Opti
 }
 
 /// Rebase artwork materialized from a definition after its geometry has entered the mounted
-/// coordinate space. Its document-anchored patterns and unlinked masks still use the source space.
+/// coordinate space. Its document-anchored patterns and the masks that did not move with it
+/// ([`crate::pattern::MaskScope`]) still use the source space.
 pub fn rebase_materialized_art(art: &mut Node, origin: craft_geom::Vec2) {
     if origin == craft_geom::Vec2::ZERO {
         return;
     }
-    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling) {
+    fn rebase(n: &mut Node, translate: Affine, scaling: crate::Scaling, outer: crate::pattern::MaskScope) {
+        let scope = outer.at(n);
         crate::pattern::transform_pattern_paints(n, translate);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
             g.pattern_transform = translate * g.pattern_transform;
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let moved = scope.moves(mask);
             let art = Arc::make_mut(&mut mask.art);
-            if mask.linked {
-                rebase(art, translate, scaling);
+            if moved {
+                rebase(art, translate, scaling, scope.mask_art());
             } else {
                 crate::pattern::place_art(art, translate, scaling);
             }
         }
         for child in n.children_mut().into_iter().flatten() {
-            rebase(Arc::make_mut(child), translate, scaling);
+            rebase(Arc::make_mut(child), translate, scaling, scope);
         }
     }
-    rebase(art, Affine::translate(-origin), crate::Scaling { patterns: true, ..Default::default() });
+    let scaling = crate::Scaling { patterns: true, ..Default::default() };
+    rebase(art, Affine::translate(-origin), scaling, crate::pattern::MaskScope::default());
 }
 
 /// The names the resources of the art stored under `key` take in a prepared document.
@@ -1464,6 +1468,32 @@ mod tests {
         let hooks = crate::live::Hooks { reserve: Some(&charge), ..hooks };
         assert_eq!(crate::live::expand_live_hooks(&node, hooks), placement.art_in(&node, Some(&doc)));
         assert_eq!(left.get(), 0);
+    }
+
+    /// Art that has moved into a mounted file's space with its masks keeps them; the unlinked mask
+    /// that stayed behind takes the move. A graph's copy of a design moved with its unlinked mask.
+    #[test]
+    fn rebasing_leaves_the_masks_that_moved_with_a_graph() {
+        let square = |id| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+            Node::path(NodeId(id), shape, crate::Appearance::default())
+        };
+        for in_graph in [true, false] {
+            let mut mask = crate::OpacityMask::new(square(3), true);
+            mask.linked = false;
+            let mut copy = square(2);
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut art = Node::group(NodeId(1), vec![Arc::new(copy)]);
+            art.extras_mut().graph = in_graph.then(Box::default);
+            let origin = craft_geom::Vec2::new(-30.0, 0.0);
+            art.transform(Affine::translate(-origin), false);
+            rebase_materialized_art(&mut art, origin);
+            let copy = &art.children().unwrap()[0];
+            let moved = Some(Rect::new(35.0, 5.0, 45.0, 15.0));
+            assert_eq!(copy.geometric_bounds(), moved, "in a graph {in_graph}");
+            assert_eq!(copy.extras().mask.as_ref().unwrap().art.geometric_bounds(), moved, "in a graph {in_graph}");
+        }
     }
 
     /// Every opacity mask in the file's art, linked or not and at any depth, takes the placement once,

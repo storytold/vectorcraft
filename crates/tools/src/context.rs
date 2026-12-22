@@ -240,6 +240,8 @@ pub struct ToolContext<'a> {
     pub paint: &'a PaintDefaults,
     pub outline: bool,
     pub smart_guides: bool,
+    /// A marked width and height used by selection resize snapping.
+    pub snap_size_reference: Option<[f64; 2]>,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
@@ -314,6 +316,9 @@ pub struct ToolContext<'a> {
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
+    /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
+    /// instance scales the strokes in its art too.
+    pub scale_symbol_art_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
