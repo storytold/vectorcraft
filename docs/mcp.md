@@ -2266,7 +2266,7 @@ of a path directly in a series: a weight set with `stroke.set`, `stroke.weightUp
 made, placed or edited with `paint.editGradient`, `paint.setGradientGeom`, `paint.freeform.addPoint`,
 `paint.freeform.setPoint`, `paint.freeform.deletePoint`, `paint.freeform.addLine` or `paint.freeform.splitLine`; and a
 color changed by `paint.invert`, `paint.complement`, `edit.colors.invert`, `edit.colors.adjustBalance`,
-`edit.colors.saturate`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
 `edit.colors.blendFrontToBack`, `edit.colors.blendHorizontally`, `edit.colors.blendVertically`, `recolor.apply`,
 `addon.color.filter`, `addon.color.applyNearestSwatch` or the ink limit of `addon.color.printFixes`. The recolor
 commands store it too when they are given a series group, the graph or a group that holds the graph. A row a command
@@ -10094,8 +10094,8 @@ back where the press found it, leaves the maps as they were stored and the dialo
 
 ## Edit Colors and Recolor Artwork
 
-`edit.colors.invert`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`, `edit.colors.saturate`,
-`edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or `ids`) in one undo step:
+`edit.colors.invert`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or `ids`) in one undo step:
 fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
@@ -10120,6 +10120,25 @@ The `edit.colors.*` commands other than `edit.colors.toIndexed`, `edit.colors.ov
 `includeCmyBlacks` or `includeSpotBlacks` that is not true or false with `` `fill` must be true or false ``, naming the
 key, a `percentage` that is not a number with `` `percentage` must be a number ``, and a `mode` that is not a string
 with `` `mode` must be a string ``. They change nothing and record no undo step. A null counts as a key left out.
+
+`edit.colors.toCMY` (Edit › Edit Colors › Convert to CMY) stores each color as a CMYK color with no black (K = 0), so
+that only the cyan, magenta and yellow plates print it. It takes the params of `edit.colors.invert`. The new color is
+the mix of the three inks closest to how the old color prints in the document's CMYK working space. These rules are
+VectorCraft's own:
+
+* Three inks do not print as dark as black ink does. Black and very dark colors become the closest mix, close to 100% of
+  each ink, and come out lighter. A built-in CMYK space keeps the sum of the inks within its total ink limit (300%). The
+  limit of a CMYK profile loaded from a file is not read, so check it for dark colors.
+* A CMYK color that has no black keeps its inks and its swatch link. A color that changes loses its link to a global or
+  spot swatch and becomes a process color; the swatch itself stays as it is. A gradient stop that prints black beside
+  its spot ink also loses its link. `[Registration]` keeps printing on every plate.
+* An opaque embedded image is stored as a CMYK image with no black in any pixel. Its pixels are read from a table of
+  converted colors, so a pixel can differ slightly from the same color in a fill. An image that can't be stored as CMYK,
+  such as an RGB image with transparent pixels, stays as it is, and `warning` gives the number of such images.
+* Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and the colors in
+  effects, such as a shadow's, stay as they are and can still print with black.
+* A grayscale image with transparency that is colorized in black can't take the three-ink color, so with one in the
+  selection the command is an error that changes nothing.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.

@@ -198,6 +198,7 @@ fn edit_colors_refuse_a_param_of_the_wrong_type() {
     let undo = s.doc().unwrap().history.undo.len();
     let cases = [
         ("edit.colors.invert", json!({"fill": "false"}), "`fill` must be true or false"),
+        ("edit.colors.toCMY", json!({"includeImages": 1}), "`includeImages` must be true or false"),
         ("edit.colors.toCMYK", json!({"stroke": 0}), "`stroke` must be true or false"),
         ("edit.colors.toGrayscale", json!({"fill": "false"}), "`fill` must be true or false"),
         ("edit.colors.toRGB", json!({"includeImages": "no"}), "`includeImages` must be true or false"),
@@ -753,6 +754,174 @@ fn convert_to_cmyk_keeps_an_image_with_transparency_rgb() {
 }
 
 const CMYK_PX: [[u8; 4]; 4] = [[255, 0, 0, 0], [0, 128, 0, 0], [0, 0, 64, 32], [10, 20, 30, 40]];
+
+/// The inks of `c`, which must be a CMYK color with no black.
+fn no_black(c: Color) -> [f32; 3] {
+    let Color::Cmyk { c, m, y, k } = c else { panic!("not CMYK: {c:?}") };
+    assert_eq!(k, 0.0, "black in {c} {m} {y} {k}");
+    [c, m, y]
+}
+
+/// How far apart `a` and `b` print in the working CMYK space (ΔE 2000).
+fn print_difference(a: Color, b: Color) -> f32 {
+    let cms = vectorcraft_color::cms::active();
+    let intent = cms.settings().intent;
+    vectorcraft_color::cms::delta_e2000(cms.cmyk_to_lab(cms.to_cmyk(&a, intent)), cms.cmyk_to_lab(cms.to_cmyk(&b, intent)))
+}
+
+/// Convert to CMY takes the black out of pure black, rich black, grays and colors, fills and strokes,
+/// and keeps the look of those three inks can print. Objects outside the selection stay. It is one
+/// undo step, and converting again adds none.
+#[test]
+fn convert_to_cmy_takes_the_black_out_of_the_selection() {
+    let mut s = session();
+    let label = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 100}));
+    let black = rect(&mut s, json!({"c": 0, "m": 0, "y": 0, "k": 100}));
+    let rich = rect(&mut s, json!({"c": 60, "m": 40, "y": 40, "k": 100}));
+    let gray = rect(&mut s, json!({"gray": 40}));
+    let brown = rect(&mut s, json!({"c": 30, "m": 50, "y": 60, "k": 20}));
+    let rgb = rect(&mut s, json!("#7a6a58"));
+    let all = [black, rich, gray, brown, rgb];
+    s.execute("select.set", &json!({"ids": all.map(|id| id.0)})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    for id in all {
+        no_black(fill_of(&s, id));
+        no_black(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().paint.color().unwrap());
+    }
+    for id in [black, rich] {
+        let inks = no_black(fill_of(&s, id));
+        assert!(inks.iter().all(|&v| v > 0.85), "black needs nearly all of each ink: {inks:?}");
+    }
+    for id in [gray, brown, rgb] {
+        let was = before.node(id).unwrap().appearance.fill_paint().color().unwrap();
+        let off = print_difference(was, fill_of(&s, id));
+        assert!(off < 2.0, "{was:?} keeps its look: ΔE {off}");
+    }
+    assert_eq!(s.doc().unwrap().doc.node(label), before.node(label), "an object outside the selection stays");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    assert_eq!(r["changed"], 0, "nothing left to convert");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "no undo step when nothing changes");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Convert to CMY reaches gradient stops, type, mesh points and the tiles of pattern fills.
+#[test]
+fn convert_to_cmy_reaches_gradients_type_meshes_and_patterns() {
+    let mut s = session();
+    let a = rect(&mut s, json!("#ff0000"));
+    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 100, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 80}}]);
+    s.execute("paint.setFill", &json!({"ids": [a.0], "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    s.execute("edit.colors.toCMY", &json!({"ids": [a.0]})).unwrap();
+    let Paint::Gradient(g) = s.doc().unwrap().doc.node(a).unwrap().appearance.fill_paint().clone() else { panic!("a gradient") };
+    let colors: Vec<[f32; 3]> = g.gradient.stops.iter().map(|st| no_black(st.color)).collect();
+    assert_eq!(colors[0], [0.0, 1.0, 0.0], "a stop without black keeps its inks");
+    assert!(colors[1].iter().all(|&v| v > 0.3), "gray from three inks: {colors:?}");
+
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Map"})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [t.0], "color": "#000000"})).unwrap();
+    s.execute("edit.colors.toCMY", &json!({"ids": [t.0]})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(t).unwrap().kind else { panic!("type") };
+    for run in &text.runs {
+        no_black(run.style.fill.color().unwrap());
+    }
+
+    let m = mesh(&mut s);
+    s.execute("object.mesh.setPointColor", &json!({"id": m.0, "index": 1, "color": "#202020"})).unwrap();
+    s.execute("edit.colors.toCMY", &json!({"ids": [m.0]})).unwrap();
+    for c in mesh_colors(&s, m) {
+        no_black(c);
+    }
+
+    let r = pattern_fill(&mut s);
+    s.execute("edit.colors.adjustBalance", &json!({"mode": "cmyk", "k": 40, "convert": true})).unwrap();
+    s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    no_black(d.pattern(&fill_pattern(&s, r)).unwrap().art[0].appearance.fill_paint().color().unwrap());
+}
+
+/// Convert to CMY keeps a spot link whose color has no black, unlinks one whose color has black and
+/// one that prints black beside its ink, and leaves [Registration] on every plate.
+#[test]
+fn convert_to_cmy_unlinks_only_the_swatches_that_print_black() {
+    let mut s = session();
+    let ink = |k: f64| json!({"c": 10, "m": 80, "y": 0, "k": k});
+    s.execute("swatch.new", &json!({"name": "Bright", "color": ink(0.0), "spot": true, "global": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Deep", "color": ink(30.0), "spot": true, "global": true})).unwrap();
+    let ids = ["Bright", "Deep", "[Registration]"].map(|name| {
+        let id = rect(&mut s, json!("#ffffff"));
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": name})).unwrap();
+        id
+    });
+    let fill = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().clone();
+    let before = ids.map(|id| fill(&s, id));
+    let deep = s.doc().unwrap().doc.swatch("Deep").cloned();
+    let r = s.execute("edit.colors.toCMY", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!((fill(&s, ids[0]), fill(&s, ids[2])), (before[0].clone(), before[2].clone()));
+    let Paint::Solid { color, swatch, .. } = fill(&s, ids[1]) else { panic!("a solid fill") };
+    no_black(color);
+    assert_eq!(swatch, None, "a process color now");
+    assert_eq!(s.doc().unwrap().doc.swatch("Deep").cloned(), deep, "the swatch stays");
+
+    // A stop whose color shows no black, with black printed beside its spot ink.
+    let mut g = vectorcraft_color::Gradient::default();
+    for (stop, k) in g.stops.iter_mut().zip([0.0, 0.5]) {
+        (stop.color, stop.swatch, stop.plates) = (Color::cmyk(0.1, 0.8, 0.0, 0.0), Some("Bright".into()), Some([0.0, 0.0, 0.0, k]));
+    }
+    s.edit("Fill", |d, _| {
+        d.node_mut(ids[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g))));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.colors.toCMY", &json!({"ids": [ids[0].0]})).unwrap();
+    let Paint::Gradient(g) = fill(&s, ids[0]) else { panic!("a gradient") };
+    let links: Vec<_> = g.gradient.stops.iter().map(|st| (st.swatch.as_deref(), st.plates)).collect();
+    assert_eq!(links, [(Some("Bright"), Some([0.0; 4])), (None, None)]);
+}
+
+/// Convert to CMY stores an opaque RGB image and a CMYK image as CMYK images with no black, keeping
+/// the inks of the pixels that have none.
+#[test]
+fn convert_to_cmy_takes_the_black_out_of_images() {
+    let mut s = session();
+    let rgb = image_of(&mut s, [[0, 0, 0, 255], [120, 110, 90, 255], [255, 0, 0, 255], [255, 255, 255, 255]]);
+    let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1);
+    assert!(r.get("warning").is_none(), "{r}");
+    let inks = inks_of(&s, rgb).expect("a CMYK image");
+    assert!(inks.chunks(4).all(|p| p[3] == 0), "no black: {inks:?}");
+    assert!(inks[..3].iter().all(|&v| v > 216), "black from the three inks: {inks:?}");
+    assert_eq!(inks[12..], [0, 0, 0, 0], "white has no ink");
+
+    let mut s = session();
+    let cmyk = cmyk_image_of(&mut s, CMYK_PX);
+    s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    let inks = inks_of(&s, cmyk).expect("still CMYK");
+    assert!(inks.chunks(4).all(|p| p[3] == 0), "no black: {inks:?}");
+    assert_eq!(inks[..8], CMYK_PX[..2].concat(), "pixels without black keep their inks");
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute("edit.colors.toCMY", &json!({})).unwrap()["changed"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "nothing left to convert");
+}
+
+/// Convert to CMY leaves an image with transparent pixels as it is and says so.
+#[test]
+fn convert_to_cmy_reports_an_image_it_can_not_store_as_cmyk() {
+    let mut s = session();
+    let id = image_node(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("edit.colors.toCMY", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["changed"], 0);
+    assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
+}
 
 /// Invert, Saturate and Adjust Colors in CMYK mode recolor a CMYK image from its inks and keep it
 /// CMYK.
