@@ -288,6 +288,10 @@ fn moving_a_templates_only_source_to_a_layer_is_refused() {
     refused_by_template(&mut s, "object.arrange.sendToCurrentLayer", &json!({}));
     refused_by_template(&mut s, "layer.move", &json!({"ids": [art.0], "target": layer.0}));
     refused_by_template(&mut s, "node.move", &json!({"id": art.0, "parent": layer.0}));
+    refused_by_template(&mut s, "layer.merge", &json!({"ids": [art.0, layer.0]}));
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    select(&mut s, &[art, outside]);
+    refused_by_template(&mut s, "addon.arrange.match", &json!({"stacking": true}));
 
     // A copy leaves the source where it is, and with another source for the area the move is made.
     s.execute("layer.move", &json!({"ids": [art.0], "target": layer.0, "copy": true})).unwrap();
@@ -296,6 +300,26 @@ fn moving_a_templates_only_source_to_a_layer_is_refused() {
     s.execute("node.move", &json!({"id": art.0, "parent": layer.0})).unwrap();
     let doc = &s.doc().unwrap().doc;
     assert_eq!(doc.parent_of(art), Some(layer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn releasing_a_templates_only_source_to_layers_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [art.0]})).unwrap());
+    name(&mut s, group, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, group]);
+    for build in [false, true] {
+        refused_by_template(&mut s, "layer.releaseToLayers", &json!({"id": group.0, "build": build}));
+    }
+
+    // With another source for the area, the group is released.
+    name(&mut s, spare, "Tile");
+    s.execute("layer.releaseToLayers", &json!({"id": group.0})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(group).is_none());
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
 }
 
