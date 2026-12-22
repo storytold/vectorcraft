@@ -5884,8 +5884,8 @@ fn insert_aki_comes_back() {
 }
 
 /// Character Rotation comes back on each run, either way, and a run without it stays upright, with
-/// nothing reported. A whole turn, or one eight decimals round to it, reads back as 0 and is
-/// reported.
+/// nothing reported. A whole turn, or one eight decimals round to it, reads back as 0, and a turn
+/// of many revolutions as its remainder; both are reported.
 #[test]
 fn character_rotation_comes_back() {
     // GUARDS: the text document left Character Rotation (key 10) out, so rotated type came back
@@ -5924,6 +5924,14 @@ fn character_rotation_comes_back() {
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{turn}");
         assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), 0.0), "{turn}");
     }
+    // A turn of many revolutions, as an SVG `rotate` can bring, is written as its remainder (a
+    // value that rounding at eight decimals first would move to another angle), and reported.
+    let many = 1e17;
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.runs[0].style.rotation = many;
+    }
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), many % 360.0));
 }
 
 /// Superscript and Subscript come back on each run at the document's proportions, with Small Caps
