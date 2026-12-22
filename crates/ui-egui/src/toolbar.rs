@@ -1171,6 +1171,61 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Contextual Task Bar's controls for selected smart connectors: the route, a rounded elbow's corner radius, the
+/// start and end arrowheads, the line's weight and Dashed. The route and the radius run `connector.set`; the rest
+/// change the line's stroke, as the Stroke panel does.
+pub(crate) fn connector_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use vectorcraft_doc::connector::{CORNER_RADIUS, Route};
+    let Some(st) = app.session.active() else { return };
+    let connectors: Vec<_> = st.selection.objects.iter().filter_map(|id| Some((*id, st.doc.node(*id)?.extras().connector?))).collect();
+    let Some(&(first, connector)) = connectors.first() else { return };
+    let stroke = st.doc.node(first).and_then(|node| node.appearance.painted_strokes().next()).cloned();
+    let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let route = match route_key(connector.route) {
+        Some(key) if connectors.iter().all(|(_, other)| other.route == connector.route) => Mixed::Same(key),
+        _ => Mixed::Mixed,
+    };
+    let rounded = connectors.iter().all(|(_, other)| other.route == Route::Rounded);
+    let radius = connector.radius.unwrap_or(CORNER_RADIUS);
+    let same_radius = connectors.iter().all(|(_, other)| other.radius.unwrap_or(CORNER_RADIUS) == radius);
+    let mut set = None;
+    let picked = craft::ui::choice::Segmented::new(tl!("Route:"), Bind::given(route), &connector_route_icons())
+        .id_salt("connectorBarRoute")
+        .show(ui)
+        .events
+        .committed()
+        .copied();
+    if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
+        set = Some(json!({"route": value}));
+    }
+    if rounded {
+        craft::ui::display::Text::new(tl!("Radius:")).show(ui);
+        let field =
+            NumberField::new(tl!("Corner Radius:"), Bind::given(same_radius.then_some(radius))).range(0.0..=1000.0).id_salt("connectorBarRadius");
+        if let Some(value) = field.show(ui).value().copied().flatten().filter(|value| !same_radius || *value != radius) {
+            set = Some(json!({"radius": value}));
+        }
+    }
+    crate::panels::stroke::arrow_selects(app, ui, stroke.as_ref(), true);
+    if let Some(stroke) = &stroke {
+        let target = crate::panels::stroke::edit_target(app, ui.ctx());
+        let out = crate::panels::stroke::weight_number(app, Some(stroke.width), &target).show(ui);
+        crate::panels::stroke::apply_weight(app, &out, crate::panels::stroke::WeightTarget::Shown);
+    }
+    let dashed = stroke.as_ref().is_some_and(|s| s.dash.is_some());
+    let picked = Checkbox::new(Bind::given(dashed)).label(tl!("Dashed")).id_salt("connectorBarDashed").show(ui).value().copied();
+    if let Some(now) = picked.filter(|now| *now != dashed)
+        && let Err(e) = app.run("stroke.set", json!({"dash": if now { json!([6, 4]) } else { Value::Null }}))
+    {
+        app.ui.status = e;
+    }
+    if let Some(params) = set
+        && let Err(e) = app.run("connector.set", params)
+    {
+        app.ui.status = e;
+    }
+}
+
 /// Connector routing and arrowhead options, set through `tool.setOption`.
 ///
 /// `stacked` gives each option its own row, for a panel, with the route in a field of its own.

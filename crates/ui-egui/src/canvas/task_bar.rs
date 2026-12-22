@@ -35,6 +35,8 @@ pub(crate) struct Offer {
     pub fonts: bool,
     /// The Smooth tool's Fidelity.
     pub fidelity: Option<f64>,
+    /// With only smart connectors selected, what the connector controls show: they run again when it changes.
+    pub connector: Option<String>,
     /// The document points the bar hangs under: the corners of the selection, the picked artboards or the active
     /// artboard, or the canvas's center on a blank canvas out of view.
     pub anchor: Vec<Point>,
@@ -251,6 +253,16 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         })
         .cloned()
         .map(std::sync::Arc::new);
+    // Smart connectors alone: the bar has the connector's own controls in place of a path's actions, which do not
+    // apply to a line the app routes.
+    let connector = (app.session.tool_id() != "artboard" && vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection)).then(|| {
+        let shown = |id: &vectorcraft_doc::NodeId| {
+            let node = st.doc.node(*id)?;
+            let stroke = node.appearance.painted_strokes().next().map(|s| (s.start_arrow.clone(), s.end_arrow.clone(), s.dash.clone(), s.width));
+            Some(format!("{:?} {stroke:?}", node.extras().connector))
+        };
+        st.selection.objects.iter().filter_map(shown).collect::<Vec<_>>().join("\n")
+    });
     let mut items: Vec<Action> = vec![];
     let none = || json!({});
     // Edit Path: the Direct Selection tool, to edit the path's anchors.
@@ -268,6 +280,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // The Fidelity field, then Tool Options… for the dialog that shows it with its slider.
         items.push((tl!("Fidelity:"), "", TASK_BAR_FIDELITY, none()));
         items.push((tl!("Tool Options…"), "settings", "tool.options", json!({"tool": "smooth"})));
+    } else if connector.is_some() && !typing {
+        items.push((tl!("Smart Connector"), "", TASK_BAR_CONNECTOR, none()));
+        items.push((tl!("Duplicate"), "copy", "edit.duplicate", none()));
     } else if !typing {
         // The selection tools' object actions. A Type tool's bar leaves them out, Create Outlines
         // and the type conversions included.
@@ -382,9 +397,10 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // has none of them.
     let objects = !on_artboards && !blank && !smoothing;
     let chips: Vec<Chip> = [
-        (objects, Chip::Fill),
+        // A connector is a line: its colour is its stroke's.
+        (objects && connector.is_none(), Chip::Fill),
         (objects && !typing, Chip::Stroke),
-        (objects && !typing && !shaping && colored, Chip::Recolor),
+        (objects && !typing && !shaping && colored && connector.is_none(), Chip::Recolor),
         (objects && !typing && (!shaping || shape.is_some()), Chip::Lock),
     ]
     .into_iter()
@@ -406,7 +422,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     }));
     let chips = chips.into_iter().filter(|c| is_shown(Some(c.id(shape.is_some())))).collect();
     let fidelity = if smoothing { app.session.tool_options()["fidelity"].as_f64() } else { None };
-    Some(Offer { actions: items, listed, chips, fonts, fidelity, anchor: vec![], shape })
+    Some(Offer { actions: items, listed, chips, fonts, fidelity, connector, anchor: vec![], shape })
 }
 
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
@@ -769,6 +785,9 @@ fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
 
 /// The Contextual Task Bar's Fidelity field with the Smooth tool.
 const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
+
+/// The Contextual Task Bar's controls for selected smart connectors ([`crate::toolbar::connector_bar`]).
+const TASK_BAR_CONNECTOR: &str = "taskBar.connector";
 
 /// The Contextual Task Bar's Embed button for a linked image or placed document.
 const TASK_BAR_EMBED: &str = "taskBar.embed";

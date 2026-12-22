@@ -1206,6 +1206,41 @@ fn app_with_connector() -> (VectorcraftApp, u64, u64) {
     (app, left, wire)
 }
 
+/// With only connectors selected the Contextual Task Bar has the connector's controls and its stroke's colour, and
+/// none of a path's actions; with a shape selected too it is the bar of any objects.
+#[test]
+fn the_task_bar_of_a_selected_connector_has_its_controls_in_place_of_a_paths_actions() {
+    use crate::canvas::task_bar::Chip;
+    use crate::tests::panel_harness::Panel;
+    use crate::tests::taskbar::offer;
+
+    let (mut app, left, wire) = app_with_connector();
+    let labels = |app: &mut VectorcraftApp| offer(app).unwrap().actions.iter().map(|action| action.0).collect::<Vec<_>>();
+    let own = labels(&mut app);
+    assert!(own.contains(&"Smart Connector") && !own.contains(&"Edit Path") && !own.contains(&"Simplify"), "{own:?}");
+    let chips = offer(&mut app).unwrap().chips;
+    assert!(chips.contains(&Chip::Stroke) && !chips.contains(&Chip::Fill), "{chips:?}");
+    app.run("select.set", json!({"ids": [left, wire]})).unwrap();
+    assert!(!labels(&mut app).contains(&"Smart Connector"));
+    app.run("select.set", json!({"ids": [wire]})).unwrap();
+
+    let mut panel = Panel::new(app, connector_bar);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": wire})).unwrap();
+    panel.click("Rounded Elbow");
+    panel.frame();
+    assert_eq!(info(&panel)["route"], "rounded");
+    assert!(panel.read_out().iter().any(|line| line.contains("Corner Radius")), "a rounded elbow has its radius: {:?}", panel.read_out());
+    let dashed = |panel: &Panel| {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(vectorcraft_doc::NodeId(wire)).unwrap().appearance.painted_strokes().next().unwrap().dash.is_some()
+    };
+    assert!(!dashed(&panel));
+    panel.click("Dashed");
+    panel.frame();
+    assert!(dashed(&panel));
+}
+
 #[test]
 fn the_connector_section_sets_the_route_the_ports_and_the_stroke_of_the_selected_connector() {
     use craft::ui::contract::Role as Kind;

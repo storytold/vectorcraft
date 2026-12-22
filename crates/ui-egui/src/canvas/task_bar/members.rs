@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::NodeKind;
 
-use super::{Chip, Offer, TASK_BAR_FIDELITY, icon_only};
+use super::{Chip, Offer, TASK_BAR_CONNECTOR, TASK_BAR_FIDELITY, icon_only};
 use crate::dock::inputs::generation;
 use crate::panels::properties::{focus_off_canvas, previewing_type};
 use crate::panels::{character, color, color_key, paint_chip_for, stroke, task_bar_paint_popover_open};
@@ -68,7 +68,7 @@ impl Shown {
         let lock = (name, crate::menus::enabled(app, "object.lock"));
         let join = offer.actions.iter().any(|(_, _, cmd, _)| *cmd == "path.join") && crate::menus::enabled(app, "path.join");
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
-        let offered = (offer.actions.clone(), offer.chips.clone(), offer.fidelity, offer.shape.is_some());
+        let offered = (offer.actions.clone(), offer.chips.clone(), offer.fidelity, offer.shape.is_some(), offer.connector.clone());
         // Only a chip that shows pictures its paint. The color conversions in use change how it does.
         let pictured = |chip, paint, mixed| {
             let digest = || stroke::paint_digest(&color::indicator_paint(app, paint));
@@ -228,6 +228,8 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                     p.picked.send(Picked::Run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}}), false));
                 }
             }
+        } else if *cmd == TASK_BAR_CONNECTOR {
+            crate::toolbar::connector_bar(app, ui);
         } else if icon_only(cmd) {
             // Convert to Corner and to Smooth show their icon alone, named by their label, as production's did.
             if IconButton::new(IconSpec::svg(IconId::new(icon))).label(*label).show(ui).clicked() {

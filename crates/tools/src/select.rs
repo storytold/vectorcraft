@@ -3155,6 +3155,10 @@ impl SelectionTool {
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
             }
+            // A smart connector's path is the app's to route: there are no anchors of it to edit in isolation.
+            if cx.doc.node(top).is_some_and(|n| n.extras().connector.is_some()) {
+                return vec![];
+            }
             if cx.doc.node(top).is_some_and(
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
             ) && m == Mods::default()

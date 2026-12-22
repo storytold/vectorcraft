@@ -367,6 +367,11 @@ impl Route {
         if self == Self::Rounded || !waypoints.is_empty() {
             corners.dedup();
         }
+        if !waypoints.is_empty() && matches!(self, Self::Elbow | Self::Rounded) {
+            // An end that has moved past a waypoint would run out to it and straight back: the route turns where
+            // it meets its own next leg instead. The waypoint stays, for when the end moves back.
+            corners = around::without_spikes(corners);
+        }
         let radius = if self == Self::Rounded { radius.filter(|r| r.is_finite()).unwrap_or(sides::CORNER_RADIUS).max(0.0) } else { 0.0 };
         for (i, &corner) in corners.iter().enumerate().skip(1) {
             let Some(&next) = corners.get(i + 1) else {
@@ -1020,6 +1025,25 @@ mod tests {
         let right = Vec2::new(1.0, 0.0);
         let corners: Vec<Point> = Route::Elbow.path(a, b, right, right).subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
         assert!(corners[1].x > a.x.max(b.x) && corners[1].x == corners[2].x, "the upright leg is right of both ends: {corners:?}");
+    }
+
+    #[test]
+    fn an_elbow_whose_end_has_moved_past_a_waypoint_does_not_run_out_to_it_and_back() {
+        let down = |x: f64| Attachment { at: Point::new(x, 100.0), direction: Vec2::new(0.0, 1.0) };
+        let to = Attachment { at: Point::new(500.0, 200.0), direction: Vec2::new(-1.0, 0.0) };
+        let waypoints = [Point::new(100.0, 300.0), Point::new(400.0, 300.0)];
+        let doubles_back =
+            |corners: &[Point]| corners.windows(3).any(|w| (w[1] - w[0]).cross(w[2] - w[1]).abs() < 1e-9 && (w[1] - w[0]).dot(w[2] - w[1]) < 0.0);
+        // Above its first waypoint the route comes straight down to it.
+        assert!(!doubles_back(&elbow_through(down(100.0), to, &waypoints)));
+        // Moved to the right of it, the route turns where it meets the leg to the next waypoint.
+        let moved = elbow_through(down(200.0), to, &waypoints);
+        assert!(!doubles_back(&moved), "{moved:?}");
+        assert!(moved.iter().all(|p| p.x >= 200.0 - 1e-9), "nothing left of the end: {moved:?}");
+        assert!(
+            moved.windows(2).any(|leg| leg[0].y == 300.0 && leg[1].y == 300.0 && leg[1].x >= 400.0),
+            "the leg through the next waypoint stays: {moved:?}"
+        );
     }
 
     #[test]
