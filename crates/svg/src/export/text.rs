@@ -79,7 +79,8 @@ impl Writer<'_> {
     /// places the text after each one; type on a path with inline graphics is written as outlines
     /// (a `<textPath>` couldn't leave room for the art). A run whose font size measures a height
     /// other than the em box is written at the em size it is drawn at
-    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Type in a font only the document
+    /// carries is live text only with that font embedded ([`Self::carried_font_outlines`]).
     pub(super) fn text_node(&mut self, n: &Node, t: &TextObject) {
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
@@ -125,6 +126,11 @@ impl Writer<'_> {
             || contour_text
             || unwritable
             || retained_boundaries;
+        let carried = if outlined { None } else { self.carried_font_outlines(db, t, &lay) };
+        if let Some(why) = carried {
+            self.warn(why);
+        }
+        let outlined = outlined || carried.is_some();
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -187,6 +193,47 @@ impl Writer<'_> {
         self.anonymous = anonymous;
         self.depth -= 1;
         self.line("</g>");
+    }
+
+    /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
+    /// drawn in a font only the document carries ([`vectorcraft_doc::FileFonts`]), which a reader
+    /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
+    /// it with every one of those glyphs: the font's license allows embedding, no glyph has color
+    /// art, and none stands for several characters in a font embedded as a subset (subsets hold no
+    /// ligatures or other layout features; a font embedded whole keeps them).
+    fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
+        use vectorcraft_text::embed::Embedding;
+        t.file_fonts.as_ref()?;
+        let mut glyphs = lay.glyphs.iter().filter(|g| db.is_file_font(g.font_id)).peekable();
+        glyphs.peek()?;
+        if !self.opts.embed_fonts {
+            return Some("type in a font only the document carries is exported as outlines, which can't be edited as text");
+        }
+        if self.tiny() {
+            return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
+        }
+        let plain = t.plain_text();
+        // The license of each font once: neighboring glyphs mostly share one.
+        let mut license: Option<(u32, Embedding)> = None;
+        for g in glyphs {
+            let embedding = match license {
+                Some((id, embedding)) if id == g.font_id => embedding,
+                _ => db.face_by_id(g.font_id).map_or(Embedding::Forbidden, |f| f.embedding()),
+            };
+            license = Some((g.font_id, embedding));
+            if embedding == Embedding::Forbidden {
+                return Some("type in a font only the document carries is exported as outlines: the font's license doesn't allow embedding");
+            }
+            if g.image.is_some() || g.colour.is_some() {
+                return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded");
+            }
+            if embedding == Embedding::Subset && plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
+                return Some(
+                    "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded",
+                );
+            }
+        }
+        None
     }
 
     /// Text as glyph outlines: one compound path per run, painted like the run (gradients span
