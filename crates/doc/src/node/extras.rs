@@ -64,7 +64,7 @@ pub struct NodeExtras {
     pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
-    /// During AI import, an unlinked mask whose art uses the enclosing layer's reduced units.
+    /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace

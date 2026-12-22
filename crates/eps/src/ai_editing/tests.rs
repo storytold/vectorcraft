@@ -14076,6 +14076,7 @@ fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page
             assert!(!node.extras().compact_unlinked_mask);
             if let Some(mask) = node.extras().mask.as_ref() {
                 assert!(!mask.linked);
+                assert!(!mask.art.extras().compact_unlinked_mask);
                 boxes.push(mask.art.geometric_bounds().unwrap());
             }
         });

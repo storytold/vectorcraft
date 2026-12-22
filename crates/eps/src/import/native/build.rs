@@ -2463,15 +2463,13 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
 /// [`Node::transform`] leaves where it is, transformed by `a` with `scaling` as `n` was: a change of
 /// units moves them too.
 fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool) {
-    if let Some(extras) = n.extras_if_any() {
-        let compact = std::mem::take(&mut extras.compact_unlinked_mask);
-        if let Some(mask) = &mut extras.mask {
-            let art = Arc::make_mut(&mut mask.art);
-            if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
-                art.transform(a, scaling);
-            }
-            transform_unlinked_masks(art, a, scaling, compact_only);
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let art = Arc::make_mut(&mut mask.art);
+        let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
+        if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
+            art.transform(a, scaling);
         }
+        transform_unlinked_masks(art, a, scaling, compact_only);
     }
     if let Some(children) = n.children_mut() {
         for child in children {
