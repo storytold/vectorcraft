@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
-use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, apart_from_ends, curve_mixes, curve_offset};
+use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, curve_mixes, curve_stops};
 use crate::Color;
 
 /// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
-/// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops.
+/// to keep within [`PERCEPTUAL_TOLERANCE`]: at most 63 stops are added between two stops, or twice
+/// that between stops so close that [`curve_stops`] adds the offsets on both sides of each.
 const SPOT_MIX_DEPTH: u32 = 6;
 
 /// What two spot inks and their process plates overlap in ([`Gradient::with_spot_mixes`]).
@@ -55,7 +56,7 @@ fn two_links(a: &GradientStop, b: &GradientStop) -> bool {
 
 /// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
 /// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]). Empty when the mix is a
-/// straight line.
+/// straight line or no offset lies between the two stops.
 fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, Color), mix: SpotMix) -> Vec<GradientStop> {
     let in_cmyk = match mix {
         SpotMix::Color => process(&a.color).is_some() && process(&b.color).is_some(),
@@ -111,9 +112,9 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
             return Vec::new();
         }
     }
-    mixes
+    curve_stops(a, b, mixes)
         .into_iter()
-        .map(|v| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(curve_offset(a, b, v), color(v)) })
+        .map(|(t, v, _)| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(t, color(v)) })
         .collect()
 }
 
@@ -137,7 +138,8 @@ impl Gradient {
     /// display RGB when needed. Each spot layer comes from its stop's color and process plates.
     ///
     /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
-    /// between them within half a color level, with at most 63 between two stops. With
+    /// between them within half a color level, with at most 63 between two stops (126 between
+    /// stops within a few thousand float steps of each other). With
     /// [`SpotMix::Inks`], the result mixes as ink planes draw it ([`Self::in_inks`]). If the
     /// gradient has RGB or Lab stops, every stop in the result is CMYK and unlinked.
     ///
@@ -158,7 +160,6 @@ impl Gradient {
                     [a, b].map(|s| s.swatch.as_deref().and_then(|name| *inks.entry(name).or_insert_with(|| spot_ink(name))))
             {
                 added = between_inks((a, ink_a), (b, ink_b), mix);
-                added.retain(|s| apart_from_ends(a, b, s.offset));
             }
             let mut a = a.clone();
             if !added.is_empty() {

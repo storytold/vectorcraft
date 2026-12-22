@@ -224,6 +224,7 @@ fn added_stops_leave_close_stops_their_offsets() {
         assert!(offsets[0] == 0.5 && offsets[offsets.len() - 1] == steps(n), "{n} steps: {offsets:?}");
         assert!(between.iter().all(|t| 0.5 < *t && *t < steps(n)), "{n} steps: {offsets:?}");
         assert_eq!(between.is_empty(), n == 1, "{n} steps: {offsets:?}");
+        assert!(offsets.is_sorted_by(|a, b| a < b), "{n} steps: one stop at each offset, {offsets:?}");
     };
 
     let spots = |n| close(two_swatches(orange, black), n);
@@ -243,6 +244,57 @@ fn added_stops_leave_close_stops_their_offsets() {
                 continue;
             };
             clear(&mixes.iter().map(|m| m.0).collect::<Vec<_>>(), n);
+        }
+    }
+}
+
+/// Between close stops, where many mix positions round to one offset, the added stops show the mix
+/// at every offset: at their own and between them.
+#[test]
+fn added_stops_between_close_stops_show_the_mix_at_every_offset() {
+    let orange = Color::rgb(1.0, 0.3, 0.0);
+    // The position in the mix, 0..1, of a stop `k` of `n` float steps past the first stop.
+    let position = |k: u32, n: u32, m: f32| {
+        let (u, m) = (k as f32 / n as f32, m.clamp(0.01, 0.99));
+        if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+    };
+    for (n, midpoint) in [(2, 0.5), (3, 0.5), (8, 0.5), (109, 0.5), (2, 0.3), (8, 0.3), (16, 0.3), (800, 1.0)] {
+        let close = |mut g: Gradient| {
+            (g.stops[0].offset, g.stops[1].offset) = (0.5, f32::from_bits(0.5f32.to_bits() + n));
+            (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
+            g
+        };
+        let at = |t: f32| position(t.to_bits() - 0.5f32.to_bits(), n, midpoint);
+        // Every offset from the first stop to the second.
+        let offsets = (0..=n).map(|k| f32::from_bits(0.5f32.to_bits() + k));
+
+        let mixed = close(two_swatches(orange, Color::BLACK)).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        for t in offsets.clone() {
+            let v = at(t);
+            // Orange at tint 1 - v, under black at tint v.
+            let want = [1.0, 0.3, 0.0].map(|c| (1.0 - (1.0 - c) * (1.0 - v)) * (1.0 - v));
+            let (color, opacity) = mixed.sample(t);
+            assert!(apart(color.to_rgb(), want) < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: {color:?} against {want:?}");
+            assert!((opacity - (1.0 - v)).abs() < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: opacity {opacity}");
+        }
+
+        let (red, yellow, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (a, b, method) in [(orange, blue, GradientMethod::Perceptual), (red, yellow, GradientMethod::HueClockwise)] {
+            let g = close(two_stops(a, b, method));
+            let ramp = Ramp::new(&g, &Color::to_rgb);
+            for t in offsets.clone() {
+                let ([r, gr, bl, opacity], (want, _)) = (ramp.at(t), g.sample(t));
+                assert!(
+                    apart([r, gr, bl], want.to_rgb()) < 0.02,
+                    "{method:?}, {n} steps, midpoint {midpoint}, at {t}: {r} {gr} {bl} against {want:?}"
+                );
+                assert!((opacity - (1.0 - at(t))).abs() < 0.01, "{method:?}, {n} steps, midpoint {midpoint}, at {t}: opacity {opacity}");
+            }
+            assert_eq!(g.expanded().filter(|s| s.3.is_some()).count(), usize::from(midpoint != 0.5), "{method:?}, {n} steps: one midpoint stop");
+            let mut straight = close(two_stops(a, a, method));
+            assert!(midpoint != 0.5 || straight.expanded().count() == 3, "{method:?}, {n} steps: one stop added to an even fade");
+            straight.stops[1].opacity = 1.0;
+            assert_eq!(straight.expanded().count(), 3, "{method:?}, {n} steps, midpoint {midpoint}: one stop added to one color");
         }
     }
 }
