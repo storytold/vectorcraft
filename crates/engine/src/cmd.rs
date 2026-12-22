@@ -18,6 +18,7 @@ pub mod clipboard;
 mod colorcmds;
 pub mod colormgmt;
 pub mod colortheme;
+pub mod comparefonts;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
@@ -420,6 +421,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());
+        v.extend(comparefonts::specs());
         v.extend(compositefonts::specs());
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());

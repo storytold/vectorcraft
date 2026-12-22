@@ -131,6 +131,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
+    (
+        "type.compareFonts",
+        "Compare Fonts…",
+        "",
+        "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
+    ),
     ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
     (
         "ui.missingFontsDialog",
