@@ -339,8 +339,18 @@ mod tests {
         };
         let view = PreparedView::new(report);
         assert_eq!(view.bounds.y1, 1000.);
+        let expected = [
+            (PointKey { contour: 0, element: 0, kind: PointKind::Start }, Point::new(0., 0.)),
+            (PointKey { contour: 0, element: 1, kind: PointKind::CubicFirst }, Point::new(0., 1000.)),
+            (PointKey { contour: 0, element: 1, kind: PointKind::CubicSecond }, Point::new(100., 1000.)),
+            (PointKey { contour: 0, element: 1, kind: PointKind::CubicEnd }, Point::new(100., 0.)),
+        ];
         for drawing in &view.drawings {
             assert_eq!(drawing.points.len(), 4);
+            for (point, (key, position)) in drawing.points.iter().zip(expected) {
+                assert_eq!(point.key, key);
+                assert_eq!(point.position, position);
+            }
             assert!(drawing.points.iter().all(|point| point.position.y >= view.bounds.y0 && point.position.y <= view.bounds.y1));
         }
     }
