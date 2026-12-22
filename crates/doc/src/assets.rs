@@ -75,7 +75,6 @@ impl Document {
         v.sort();
         v.into_iter().map(|(_, id)| id).collect()
     }
-
 }
 
 #[cfg(test)]
