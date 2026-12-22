@@ -21767,12 +21767,12 @@ other `limit` with `` `limit` must be a whole number from 1 to 100000 ``.
 
 `text.compareFonts {id?, fonts: [{font, style?}]}` tells how one text object comes out in 2 to 6 fonts, without
 changing the document. It returns `{id, fonts: [{font, style?, bounds, missing}]}`. `bounds` is a box that holds all
-the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` when it paints
-nothing). `missing` lists characters the font has no glyph for, excluding whitespace and controls. `id` defaults to the one
-selected object. With `style` every character takes that style; without it each character keeps its own style, or the
-closest one the family has. A run that already draws with the chosen face keeps its stored font name and its face
-settings, such as variation axes, unless its own family is missing or `style` replaces a style its family lacks. The
-other runs lose those settings.
+the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` when it has
+no paint or draws no glyphs). `missing` lists characters the font has no glyph for, excluding whitespace and controls.
+`id` defaults to the one selected object. With `style` every character takes that style; without it each character keeps
+its own style, or the closest one the family has. A run that already draws with the chosen face keeps its stored font
+name, its variation axes and its font version, unless its own family is missing or `style` replaces a style its family
+lacks. The other runs lose their axes and version.
 `text.keepFont {id?, font, style?}` applies the same result in one undo step when the text changes. Size, spacing and
 color stay as they were, except that Dynamic Text fits its size to its frame again. Every character ends up in the
 chosen font, so text that mixed fonts uses one family. With Enable Missing Glyph Protection on, characters the new font

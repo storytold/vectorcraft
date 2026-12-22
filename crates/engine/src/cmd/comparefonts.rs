@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Compare Fonts",
             [],
             None,
-            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names and face settings unless the family is missing or an explicit style replaces a substituted style; other runs reset their face settings. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null if it paints nothing). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
+            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null when it has no paint or draws no glyphs). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
             has_doc,
             compare
         ),
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keep Font",
             [],
             None,
-            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names and face settings unless the family is missing or an explicit style replaces a substituted style; changing the face resets those settings, including variation axes. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], warning?}",
+            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], warning?}",
             has_doc,
             keep
         ),
@@ -182,6 +182,11 @@ fn target(s: &Session, p: &Value, command: &str) -> Result<NodeId> {
     Ok(id)
 }
 
+/// Whether `text.compareFonts` takes text object `id` of the active document, before any fonts are chosen.
+pub fn check_text(s: &Session, id: NodeId) -> Result<()> {
+    target(s, &json!({ "id": id.0 }), COMPARE).map(drop)
+}
+
 /// Checks that every frame and its ancestors are unlocked and visible, and that artboard locks permit editing.
 pub fn check_frame_access(d: &Document, frames: impl IntoIterator<Item = NodeId>) -> std::result::Result<(), &'static str> {
     let locks = d.artboards.iter().any(|a| a.locked).then(|| d.locked_artboards());
@@ -212,7 +217,7 @@ pub fn check_frame_access(d: &Document, frames: impl IntoIterator<Item = NodeId>
 pub struct ComparedText {
     pub node: Arc<Node>,
     /// A box in document points that holds all the frame paints before its opacity mask, and can
-    /// take in letters without paint; `None` when it paints nothing.
+    /// take in letters without paint; `None` when it has no paint or draws no glyphs.
     pub bounds: Option<Rect>,
     /// Characters the font lacks, listed once each.
     pub missing: Vec<char>,
@@ -230,7 +235,12 @@ pub fn text_in_font(d: &Document, id: NodeId, font: &FontChoice, protect: bool) 
     let mut changed = false;
     for frame in frames(d, id) {
         let Some(NodeKind::Text(t)) = copy.node_mut(frame).map(|n| &mut n.kind) else { continue };
-        changed |= set_frame_font(t, font, protect, &mut changes, |text| add_missing(text, &mut missing, &mut listed)).0;
+        let set = set_frame_font(t, font, protect, &mut changes, |text| add_missing(text, &mut missing, &mut listed)).0;
+        if !set {
+            // The stored bounds can be older than a change of the fonts or the hyphenation exceptions.
+            refresh_bounds(t);
+        }
+        changed |= set;
     }
     if changed {
         super::threads::reflow(d, &mut copy);
@@ -290,10 +300,7 @@ fn appearance_paints(appearance: &Appearance) -> bool {
 /// Character paint also draws underlines and strikethroughs.
 fn character_or_inline_paint(text: &TextObject) -> bool {
     text.runs.iter().any(|r| {
-        r.inline.is_some()
-            || (!r.text.is_empty()
-                && (!r.text.trim().is_empty() || r.style.underline || r.style.strikethrough)
-                && (paint_visible(&r.style.fill) || (r.style.has_stroke() && paint_visible(&r.style.stroke))))
+        r.inline.is_some() || (!r.text.is_empty() && (paint_visible(&r.style.fill) || (r.style.has_stroke() && paint_visible(&r.style.stroke))))
     })
 }
 

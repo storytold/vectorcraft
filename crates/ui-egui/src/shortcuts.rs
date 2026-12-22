@@ -306,7 +306,7 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         return;
     }
     // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.
-    if crate::canvas::font_comparison::end(app) {
+    if crate::canvas::font_comparison::cancel(app) {
         return;
     }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.

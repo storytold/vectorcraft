@@ -21,7 +21,7 @@ use craft::ui::runtime::focus::FocusRequest;
 use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_engine::cmd::comparefonts::{FONTS, FontChoice, selected_text};
+use vectorcraft_engine::cmd::comparefonts::{FONTS, FontChoice, check_text, selected_text};
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
@@ -87,6 +87,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err(reason.to_owned());
     }
     let id = selected_text(&app.session).ok_or(tl!("Select one text object to compare fonts"))?;
+    check_text(&app.session, id).map_err(|e| e.to_string())?;
     let st = app.session.active().ok_or(tl!("No document is open"))?;
     let document = (st.uid, st.reverts);
     let current = match st.doc.node(id).map(|n| &n.kind) {

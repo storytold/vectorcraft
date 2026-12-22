@@ -264,6 +264,23 @@ pub(crate) fn end(app: &mut VectorcraftApp) -> bool {
     ended
 }
 
+/// Ends the comparison for the user's Escape or Cancel and says so. False when there is none.
+pub(crate) fn cancel(app: &mut VectorcraftApp) -> bool {
+    let ended = end(app);
+    if ended {
+        tell(app, tl!("Compare Fonts canceled").to_owned());
+    }
+    ended
+}
+
+/// Shows `message` in the status bar and announces it.
+fn tell(app: &mut VectorcraftApp, message: String) {
+    if let Some(ctx) = &app.ui_ctx {
+        announce(ctx, message.clone(), Politeness::Polite);
+    }
+    app.status(message);
+}
+
 /// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(comparison) = &app.canvas.font_comparison else { return };
@@ -641,17 +658,23 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     if act.is_none() && set {
         return;
     }
-    end(app);
     if !set {
-        let message = tl!("Compare Fonts ended because the text could not be set");
-        app.status(message);
-        announce(ui.ctx(), message, Politeness::Polite);
+        end(app);
+        tell(app, tl!("Compare Fonts ended because the text could not be set").to_owned());
+        return;
     }
-    if let Some(font) = font
-        && let Err(e) = app.run("text.keepFont", font.keep_params(id))
-    {
-        announce(ui.ctx(), e.clone(), Politeness::Polite);
-        app.status(e);
+    let Some(font) = font else {
+        cancel(app);
+        return;
+    };
+    end(app);
+    match app.run("text.keepFont", font.keep_params(id)) {
+        Ok(kept) => {
+            if let Some(warning) = kept["warning"].as_str() {
+                tell(app, warning.to_owned());
+            }
+        }
+        Err(e) => tell(app, e),
     }
 }
 

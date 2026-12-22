@@ -5,6 +5,7 @@ use craft::ui::testing::Fixture;
 use craft::ui::testing::focus::AccessActionKind;
 use egui::{Key, Modifiers};
 use vectorcraft_engine::Session;
+use vectorcraft_text::test_fonts::{SteadyFonts, steady_fonts};
 
 use super::*;
 
@@ -12,6 +13,8 @@ use super::*;
 struct Window {
     app: Rc<RefCell<VectorcraftApp>>,
     fx: Fixture,
+    /// Another test's font change would set the copies again between a press and its release.
+    _steady: SteadyFonts,
 }
 
 impl Window {
@@ -24,6 +27,7 @@ impl Window {
 
     /// Opens a comparison before its first frame.
     fn open(mut app: VectorcraftApp, fonts: Value) -> Self {
+        let steady = steady_fonts(FontDb::global());
         app.run("type.compareFonts", json!({"fonts": fonts})).unwrap();
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
@@ -36,7 +40,7 @@ impl Window {
         fx.room(vec2(1000.0, 700.0));
         crate::testing::install(fx.ctx());
         app.borrow_mut().adopt_context(fx.ctx());
-        Self { app, fx }
+        Self { app, fx, _steady: steady }
     }
 
     fn app(&self) -> RefMut<'_, VectorcraftApp> {
@@ -195,6 +199,7 @@ fn escape_and_cancel_leave_the_text_as_it_was() {
         end(&mut window);
         assert!(!window.comparing_now());
         assert_eq!(window.card("Inter"), None);
+        assert_eq!(window.app().ui.status, "Compare Fonts canceled");
         let (now, steps) = document(&window.app());
         assert!(Arc::ptr_eq(&doc, &now));
         assert_eq!(steps, undo);
@@ -532,7 +537,7 @@ fn cards_follow_the_room_on_the_artboard() {
     let row = place(text, None, &cells, gap);
     assert_eq!(row.len(), cells.len());
     assert!(row.iter().all(|c| c.left() > text.right() && c.top() == text.top()));
-    assert!(row.windows(2).all(|w| w[1].left() > w[0].right()));
+    assert!(row[1].left() > row[0].right() && row[2].left() > row[1].right());
 
     let wrapped = place(text, board(360.0), &cells, gap);
     assert_eq!(wrapped[1].top(), text.top());
@@ -548,7 +553,7 @@ fn cards_follow_the_room_on_the_artboard() {
     let column = place(text, board(130.0), &cells, gap);
     assert_eq!(column.len(), cells.len());
     assert!(column.iter().all(|c| c.left() == text.left()));
-    assert!(column.windows(2).all(|w| w[1].top() > w[0].bottom()));
+    assert!(column[1].top() > column[0].bottom() && column[2].top() > column[1].bottom());
 }
 
 /// A copy's picture is drawn again when the view zooms or turns, and not when it pans.
@@ -662,7 +667,9 @@ fn a_picture_holds_the_whole_copy() {
         assert!(!inked.is_empty());
         let (left, right) = (inked.iter().map(|p| p.0).min().unwrap(), inked.iter().map(|p| p.0).max().unwrap());
         let (top, bottom) = (inked.iter().map(|p| p.1).min().unwrap(), inked.iter().map(|p| p.1).max().unwrap());
-        assert!(right - left > picture.width / 2 && bottom - top > picture.height / 2, "x {left} to {right}, y {top} to {bottom}");
+        // A stem or an end of the H cut off leaves at most three quarters of a side.
+        let whole = |from: u32, to: u32, side: u32| 4 * (to - from) > 3 * side;
+        assert!(whole(left, right, picture.width) && whole(top, bottom, picture.height), "x {left} to {right}, y {top} to {bottom}");
     }
 }
 

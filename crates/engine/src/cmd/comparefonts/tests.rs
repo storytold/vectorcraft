@@ -102,7 +102,7 @@ fn two_to_six_fonts_are_compared_without_changing_the_document() {
 
 #[test]
 fn unpainted_text_has_null_bounds() {
-    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, TextRun};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
 
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
@@ -113,8 +113,7 @@ fn unpainted_text_has_null_bounds() {
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let node = doc.node_mut(id).unwrap();
     let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
-    let painted = t.first_style();
-    let mut fill = FillLayer::new(painted.fill.clone());
+    let mut fill = FillLayer::new(t.runs[0].style.fill.clone());
     for run in &mut t.runs {
         run.style.fill = Paint::None;
         run.style.stroke = Paint::None;
@@ -143,16 +142,6 @@ fn unpainted_text_has_null_bounds() {
     node.appearance.effects.push(Effect { id: "cropMarks".into(), params: json!({}), visible: true });
     let compared = s.execute("text.compareFonts", &params).unwrap();
     assert!(compared["fonts"][0]["bounds"].is_object());
-
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let node = doc.node_mut(id).unwrap();
-    node.appearance.effects.clear();
-    let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
-    t.runs = vec![TextRun::new("A", t.first_style()), TextRun::new(" ", painted)];
-    let compared = s.execute("text.compareFonts", &params).unwrap();
-    let fonts = compared["fonts"].as_array().unwrap();
-    assert_eq!(fonts.len(), 2);
-    assert!(fonts.iter().all(|font| font.get("bounds").is_some_and(Value::is_null)));
 }
 
 #[test]

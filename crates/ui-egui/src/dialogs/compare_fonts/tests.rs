@@ -122,6 +122,18 @@ fn the_menu_item_needs_one_text_object() {
     assert!(app.run(CMD, json!({})).is_err());
 }
 
+/// Text that can't be compared is refused before the user chooses fonts.
+#[test]
+fn the_dialog_does_not_open_on_empty_text() {
+    let mut app = app();
+    let id = app.session.active().unwrap().selection.objects[0];
+    app.run("text.setText", json!({"id": id.0, "text": ""})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let error = app.run(CMD, json!({})).unwrap_err();
+    assert!(error.contains("the text object is empty"), "{error}");
+    assert!(open_id(&app).is_none());
+}
+
 #[test]
 fn presentation_mode_disables_the_menu_and_closes_the_dialog() {
     let mut app = app();

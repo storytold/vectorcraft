@@ -694,7 +694,7 @@ impl CanvasTool for SessionTool<'_> {
                     return true;
                 }
                 // And ends Compare Fonts.
-                if super::font_comparison::end(&mut app) {
+                if super::font_comparison::cancel(&mut app) {
                     return true;
                 }
                 drop(app);
