@@ -10344,6 +10344,10 @@ fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
         assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang"), "{look} {found:?}");
         assert!(noted, "{look} {notes:?}");
     }
+    // One copy beside other type (a text object of its own, not a copy) is the characters: not noted.
+    let other = "/AI11Text :\n0 /FrameIndex ,\n5 /StoryIndex ,\n2 /TextAntialiasing ,\n;\n";
+    let (_, _, noted, notes) = read("Made Up Effect", &format!("u\n{}{other}U\n", copy(1)));
+    assert!(!noted, "{notes:?}");
     // The same nested copy beside the style's drawing is the characters: not noted.
     let beside = format!("u\nu\n{}U\n0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", copy(1));
     let (_, paths, noted, notes) = read("Made Up Effect", &beside);
