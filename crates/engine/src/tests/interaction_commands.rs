@@ -187,6 +187,30 @@ fn transform_again_repeats_the_committed_preview_after_replaying_its_batch() {
     assert_eq!(left(&ordinary_batch) - before, 5.0);
 }
 
+#[test]
+fn replaying_a_committed_transform_keeps_its_direct_perspective_repeat() {
+    use super::persp_select::{persp_session, plane_pts};
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut session, projected) = persp_session();
+    let loose = session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let params = json!({"ids": [projected.0], "matrix": [1, 0, 0, 1, 7, 0]});
+    let mut batch = json!({"commands": [
+        {"command": "object.transform", "params": {"ids": [loose], "matrix": [1, 0, 0, 1, 20, 0]}},
+        {"command": "perspective.transform", "params": params}
+    ]});
+    batch[crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM] = json!(true);
+    session.replay("command.batch", &batch).unwrap();
+
+    session.execute("select.set", &json!({"ids": [projected.0]})).unwrap();
+    let before = plane_pts(&session, projected, Plane::Right, 0.0);
+    session.execute("object.transformAgain", &json!({})).unwrap();
+    for (old, new) in before.iter().zip(plane_pts(&session, projected, Plane::Right, 0.0)) {
+        let moved = new - *old;
+        assert!((moved.x - 7.0).abs() < 1e-6 && moved.y.abs() < 1e-6, "{moved:?}");
+    }
+}
+
 /// A field's preview that left the text unchanged is applied again after a command from outside it changes what the
 /// preview sets, so the field's value is kept and the journal replays to the same document.
 #[test]

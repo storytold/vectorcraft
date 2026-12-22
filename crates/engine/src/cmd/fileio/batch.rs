@@ -320,12 +320,13 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                     s.batch_paint_docs.push(st.uid);
                 }
                 let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let perspective_again = it.perspective_again.take();
                 st.keep_interaction(it);
                 if Some(st.uid) == committed_doc
                     && changed
                     && let Some(transform) = &committed_transform
                 {
-                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), None);
+                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
                 }
             }
         }
