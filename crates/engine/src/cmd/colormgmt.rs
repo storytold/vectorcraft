@@ -190,6 +190,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             separations
         ),
+        cmd!(
+            query "color.samplePlate",
+            "Sample Ink Coverage",
+            [],
+            None,
+            "{x: document pt, y: document pt, plate: name from color.plates} read the composited coverage of a process or spot ink at this point → {plate, percent}",
+            has_doc,
+            sample_plate
+        ),
         cmd!(query "color.plates", "Plates", [], None, "{} → {on, plates: [{name, spot, visible, rgb}]}", always, |s, _| Ok(plates_json(s))),
         cmd!(
             "edit.colors.overprintBlack",
@@ -1728,6 +1737,24 @@ fn plates_json(s: &Session) -> Value {
             "rgb": pl.rgb,
         })).collect::<Vec<_>>(),
     })
+}
+
+fn sample_plate(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "color.samplePlate";
+    let x = super::f64_req(p, "x", C)?;
+    let y = super::f64_req(p, "y", C)?;
+    let plate = text_param(p, "plate", C)?.ok_or_else(|| bad(C, "missing plate name"))?;
+    let state = s.doc()?;
+    let doc = &state.doc;
+    if !proof::plates(doc).iter().any(|entry| entry.name == plate) {
+        return Err(bad(C, "unknown plate"));
+    }
+    let mut renderer = vectorcraft_render::Renderer::new();
+    // The plate maps the effect inputs, so its draw cannot settle the preview's deferred stages.
+    let percent = vectorcraft_plugins::deferred::Deferrals::new()
+        .view(|| proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y)))
+        .ok_or_else(|| bad(C, "point cannot be sampled"))?;
+    Ok(json!({ "plate": plate, "percent": percent }))
 }
 
 fn separations(s: &mut Session, p: &Value) -> Result<Value> {

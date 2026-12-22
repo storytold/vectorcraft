@@ -52,6 +52,8 @@ const PROOF_TARGETS: [(&str, &str); 7] = [
 const EYE: ColumnKey = ColumnKey::new("eye");
 /// The column that holds the plate's chip and name.
 const NAME: ColumnKey = ColumnKey::new("name");
+#[cfg(not(target_arch = "wasm32"))]
+const COVERAGE: ColumnKey = ColumnKey::new("ink-coverage");
 /// The command of the panel menu's Show All Plates row.
 const SHOW_ALL_PLATES: &str = "ui.separations.showAllPlates";
 /// Runs command `id` with `p`; a failure goes to the status bar, so it returns `None`.
@@ -164,6 +166,109 @@ fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq)]
+struct InkPoint {
+    document: u64,
+    revision: u64,
+    at: craft_geom::Point,
+    setup: proof::ProofSetup,
+    color_generation: u64,
+    color_settings: u64,
+    plugin_revision: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type InkValues = Arc<Vec<Option<f64>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum InkReadout {
+    Sampling(InkPoint),
+    Sampled(InkPoint, InkValues),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> {
+    view.separations.as_ref()?;
+    let st = app.session.active()?;
+    let at = proof::plate_sample_center(&st.doc, app.hover_doc?)?;
+    Some(InkPoint {
+        document: st.uid,
+        revision: st.revision,
+        at,
+        setup: view.setup.clone(),
+        color_generation: cms::profiles_generation(),
+        color_settings: crate::panels::color_key(),
+        plugin_revision: vectorcraft_render::effects::plugin_revision(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ink_readout_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("separations-ink-readout", ctx.viewport_id()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ink_readout_pending(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    let id = ink_readout_id(ctx);
+    ink_point(app, &proof::view()).is_some_and(|point| {
+        !matches!(
+            ctx.data(|data| data.get_temp::<InkReadout>(id)),
+            Some(InkReadout::Sampled(previous, _)) if previous == point
+        )
+    })
+}
+
+/// Sample one point at a time off the UI thread; only display values that match the current
+/// document revision, point and proof settings. Further pointer moves replace the next sample.
+#[cfg(not(target_arch = "wasm32"))]
+fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[proof::Plate]) -> Option<InkValues> {
+    let point = ink_point(app, view)?;
+    let ctx = ui.ctx().clone();
+    let id = ink_readout_id(&ctx);
+    match ctx.data(|data| data.get_temp::<InkReadout>(id)) {
+        Some(InkReadout::Sampled(previous, result)) if previous == point => return Some(result),
+        Some(InkReadout::Sampling(_)) => return None,
+        _ => {}
+    }
+    if ui.is_sizing_pass() {
+        return None;
+    }
+    let st = app.session.active()?;
+    let doc = st.doc.clone();
+    let effects = st.plugin_effects.clone();
+    let color = cms::active();
+    let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
+    let plates: Vec<_> = plates.iter().map(|plate| plate.name.clone()).collect();
+    let worker_ctx = ctx.clone();
+    ctx.data_mut(|data| data.insert_temp(id, InkReadout::Sampling(point.clone())));
+    let error_point = point.clone();
+    let started = std::thread::Builder::new().name("vectorcraft-ink-readout".into()).spawn(move || {
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let result = scope.run(|| {
+            cms::with_active(color, || {
+                effects.view(|| plates.iter().map(|name| proof::sample_plate(&mut renderer, &doc, &point.setup, name, point.at)).collect())
+            })
+        });
+        worker_ctx.data_mut(|data| {
+            if matches!(data.get_temp::<InkReadout>(id), Some(InkReadout::Sampling(current)) if current == point) {
+                data.insert_temp(id, InkReadout::Sampled(point, Arc::new(result)));
+            }
+        });
+        worker_ctx.request_repaint();
+    });
+    if started.is_err() {
+        ctx.data_mut(|data| data.insert_temp(id, InkReadout::Sampled(error_point, Arc::new(Vec::new()))));
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn ink_readout_pending(_: &VectorcraftApp, _: &egui::Context) -> bool {
+    false
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let v = proof::view();
@@ -179,6 +284,8 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
     }
     let plates = panel_plates(app, &doc, revision);
+    #[cfg(not(target_arch = "wasm32"))]
+    let coverage = coverage(app, ui, &v, &plates);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {
@@ -190,6 +297,8 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let columns = vec![
         ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
         ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
+        #[cfg(not(target_arch = "wasm32"))]
+        ColumnSpec::new(COVERAGE, tl!("Ink Coverage"), ColumnWidth::Content),
     ];
     // Disabled while the preview is off: the eyes then take no press and the rows read dim.
     let out = List::new(tl!("Plates"))
@@ -208,6 +317,10 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
                     painter.painter.rect_filled(rect, 2.0, ink);
                 });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(percent) = key.checked_sub(1).and_then(|i| coverage.as_ref()?.get(i).copied().flatten()) {
+                list_row = list_row.cell(COVERAGE, format!("{percent:.0}%"));
             }
             list_row.cells(item.cells()).state(item.row.clone())
         });
