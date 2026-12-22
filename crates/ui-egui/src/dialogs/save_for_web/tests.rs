@@ -481,6 +481,55 @@ fn save_keeps_the_remembered_transparency_dither() {
     assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
 }
 
+/// The panes and the saved file show the artboard's background color, and the remembered
+/// `includeArtboardFill: false`, which the dialog shows no checkbox for, leaves it out of both.
+#[test]
+fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    for (include, corner) in [(true, [0, 0, 255, 255]), (false, [0, 0, 0, 0])] {
+        app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": include})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty(), "the panes asked for their pictures");
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "panes, includeArtboardFill {include}");
+        save(&mut app);
+        let path = dir.join("Untitled-1.png");
+        assert_eq!(pixels(&path).get_pixel(0, 0).0, corner, "file, includeArtboardFill {include}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
+    }
+}
+
+/// A preset picked in the dialog leaves the remembered `includeArtboardFill: false` as it is: the
+/// saved file has no background color, and the setting stays remembered. `ui.dialog.set` refuses to
+/// change it, alone or in a list.
+#[test]
+fn a_picked_preset_keeps_the_remembered_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "gif", "includeArtboardFill": false})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    for params in [
+        json!({"field": "includeArtboardFill", "value": true}),
+        json!({"fields": [{"field": "quality", "value": 40}, {"field": "includeArtboardFill", "value": true}]}),
+    ] {
+        let before = fields(&app);
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", params);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(fields(&app), before, "a refused set changes nothing");
+    }
+    set(&mut app, "preset", json!("PNG-24"));
+    settle(&mut app);
+    save(&mut app);
+    assert_eq!(pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0, [0, 0, 0, 0], "the file has no background color");
+    assert!(!app.session.last_web_settings().include_artboard_fill, "remembered");
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");

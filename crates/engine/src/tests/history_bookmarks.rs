@@ -119,6 +119,94 @@ fn undo_and_redo_of_symbol_edit_entry_preserve_the_saved_redo_bookmark() {
     assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
 }
 
+/// Entering again after undoing the entry, then leaving without a change, keeps the bookmark on
+/// the redo step the first entry saved: redoing that entry and leaving it gives the step back.
+#[test]
+fn entering_again_after_undoing_the_entry_keeps_the_saved_redo_bookmark() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let instance = s.doc().unwrap().doc.symbol_edit.as_ref().and_then(|e| e.instance).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance.0})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
+#[test]
+fn trimming_parked_redo_removes_its_bookmark() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let instance = s.doc().unwrap().doc.symbol_edit.as_ref().and_then(|e| e.instance).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance.0})).unwrap();
+
+    let st = s.doc_mut().unwrap();
+    assert!(st.history.bookmark(id).is_some());
+    let undo_len = st.history.undo.len();
+    st.history.byte_budget = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+    st.trim_history();
+
+    assert_eq!(st.history.undo.len(), undo_len);
+    assert!(st.history.bookmark(id).is_none());
+}
+
+#[test]
+fn canceling_a_group_restores_the_bookmark_on_trimmed_parked_redo() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let instance = s.doc().unwrap().doc.symbol_edit.as_ref().and_then(|e| e.instance).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance.0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+
+    let history = &mut s.doc_mut().unwrap().history;
+    let budget = history.byte_budget;
+    assert!(!history.symbol_edit_return.outer.as_ref().unwrap().redo.is_empty());
+    // The existing history fits. The grouped edit puts it over budget.
+    history.byte_budget = history.bytes();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    let history = &s.doc().unwrap().history;
+    assert!(history.symbol_edit_return.outer.as_ref().unwrap().redo.is_empty());
+    assert!(history.bookmark(id).is_some(), "the open group can still restore the bookmarked step");
+
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    s.doc_mut().unwrap().history.byte_budget = budget;
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
+#[test]
+fn canceling_a_group_keeps_the_rebound_return_for_the_first_symbol_entry() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let instance = s.doc().unwrap().doc.symbol_edit.as_ref().and_then(|e| e.instance).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance.0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let spacing = s.prefs.gridline_every + 10.0;
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": spacing}})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+    assert_eq!(s.doc().unwrap().history.redo.len(), 1);
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
 #[test]
 fn undo_and_redo_of_symbol_edit_entry_after_a_grid_change_preserve_the_saved_redo_bookmark() {
     let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
@@ -129,6 +217,26 @@ fn undo_and_redo_of_symbol_edit_entry_after_a_grid_change_preserve_the_saved_red
 
     s.execute("edit.redo", &json!({})).unwrap();
     s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
+#[test]
+fn changing_the_grid_during_the_second_symbol_entry_preserves_the_saved_redo_bookmark() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let instance = s.doc().unwrap().doc.symbol_edit.as_ref().and_then(|e| e.instance).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"id": instance.0})).unwrap();
+    let spacing = s.prefs.gridline_every + 10.0;
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": spacing}})).unwrap();
+
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+
+    assert_eq!(s.doc().unwrap().history.redo.len(), 1);
     let r = s.execute("history.bookmarks", &json!({})).unwrap();
     assert_eq!(r["bookmarks"][0]["id"], json!(id));
     assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));

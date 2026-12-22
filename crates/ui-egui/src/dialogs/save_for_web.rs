@@ -66,7 +66,25 @@ pub(crate) struct WebExport {
 }
 
 /// Engine settings to keep when the dialog has no matching field.
-const KEPT: [&str; 2] = ["transparencyDither", "transparencyDitherAmount"];
+const KEPT: [&str; 3] = ["transparencyDither", "transparencyDitherAmount", "includeArtboardFill"];
+
+/// The [`KEPT`] key the dialog's options hold without a checkbox for it ([`WebDocument::vector`]).
+/// The listed presets hold the kept value ([`dialog_presets`]), so picking one does not change it, and
+/// `ui.dialog.set` refuses it ([`check_set`]).
+const ARTBOARD_FILL: &str = "includeArtboardFill";
+
+/// Refuses the `ui.dialog.set` request `params` when it sets [`ARTBOARD_FILL`] in Save for Web.
+pub(crate) fn check_set(host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    let names = |f: &Value| f["field"] == ARTBOARD_FILL;
+    let named = names(params) || params["fields"].as_array().is_some_and(|list| list.iter().any(names));
+    let ours = || craft::automation::dialogs::dialog_id(host, params).is_ok_and(|id| host.get_by_id::<HostedSaveForWeb>(id).is_some());
+    if named && ours() {
+        return Err(format!(
+            "Save for Web keeps the remembered `{ARTBOARD_FILL}`: cancel the dialog, set it with webExport.settings and open the dialog again"
+        ));
+    }
+    Ok(())
+}
 
 /// The [`KEPT`] keys of the engine's settings `s`.
 fn kept_of(s: &WebSettings) -> Value {
@@ -273,13 +291,17 @@ fn remembered(app: &VectorcraftApp) -> WebSettings {
 }
 
 /// The saved presets and the built-in ones as the dialog lists them; the built-in ones come first.
+/// Each has the kept [`ARTBOARD_FILL`] in place of its own.
 fn dialog_presets(app: &VectorcraftApp) -> Vec<WebPreset> {
+    let fill = app.web_export.kept[ARTBOARD_FILL].as_bool().unwrap_or(true);
     let all = app.session.web_presets();
     let built_in = all.len().saturating_sub(app.session.prefs.web_export_presets.len());
     all.iter()
         .enumerate()
         .map(|(i, p)| {
-            let mut preset = WebPreset::new(p.name.clone(), options_of(&p.settings, None));
+            let mut options = options_of(&p.settings, None);
+            options.include_artboard_fill = fill;
+            let mut preset = WebPreset::new(p.name.clone(), options);
             preset.built_in = i < built_in;
             preset
         })
@@ -398,7 +420,7 @@ fn temp_folder() -> Result<String, String> {
 fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -407,6 +429,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String
         s.anti_alias.id(),
         s.clip_to_artboard,
         s.artboard,
+        s.include_artboard_fill,
         (!s.clip_to_artboard).then_some(s.slices)
     ))
 }

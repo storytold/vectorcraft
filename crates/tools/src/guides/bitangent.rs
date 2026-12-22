@@ -56,7 +56,7 @@ pub(crate) struct TangentLine {
 /// The snap applies: Smart Guides and Snap to Tangent on, and neither pixels nor the grid
 /// snapping drawn points instead.
 fn applies(cx: &ToolContext) -> bool {
-    cx.smart_guides && cx.snap_tangent && !cx.snaps_to_pixel(PixelOp::Drawing) && !cx.snap_to_grid
+    cx.smart_guides && cx.snap_tangent && !cx.snaps_to_pixel(PixelOp::Drawing) && !cx.grid_overrides_snap_targets()
 }
 
 /// Whether a line may start or end on `n`: not on a guide object while the guides are hidden.

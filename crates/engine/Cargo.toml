@@ -33,6 +33,7 @@ craft-codepage = { workspace = true }
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-font-features = { workspace = true }
+craft-font-cff2 = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-color = { workspace = true }
 craft-font-metrics = { workspace = true }
@@ -136,6 +137,7 @@ craft-zip = { workspace = true }
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
 craft-font-catalog = { workspace = true }
+craft-material-source = { workspace = true, features = ["net"] }
 # The MAC that `grants.json` carries (grant_keys.rs) and the random key it is made with, which the
 # user's key store keeps: Keychain on macOS, Credential Manager on Windows, the Secret Service on
 # Linux. All MIT OR Apache-2.0.

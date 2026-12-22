@@ -236,7 +236,7 @@ impl RadialHandles {
         if !cx.show_bbox || !finite(p) {
             return None;
         }
-        let h = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?.with_center(cx.radial_repeat_center);
+        let h = Self::of(cx.doc, cx.selection, crate::select::stored_selection_box(cx), cx.zoom)?.with_center(cx.radial_repeat_center);
         let reach = cx.tol(REACH);
         let part = h.part_at(cx, p, reach)?;
         Some((h, part))

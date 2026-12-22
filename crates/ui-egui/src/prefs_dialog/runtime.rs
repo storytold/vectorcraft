@@ -36,6 +36,8 @@ pub fn restore(app: &mut VectorcraftApp) {
     if !GPU_PREFERENCES.iter().any(|(v, _)| *v == p.gpu_preference) {
         p.gpu_preference = Prefs::default().gpu_preference;
     }
+    // The Graphic Styles panel starts with no style selected, so the symbolism tools start with none too.
+    p.tool_settings.remove(vectorcraft_tools::settings::SYMBOLISM_STYLE);
     app.session.apply_prefs(p);
 }
 

@@ -30,7 +30,7 @@ pub(super) struct ColumnArt {
 impl ColumnArt {
     /// A copy of `art` with the design's frame fitted to `cell`, as [`fit_design`] fits it. Fresh ids.
     pub(super) fn fit(&self, d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-        let art = crate::cmd::place::transformed(art.clone(), fit_affine(self.frame?, cell));
+        let art = crate::cmd::place::placed(art.clone(), fit_affine(self.frame?, cell));
         Some(Arc::new(d.reid(&art)))
     }
 }
@@ -269,7 +269,7 @@ pub(super) fn column_art(
     // by `a` and clipped to what it paints, cut at `at` (an x when `along_x`, else a y) with the side below `at` kept when
     // `keep_low` (two objects more).
     let copy = |d: &mut Document, a: Affine| {
-        let mut art = d.reid(&crate::cmd::place::transformed(c.art.clone(), a));
+        let mut art = d.reid(&crate::cmd::place::placed(c.art.clone(), a));
         if c.in_place {
             fill_in_place(&mut art, value);
         }
@@ -326,7 +326,7 @@ pub(super) fn column_art(
                 fill_totals(text, value);
                 by = Affine::translate(a * p - p);
             }
-            parts.push(Arc::new(d.reid(&crate::cmd::place::transformed(n, by))));
+            parts.push(Arc::new(d.reid(&crate::cmd::place::placed(n, by))));
         }
         let mut n = Node::group(d.alloc_id(), parts);
         n.extras_mut().graph_design_art = true;

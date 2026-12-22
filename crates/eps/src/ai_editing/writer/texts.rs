@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -462,6 +462,18 @@ fn held_aki(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, MAX_AKI) }
 }
 
+/// Character Rotation `v` as the reader reads key 10 back: its remainder after whole turns
+/// (exact), written to eight decimals; one that reaches a whole turn there comes back as 0 (360°
+/// is upright), and below that the rounding is within the tolerance of the other lengths. 0 for
+/// a value that is not finite.
+fn held_turn(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let turn = v % 360.0;
+    if ((turn * 1e8).round() / 1e8).abs() >= 360.0 { 0.0 } else { turn }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
 /// fonts already resolved; `scripts` are the proportions the text settings hold.
 fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
@@ -480,10 +492,13 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             font_style: s.font_style.clone(),
             // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
             font_version: s.font_version.clone(),
+            // A kept PostScript name is the font record's name, which the reader keeps again.
+            font_postscript: s.font_postscript.clone(),
             size: s.size,
             leading: s.leading,
             tracking: s.tracking.round(),
             baseline_shift: s.baseline_shift,
+            rotation: held_turn(s.rotation),
             h_scale: s.h_scale,
             v_scale: s.v_scale,
             fill: unlinked(&s.fill),
@@ -620,7 +635,8 @@ struct FontRecord {
     version: String,
 }
 
-/// The font the font set names for style `st`: an installed face's PostScript name, its version
+/// The font the font set names for style `st`: the PostScript name the style keeps
+/// ([`CharStyle::font_postscript`]), when it keeps one and has no Variable Font settings; else an installed face's PostScript name, its version
 /// for a variable font or when the name alone gives the reader another installed copy, and for a
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
@@ -635,10 +651,15 @@ struct FontRecord {
 ///
 /// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_name(st: &CharStyle) -> FontRecord {
+    let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
+    // Type that keeps the name an opened file gave a font that isn't installed names that font,
+    // unless it has Variable Font settings: those are written with the face it is drawn in.
+    if let Some(name) = st.font_postscript.as_ref().filter(|_| st.font_axes.is_empty()) {
+        return record(name.clone());
+    }
     let db = vectorcraft_text::FontDb::global();
     let (family, style) = db.canonical(&st.font_family, &st.font_style);
     // The face of that family and style (the font database gives a fallback face for others).
-    let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
     match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
             // A static face whose PostScript name is also an installed variable font's named
@@ -714,29 +735,32 @@ fn fixed(v: f32) -> i64 {
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
 /// A static face whose record names a variable instance (#6756) reads back as that variable face,
 /// so it isn't kept. A family named by another of its names may come back under the family's own
-/// name ([`FontDb::canonical`]), which counts as itself.
+/// name ([`FontDb::canonical`]), which counts as itself. A style that keeps a PostScript name
+/// ([`CharStyle::font_postscript`]) comes back as itself only when the reader keeps that name too.
 ///
 /// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {
     let record = font_name(st);
     let version = crate::import::record_version(&record.version);
-    let (family, style, read) = crate::import::document_font(&record.name, version, None);
+    let (family, style, read, kept) = crate::import::document_font_kept(&record.name, version, None);
     let db = vectorcraft_text::FontDb::global();
     let face = |family: &str, style: &str, version: Option<&str>| db.face_version(family, style, version).map(|f| f.id());
     let named = |f: &str, s: &str| family == f && style == s;
     let (own_family, own_style) = db.canonical(&st.font_family, &st.font_style);
     (named(&st.font_family, &st.font_style) || named(&own_family, &own_style))
         && face(&family, &style, read.as_deref()) == face(&st.font_family, &st.font_style, st.font_version.as_deref())
+        && (st.font_postscript.is_none() || kept == st.font_postscript)
 }
 
 /// The font fields of a style, as [`ResolvedFonts`] keeps what they resolve to: the family, style
-/// and version, and each Variable Font setting as the bits of its value, so two settings that
+/// version and kept PostScript name, and each Variable Font setting as the bits of its value, so two settings that
 /// differ are two keys even where they are written as one number.
 #[derive(PartialEq, Eq, Hash)]
 struct FontKey {
     family: String,
     style: String,
     version: Option<String>,
+    postscript: Option<String>,
     axes: Vec<(String, u64)>,
 }
 
@@ -746,6 +770,7 @@ impl FontKey {
             family: st.font_family.clone(),
             style: st.font_style.clone(),
             version: st.font_version.clone(),
+            postscript: st.font_postscript.clone(),
             axes: st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect(),
         }
     }
@@ -1026,6 +1051,12 @@ impl TextDoc {
             (8, V::Int(num(st.tracking, 0.0).round() as i64)),
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
+        // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
+        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        let turn = held_turn(st.rotation);
+        if turn != 0.0 {
+            d.push((10, real(turn)));
+        }
         let caps = if st.all_caps {
             2
         } else if st.small_caps.is_some() {
