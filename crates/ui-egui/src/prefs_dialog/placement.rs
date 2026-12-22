@@ -209,7 +209,15 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
             section(
                 "Snapping",
-                &["snapToLastLocation", "snappingTolerance", "snapTangent", "snapPerpendicular", "openPixelSnapOptions", "openGlyphSnapOptions"],
+                &[
+                    "allowSnapping",
+                    "snapToLastLocation",
+                    "snappingTolerance",
+                    "snapTangent",
+                    "snapPerpendicular",
+                    "openPixelSnapOptions",
+                    "openGlyphSnapOptions",
+                ],
             ),
         ],
     },

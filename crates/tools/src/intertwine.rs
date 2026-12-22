@@ -160,7 +160,12 @@ pub fn faces_of(areas: &[Option<PathData>]) -> Vec<Face> {
 
 /// The overlap area of `faces` under `p`, with `p` as its inside point (a click picks it).
 pub fn face_at(faces: &[Face], p: Point) -> Option<Face> {
-    faces.iter().find(|f| contains(&f.path, p)).map(|f| Face { inside: p, ..f.clone() })
+    face_containing(faces, p).map(|f| Face { inside: p, ..f.clone() })
+}
+
+/// The first overlap area under the pointer, borrowed for hit and highlight queries.
+fn face_containing(faces: &[Face], p: Point) -> Option<&Face> {
+    faces.iter().find(|f| contains(&f.path, p))
 }
 
 /// The overlap areas of `faces` whose inside `lasso` (a closed path) encloses.
@@ -297,9 +302,9 @@ impl IntertwineTool {
     /// What hovering `p` highlights ([`IntertwineTool::hover`]).
     fn highlight(&mut self, cx: &ToolContext, p: Point) -> Option<BezPath> {
         let found = self.found(cx)?;
-        let face = face_at(&found.faces, p)?;
+        let face = face_containing(&found.faces, p)?;
         if face.members.len() >= MENU_MEMBERS
-            && let Some(a) = nearest_member(&found.areas, &face, p).and_then(|m| found.areas.get(m)).and_then(Option::as_ref)
+            && let Some(a) = nearest_member(&found.areas, face, p).and_then(|m| found.areas.get(m)).and_then(Option::as_ref)
         {
             return Some(a.to_bezpath());
         }
@@ -328,6 +333,10 @@ impl Tool for IntertwineTool {
         "intertwine"
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
@@ -350,6 +359,7 @@ impl Tool for IntertwineTool {
             }
             PointerKind::Up if self.dragging => {
                 self.dragging = false;
+                self.hover = None;
                 let start = self.points.first().copied().unwrap_or(p);
                 self.points.push(p);
                 let Some((g, faces)) = self.faces(cx) else { return vec![] };
@@ -359,14 +369,13 @@ impl Tool for IntertwineTool {
                 self.points.clear();
                 let params = match lasso {
                     // Only where there is something to arrange: a miss changes nothing.
-                    Some(l) if !faces_in(&faces, &l).is_empty() => {
+                    Some(l) if faces.iter().any(|f| contains(&l, f.inside)) => {
                         let area: Vec<Value> = l.subpaths.iter().flat_map(|s| s.anchors.iter()).map(|a| json!([a.p.x, a.p.y])).collect();
                         json!({ "id": g.0, "area": area })
                     }
-                    None if face_at(&faces, p).is_some() => json!({ "id": g.0, "at": [p.x, p.y] }),
+                    None if face_containing(&faces, p).is_some() => json!({ "id": g.0, "at": [p.x, p.y] }),
                     _ => return vec![],
                 };
-                self.hover = None;
                 vec![Action::Exec("object.intertwine.arrange".into(), params)]
             }
             _ => vec![],
@@ -631,6 +640,14 @@ mod tests {
         let _held = crate::testutil::hold_outside_inputs();
         tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
         assert!(!tool.overlays(&before).is_empty());
+        tool.hover_ended(&before);
+        assert!(tool.overlays(&before).is_empty(), "the highlight disappears when the pointer leaves the canvas");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
+        assert!(!tool.overlays(&before).is_empty(), "the highlight returns on reentry");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        assert!(tool.pointer(&before, &PointerEvent::new(PointerKind::Up, 50.0, 50.0)).is_empty());
+        assert!(tool.overlays(&before).is_empty(), "a release with no overlap removes the old highlight");
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
         let mut after = cx(&doc, &selection, &paint);
         after.revision = (1, 0);
         assert!(tool.overlays(&after).is_empty(), "the old highlight disappears before another pointer move");

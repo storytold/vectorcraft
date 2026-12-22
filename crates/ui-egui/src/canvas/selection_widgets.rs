@@ -220,7 +220,7 @@ impl Layout {
         }
         if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
             let half = f64::from(repeat_grid::SLIDER_HALF) / cx.zoom;
-            for (part, p) in g.parts() {
+            for (part, p) in g.parts_iter() {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -230,7 +230,7 @@ impl Layout {
                     [at(p - along), at(p + along)]
                 });
                 self.grid.push(GridMark { at: c, bar });
-                if let Some(cursor) = repeat_grid::cursor(cx, p) {
+                if let Some(cursor) = g.cursor_at(cx, p) {
                     let disc = HitShape::circle(c, repeat_grid::REACH as f32);
                     self.item(Widget::Grid, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }
@@ -259,7 +259,7 @@ impl Layout {
             let r = (h.radius * cx.zoom) as f32;
             let circle = (centre.is_finite() && r.is_finite() && r > 0.5 && r < 20_000.0).then_some((centre, r));
             let mut mark = RadialMark { circle, handles: vec![] };
-            for (part, p) in if radial_drag.is_some() { h.held_parts() } else { h.parts() } {
+            for (part, p) in h.parts_iter(radial_drag.is_some()) {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -276,7 +276,7 @@ impl Layout {
                     // center point, as the tool's hit test does.
                     let holes = boxes.iter().chain(centres).copied().collect();
                     (HitShape::excluding(disc, holes), repeat_radial::part_cursor(cx, &h, part))
-                } else if let Some(cursor) = repeat_radial::cursor(cx, p) {
+                } else if let Some(cursor) = h.cursor_at(cx, p) {
                     (HitShape::excluding(disc, boxes.to_vec()), cursor)
                 } else {
                     continue;

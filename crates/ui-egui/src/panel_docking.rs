@@ -778,6 +778,11 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let id = panel.to_owned();
     let layout = layout_of(&app.ui);
     if layout.opens_in_flyout(&id) {
+        if !was_visible && flyout_tab(layout, panel).as_deref() != Some(panel) {
+            // The flyout binding shows the requested panel, but does not update the workspace's active tab.
+            let ctx = app.ui_ctx.clone();
+            apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
+        }
         app.ui.open_panel = if was_visible { None } else { Some(id) };
         return Ok(json!({"open": app.ui.open_panel}));
     }

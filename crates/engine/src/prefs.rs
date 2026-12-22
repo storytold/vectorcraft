@@ -329,6 +329,8 @@ pub struct Prefs {
     pub grids_in_back: bool,
     pub show_pixel_grid: bool,
     // Smart Guides
+    /// Allow View snapping during tool gestures without changing individual modes.
+    pub allow_snapping: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -932,6 +934,7 @@ impl Default for Prefs {
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
+            allow_snapping: true,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
             snap_tangent: true,
