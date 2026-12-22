@@ -1618,7 +1618,7 @@ fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
     app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 80, "height": 40})).unwrap();
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     let original = app.selection_page_box().unwrap();
-    let reference = |index| PanelReference { index, point: original.reference_point(index), shift: Vec2::ZERO };
+    let reference = |index| PanelReference { index, point: original.reference_point(index), shift: Vec2::ZERO, projected: false };
     let intent = Intent { proportional: false, copy: false };
 
     set_size_live(&mut app, reference(0), "width", 110.0, intent, Live::Dragging);
