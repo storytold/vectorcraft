@@ -1778,6 +1778,8 @@ pub(crate) struct StyleRead {
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
+    /// A path or compound path can read this stack with its paints placed.
+    pub stacked: bool,
     /// An image without an opacity mask is read with it where its live warp draws as its drawn
     /// look ([`crate::import::ai::style::ArtStyle::image_warp`]).
     pub image_warp: bool,
@@ -1849,7 +1851,14 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
             s.brush = Some(brush);
         }
     }
-    Some(StyleRead { appearance, simple: st.simple, image_warp: st.image_warp, pathfinder: st.pathfinder, transparency: st.transparency })
+    Some(StyleRead {
+        appearance,
+        simple: st.simple,
+        stacked: st.stacked,
+        image_warp: st.image_warp,
+        pathfinder: st.pathfinder,
+        transparency: st.transparency,
+    })
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style
