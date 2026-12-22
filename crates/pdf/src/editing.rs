@@ -40,6 +40,12 @@ pub struct Editing {
     pub intact: bool,
 }
 
+/// Can a native document of `len` bytes be embedded and read back ([`editing_in`] decodes the
+/// editing data up to [`crate::streams::MAX_EDITING_DECODED`])?
+pub(crate) fn fits(len: usize) -> bool {
+    len <= crate::streams::MAX_EDITING_DECODED
+}
+
 /// The embedded file for `native`, its description holding the hash placeholder [`seal`] fills.
 pub(crate) fn embedded_file(native: &[u8], compress: bool, date: Option<DateTime>) -> EmbeddedFile {
     EmbeddedFile {
@@ -118,12 +124,25 @@ pub(crate) fn editing_search_cut_in(pdf: &Pdf) -> bool {
     editing_file_spec(pdf).cut
 }
 
+/// The stream holding the data of the editing file with file specification `spec` (its `EF`
+/// dictionary's `F`, else `UF`).
+fn editing_stream<'a>(spec: &Dict<'a>) -> Option<Stream<'a>> {
+    let files = spec.get::<Dict<'a>>(b"EF")?;
+    files.get::<Stream<'a>>(b"F").or_else(|| files.get::<Stream<'a>>(b"UF"))
+}
+
+/// The object holding the stream [`editing_in`] reads the editing data from, if a parsed PDF has
+/// one.
+pub(crate) fn editing_stream_id(pdf: &Pdf) -> Option<ObjectIdentifier> {
+    editing_stream(&editing_file_spec(pdf).spec?).map(|s| s.obj_id()).filter(|id| id.obj_number > 0)
+}
+
 /// [`editing`] of a parsed PDF.
 pub(crate) fn editing_in(pdf: &Pdf) -> Option<Editing> {
     let spec = editing_file_spec(pdf).spec?;
-    let files = spec.get::<Dict<'_>>(b"EF")?;
-    let stream = files.get::<Stream<'_>>(b"F").or_else(|| files.get::<Stream<'_>>(b"UF"))?;
-    let data = stream.decoded().map(|d| d.into_owned()).unwrap_or_default();
+    let stream = editing_stream(&spec)?;
+    // Past what it may decode to, the data is left empty, and the pages open as artwork.
+    let data = crate::streams::editing_decoded(&stream).unwrap_or_default();
     // The hash ends the description (a text string, in any of its encodings); editing data
     // described otherwise is trusted.
     let desc = spec.get::<PdfString<'_>>(b"Desc").map(|d| text_string(d.as_bytes())).unwrap_or_default();
@@ -212,7 +231,14 @@ fn is_editing_name(name: &PdfString<'_>) -> bool {
 }
 
 /// The most decoded page content [`page_hash`] reads in all (bytes).
-const MAX_HASHED: usize = 256 << 20;
+pub(crate) const MAX_HASHED: usize = 256 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes of page content [`page_hash`] has decoded on this thread, at most the limit it
+    /// asked for when a stream decodes past it: the hash's work.
+    pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// FNV-1a of the pages' media boxes and decoded content, as 16 hex digits. Past [`MAX_HASHED`]
 /// bytes of content in all (pages sharing a stream count it each time) a marker stands for the
@@ -221,8 +247,13 @@ fn page_hash(pdf: &Pdf) -> String {
     let fnv = |h: u64, bytes: &[u8]| bytes.iter().fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
     let mut left = MAX_HASHED;
     let mut content = |h: u64, stream: &Stream<'_>| {
-        if left > 0
-            && let Ok(data) = stream.decoded_within(left)
+        let decoded = (left > 0).then(|| stream.decoded_within(left));
+        #[cfg(test)]
+        if let Some(decoded) = &decoded {
+            let bytes = decoded.as_ref().map_or(left, |data| data.len());
+            DECODED.set(DECODED.get().saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX)));
+        }
+        if let Some(Ok(data)) = decoded
             && data.len() < left
         {
             left -= data.len();

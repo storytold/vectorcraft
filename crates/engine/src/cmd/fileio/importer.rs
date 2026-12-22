@@ -4,7 +4,8 @@
 //! A file opens with an importer when `importer` names one (its format id, `plugin.<id>`), which
 //! must list the file's extension, or when no built-in format reads the file, by its content or by
 //! its extension, and an importer lists its extension (the one whose id sorts first, when several
-//! do). A built-in format that can't read a damaged file reports its own error: the file is not
+//! do). FreeHand yields to an eligible importer when only the extension matches.
+//! A built-in format that can't read a damaged file reports its own error: the file is not
 //! handed to an importer instead. File › Place uses an importer by the same rules, among the
 //! importers whose manifests set `place` ([`named_for_place`], [`for_place`]).
 //!
@@ -13,13 +14,17 @@
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
+//! An importer at plug-in API level 4 may also return editable type, embedded images, nested
+//! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
+//! around the art of a new document, and File › Place leaves them out.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::Value;
-use vectorcraft_doc::{Document, MAX_COORD, NodeId};
-use vectorcraft_geom::Rect;
-use vectorcraft_plugins::import::Mode;
+use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 
 use super::super::{Result, bad, str_param};
@@ -51,17 +56,33 @@ fn check_extension(cmd: &str, m: &Manifest, name: &str) -> Result<()> {
 
 /// The importer that opens the file `name` holding `bytes` with `document.open`'s params `p`: the
 /// one `importer` names, which must list the file's extension; else, when no built-in format reads
-/// the file, the first installed importer that lists its extension; else `None`.
+/// the file and it is no text, RTF or Word file by its extension, the first installed importer
+/// that lists its extension; else `None`.
 pub(super) fn pick(name: &str, bytes: &[u8], p: &Value) -> Result<Option<Arc<Plugin>>> {
     if let Some(id) = named(p, C)? {
         let plugin = import::named(id).map_err(|e| bad(C, e.to_string()))?;
         check_extension(C, plugin.manifest(), name)?;
         return Ok(Some(plugin));
     }
-    if detect(name, bytes).is_some() {
+    if built_in(detect(name, bytes), bytes) || super::TEXT_DOCUMENT_EXTS.contains(&extension(name).as_str()) {
         return Ok(None);
     }
     Ok(import::for_extension(&extension(name)).into_iter().next())
+}
+
+/// An extension alone is a weak FreeHand match. Decide before decoding so a damaged
+/// file with a signature never gets handed to a plug-in after a reader error.
+pub(crate) fn built_in(format: Option<&Format>, bytes: &[u8]) -> bool {
+    format.is_some_and(|f| super::reads(f) && (f.id != "freehand" || vectorcraft_freehand::is_freehand(bytes)))
+}
+
+/// Whether an installed importer can handle an extension-only FreeHand match.
+pub(super) fn handles_extension(name: &str, mode: Mode) -> bool {
+    let ext = extension(name);
+    match mode {
+        Mode::Import => !import::for_extension(&ext).is_empty(),
+        Mode::Place => !import::placing(&ext).is_empty(),
+    }
 }
 
 /// The importer `file.place`'s params `p` name (`importer`) for the file `name`, which must set
@@ -88,13 +109,13 @@ pub(crate) fn for_place(name: &str) -> Option<Arc<Plugin>> {
 }
 
 /// Whether an importer may read a file of extension `ext` for `mode` when none is named: no
-/// built-in format reads the extension (for Place, as text, RTF or Word either) and an importer
-/// that reads for `mode` lists it.
+/// built-in format reads the extension (nor as text, RTF or Word) and an importer that reads for
+/// `mode` lists it.
 fn importer_reads(ext: &str, mode: Mode) -> bool {
     super::readable_format(ext).is_none()
         && match mode {
-            Mode::Import => !import::for_extension(ext).is_empty(),
-            Mode::Place => !super::PLACE_EXTS.contains(&ext) && !import::placing(ext).is_empty(),
+            Mode::Import => !super::TEXT_DOCUMENT_EXTS.contains(&ext) && !import::for_extension(ext).is_empty(),
+            Mode::Place => !super::place_exts().contains(&ext) && !import::placing(ext).is_empty(),
         }
 }
 
@@ -131,17 +152,22 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     };
     let name = str_param(p, "name").unwrap_or("Untitled");
     let explicit = named(p, cmd)?.is_some();
-    if (!explicit && !importer_reads(&extension(name), mode)) || vectorcraft_format::base64_decoded_len(b64) <= import::MAX_INPUT_BYTES as u64 {
-        return Ok(());
-    }
-    if !explicit {
+    // Check the importer ceiling before the larger FreeHand probe decodes any
+    // data. Only a built-in signature can override an automatic importer's limit.
+    if (explicit || importer_reads(&extension(name), mode)) && vectorcraft_format::base64_decoded_len(b64) > import::MAX_INPUT_BYTES as u64 {
+        if explicit {
+            return Err(too_large(name, mode));
+        }
         let start: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(SNIFF_BYTES / 3 * 4).collect();
         let head = std::str::from_utf8(&start).ok().and_then(vectorcraft_format::base64_decode);
-        if head.is_some_and(|head| detect(name, &head).is_some()) {
-            return Ok(());
+        if !head.is_some_and(|head| detect(name, &head).is_some_and(super::formats::reads)) {
+            return Err(too_large(name, mode));
         }
     }
-    Err(too_large(name, mode))
+    if !explicit {
+        super::access::check_document_data_for(name, b64, super::freehand_input_limit(), Some(mode))?;
+    }
+    Ok(())
 }
 
 /// The file at `path` for `document.open`'s params `p`. A file that only an importer reads (one
@@ -162,14 +188,14 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
         return read_for_importer(path, mode);
     }
     if !importer_reads(&extension(path), mode) {
-        return super::read_file(path);
+        return super::access::read_file_with(path, true, Some(mode));
     }
     let head = super::read_file_head(path, SNIFF_BYTES)?;
     if head.len() < SNIFF_BYTES {
         return Ok(head);
     }
-    if detect(path, &head).is_some() {
-        return super::read_file(path);
+    if detect(path, &head).is_some_and(super::formats::reads) {
+        return super::read_document_file(path);
     }
     read_for_importer(path, mode)
 }
@@ -199,28 +225,57 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
-/// most [`import::MAX_INPUT_BYTES`] long.
-pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
+/// most [`import::MAX_INPUT_BYTES`] long. `given`: the bytes of the file `path` names, read already,
+/// which are borrowed instead of reading the path again (by the same size rule).
+pub(crate) fn place_source<'a, 'b>(p: &'a Value, cmd: &str, given: Option<&'b [u8]>) -> Result<PlaceSource<'a, 'b>> {
     match str_param(p, "path") {
-        Some(path) => Ok(Source { name: path, bytes: read_path_for(path, p, Mode::Place, cmd)?, path: Some(path) }),
+        Some(path) => {
+            let bytes: Cow<'b, [u8]> = match given {
+                Some(bytes) => {
+                    // The roots in force now still apply to the path, though it is not read again.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    super::may_read(path)?;
+                    let explicit = named(p, cmd)?.is_some();
+                    if bytes.len() > import::MAX_INPUT_BYTES {
+                        let format = detect(path, bytes.get(..SNIFF_BYTES).unwrap_or(bytes));
+                        let plugin_only = format.is_none() && importer_reads(&extension(path), Mode::Place);
+                        let extension_only = format.is_some_and(|f| f.id == "freehand")
+                            && handles_extension(path, Mode::Place)
+                            && !built_in(detect(path, bytes), bytes);
+                        if explicit || plugin_only || extension_only {
+                            return Err(too_large(path, Mode::Place));
+                        }
+                    }
+                    Cow::Borrowed(bytes)
+                }
+                None => Cow::Owned(read_path_for(path, p, Mode::Place, cmd)?),
+            };
+            Ok(PlaceSource { name: path, bytes, path: Some(path) })
+        }
         None => {
             check_data_for(p, Mode::Place, cmd)?;
-            super::source(p, cmd)
+            let Source { name, bytes, path } = super::source(p, cmd)?;
+            Ok(PlaceSource { name, bytes: Cow::Owned(bytes), path })
         }
     }
 }
 
+/// The file [`place_source`] gives: as [`Source`], its bytes borrowed when they were given.
+pub(crate) struct PlaceSource<'a, 'b> {
+    pub name: &'a str,
+    pub bytes: Cow<'b, [u8]>,
+    pub path: Option<&'a str>,
+}
+
+/// What [`read`] gives: the importer's format, the new document, its objects' ids, the artboards
+/// the importer returned and its warnings.
+type Read = (&'static Format, Document, Vec<NodeId>, Vec<import::OutArtboard>, Vec<String>);
+
 /// The file `name` holding `bytes` read by importer `plugin` for `mode` with command `cmd`'s params
 /// `p` (`params`: the importer's own parameters) → the importer's format, a new document holding its
-/// objects on its first layer, their ids, and its warnings.
-fn read(
-    name: &str,
-    bytes: &[u8],
-    plugin: &Plugin,
-    p: &Value,
-    cmd: &str,
-    mode: Mode,
-) -> Result<(&'static Format, Document, Vec<NodeId>, Vec<String>)> {
+/// objects (on its first layer, or in the layers the importer returned), their ids, the artboards
+/// the importer returned, and its warnings.
+fn read(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
     let m = plugin.manifest();
     let format = format(&export::format_id(&m.id)).filter(|f| f.read).ok_or_else(|| err(vectorcraft_plugins::Error::NotFound(m.id.clone())))?;
     let (ext, stem) = (extension(name), file_stem(name));
@@ -234,15 +289,24 @@ fn read(
     let mut doc = Document::new(1.0, 1.0);
     let layer = doc.layers.first().map(|l| l.id);
     let admit = |fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| crate::cmd::plugin::admit_effects_for(cmd, fx, n);
-    let ids = objects::apply_output(&mut doc, &[], imported.objects, layer, &admit).map_err(|e| failed(mode, name, e))?;
-    Ok((format, doc, ids, imported.warnings))
+    let mut warnings = Vec::new();
+    let (ids, artboards) = if imported.paths_only() {
+        let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
+        (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| failed(mode, name, e))?, Vec::new())
+    } else {
+        let ids = build(&mut doc, imported.objects, imported.layers, &admit, &mut warnings).map_err(|e| failed(mode, name, e))?;
+        (ids, imported.artboards)
+    };
+    warnings.splice(0..0, imported.warnings);
+    Ok((format, doc, ids, artboards, warnings))
 }
 
 /// The file `name` holding `bytes` read by importer `plugin` to place it, with `file.place`'s params
-/// `p` (errors of command `cmd`) → the importer's format, the document holding its objects on its
-/// first layer, and its warnings. Importer `plugin`'s manifest must set `place`.
+/// `p` (errors of command `cmd`) → the importer's format, the document holding its objects in its
+/// layers, and its warnings; artboards the importer returned are left out. Importer `plugin`'s
+/// manifest must set `place`.
 pub(crate) fn read_for_place(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
-    let (format, doc, _, warnings) = read(name, bytes, plugin, p, cmd, Mode::Place)?;
+    let (format, doc, _, _, warnings) = read(name, bytes, plugin, p, cmd, Mode::Place)?;
     Ok((format, doc, warnings))
 }
 
@@ -250,12 +314,164 @@ pub(crate) fn read_for_place(name: &str, bytes: &[u8], plugin: &Plugin, p: &Valu
 /// (`params`: the importer's own parameters) into a new document, its artboard the bounds of what
 /// the importer returned.
 pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Result<Loaded> {
-    let (format, mut doc, ids, warnings) = read(name, bytes, plugin, p, C, Mode::Import)?;
-    if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
-        board.rect = artboard_rect(bounds);
+    let (format, mut doc, ids, artboards, warnings) = read(name, bytes, plugin, p, C, Mode::Import)?;
+    if artboards.is_empty() {
+        if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
+            board.rect = artboard_rect(bounds);
+        }
+    } else {
+        set_artboards(&mut doc, artboards);
     }
     doc.title = file_name(name);
-    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored: false,
+        converted: false,
+        preview_only: false,
+        editing_data: false,
+        editor_copy: false,
+        text_as: vectorcraft_pdf::TextAs::default(),
+        native_pdf_compatible: None,
+        native_has_preview: false,
+        svg_physical_size: false,
+        native_editable_eps: false,
+    })
+}
+
+/// Puts `objects`, what an importer at plug-in API level 4 returned, into `doc`, a new document of
+/// one layer: in `layers`, bottom first, each holding the objects it lists in their order, or all in
+/// that one layer when there are none. Paths are made as a filter's new ones are (their effects let
+/// in by `admit`), type is laid out, and each image is stored in the document as a PNG of its
+/// pixels. A warning for type whose font isn't there, or doesn't have its style, goes to `warnings`.
+/// An object that reaches more than [`MAX_COORD`] from the origin is an error. Returns the objects'
+/// ids in order.
+fn build(
+    doc: &mut Document,
+    objects: Vec<ImportObject>,
+    layers: Vec<import::OutLayer>,
+    admit: objects::AdmitEffects,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<Vec<NodeId>, String> {
+    let count = objects.len();
+    let first = doc.layers.first().map(|l| (**l).clone());
+    let first = first.unwrap_or_else(|| Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0)));
+    let mut members = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    let mut fonts = std::collections::BTreeSet::new();
+    for (i, o) in objects.into_iter().enumerate() {
+        let at = format!("objects[{i}]");
+        let node = match o {
+            ImportObject::Path(o) => objects::new_object(doc, o, &at, admit).map_err(|e| e.to_string())?,
+            ImportObject::Type(t) => {
+                let node = type_node(doc, t);
+                if let NodeKind::Text(t) = &node.kind {
+                    fonts.extend(t.runs.iter().flat_map(crate::cmd::fonts::run_fonts));
+                }
+                node
+            }
+            ImportObject::Image(im) => image_node(doc, im).map_err(|e| e.to_string())?,
+        };
+        if node.geometric_bounds().is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)) {
+            return Err(format!("plug-in output: {at}: it reaches more than {MAX_COORD} pt from the origin"));
+        }
+        ids.push(node.id);
+        members.push(Some(Arc::new(node)));
+    }
+    doc.layers = if layers.is_empty() {
+        let mut layer = first;
+        if let Some(children) = layer.children_mut() {
+            *children = members.into_iter().flatten().collect();
+        }
+        vec![Arc::new(layer)]
+    } else {
+        layers.into_iter().enumerate().map(|(li, l)| build_layer(doc, l, li, &mut members)).collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if doc.too_deep(None) {
+        return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH));
+    }
+    warnings.extend(crate::cmd::fonts::set_font_warning(fonts));
+    Ok(ids)
+}
+
+/// Assemble the validated layer tree, consuming each object at its one position.
+fn build_layer(doc: &mut Document, l: import::OutLayer, index: usize, members: &mut [Option<Arc<Node>>]) -> std::result::Result<Arc<Node>, String> {
+    let mut layer = Node::layer(doc.alloc_id(), &l.name, LayerColor::Preset((index % LAYER_COLORS.len()) as u8));
+    layer.visible = l.visible;
+    layer.locked = l.locked;
+    let mut children = Vec::with_capacity(l.children.len());
+    for (i, child) in l.children.into_iter().enumerate() {
+        children.push(match child {
+            import::OutLayerChild::Object(k) => {
+                members.get_mut(k).and_then(Option::take).ok_or_else(|| format!("plug-in output: object {k} must be in exactly one layer"))?
+            }
+            import::OutLayerChild::Layer(child) => build_layer(doc, child, i, members)?,
+        });
+    }
+    if let Some(c) = layer.children_mut() {
+        *c = children;
+    }
+    Ok(Arc::new(layer))
+}
+
+/// Editable type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill
+/// `t` gives, laid out.
+fn type_node(doc: &mut Document, t: import::OutType) -> Node {
+    let mut style = crate::cmd::textstyles::normal_char_style(doc);
+    style.font_version = None;
+    style.font_axes.clear();
+    style.font_family = t.font_family;
+    match t.font_style {
+        Some(s) => style.font_style = s,
+        None => {
+            style.font_style = CharStyle::default().font_style;
+            crate::cmd::textedit::fit_font_style(&mut style);
+        }
+    }
+    style.size = t.font_size;
+    if let Some(fill) = t.fill {
+        style.fill = fill;
+    }
+    let mut text = TextObject::point(Point::ZERO, &t.text, style);
+    if let Some(rect) = t.frame {
+        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+    } else if let Some(on_path) = t.on_path {
+        text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
+    }
+    text.xf = t.transform;
+    text.para = crate::cmd::create::new_type_para();
+    text.system_layout = doc.setup.system_layout;
+    crate::cmd::typecmd::refresh_bounds(&mut text);
+    let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    n.name = t.name;
+    n
+}
+
+/// Image `im` as a new node of `doc`, its pixels stored in `doc` as a PNG.
+fn image_node(doc: &mut Document, im: import::OutImage) -> Result<Node> {
+    let pixels = image::RgbaImage::from_raw(im.width, im.height, im.rgba).ok_or_else(|| err("the image's pixels don't match its size"))?;
+    let stored = super::load::as_png(pixels, None, None)?;
+    let image = ImageObject {
+        key: stored.key.clone(),
+        width: stored.width,
+        height: stored.height,
+        xf: im.transform,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    doc.images.insert(stored.key, stored.blob);
+    let mut n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    n.name = im.name;
+    Ok(n)
+}
+
+/// Gives `doc` the artboards `boards` an importer returned, in order, in place of its one.
+fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
+    let Some(template) = doc.artboards.first().cloned() else { return };
+    doc.artboards =
+        boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
 }
 
 /// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high

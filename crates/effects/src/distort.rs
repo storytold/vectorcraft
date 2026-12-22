@@ -1,9 +1,9 @@
 //! Distort & Transform effects.
 
+use craft_geom::kurbo::ParamCurveArclen;
+use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops::addons::pathtools::insert_at;
 use serde_json::Value;
-use vectorcraft_geom::kurbo::ParamCurveArclen;
-use vectorcraft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
-use vectorcraft_pathops::addons::pathtools::insert_at;
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -145,7 +145,7 @@ const ROUGHEN_ARCLEN_ACCURACY: f64 = 1e-4;
 /// it applies to, as [`transform_map`] reads them; `None` when it also scales, rotates or reflects,
 /// or moves by a random share, or moves pattern paints along (Transform Patterns), or scales
 /// strokes while leaving the geometry (Scale Strokes & Effects with Transform Objects off).
-pub(crate) fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
+pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     let (m, copies) = transform_map(Rect::ZERO, p, 0);
     let [a, b, c, d, x, y] = m.as_coeffs();
     // Transform Patterns moves the patterns along; with Transform Objects off, Scale Strokes &
@@ -153,6 +153,13 @@ pub(crate) fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     let o = TransformOptions::of(p);
     let plain = !flag(p, "random", false) && !o.patterns && (o.objects || !o.strokes);
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
+}
+
+/// The displacement and copy count of a visible Transform that only translates its artwork.
+pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, usize)> {
+    (effect.visible && effect.id == "distort.transform")
+        .then(|| crate::merged_params(&effect.id, &effect.params))
+        .and_then(|params| transform_move(&params))
 }
 
 /// The offsets at which Transform effects with params `ps`, applied in order, place `path`, the
@@ -286,7 +293,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = vectorcraft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
     Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())

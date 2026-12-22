@@ -3,10 +3,10 @@
 //! for the overprinting fills and strokes).
 
 use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier};
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, LayerColor, Node, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use crate::*;
 
@@ -142,7 +142,7 @@ fn a_hidden_layer_places_symbol_art_effects_when_a_long_page_raises_the_version(
     let mut square = rect(&mut d, 10.0, RED);
     square.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 100.0}), visible: true });
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: square.into() });
-    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: craft_geom::Affine::IDENTITY });
     let mut l = Node::layer(d.alloc_id(), "Hidden", LayerColor::Preset(0));
     l.visible = false;
     if let NodeKind::Layer { children, .. } = &mut l.kind {
@@ -372,6 +372,70 @@ fn a_white_spot_ink_keeps_overprinting_under_discard_white_overprint() {
     assert_eq!(overprints(&d, json!({})).1, 1, "paper white fills and characters knock out");
     paint(&mut d, &Paint::Solid { color: white, swatch: Some("Opaque White".into()), tint: 1.0 });
     assert_eq!(overprints(&d, json!({})).1, 3, "a white spot ink overprints, characters too");
+}
+
+#[test]
+fn contour_fallback_overprints_according_to_its_solid_paint() {
+    use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Swatch};
+
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut d = overprinting(white);
+    d.swatches.push(Swatch { name: "Opaque White".into(), paint: Paint::solid(white), global: true, spot: true });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for (spot, discard, expected) in [(false, true, 0), (false, false, 4), (true, true, 4)] {
+        d.setup.discard_white_overprint = discard;
+        let mut stop = GradientStop::new(0.0, white);
+        stop.swatch = spot.then(|| "Opaque White".into());
+        stop.tint = if spot { 0.5 } else { 1.0 };
+        let gradient = Gradient::new(GradientKind::Contour, vec![stop, GradientStop::new(1.0, Color::BLACK)]);
+        let mut bad_outline = shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+        for _ in 0..1000 {
+            bad_outline.subpaths.extend(shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)).subpaths);
+        }
+        let mut contour = GradientPaint::new(gradient);
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+        for n in layer.children_mut().into_iter().flatten() {
+            let n = std::sync::Arc::make_mut(n);
+            if let Some(f) = n.appearance.fill_mut().filter(|f| f.overprint) {
+                let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+                *path = bad_outline.clone();
+                f.paint = Paint::Gradient(Box::new(contour.clone()));
+            }
+            // An invalid distance forces the same sampling failure for short stroke and glyph outlines.
+            contour.contour = Some(ContourGradient { distance: 0.0, ..ContourGradient::default() });
+            let paint = Paint::Gradient(Box::new(contour.clone()));
+            if let Some(s) = n.appearance.stroke_mut().filter(|s| s.overprint) {
+                s.paint = paint.clone();
+            }
+            if let NodeKind::Text(t) = &mut n.kind {
+                for run in &mut t.runs {
+                    run.style.fill = paint.clone();
+                    run.style.stroke = paint.clone();
+                    run.style.stroke_width = 1.0;
+                    run.style.overprint_stroke = true;
+                }
+            }
+        }
+        let r = export(&d, json!({"compression": {"compressText": false}}));
+        assert!(r.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", r.warnings);
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert_eq!(text.matches("stream\n/VCop gs\n").count(), expected, "spot={spot}, discard={discard}");
+    }
+}
+
+#[test]
+fn a_rasterized_contour_keeps_overprinting_with_a_white_first_stop() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut d = overprinting(white);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, white), GradientStop::new(1.0, Color::BLACK)]);
+    let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+    let node = std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+    node.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let r = export(&d, json!({"compression": {"compressText": false}}));
+    assert!(r.warnings.iter().any(|w| w.contains("exported as raster images")), "{:?}", r.warnings);
+    assert_eq!(String::from_utf8_lossy(&r.bytes).matches("stream\n/VCop gs\n").count(), 3);
 }
 
 #[test]

@@ -57,7 +57,7 @@ pub(crate) struct NearestDialog {
     /// Whether something was selected when the dialog opened (it is modal, so that stays true).
     selected: bool,
     /// The last answer of the query, with what it was asked for ([`pump`]).
-    pub(crate) found: Option<(QueryKey, Result<Value, String>)>,
+    found: Option<(QueryKey, Result<Vec<Line>, String>)>,
 }
 
 /// Opens the dialog on the document's swatches, fills and strokes.
@@ -76,6 +76,7 @@ fn params(fields: &Fields) -> Value {
 
 /// One line of the answer: a colour of the selection, or a swatch near the colour above it.
 struct Line {
+    index: usize,
     color: Srgba,
     text: String,
     /// The difference to the colour above; `None` for the colour itself.
@@ -88,9 +89,14 @@ fn lines(found: &Value) -> Vec<Line> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let mut lines = Vec::new();
     for c in found["colors"].as_array().into_iter().flatten() {
-        lines.push(Line { color: color(&c["hex"]), text: text(&c["values"]), delta_e: None });
+        lines.push(Line { index: lines.len(), color: color(&c["hex"]), text: text(&c["values"]), delta_e: None });
         for m in c["matches"].as_array().into_iter().flatten() {
-            lines.push(Line { color: color(&m["hex"]), text: text(&m["name"]), delta_e: Some(m["deltaE"].as_f64().unwrap_or_default()) });
+            lines.push(Line {
+                index: lines.len(),
+                color: color(&m["hex"]),
+                text: text(&m["name"]),
+                delta_e: Some(m["deltaE"].as_f64().unwrap_or_default()),
+            });
         }
     }
     lines
@@ -130,12 +136,9 @@ impl StackDialog for NearestDialog {
 }
 
 /// The dialog's rows: the library, Fill and Stroke, then what the query found (or what to do first).
-fn body(ui: &mut Ui, fields: &mut Fields, libraries: &[Entry<String>], selected: bool, found: Option<&(QueryKey, Result<Value, String>)>) {
+fn body(ui: &mut Ui, fields: &mut Fields, libraries: &[Entry<String>], selected: bool, found: Option<&(QueryKey, Result<Vec<Line>, String>)>) {
     Field::new(label(tl!("Library:"))).show(ui, |ui, _| {
-        let picked = Select::new(label(tl!("Library:")), Bind::given(fields.library.clone()), libraries).show(ui).value().cloned();
-        if let Some(library) = picked {
-            fields.library = library;
-        }
+        Select::new(label(tl!("Library:")), Bind::bound(&mut fields.library), libraries).show(ui);
     });
     Row::new().show(ui, |ui, _| {
         Checkbox::new(Bind::bound(&mut fields.fill)).label(label(tl!("Fill"))).show(ui);
@@ -147,16 +150,14 @@ fn body(ui: &mut Ui, fields: &mut Fields, libraries: &[Entry<String>], selected:
     }
     // An answer asked for other choices is the last one's: the next pass of the pump replaces it.
     let Some((_, answer)) = found.filter(|(key, _)| key.2 == fields.library && key.3 == fields.fill && key.4 == fields.stroke) else { return };
-    let found = match answer {
-        Ok(found) => found,
+    let lines = match answer {
+        Ok(lines) => lines,
         Err(e) => {
             Text::new(Label::from(crate::i18n::message(crate::i18n::current(), e).to_string())).shade(Shade::Muted).show(ui);
             return;
         }
     };
-    let lines = lines(found);
-    let keys: Vec<usize> = (0..lines.len()).collect();
-    let source = keyed(&keys, |i| *i);
+    let source = keyed(lines, |line| line.index);
     let list = List::<usize>::new(label(tl!("Find Nearest Swatch"))).select(SelectMode::None).max_rows(LIST_ROWS);
     list.show_items(ui, &source, &mut |&i, item| match lines.get(i) {
         Some(line) => {
@@ -200,7 +201,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     }
     let mut p = params(&fields);
     p["count"] = json!(MATCHES);
-    let answer = app.session.execute(FIND, &p).map_err(|e| e.to_string());
+    let answer = app.session.execute(FIND, &p).map(|answer| lines(&answer)).map_err(|e| e.to_string());
     dialogs.with(|host| {
         if let Some(d) = host.get_mut_by_id::<NearestDialog>(id) {
             d.found = Some((key, answer));
@@ -225,8 +226,10 @@ mod tests {
 
     /// The answer the dialog holds now: the colours' texts and the swatches' names of its lines.
     fn listed(app: &VectorcraftApp) -> Option<Vec<(String, bool)>> {
-        let found = host(app, |h| h.get::<NearestDialog>().and_then(|d| d.found.clone()))?.1.ok()?;
-        Some(super::lines(&found).into_iter().map(|l| (l.text, l.delta_e.is_some())).collect())
+        host(app, |h| {
+            let found = h.get::<NearestDialog>()?.found.as_ref()?.1.as_ref().ok()?;
+            Some(found.iter().map(|line| (line.text.clone(), line.delta_e.is_some())).collect())
+        })
     }
 
     #[test]
@@ -285,5 +288,42 @@ mod tests {
         for name in ["Brand", "Apply", "Cancel"] {
             assert!(p.shows(name), "{name} is drawn");
         }
+    }
+
+    /// A highlighted library previews its matches; Escape restores the library and results that
+    /// were current before the popup opened, while Enter keeps a deliberate choice.
+    #[test]
+    fn cancelling_a_library_popup_restores_the_original_library_and_matches() {
+        use egui::{Key, Modifiers};
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("swatch.new", json!({"name": "Brand", "color": "#ff8000", "global": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff8010"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        menus::invoke(&mut panel.app(), COMMAND, serde_json::Value::Null);
+        panel.frame();
+        panel.frame();
+        let original = listed(&panel.app()).unwrap();
+        let library = |panel: &crate::tests::panel_harness::Panel| host(&panel.app(), |h| h.get::<NearestDialog>().unwrap().fields.library.clone());
+        assert_eq!(library(&panel), "document");
+        panel.click_role("Library", craft::ui::contract::Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        let proposed = library(&panel);
+        assert_ne!(proposed, "document", "the open popup previews another enabled library");
+        assert_ne!(listed(&panel.app()), Some(original.clone()), "the query follows the highlighted library");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(library(&panel), "document");
+        assert_eq!(listed(&panel.app()), Some(original));
+        panel.click_role("Library", craft::ui::contract::Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(library(&panel), proposed, "a deliberate choice is kept");
+        assert!(host(&panel.app(), |h| h.is_open::<NearestDialog>()), "choosing a library does not apply and close the dialog");
     }
 }

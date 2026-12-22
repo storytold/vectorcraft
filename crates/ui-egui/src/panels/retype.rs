@@ -7,15 +7,17 @@
 //! list stays after the selection changes, so choosing a font in it sets that font on the live text
 //! selected then, as the font menus do. The sample field sets the text the samples show, and the
 //! panel menu sets their size; Reset Retype Panel clears the list. `retype.find`, `retype.list`,
-//! `retype.preview` and `retype.reset` do the same.
+//! `retype.preview` and `retype.reset` do the same. A font's menu (a secondary click on its row, or
+//! Shift+F10 on the focused row) selects the row and holds Apply Font, which sets that font as a
+//! click does, then the panel menu's sample sizes and Reset Retype Panel.
 
 use craft::behavior::{EditEvent, Mixed, keyed};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, Link};
-use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _};
+use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::style::Variant;
@@ -50,7 +52,7 @@ const SIZES: [(Size, &str, ThumbSize); 3] =
     [(Size::Small, "small", ThumbSize::Small), (Size::Medium, "medium", ThumbSize::Medium), (Size::Large, "large", ThumbSize::Large)];
 
 /// One font in the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Found {
     pub family: String,
     pub style: String,
@@ -84,7 +86,7 @@ fn size_name(size: Size) -> &'static str {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut run: Option<(&str, Value)> = None;
-    let has_path = vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok();
+    let has_path = crate::menus::control_enabled(app, "type.retypeFonts");
     // The button searches the installed fonts off the UI thread, as `retype.find` from a menu does.
     if Button::new(tl!("Find Matching Fonts")).variant(Variant::PRIMARY).enabled(has_path).show(ui).clicked()
         && let Err(e) = find_in_background(app, &json!({}))
@@ -100,43 +102,73 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     Divider::horizontal().show(ui);
-    let view = app.ui.retype.clone();
+    let view = &app.ui.retype;
     if view.searched && view.truncated {
         Text::new(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.")).shade(Shade::Muted).show(ui);
     }
     if !view.searched {
-        Text::new(tl!("Select outlined text, then Find Matching Fonts.")).shade(Shade::Muted).show(ui);
+        Text::new(tl!("Select outlined text or an image, then Find Matching Fonts.")).shade(Shade::Muted).show(ui);
     } else if view.fonts.is_empty() {
         Text::new(tl!("No font matches the selected shapes.")).shade(Shade::Muted).show(ui);
     } else {
         let sample = (!view.text.trim().is_empty()).then_some(view.text.as_str());
         let size = SIZES.iter().find(|s| s.0 == view.size).map_or(ThumbSize::Medium, |s| s.2);
         let on_white = app.session.prefs.font_samples_on_white;
-        let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
-        let source = keyed(&indexed, |(at, _)| *at);
-        // A click activates a row, so the same row chosen again sets its font again.
-        let list = List::<usize>::new(tl!("Matching fonts")).select(SelectMode::Single).activate(ActivateOn::Click).show_items(
-            ui,
-            &source,
-            &mut |key, _| {
-                let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
-                ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
-                    crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
+        // The rows are keyed by place, so a list with other fonts, or another document, is another
+        // list: a row's menu closes rather than act on the font that took its place.
+        let document = app.session.active().map(|st| st.uid);
+        // A click activates a row, so the same row chosen again sets its font again. A secondary
+        // click selects its row and asks for the row's menu; it does not activate the row.
+        let list = {
+            let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
+            let source = keyed(&indexed, |(at, _)| *at);
+            List::<usize>::new(tl!("Matching fonts"))
+                .id(ui.scope_id().with(("matching-fonts", document, &view.fonts)))
+                .select(SelectMode::Single)
+                .activate(ActivateOn::Click)
+                .row_menu()
+                .show_items(ui, &source, &mut |key, row| {
+                    let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
+                    let sample = crate::font_menu::covered_sample(row, family, style, sample);
+                    ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
+                        crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
+                    })
                 })
-            },
-        );
-        let chosen = list.events.iter().find_map(|e| match e {
+        };
+        let mut chosen = list.events.iter().find_map(|e| match e {
             CollectionEvent::Activate(at) => view.fonts.get(*at),
             _ => None,
         });
-        if let Some(f) = chosen
+        if let Some(request) = list.menu
+            && let Some(f) = view.fonts.get(request.key)
+        {
+            // Apply Font is off while choosing the font would set it on nothing.
+            let live = live_text_selected(app);
+            Menu::context(format!("{} {}", f.family, f.style), &list.response).show(ui, |ui, _| {
+                if MenuItem::new(tl!("Apply Font")).enabled(live).show(ui).ran {
+                    chosen = Some(f);
+                }
+                Divider::horizontal().show(ui);
+                for (size, name, _) in SIZES {
+                    if MenuItem::new(size_label(size)).check(view.size == size).show(ui).ran {
+                        run = Some(("retype.preview", json!({ "size": name })));
+                    }
+                }
+                Divider::horizontal().show(ui);
+                if MenuItem::new(tl!("Reset Retype Panel")).show(ui).ran {
+                    run = Some(("retype.reset", json!({})));
+                }
+            });
+        }
+        let has_more = !view.rest.is_empty();
+        if let Some(f) = chosen.cloned()
             && live_text_selected(app)
         {
             // PLAN: ty.S4 gives `EditEvent::Set(family)`; the framework's `Set` is a struct variant, built with `EditEvent::set`.
             let event = EditEvent::set(Mixed::Mixed, f.family.clone(), f.family.as_str().into(), None);
             crate::font_menu::apply_family(app, event, Some(f.style.clone()));
         }
-        if !view.rest.is_empty() && Link::new(tl!("Find more font matches")).show(ui).clicked() {
+        if has_more && Link::new(tl!("Find more font matches")).show(ui).clicked() {
             run = Some(("retype.find", json!({ "more": true })));
         }
     }
@@ -210,7 +242,7 @@ fn list(v: &View) -> Value {
 }
 
 /// `retype.find {more?, installed?}`: show the panel and list the first ten fonts matching the
-/// selected outlined text (with `installed` false, the loaded fonts only), or with `more` add the
+/// selected outlined text or placed-image lettering (with `installed` false, the loaded fonts only), or with `more` add the
 /// next five the last search found, whatever is selected now → what `retype.list` returns. The
 /// list stays as it was when the search fails.
 fn find(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {

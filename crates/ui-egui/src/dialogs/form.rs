@@ -6,13 +6,15 @@ use std::collections::HashMap;
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, encode};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab, encode};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
 use vectorcraft_plugins::{Manifest, Param as PluginParam, ParamSpec};
+
+use crate::i18n::LangExt as _;
 
 /// The fields of the form dialogs ([`grid_params`]) that are distances, by dialog kind.
 fn lengths(kind: &str) -> &'static [&'static str] {
@@ -44,6 +46,7 @@ fn own_rows(kind: &str) -> &'static [&'static str] {
     match kind {
         // The grids' Reference Point is their 9-point locator.
         "rectangularGrid" | "polarGrid" => &["reference"],
+        "polygon" | "star" => &["edgeLength"],
         _ => &[],
     }
 }
@@ -91,7 +94,7 @@ fn choices(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// A row's label from its text: the parameter rows draw the colon themselves.
-fn label(text: &str) -> Label {
+pub(super) fn label(text: &str) -> Label {
     Label::from(text.trim_end_matches([':', '：', ' ', '\u{a0}']).to_owned())
 }
 
@@ -127,7 +130,7 @@ pub(crate) fn grid_params(kind: &str, fields: &Map<String, Value>, units: Length
                 // Shear's Axis Angle is the axis while the Angle axis is chosen, and keeps its value otherwise.
                 if (kind, key) == ("shear", "axisAngle") { row.enabled_when("axis", "angle") } else { row }
             } else if let Some((low, high)) = skew_ends(kind, key) {
-                let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+                let max = craft_geom::shapes::GRID_SKEW_MAX;
                 Param::new(key, label(tl!("Skew:")), ParamKind::range(-max, max, number, SliderScale::Linear))
                     .unit(UnitKind::Percent)
                     .marks_labelled([(-max, low.to_owned()), (max, high.to_owned())])
@@ -290,11 +293,42 @@ fn text_row(
     .opens_with(start)
 }
 
-/// The row of the plug-in parameter `key`, without its visibility.
-fn plugin_row(key: &str, p: &PluginParam) -> Param {
+/// The UI language's code, which a plug-in's translations are looked up under.
+fn plugin_lang() -> &'static str {
+    crate::i18n::current().code()
+}
+
+/// Plug-in text `s` as a dialog shows it: each line with its control and bidirectional characters
+/// escaped ([`vectorcraft_plugins::permissions::display_text`]), so a label or help can't reorder
+/// the text around it.
+fn plugin_text(s: &str) -> String {
+    let lines: Vec<String> =
+        s.split('\n').map(|l| vectorcraft_plugins::permissions::display_text(l, vectorcraft_plugins::dialog::MAX_HELP)).collect();
+    lines.join("\n")
+}
+
+/// Parameter `k`'s `label` in manifest `m`, in the UI language as dialogs show it ([`plugin_text`]);
+/// `None` when it gives none.
+pub(crate) fn plugin_param_label(m: &Manifest, k: &str) -> Option<String> {
+    m.param_label_in(k, plugin_lang()).map(plugin_text)
+}
+
+/// Parameter `k`'s `help` in manifest `m`, in the UI language as dialogs show it.
+pub(crate) fn plugin_param_help(m: &Manifest, k: &str) -> Option<String> {
+    m.param_help_in(k, plugin_lang()).map(plugin_text)
+}
+
+/// The label of value `option` of choice `k` in manifest `m`, in the UI language as dialogs show it.
+pub(crate) fn plugin_option_label(m: &Manifest, k: &str, option: &str) -> String {
+    plugin_text(m.option_label_in(k, option, plugin_lang()))
+}
+
+/// The row of the plug-in parameter `key` of manifest `m`, without its visibility. Its label, help and choices are
+/// the plug-in's text in the UI language ([`vectorcraft_plugins::translations`]), escaped as [`plugin_text`] shows it.
+fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
     let unit_text = p.ui.unit.as_deref().unwrap_or_default();
     let unit = unit_kind(unit_text);
-    let base = p.ui.label.clone().unwrap_or_else(|| humanize(key));
+    let base = plugin_param_label(m, key).unwrap_or_else(|| humanize(key));
     let base = base.trim_end_matches(':');
     // A unit the framework has no kind for stays in the label, so the plug-in's own unit is still shown.
     let name = Label::from(if unit.is_none() && !unit_text.is_empty() { format!("{base} ({unit_text})") } else { base.to_owned() });
@@ -328,7 +362,7 @@ fn plugin_row(key: &str, p: &PluginParam) -> Param {
         }
         ParamSpec::Bool { default } => Param::new(key, name, ParamKind::bool(*default)),
         ParamSpec::Choice { options, default } => {
-            let entries = options.iter().map(|o| (o.clone(), Label::from(o.clone()))).collect();
+            let entries = options.iter().map(|o| (o.clone(), Label::from(plugin_option_label(m, key, o)))).collect();
             Param::new(key, name, ParamKind::choice(entries, default.clone()))
         }
         ParamSpec::Text { default, max_length } => text_row(
@@ -355,8 +389,8 @@ fn plugin_row(key: &str, p: &PluginParam) -> Param {
     if let Some(unit) = unit {
         row = row.unit(unit);
     }
-    if let Some(help) = &p.ui.help {
-        row = row.tooltip(help.clone());
+    if let Some(help) = plugin_param_help(m, key) {
+        row = row.tooltip(help);
     }
     if let Some(url) = &p.ui.help_url {
         row = row.help_link(url.clone());
@@ -364,10 +398,10 @@ fn plugin_row(key: &str, p: &PluginParam) -> Param {
     row
 }
 
-/// A plug-in's parameter rows from its manifest (the filter, live effect and exporter dialogs): a row each, labelled
-/// as the manifest says (else from the parameter's name), with its help on the label and on a help button that opens
-/// its page ([`open_help`]). Parameters outside any group come first, then each group as a section that folds
-/// ([`Manifest::sections`]).
+/// A flat list of plug-in parameter rows from its manifest: a row each, labeled
+/// as the manifest says in the UI language (else from the parameter's name), with its help on the label and on a help
+/// button that opens its page ([`open_help`]). Parameters outside any group come first, then each group as a section
+/// that folds ([`Manifest::sections`]), headed by the group's text in the UI language.
 ///
 /// A parameter whose `visibleWhen` the values don't meet is hidden by its row, as [`Manifest::visible`] decides it:
 /// shown only when every parameter it names is itself shown, so a row carries its own conditions and those of the
@@ -376,7 +410,29 @@ fn plugin_row(key: &str, p: &PluginParam) -> Param {
 // PLAN: the values are not read here (the rows hide themselves from the dialog's values); the contract's signature
 // keeps the parameter.
 pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -> Vec<Param> {
-    let mut conditions: HashMap<&str, Vec<(String, Vec<FieldValue>)>> = HashMap::new();
+    plugin_section_rows(manifest, manifest.sections(), &mut plugin_conditions(manifest), false)
+}
+
+/// Native shared rows and tab contents, with all conditional rows present so pair identities survive hiding.
+pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) {
+    let mut conditions = plugin_conditions(manifest);
+    let mut shared = Vec::new();
+    let mut tabs = Vec::new();
+    for (tab, sections) in manifest.tab_sections() {
+        let rows = plugin_section_rows(manifest, sections, &mut conditions, true);
+        if let Some(tab) = tab {
+            tabs.push(ParamTab::new(Label::from(plugin_text(manifest.tab_in(tab, plugin_lang()))), rows).key(tab));
+        } else {
+            shared = rows;
+        }
+    }
+    (shared, tabs)
+}
+
+type PluginConditions<'a> = HashMap<&'a str, Vec<(String, Vec<FieldValue>)>>;
+
+fn plugin_conditions(manifest: &Manifest) -> PluginConditions<'_> {
+    let mut conditions = PluginConditions::new();
     for (name, p) in &manifest.params {
         let mut own: Vec<(String, Vec<FieldValue>)> =
             p.ui.visible_when
@@ -384,18 +440,37 @@ pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -
                 .map(|(other, allowed)| (other.clone(), allowed.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()))
                 .collect();
         for other in p.ui.visible_when.keys() {
-            own.extend(conditions.get(other.as_str()).cloned().unwrap_or_default());
+            for (key, allowed) in conditions.get(other.as_str()).into_iter().flatten() {
+                if let Some((_, values)) = own.iter_mut().find(|(name, _)| name == key) {
+                    values.retain(|value| allowed.contains(value));
+                } else {
+                    own.push((key.clone(), allowed.clone()));
+                }
+            }
         }
         conditions.insert(name.as_str(), own);
     }
+    conditions
+}
+
+fn plugin_section_rows(
+    manifest: &Manifest,
+    sections: Vec<vectorcraft_plugins::dialog::Section<'_>>,
+    conditions: &mut PluginConditions<'_>,
+    pair_fields: bool,
+) -> Vec<Param> {
     let mut rows = Vec::new();
-    for (group, members) in manifest.sections() {
+    for (group, members) in sections {
         if let Some(group) = group {
-            rows.push(Param::group(Label::from(group.to_owned())));
+            let mut head = Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang()))));
+            head.key = format!("section:{group}");
+            rows.push(head);
         }
         for (key, p) in members {
             let when = conditions.remove(key.as_str()).unwrap_or_default();
-            rows.push(when.into_iter().fold(plugin_row(key, p), |row, (other, allowed)| row.visible_when_in(other, allowed)));
+            let row = plugin_row(manifest, key, p);
+            let row = if pair_fields && p.ui.beside_next { row.beside_next() } else { row };
+            rows.push(when.into_iter().fold(row, |row, (other, allowed)| row.visible_when_in(other, allowed)));
         }
     }
     rows
@@ -501,7 +576,6 @@ pub(super) fn humanized(k: &str) -> String {
 #[cfg(test)]
 mod plugin_field_tests {
     use super::*;
-    use crate::i18n::LangExt as _;
 
     /// [`json_of`] reads back what [`fields_of`] took in: numbers as the command reads them, a flag pair as a bool,
     /// unknown keys through, UI-only keys dropped.

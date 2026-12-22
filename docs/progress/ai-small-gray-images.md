@@ -1,0 +1,1 @@
+Small 8-bit grayscale images in the editing data now keep one gray channel and any alpha channel, as large images already do. Colorized masks and images painted in a spot ink keep their existing handling.

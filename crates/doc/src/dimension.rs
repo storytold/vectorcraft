@@ -1,7 +1,7 @@
 //! Persistent dimension recipes. Children are ordinary paths and type for all renderers/exporters.
 use crate::{Document, NodeId, Unit};
+use craft_geom::{Affine, Anchor, PathData, Point, Vec2};
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Vec2};
 
 /// What a dimension measures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +394,13 @@ pub enum DimensionSource {
     /// it is vertical. Versions without this source do not open the file.
     Extent {
         node: NodeId,
+        /// The points are moved out to the outside of the strokes the path paints
+        /// ([`preview_extents`]), the width or height that W and H show with Use Preview Bounds on.
+        /// The Dimension tool sets it on every dimension of a whole path it places. Without it,
+        /// as in files saved before the tool set it and in versions without it, the dimension
+        /// measures between the outermost points themselves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preview: bool,
     },
 }
 
@@ -402,7 +409,7 @@ impl DimensionSource {
         match self {
             Self::Segment { edge } | Self::Arc { edge } => vec![edge.node],
             Self::Angle { first, second } => vec![first.node, second.node],
-            Self::Circle { node } | Self::Extent { node } => vec![*node],
+            Self::Circle { node } | Self::Extent { node, .. } => vec![*node],
             Self::Points { a, b, vertex, free_a, free_b } => [a, b, vertex]
                 .into_iter()
                 .filter_map(|p| p.as_ref().map(|r| r.node))
@@ -425,10 +432,18 @@ impl DimensionSource {
         })
     }
     /// Whether a path it measures differs between `before` and `after`, or is in only one of them.
-    /// A node without a path, or missing from both, counts as changed.
+    /// A node without a path, or missing from both, counts as changed. For a dimension of a whole
+    /// path measured to the outside of its strokes (`preview`), so does a change to the strokes the
+    /// path paints ([`stroked_by`]): their appearance, the node they come from, or which arrowheads
+    /// they draw on it, and the path being made into a guide or released from one.
     pub fn art_changed(&self, before: &Document, after: &Document) -> bool {
+        let strokes = matches!(self, Self::Extent { preview: true, .. });
         self.nodes().into_iter().any(|id| match (before.node(id), after.node(id)) {
-            (Some(old), Some(new)) => old.path_data().is_none() || (!std::ptr::eq(old, new) && old.path_data() != new.path_data()),
+            (Some(old), Some(new)) => {
+                old.path_data().is_none()
+                    || (!std::ptr::eq(old, new) && old.path_data() != new.path_data())
+                    || (strokes && (old.is_guide() != new.is_guide() || stroked_by(before, id) != stroked_by(after, id)))
+            }
             _ => true,
         })
     }
@@ -643,7 +658,7 @@ impl FreePoint {
     /// `p` on the segment `edge`, at the curve parameter of the segment's point nearest to it.
     /// None when the segment is gone or `p` is not on it.
     pub fn on_segment(doc: &Document, edge: &SegmentRef, p: Point) -> Option<Self> {
-        use vectorcraft_geom::kurbo::ParamCurveNearest;
+        use craft_geom::kurbo::ParamCurveNearest;
         let sp = doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
         if edge.segment >= sp.segment_count() {
             return None;
@@ -680,7 +695,7 @@ impl FreePoint {
     /// Where the point is now. None when its segment or an anchor is gone or the point is not
     /// [`Self::valid`].
     pub fn position(&self, doc: &Document) -> Option<Point> {
-        use vectorcraft_geom::kurbo::ParamCurve;
+        use craft_geom::kurbo::ParamCurve;
         if !self.valid() {
             return None;
         }
@@ -730,6 +745,29 @@ pub struct Dimension {
     /// it into a new placement unless the measured art moved too.
     #[serde(skip)]
     pub moved: Option<Vec2>,
+    /// In a CMYK document, the saved separations of the line, extension and label option colors.
+    /// Redraws reuse them while the option colors stay the same. Profile conversions update them.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub inks: DimensionInks,
+}
+
+/// An option color of a dimension and the CMYK color it was converted to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionInk {
+    pub option: [u8; 3],
+    pub color: vectorcraft_color::Color,
+}
+
+/// The CMYK colors of a dimension's line, extension lines and label ([`Dimension::inks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DimensionInks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<DimensionInk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<DimensionInk>,
 }
 
 impl Dimension {
@@ -845,7 +883,9 @@ impl Dimension {
         let (a, b) = (self.a.to_vec2().dot(n), self.b.to_vec2().dot(n));
         let (low, high) = (a.min(b), a.max(b));
         match (doc, &self.source) {
-            (Some(doc), Some(DimensionSource::Extent { node })) => reach(doc, *node, n).map_or((low, high), |(l, h)| (low.min(l), high.max(h))),
+            (Some(doc), Some(DimensionSource::Extent { node, preview })) => {
+                reach(doc, *node, n, *preview).map_or((low, high), |(l, h)| (low.min(l), high.max(h)))
+            }
             _ => (low, high),
         }
     }
@@ -891,8 +931,8 @@ impl Dimension {
             };
         }
         next.orientation = orientation;
-        if let Some(DimensionSource::Extent { node }) = &next.source {
-            (next.a, next.b) = extent(doc, *node, orientation == Orientation::Vertical).ok_or("Measured path no longer exists")?;
+        if let Some(DimensionSource::Extent { node, preview }) = &next.source {
+            (next.a, next.b) = extent(doc, *node, orientation == Orientation::Vertical, *preview).ok_or("Measured path no longer exists")?;
         }
         // Along the new normal, relative to the new first point, so that the result is the offset.
         let n = next.normal();
@@ -1020,8 +1060,8 @@ impl Dimension {
                 let (center, radius) = arc(doc, edge).ok_or("Choose a circle or a perfect arc")?;
                 self.set_radial(center, radius);
             }
-            Some(DimensionSource::Extent { node }) => {
-                let (a, b) = extent(doc, *node, self.orientation == Orientation::Vertical).ok_or("Measured path no longer exists")?;
+            Some(DimensionSource::Extent { node, preview }) => {
+                let (a, b) = extent(doc, *node, self.orientation == Orientation::Vertical, *preview).ok_or("Measured path no longer exists")?;
                 self.a = a;
                 self.b = b;
                 self.length = self.measured();
@@ -1073,7 +1113,7 @@ impl Dimension {
 
 /// Accept circular paths (including imported circles), reject ellipses and arbitrary closed shapes.
 pub fn circle(doc: &Document, id: NodeId) -> Option<(Point, f64)> {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let path = doc.node(id)?.path_data()?;
     let sp = path.subpaths.first()?;
     if path.subpaths.len() != 1 || !sp.closed || !(2..=64).contains(&sp.segment_count()) {
@@ -1097,7 +1137,7 @@ pub fn circle(doc: &Document, id: NodeId) -> Option<(Point, f64)> {
 
 /// A curved segment that follows one circle (a perfect arc): its centre and radius.
 pub fn arc(doc: &Document, edge: &SegmentRef) -> Option<(Point, f64)> {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let sp = doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
     if edge.segment >= sp.segment_count() || sp.segment_is_line(edge.segment) {
         return None;
@@ -1132,7 +1172,7 @@ pub fn arc(doc: &Document, edge: &SegmentRef) -> Option<(Point, f64)> {
 /// them and the second the bottommost or rightmost, so a straight vertical line has two points
 /// across its width too. None for a node without a path or without segments.
 pub fn extents(doc: &Document, id: NodeId) -> Option<[(Point, Point); 2]> {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveExtrema};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveExtrema};
     let path = doc.node(id)?.path_data()?;
     let before = |p: Point, q: Point, vertical: bool| {
         let key = |p: Point| if vertical { (p.y, p.x) } else { (p.x, p.y) };
@@ -1176,15 +1216,118 @@ fn same_extents(before: &Document, after: &Document, id: NodeId) -> bool {
 }
 
 /// [`extents`] along one axis: the leftmost and the rightmost points, or with `vertical` the
-/// topmost and the bottommost.
-pub fn extent(doc: &Document, id: NodeId, vertical: bool) -> Option<(Point, Point)> {
-    extents(doc, id).map(|ends| ends[usize::from(vertical)])
+/// topmost and the bottommost. With `preview`, the points of [`preview_extents`].
+pub fn extent(doc: &Document, id: NodeId, vertical: bool, preview: bool) -> Option<(Point, Point)> {
+    let ends = if preview { preview_extents(doc, id) } else { extents(doc, id) };
+    ends.map(|ends| ends[usize::from(vertical)])
+}
+
+/// [`extents`] moved out to the box the path paints, its strokes included ([`painted_box`]), as Use
+/// Preview Bounds measures it: the leftmost and the rightmost points move out to that box's left
+/// and right sides at the same height, and the topmost and the bottommost to its top and bottom at
+/// the same place across. A path that paints no stroke keeps the points of [`extents`]. None for a
+/// node without a path or without segments.
+pub fn preview_extents(doc: &Document, id: NodeId) -> Option<[(Point, Point); 2]> {
+    let [(left, right), (top, bottom)] = extents(doc, id)?;
+    let Some(b) = painted_box(doc, id) else { return Some([(left, right), (top, bottom)]) };
+    Some([
+        (Point::new(left.x.min(b.x0), left.y), Point::new(right.x.max(b.x1), right.y)),
+        (Point::new(top.x, top.y.min(b.y0)), Point::new(bottom.x, bottom.y.max(b.y1))),
+    ])
+}
+
+/// The node whose strokes a path paints with: the compound path that holds it, or the path itself.
+fn painter(doc: &Document, id: NodeId) -> Option<&crate::Node> {
+    let n = doc.node(id)?;
+    match doc.parent_of(id).and_then(|p| doc.node(p)) {
+        Some(c) if matches!(c.kind, crate::NodeKind::Compound { .. }) => Some(c),
+        _ => Some(n),
+    }
+}
+
+/// The arrowheads that each stroke of a compound path draws on one of its members
+/// ([`MemberPlace::heads_on`]), `None` for a path that is its own painter.
+type MemberHeads = Option<Vec<(bool, Option<usize>)>>;
+
+/// What the strokes a path paints with depend on, besides its own shape: the node they come from
+/// ([`painter`]), its appearance, and which arrowheads they draw on the path.
+fn stroked_by(doc: &Document, id: NodeId) -> Option<(NodeId, &crate::Appearance, MemberHeads)> {
+    painter(doc, id).map(|p| {
+        let heads = MemberPlace::of(p, id).map(|place| p.appearance.painted_strokes().map(|s| place.heads_on(s)).collect());
+        (p.id, &*p.appearance, heads)
+    })
+}
+
+/// The box a path paints, its strokes included, measured along its own shape as
+/// [`crate::Node::visual_bounds`] measures a path: a member of a compound path is stroked with the
+/// compound path's strokes, with only the arrowheads the compound path paints on it. None for a
+/// node without a path or without anything drawn, and for a path made into a guide, which paints
+/// no strokes.
+fn painted_box(doc: &Document, id: NodeId) -> Option<craft_geom::Rect> {
+    let n = doc.node(id)?;
+    if n.is_guide() {
+        return None;
+    }
+    let path = n.path_data()?;
+    let painter = painter(doc, id)?;
+    let a = &painter.appearance;
+    // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
+    let dots = a.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
+    let b = path.drawn_bounds(dots).or_else(|| n.geometric_bounds())?;
+    let place = MemberPlace::of(painter, id);
+    let mut shape = None;
+    Some(a.stroked_bounds_by(b, |s| {
+        let bp = shape.get_or_insert_with(|| n.stroke_path().unwrap_or_default());
+        match &place {
+            Some(place) if s.start_arrow.is_some() || s.end_arrow.is_some() => {
+                let (start, end) = place.heads_on(s);
+                let mut s = s.clone();
+                s.start_arrow = s.start_arrow.filter(|_| start);
+                s.end_arrow = s.end_arrow.filter(|_| end.is_some());
+                s.end_arrow_subpath = end;
+                s.bounds_on(bp, b)
+            }
+            _ => s.bounds_on(bp, b),
+        }
+    }))
+}
+
+/// Where the subpaths of a compound path's member are among all of the compound path's, and how
+/// many those are, counted as arrowheads are placed ([`crate::arrow::has_line`]).
+struct MemberPlace {
+    own: std::ops::Range<usize>,
+    count: usize,
+}
+
+impl MemberPlace {
+    /// The place of `painter`'s member `id`, `None` for a path that is its own painter.
+    fn of(painter: &crate::Node, id: NodeId) -> Option<Self> {
+        let members = painter.children().filter(|_| painter.id != id)?;
+        let (mut own, mut count) = (0..0, 0);
+        for c in members {
+            let drawn = c.path_data().map_or(0, |p| p.subpaths.iter().filter(|sp| crate::arrow::has_line(sp)).count());
+            if c.id == id {
+                own = count..count + drawn;
+            }
+            count += drawn;
+        }
+        Some(Self { own, count })
+    }
+
+    /// Whether stroke `s` of the compound path puts its start head on the member, and the member's
+    /// subpath its end head is on. The start head is on the compound path's first subpath and the
+    /// end head on its last or on the stroke's `end_arrow_subpath`.
+    fn heads_on(&self, s: &crate::StrokeLayer) -> (bool, Option<usize>) {
+        let end = s.end_arrow_index(self.count);
+        (self.own.contains(&0), self.own.contains(&end).then(|| end - self.own.start))
+    }
 }
 
 /// How far a path's outline reaches along the unit direction `u`: the lowest and the highest
-/// `p · u` over the points of its segments. None for a node without a path or without segments.
-pub fn reach(doc: &Document, id: NodeId, u: Vec2) -> Option<(f64, f64)> {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveExtrema};
+/// `p · u` over the points of its segments, and with `preview` over the corners of the box it
+/// paints too ([`painted_box`]). None for a node without a path or without segments.
+pub fn reach(doc: &Document, id: NodeId, u: Vec2, preview: bool) -> Option<(f64, f64)> {
+    use craft_geom::kurbo::{ParamCurve, ParamCurveExtrema};
     let path = doc.node(id)?.path_data()?;
     // Turns `u` onto the x axis, so the turned curve's extrema include those along `u`.
     let turn = Affine::new([u.x, -u.y, u.y, u.x, 0.0, 0.0]);
@@ -1202,6 +1345,15 @@ pub fn reach(doc: &Document, id: NodeId, u: Vec2) -> Option<(f64, f64)> {
             for t in (turn * seg).extrema() {
                 take(seg.eval(t));
             }
+        }
+    }
+    if preview
+        && let Some((low, high)) = span.as_mut()
+        && let Some(b) = painted_box(doc, id)
+    {
+        for corner in [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)] {
+            let v = corner.to_vec2().dot(u);
+            (*low, *high) = (low.min(v), high.max(v));
         }
     }
     span

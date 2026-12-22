@@ -107,6 +107,23 @@ fn shapes_that_are_no_glyph_list_no_font() {
 }
 
 #[test]
+fn matching_enablement_requires_a_closed_outline_in_the_selection() {
+    let mut s = session();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    let open = s.execute("path.create", &json!({"d": "M10 10 L50 10 L50 60"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [open]})).unwrap();
+    assert!(enabled(&s).is_err(), "open-only paths are not searchable");
+
+    let closed = s.execute("path.create", &json!({"d": "M10 100 L50 100 L50 140 Z"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [closed]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a closed path is searchable");
+    s.execute("select.set", &json!({"ids": [open, closed]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a group with a closed path is searchable");
+}
+
+#[test]
 fn a_font_that_matches_only_combining_marks_is_not_listed() {
     let mut s = session();
     // A lone combining mark (a drawn dot, bar or ring is the same shape): type.retype keeps it.
@@ -149,6 +166,10 @@ fn of_two_versions_only_the_one_the_name_gives_is_listed() {
     db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "VersiontestSans-Regular")).unwrap());
     assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 1.000");
     let mut s = session();
+    // Live type in the family puts the font among those compared first. Added last, after the
+    // bundled fonts and however many faces craft-fonts supplies, it can fall past the fonts
+    // Retype compares (`MAX_FACES`).
+    s.execute("text.create", &json!({"x": 40, "y": 300, "text": "live", "size": 40, "font": FAMILY, "style": "Regular"})).unwrap();
     let inter = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Kg", "size": 40, "font": "Inter", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [inter]})).unwrap();
     let r = query(&mut s, json!({"count": 96}), &db);

@@ -1,9 +1,15 @@
 //! The optional craft-fonts build input (https://github.com/storytold/craft-fonts,
 //! `docs/integration.md`): with `CRAFT_FONTS_DIR=<checkout>` set, every font in its
-//! `fonts/manifest.txt` is embedded as `CRAFT_FONTS` (the framework's `craft_fonts_build::Embed`);
-//! unset, `CRAFT_FONTS` is empty and the app uses its own and the installed fonts.
+//! `fonts/manifest.txt` goes into `CRAFT_FONTS`; unset, `CRAFT_FONTS` is empty and the app uses its
+//! own and the installed fonts. Desktop builds embed only the Noto Sans Condensed SemiBold row of
+//! the checkout's `fonts/latin-manifest.txt` (`Embed::tab_face`), which document tab titles draw in
+//! (a checkout without it gives a warning). They copy the manifest's faces into the font folder
+//! (`OUT_DIR/font-folder`, `Embed::serve`) and write their table, `craft_fonts_folder.rs`; the
+//! program reads them from the folder installed beside it (`src/font_folder.rs`). The folder also
+//! holds the `assets/fonts` files that `build/font_folder.rs` lists (`font_folder_bundled.rs`).
 //! `CRAFT_FONTS_REQUIRED=1` turns a bad checkout into a build error (release builds). Nothing is
-//! fetched: the build reads only the local checkout.
+//! fetched: the build reads only the local checkout. With `VECTORCRAFT_EMBED_FONTS=1` a desktop build
+//! compiles every face in and has no font folder (the nightly builds, and `cargo install`).
 //!
 //! Web (wasm32) builds embed only the UI font, BIZ UDPGothic Regular (~4.7 MB): the browser has no
 //! system fonts, and all four fonts (~24 MB) would push the `.wasm` past static hosts' per-file
@@ -24,11 +30,16 @@ use craft_fonts_build::Embed;
 #[path = "build/web_fonts.rs"]
 mod web_fonts;
 
+#[allow(dead_code)] // the crate and xtask use the rest
+#[path = "build/font_folder.rs"]
+mod font_folder;
+
 fn main() {
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_REQUIRED");
     println!("cargo::rerun-if-changed=web-fonts.txt");
     println!("cargo::rerun-if-changed=build/web_fonts.rs");
+    println!("cargo::rerun-if-changed=build/font_folder.rs");
     let required = std::env::var_os("CRAFT_FONTS_REQUIRED").is_some();
     let dir = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(|d| from_workspace(PathBuf::from(d)));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
@@ -40,8 +51,83 @@ fn main() {
             None => embed,
         }
     };
-    if let Err(e) = fonts().filter(move |f| !wasm || (f.family == WEB_FONT.0 && f.style == WEB_FONT.1)).write("craft_fonts.rs") {
+    println!("cargo::rerun-if-env-changed={}", font_folder::EMBED_VAR);
+    println!("cargo::rustc-check-cfg=cfg(embedded_fonts)");
+    // `VECTORCRAFT_EMBED_FONTS=1` compiles every face into a desktop build, as web builds are.
+    let embed_all = !wasm && std::env::var_os(font_folder::EMBED_VAR).is_some_and(|v| v == "1");
+    if embed_all {
+        println!("cargo::rustc-cfg=embedded_fonts");
+    }
+    println!("cargo::rerun-if-env-changed={}", font_folder::PACKAGED_VAR);
+    println!("cargo::rerun-if-env-changed={}", font_folder::BUILD_SHA_VAR);
+    println!("cargo::rustc-check-cfg=cfg(font_folder_packaged)");
+    let packaged = match std::env::var_os(font_folder::PACKAGED_VAR) {
+        Some(value) => value == "1",
+        None => std::env::var_os(font_folder::BUILD_SHA_VAR).is_some_and(|value| !value.is_empty()),
+    };
+    if packaged {
+        println!("cargo::rustc-cfg=font_folder_packaged");
+    }
+    let embedded = if wasm {
+        fonts().filter(|f| f.family == WEB_FONT.0 && f.style == WEB_FONT.1)
+    } else if embed_all {
+        fonts().tab_face()
+    } else {
+        // Only the condensed face for document tab titles. A table of that face alone has no
+        // manifest face, which a required build refuses, so it is written unrequired; the check
+        // below keeps a required build's errors for the tab-title row.
+        if required
+            && let Err(e) = fonts().filter(|_| false).tab_face().write("craft_fonts_tab_check.rs")
+            && !matches!(e, craft_fonts_build::Error::NoFaces { .. })
+        {
+            println!("cargo::error={e}");
+        }
+        fonts().required(false).filter(|_| false).tab_face()
+    };
+    if let Err(e) = embedded.write("craft_fonts.rs") {
         println!("cargo::error={e}");
+    }
+    if !wasm {
+        let folder = out.join(font_folder::BUILD_DIR);
+        let roles_path = out.join("craft_fonts_folder_roles.rs");
+        let id = if embed_all {
+            write_if_changed(&out.join("craft_fonts_folder.rs"), "&[]\n");
+            write_if_changed(&roles_path, "&[]\n");
+            write_if_changed(&out.join("font_folder_bundled.rs"), "&[]\n");
+            Ok(font_folder::EMBEDDED_ID.to_owned())
+        } else {
+            let mut roles = String::from("&[\n");
+            let entries = match fonts().serve(&folder, "").write("craft_fonts_folder.rs") {
+                Ok(entries) => entries,
+                Err(e) => {
+                    println!("cargo::error={e}");
+                    Vec::new()
+                }
+            };
+            for entry in &entries {
+                if let Some(role) = &entry.role {
+                    let _ = writeln!(roles, "    ({:?}, {:?}, {}, {role:?}),", entry.family, entry.style, entry.index);
+                }
+            }
+            roles.push_str("]\n");
+            write_if_changed(&roles_path, &roles);
+            write_if_changed(&out.join("font_folder_bundled.rs"), &bundled_files(&folder));
+            font_folder::folder_id(&folder, entries.iter().map(|entry| (entry.file.as_str(), entry.sha256.as_str())))
+        };
+        match id {
+            Ok(id) => {
+                if !embed_all {
+                    let path = folder.join(font_folder::ID_FILE);
+                    write_if_changed(&path, &format!("{id}\n"));
+                }
+                let mut marked_id = format!("{}{id}", font_folder::ID_MARKER);
+                if packaged {
+                    let _ = write!(marked_id, ":{}", font_folder::PACKAGED_ID_TAG);
+                }
+                write_if_changed(&out.join("font_folder_id.rs"), &format!("{marked_id:?}"));
+            }
+            Err(e) => println!("cargo::error=font folder id: {e}"),
+        }
     }
     let mut web = String::new();
     if let Some(dir) = &dir {
@@ -91,6 +177,39 @@ fn write_if_changed(path: &Path, src: &str) {
     }
 }
 
+/// Copy the `assets/fonts` files of [`font_folder::BUNDLED_FONTS`] and
+/// [`font_folder::BUNDLED_LICENSES`] into `folder`, and return the table of the fonts' paths and
+/// sizes (`font_folder_bundled.rs`). A file that can't be read or copied is a build error.
+fn bundled_files(folder: &Path) -> String {
+    let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let assets = crate_dir.join("../../assets/fonts");
+    let mut table = String::from("&[\n");
+    for (file, is_font) in font_folder::BUNDLED_FONTS.iter().map(|f| (f, true)).chain(font_folder::BUNDLED_LICENSES.iter().map(|f| (f, false))) {
+        let from = assets.join(file);
+        println!("cargo::rerun-if-changed={}", from.display());
+        let rel = font_folder::bundled_path(file);
+        let to = folder.join(&rel);
+        let bytes = match std::fs::read(&from) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("cargo::error=reading {}: {e}", from.display());
+                continue;
+            }
+        };
+        if !std::fs::read(&to).is_ok_and(|old| old == bytes) {
+            let written = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&to, &bytes));
+            if let Err(e) = written {
+                println!("cargo::error=writing {}: {e}", to.display());
+            }
+        }
+        if is_font {
+            let _ = writeln!(table, "    ({rel:?}, {}),", bytes.len());
+        }
+    }
+    table.push_str("]\n");
+    table
+}
+
 /// A relative `CRAFT_FONTS_DIR` is taken from the workspace root (where `cargo` is usually run),
 /// not from this crate's directory, which is where build scripts run.
 fn from_workspace(dir: PathBuf) -> PathBuf {
@@ -98,7 +217,8 @@ fn from_workspace(dir: PathBuf) -> PathBuf {
         return dir;
     }
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    crate_dir.join("../..").join(dir)
+    // The workspace root is two levels above `crates/text`.
+    crate_dir.ancestors().nth(2).unwrap_or(&crate_dir).join(dir)
 }
 
 /// The one craft-fonts face web builds embed (family, style).

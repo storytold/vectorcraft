@@ -171,11 +171,11 @@ mod tests {
             (TYPE, &["editing"]),
             (&["puppetWarp"], &["pins", "selected"]),
             // With nothing queued, `current` (0) is no file's index either.
-            (&["place"], &["count", "current", "name", "width", "height", "names"]),
+            (&["place"], &["count", "total", "current", "sourceIndex", "name", "width", "height", "names"]),
         ];
         let read_only = |id: &str, k: &str| READ_ONLY.iter().any(|(ids, keys)| ids.contains(&id) && keys.contains(&k));
         // Tools that `create` makes and the catalog doesn't list.
-        let extra = ["place", "dimension", crate::cropimage::ID, "intertwine"];
+        let extra = ["place", "dimension", crate::cropimage::ID, "intertwine", crate::repeater::ID];
         let mut refused = Vec::new();
         let mut check = |id: &str, tool: &dyn Tool, after: &str| {
             let Some(mut options) = tool.options().as_object().cloned() else { return };

@@ -3,10 +3,10 @@
 //! blur, or any blur zoomed in) draws its raster from the last frame. A cropped raster made again
 //! after a pan is kept while later pans stay within the margin it is made with.
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::{RenderOptions, Renderer};
 
@@ -225,7 +225,7 @@ fn a_frame_counts_the_art_it_draws_by_its_size() {
     let effect = |id: &str, params: serde_json::Value| backdrop(&[(id, params)]).0;
     let mesh = |side: f64| {
         let mut d = Document::new(595.0, 842.0);
-        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| vectorcraft_geom::Point::new(u * side, v * side), &|u, v| {
+        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side), &|u, v| {
             Color::rgb(u as f32, v as f32, 0.5)
         });
         let layer = d.layers[0].id;
@@ -420,18 +420,11 @@ fn a_shadow_over_a_cropped_shadow_keeps_to_the_earlier_ones_margin() {
 
 /// Time a drag of the square over each backdrop in a 2560 × 1440 view: the first frame renders as
 /// before a drag, the next eight as a drag's frames (`interacting` and `dragging`, as the canvas
-/// renders them), then the frame after the drag. The hashes of that frame and of a fresh renderer's
-/// frame compare builds.
+/// renders them), then the frame after the drag, which draws what a fresh renderer draws.
 /// Run with `cargo test --release -p vectorcraft-render backdrop_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
 fn backdrop_drag_perf() {
-    let hash = |px: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        px.hash(&mut h);
-        h.finish()
-    };
     let size = (2560, 1440);
     for (name, effects, zoom) in cases() {
         let (base, id) = backdrop(&effects);
@@ -455,15 +448,14 @@ fn backdrop_drag_perf() {
         let still = r.render(&doc, size.0, size.1, xf, &opts);
         let after = start.elapsed().as_secs_f64() * 1000.0;
         let fresh = Renderer::new().render(&doc, size.0, size.1, xf, &opts);
+        assert!(still.pixels == fresh.pixels, "{name} at {zoom}x: the frame after the drag");
         ms.sort_by(f64::total_cmp);
         println!(
-            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms; hashes {:016x} {:016x}",
+            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms",
             zoom * 100.0,
             (ms[3] + ms[4]) * 0.5,
             ms[0],
             ms[7],
-            hash(&still.pixels),
-            hash(&fresh.pixels)
         );
     }
 }
@@ -474,7 +466,7 @@ fn backdrop_drag_perf() {
 fn a_mesh_past_any_buffer_draws_without_flattening_its_outline() {
     let side = 1e30;
     let mut d = Document::new(595.0, 842.0);
-    let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| vectorcraft_geom::Point::new(u * side, v * side + u * u * side), &|u, v| {
+    let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side + u * u * side), &|u, v| {
         Color::rgb(u as f32, v as f32, 0.5)
     });
     let layer = d.layers[0].id;

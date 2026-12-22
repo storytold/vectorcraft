@@ -18,15 +18,15 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
-use craft::ui::text::{NumberField, NumberOutput};
+use craft::ui::text::{NumberField, NumberOutput, StepArrows};
 use craft::ui::value_drag::SliderScale;
+use craft_geom::PathData;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Selection};
-use vectorcraft_geom::PathData;
 
 use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).
-use super::host::{HeldOptions, open_held, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -42,6 +42,9 @@ const AXES: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// Simplify's tolerance when the dialog opens from the menu, in points.
 const DEFAULT_TOLERANCE: f64 = 1.0;
+
+/// Offset Path's Miter Limit range: the command clamps a limit to it.
+const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 // PLAN: the save-key prefix is assumed.
 /// The Simplify settings kept by "Open this dialog with these settings next time" (`None` when unticked).
@@ -114,6 +117,7 @@ pub(crate) struct Open {
     op: PathOp,
     id: DialogId,
     document: u64,
+    reverts: u64,
     preview: LivePreview,
     /// A distinct selection snapshot identifies the interaction that ran this preview.
     preview_selection: Option<Weak<Selection>>,
@@ -234,26 +238,39 @@ pub(crate) fn split_fields(width: f64, height: f64) -> DialogFields {
     f
 }
 
-/// One cell of Split Into Grid's grid: a labelled number field. A count (`lengths` is `None`) is a whole number;
-/// the others are lengths. A cell whose visible label repeats another's carries its axis in its name, so the visible
-/// label only describes it. Returns the value typed this pass.
-fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, lengths: Option<LengthUnits>) -> Option<f64> {
+/// What one of Split Into Grid's fields holds.
+#[derive(Clone, Copy)]
+enum CellKind {
+    /// A number of rows or columns: a whole number from 1 to 500.
+    Count,
+    /// A row's height or a column's width, in these units. A size of 0 or less makes OK show the command's error.
+    Size(LengthUnits),
+    /// A gutter or a total, in these units: never negative.
+    Distance(LengthUnits),
+}
+
+/// One cell of Split Into Grid's grid: a labelled number field with step arrows. A plain or Alt click on a count's
+/// arrow steps it by 1. A cell whose visible label repeats another's carries its axis in its name, so the visible
+/// label only describes it. Returns the value typed or stepped this pass, or the value a canceled typing gives back.
+fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, kind: CellKind) -> Option<f64> {
     let role = if describes { FieldLabelRole::Describes } else { FieldLabelRole::Names };
     let mut edited = None;
     Field::new(label).side(SideLabel::new().role(role)).id_salt(name.as_str()).show(ui, |ui, _| {
         let bind = Bind::given(Some(value));
-        let out: NumberOutput = match lengths {
-            Some(l) => NumberField::length(name.clone(), bind, l).show(ui),
-            None => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).show(ui),
+        let field = match kind {
+            CellKind::Count => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).step(1.0).whole_steps(),
+            CellKind::Size(l) => NumberField::length(name.clone(), bind, l),
+            CellKind::Distance(l) => NumberField::length(name.clone(), bind, l).range(0.0..=f64::MAX),
         };
-        edited = out.value().copied().flatten();
+        let out: NumberOutput = field.step_arrows(StepArrows::Leading).show(ui);
+        edited = out.edit.events.landed().copied().flatten();
     });
     edited
 }
 
 /// Split Into Grid's fields: the rows on the left and the columns on the right, each with its number, size, gutter
 /// and total. The size of a row or column is what the total leaves each of them after the gutters, so it follows the
-/// other three; typing it sets the total.
+/// other three; typing or stepping it sets the total.
 fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> egui::Response {
     let axes = [
         ("rows", tl!("Rows:"), tl!("Height:"), "rowGutter", "totalHeight", 2.0),
@@ -266,7 +283,7 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
         let mut f = before.clone();
         for (number, label, _, _, _, default) in axes {
             let n = f.number(number).unwrap_or(default);
-            if let Some(v) = cell(ui, label, label.to_string(), false, n, None) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, n, CellKind::Count) {
                 f.set(number, v);
             }
         }
@@ -274,19 +291,19 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
             let n = f.number(number).unwrap_or(default).max(1.0);
             let gaps = f.number(gutter).unwrap_or(0.0) * (n - 1.0);
             let size = (f.number(total).unwrap_or(0.0) - gaps) / n;
-            if let Some(v) = cell(ui, label, label.to_string(), false, size, Some(lengths)) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, size, CellKind::Size(lengths)) {
                 f.set(total, n * v + gaps);
             }
         }
         for (_, axis, _, gutter, _, _) in axes {
             let label = tl!("Gutter:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(gutter).unwrap_or(0.0), Some(lengths)) {
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(gutter).unwrap_or(0.0), CellKind::Distance(lengths)) {
                 f.set(gutter, v);
             }
         }
         for (_, axis, _, _, total, _) in axes {
             let label = tl!("Total:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(total).unwrap_or(0.0), Some(lengths)) {
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(total).unwrap_or(0.0), CellKind::Distance(lengths)) {
                 f.set(total, v);
             }
         }
@@ -316,7 +333,7 @@ fn split_rows(lengths: LengthUnits) -> Vec<Param> {
 fn simplify_rows(lengths: LengthUnits, tolerance: f64) -> Vec<Param> {
     let check = |key: &str, label: &'static str| Param::new(key, label, ParamKind::bool(false));
     vec![
-        Param::number("tolerance", tl!("Tolerance:"), tolerance, 0.1, 3).bounds(Some(0.0), None).length(lengths),
+        Param::number("tolerance", tl!("Tolerance:"), tolerance, 0.1, 3).bounds(Some(0.0), None).length(lengths).step_arrows(StepArrows::Leading),
         Param::new("angleThreshold", tl!("Corner Point Angle Threshold:"), ParamKind::range(0.0, 180.0, ANGLE_THRESHOLD, SliderScale::Linear))
             .unit(UnitKind::Degrees),
         check("straightLines", tl!("Convert to Straight Lines")),
@@ -336,7 +353,15 @@ fn rows(op: PathOp, opening: &Map<String, Value>, lengths: LengthUnits) -> Vec<P
     match op {
         PathOp::Average => form::grid_params("average", opening, lengths),
         PathOp::AverageJoin => join_rows(),
-        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths),
+        // Offset and Miter Limit get step arrows; the Joins dropdown ignores them. Miter Limit stays in 1 to 500, the
+        // range the command reads.
+        PathOp::OffsetPath => form::grid_params("offsetPath", opening, lengths)
+            .into_iter()
+            .map(|row| {
+                let row = row.step_arrows(StepArrows::Leading);
+                if row.key == "miterLimit" { row.bounds(Some(MITER_LIMITS.0), Some(MITER_LIMITS.1)) } else { row }
+            })
+            .collect(),
         PathOp::Simplify => simplify_rows(lengths, DEFAULT_TOLERANCE),
     }
 }
@@ -371,6 +396,7 @@ impl Open {
         let Some(selection) = &self.preview_selection else { return false };
         app.session.active().is_some_and(|state| {
             state.uid == self.document
+                && state.reverts == self.reverts
                 && state.interaction.as_ref().is_some_and(|interaction| selection.as_ptr() == Arc::as_ptr(&interaction.selection))
         })
     }
@@ -382,8 +408,11 @@ impl Open {
     }
 
     fn commit(&mut self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<(), String> {
-        if app.session.active().is_none_or(|state| state.uid != self.document) {
+        let Some(state) = app.session.active().filter(|state| state.uid == self.document) else {
             return Err(tl!("Return to the document where this dialog opened.").to_owned());
+        };
+        if state.reverts != self.reverts {
+            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if app.session.in_interaction() && !self.owns_preview(app) {
             return Err(tl!("Finish the active edit before confirming.").to_owned());
@@ -431,7 +460,8 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
         app.status("There is no window to show the dialog in.");
         return;
     };
-    let document = app.session.active().map(|state| state.uid);
+    let drawing = app.session.active().map(|state| (state.uid, state.reverts));
+    let document = drawing.map(|(uid, _)| uid);
     if op.previews() && document.is_none() {
         app.status("Open a document before editing paths.");
         return;
@@ -439,13 +469,14 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     let lengths = crate::canvas::general_lengths(app);
     let opening = op.opening();
     let key = op.key();
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, key, fields, move |f| {
         let mut d = ParamDialog::new(key, op.title(), rows(op, &opening, lengths)).values(Bind::bound(f));
         if let Some(k) = remember.clone() {
             d = d.remember(k);
         }
         if op.previews() {
-            d = d.previews(true);
+            d = d.previews_on(true, canvas);
         }
         if op == PathOp::Simplify { d.below(counts_row) } else { d }
     });
@@ -455,6 +486,9 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
             let Some(mut record) = take_open(app, op) else { return Err(tl!("The path dialog is closed.").to_owned()) };
             record.commit(app, cmd, params).inspect_err(|_| app.object_dialogs.path.push(record))?;
         } else {
+            if app.session.active().map(|state| (state.uid, state.reverts)) != drawing {
+                return Err(tl!("Return to the opening drawing, or reopen this dialog after File Revert.").to_owned());
+            }
             app.run(cmd, params).map(drop)?;
         }
         match op {
@@ -471,6 +505,7 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     if let Some(old) = take_open(app, op) {
         old.cancel(app);
     }
+    let reverts = app.session.active().map_or(0, |state| state.reverts);
     let id = if op.previews() {
         let cancel = Box::new(move |app: &mut VectorcraftApp| {
             // A cancelled opening can leave a replacement with the same dialog ID.
@@ -494,6 +529,7 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
                 op,
                 id,
                 document,
+                reverts,
                 preview: LivePreview::default(),
                 preview_selection: None,
                 last: Value::Null,
@@ -520,8 +556,9 @@ pub(crate) fn open_split(app: &mut VectorcraftApp) {
     let reverts = state.reverts;
     let (width, height) = state.doc.bounds_of(&state.selection.objects, false).map_or((0.0, 0.0), |b| (b.width(), b.height()));
     let lengths = crate::canvas::general_lengths(app);
+    let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, SPLIT_COMMAND, split_fields(width, height), move |f| {
-        ParamDialog::new(SPLIT_COMMAND, tl!("Split Into Grid"), split_rows(lengths)).values(Bind::bound(f)).previews(true)
+        ParamDialog::new(SPLIT_COMMAND, tl!("Split Into Grid"), split_rows(lengths)).values(Bind::bound(f)).previews_on(true, canvas)
     });
     let ok = |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
         let Some(mut record) = app.object_dialogs.split.take() else { return Err(tl!("The Split Into Grid dialog is closed.").to_owned()) };
@@ -562,7 +599,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 fn step(app: &mut VectorcraftApp, r: &mut Open) {
     let Some((on, fields)) = dialog_state(app, r.id) else { return };
-    let Some(state) = app.session.active().filter(|state| state.uid == r.document) else { return };
+    let Some(state) = app.session.active().filter(|state| state.uid == r.document && state.reverts == r.reverts) else { return };
     if !r.owns_preview(app) {
         r.preview = LivePreview::default();
         r.preview_selection = None;
@@ -620,6 +657,89 @@ pub(crate) fn original_paths(app: &VectorcraftApp) -> Vec<(NodeId, &PathData)> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod average_document_tests {
+    use super::*;
+    use crate::dialogs::tests::{app, cancel, confirm, is_open, set};
+
+    fn lines(app: &mut VectorcraftApp, top: i32) -> [u64; 2] {
+        let a = app.run("shape.line", json!({"x1": 10, "y1": top, "x2": 50, "y2": top})).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("shape.line", json!({"x1": 60, "y1": top + 20, "x2": 100, "y2": top + 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        [a, b]
+    }
+
+    fn opening_owns_approval(op: PathOp) {
+        for revert in [false, true] {
+            let mut app = app();
+            let source_paths = lines(&mut app, 20);
+            let uid = app.session.active().unwrap().uid;
+            let generation = app.session.active().unwrap().reverts;
+            let dir = vectorcraft_testkit::TempDir::new("average-path-dialog-drawing");
+            if revert {
+                let path = dir.join("saved-paths.vectorcraft");
+                app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+                app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+                app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+                app.run("object.move", json!({"ids": source_paths, "dx": 12, "dy": 0})).unwrap();
+            } else {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+                assert_eq!(lines(&mut app, 80), source_paths);
+                app.run("document.activate", json!({"index": 0})).unwrap();
+            }
+            let open = |app: &mut VectorcraftApp| {
+                crate::menus::invoke(app, op.key(), json!({}));
+                assert!(is_open(app));
+                if op == PathOp::Average {
+                    set(app, "axis", json!("both"));
+                } else {
+                    set(app, "to", json!("smooth"));
+                }
+            };
+            open(&mut app);
+            if revert {
+                app.run("file.revert", json!({"confirmed": true})).unwrap();
+                app.run("select.set", json!({"ids": source_paths})).unwrap();
+                let restored = app.session.active().unwrap();
+                assert_eq!((restored.uid, restored.reverts), (uid, generation + 1));
+            } else {
+                app.run("document.activate", json!({"index": 1})).unwrap();
+                assert_ne!(app.session.active().unwrap().uid, uid);
+            }
+            let wrong = app.session.active().unwrap();
+            let (before, undo) = (wrong.doc.clone(), wrong.history.undo.len());
+            let accepted = confirm(&mut app);
+            let after = app.session.active().unwrap();
+            assert!(after.doc == before, "the old path approval must leave the other drawing contents intact");
+            assert_eq!(after.history.undo.len(), undo);
+            assert!(!accepted && is_open(&app));
+
+            if revert {
+                assert!(cancel(&mut app));
+                open(&mut app);
+            } else {
+                app.run("document.activate", json!({"index": 0})).unwrap();
+            }
+            let before = app.session.active().unwrap();
+            let (geometry, undo) = (before.doc.clone(), before.history.undo.len());
+            assert!(confirm(&mut app));
+            let after = app.session.active().unwrap();
+            assert!(after.doc != geometry, "a current approval edits the intended paths");
+            assert_eq!(after.history.undo.len(), undo + 1);
+        }
+    }
+
+    #[test]
+    fn average_path_approval_stays_with_its_drawing() {
+        opening_owns_approval(PathOp::Average);
+    }
+
+    #[test]
+    fn average_join_approval_stays_with_its_drawing() {
+        opening_owns_approval(PathOp::AverageJoin);
+    }
 }
 
 #[cfg(test)]
@@ -796,6 +916,8 @@ mod split_tests {
 
 #[cfg(test)]
 mod preview_document_tests {
+    use craft::ui::dialog::HeldOk;
+
     use super::*;
     use crate::dialogs::tests::{app, cancel, confirm, frame, set};
 
@@ -819,6 +941,84 @@ mod preview_document_tests {
     fn more_options(app: &mut VectorcraftApp) {
         crate::menus::invoke(app, "object.path.simplify", json!({}));
         crate::dialogs::simplify_slider::more_options(app).unwrap();
+    }
+
+    fn show_path_options(app: &mut VectorcraftApp, op: PathOp) {
+        if op == PathOp::Simplify {
+            more_options(app);
+        } else {
+            crate::menus::invoke(app, op.key(), json!({}));
+            set(app, "offset", json!(12.0));
+        }
+        set(app, "preview", json!(false));
+    }
+
+    fn path_options_after_revert(op: PathOp, hold_ok: bool) -> (VectorcraftApp, DialogId) {
+        let mut app = app();
+        let id = if op == PathOp::Simplify {
+            dense_path(&mut app, 50.0)
+        } else {
+            app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap()
+        };
+        let folder = vectorcraft_testkit::TempDir::new("path-options-revert");
+        let path = folder.join("paths.vectorcraft");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": path})).unwrap();
+        app.run("object.move", json!({"ids": [id], "dx": 5, "dy": 0})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let source = app.session.active().unwrap();
+        let (uid, reverts) = (source.uid, source.reverts);
+        show_path_options(&mut app, op);
+        let dialog_id = app.object_dialogs.path.iter().find(|open| open.op == op).unwrap().id;
+        if hold_ok {
+            let ctx = app.ui_ctx.clone().unwrap();
+            assert!(!app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog_id)));
+        }
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let restored = app.session.active().unwrap();
+        assert_eq!((restored.uid, restored.reverts), (uid, reverts + 1));
+        assert!(restored.doc.node(NodeId(id)).is_some());
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        (app, dialog_id)
+    }
+
+    #[test]
+    fn path_options_revert_drops_old_preview() {
+        for op in [PathOp::Simplify, PathOp::OffsetPath] {
+            let (mut app, _) = path_options_after_revert(op, false);
+            let restored = app.session.active().unwrap().doc.clone();
+            set(&mut app, "preview", json!(true));
+            frame(&mut app, vec![]);
+            assert!(app.session.active().unwrap().doc == restored, "the old path preview reached restored artwork");
+            assert!(!app.session.in_interaction());
+        }
+    }
+
+    #[test]
+    fn path_options_revert_refuses_held_ok_and_accepts_a_new_opening() {
+        for op in [PathOp::Simplify, PathOp::OffsetPath] {
+            let (mut app, dialog) = path_options_after_revert(op, true);
+            let source = app.session.active().unwrap();
+            let (restored, undo) = (source.doc.clone(), source.history.undo.len());
+            frame(&mut app, vec![]);
+            let after = app.session.active().unwrap();
+            assert!(after.doc == restored, "the old path OK reached restored artwork");
+            assert_eq!(after.history.undo.len(), undo);
+            let held = app.dialogs().unwrap().with(|host| host.held_state(dialog));
+            let Some(HeldOk::Refused(message)) = held else { panic!("expected a held refusal") };
+            assert_eq!(message.as_str(), "The document was reverted. Reopen this dialog to continue.");
+
+            assert!(cancel(&mut app));
+            show_path_options(&mut app, op);
+            set(&mut app, "preview", json!(true));
+            frame(&mut app, vec![]);
+            assert!(app.session.in_interaction(), "a new opening can preview the restored paths");
+            assert!(confirm(&mut app));
+            let after = app.session.active().unwrap();
+            assert!(after.doc != restored, "the fresh OK applies the preview");
+            assert_eq!(after.history.undo.len(), undo + 1);
+        }
     }
 
     #[test]
@@ -887,5 +1087,228 @@ mod preview_document_tests {
         app.run("document.activate", json!({"index": 0})).unwrap();
         assert!(confirm(&mut app));
         assert_eq!(app.session.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod step_arrow_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use craft::ui::contract::Role;
+    use craft::ui::text::NumberField;
+    use egui::{Key, Modifiers};
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::*;
+    use crate::tests::{panel_harness::Panel, picks::dialogs};
+
+    /// A panel drawing the dialogs over a document with one rectangle selected.
+    fn panel() -> Panel {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 112, "height": 62})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        panel
+    }
+
+    fn split_fields(panel: &Panel) -> DialogFields {
+        let app = panel.app();
+        let id = app.object_dialogs.split.as_ref().map(|s| s.id).unwrap_or_else(|| panic!("Split Into Grid is open"));
+        dialog_state(&app, id).map(|(_, f)| f).unwrap_or_else(|| panic!("Split Into Grid has fields"))
+    }
+
+    fn path_fields(panel: &Panel, op: PathOp) -> DialogFields {
+        let app = panel.app();
+        let id = app.object_dialogs.path.iter().find(|r| r.op == op).map(|r| r.id).unwrap_or_else(|| panic!("the dialog is open"));
+        dialog_state(&app, id).map(|(_, f)| f).unwrap_or_else(|| panic!("the dialog has fields"))
+    }
+
+    #[test]
+    fn split_into_grid_rows_and_columns_step_by_whole_numbers() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::NONE);
+        let f = split_fields(&panel);
+        assert_eq!(f.number("rows"), Some(3.0));
+        assert_eq!(f.number("totalHeight"), Some(62.0), "stepping Rows keeps the total");
+
+        panel.click_part("Columns:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("columns"), Some(1.0));
+        panel.click_part("Columns:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("columns"), Some(1.0), "Columns stops at 1");
+
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::ALT);
+        assert_eq!(split_fields(&panel).number("rows"), Some(4.0), "Alt steps a count by a whole row");
+
+        crate::dialogs::tests::set(&mut panel.app(), "rows", json!(500.0));
+        panel.frame();
+        panel.click_part("Rows:", NumberField::STEP_UP, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("rows"), Some(500.0), "Rows stops at 500");
+    }
+
+    #[test]
+    fn split_into_grid_gutter_and_total_arrows_stop_at_zero() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        crate::dialogs::tests::set(&mut panel.app(), "columnGutter", json!(0.0));
+        crate::dialogs::tests::set(&mut panel.app(), "totalHeight", json!(0.0));
+        panel.frame();
+        assert_eq!(split_fields(&panel).number("columnGutter"), Some(0.0));
+
+        panel.click_part("Columns: Gutter:", NumberField::STEP_DOWN, Modifiers::NONE);
+        panel.click_part("Rows: Total:", NumberField::STEP_DOWN, Modifiers::NONE);
+
+        let f = split_fields(&panel);
+        assert_eq!(f.number("columnGutter"), Some(0.0), "a gutter is never negative");
+        assert_eq!(f.number("totalHeight"), Some(0.0), "a total is never negative");
+    }
+
+    #[test]
+    fn split_into_grid_ok_refuses_a_height_stepped_to_zero() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        // Two rows 1 pt high with the 12 pt gutter between them.
+        crate::dialogs::tests::set(&mut panel.app(), "totalHeight", json!(14.0));
+        panel.frame();
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+
+        panel.click_part("Height:", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(split_fields(&panel).number("totalHeight"), Some(12.0), "the step leaves the rows no height");
+        panel.click("OK");
+
+        let app = panel.app();
+        assert!(app.object_dialogs.split.is_some(), "the dialog stays open with the error");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the selection is not split");
+    }
+
+    #[test]
+    fn canceling_split_into_grid_height_restores_a_nonpositive_size() {
+        let before = super::split_fields(112.0, 10.0);
+        let gaps = before.number("rowGutter").unwrap() * (before.number("rows").unwrap() - 1.0);
+        let total = before.number("totalHeight").unwrap();
+        assert!(total < gaps, "the initial height is negative");
+
+        // Draw the grid directly so Escape reaches the field without closing the hosted dialog.
+        let fields = Rc::new(RefCell::new(before));
+        let shown = Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = Panel::showing(app, move |app, ui| {
+            split_grid(ui, &mut shown.borrow_mut(), crate::canvas::general_lengths(app));
+        });
+        panel.click_role("Height:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("4 pt");
+        assert!(fields.borrow().number("totalHeight").unwrap() > gaps, "typing gives the rows a positive height");
+
+        panel.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(fields.borrow().number("totalHeight"), Some(total));
+    }
+
+    #[test]
+    fn offset_path_miter_limit_arrow_stops_at_one() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.offsetPath", json!({}));
+        panel.frame();
+        crate::dialogs::tests::set(&mut panel.app(), "miterLimit", json!(1.0));
+        panel.frame();
+
+        panel.click_part("Miter Limit", NumberField::STEP_DOWN, Modifiers::NONE);
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(1.0));
+
+        crate::dialogs::tests::set(&mut panel.app(), "miterLimit", json!(500.0));
+        panel.frame();
+        panel.click_part("Miter Limit", NumberField::STEP_UP, Modifiers::NONE);
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(500.0));
+    }
+
+    #[test]
+    fn split_into_grid_column_width_row_gutter_and_column_total_have_arrows() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+
+        panel.click_part("Width:", NumberField::STEP_UP, Modifiers::NONE);
+        let widened = split_fields(&panel);
+        assert!(widened.number("totalWidth").unwrap() > before.number("totalWidth").unwrap());
+        assert_eq!(widened.number("totalHeight"), before.number("totalHeight"));
+
+        panel.click_part("Rows: Gutter:", NumberField::STEP_UP, Modifiers::NONE);
+        panel.click_part("Columns: Total:", NumberField::STEP_DOWN, Modifiers::NONE);
+        let after = split_fields(&panel);
+        assert!(after.number("rowGutter").unwrap() > before.number("rowGutter").unwrap());
+        assert_eq!(after.number("columnGutter"), before.number("columnGutter"));
+        assert!(after.number("totalWidth").unwrap() < widened.number("totalWidth").unwrap());
+        assert_eq!(after.number("totalHeight"), before.number("totalHeight"));
+    }
+
+    #[test]
+    fn split_into_grid_size_arrow_sets_the_total() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+        let (rows, gutter, total) = (before.number("rows").unwrap(), before.number("rowGutter").unwrap(), before.number("totalHeight").unwrap());
+        let size = (total - gutter * (rows - 1.0)) / rows;
+
+        panel.click_part("Height:", NumberField::STEP_UP, Modifiers::NONE);
+
+        let after = split_fields(&panel);
+        let new_total = after.number("totalHeight").unwrap();
+        let new_size = (new_total - gutter * (rows - 1.0)) / rows;
+        assert!(new_size > size, "the row height grew from {size} to {new_size}");
+        assert_eq!(after.number("rows"), Some(rows));
+        assert_eq!(after.number("rowGutter"), Some(gutter));
+    }
+
+    #[test]
+    fn split_into_grid_gutter_and_total_have_arrows() {
+        let mut panel = panel();
+        open_split(&mut panel.app());
+        panel.frame();
+        let before = split_fields(&panel);
+
+        panel.click_part("Columns: Gutter:", NumberField::STEP_DOWN, Modifiers::NONE);
+        panel.click_part("Rows: Total:", NumberField::STEP_UP, Modifiers::NONE);
+
+        let after = split_fields(&panel);
+        assert!(after.number("columnGutter").unwrap() < before.number("columnGutter").unwrap());
+        assert!(after.number("totalHeight").unwrap() > before.number("totalHeight").unwrap());
+        assert_eq!(after.number("totalWidth"), before.number("totalWidth"));
+    }
+
+    #[test]
+    fn simplify_tolerance_has_step_arrows() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.simplify", json!({}));
+        crate::dialogs::simplify_slider::more_options(&mut panel.app()).unwrap();
+        panel.frame();
+        let before = path_fields(&panel, PathOp::Simplify).number("tolerance").unwrap();
+
+        panel.click_part("Tolerance", NumberField::STEP_UP, Modifiers::NONE);
+
+        assert!(path_fields(&panel, PathOp::Simplify).number("tolerance").unwrap() > before);
+    }
+
+    #[test]
+    fn offset_path_offset_and_miter_limit_have_step_arrows() {
+        let mut panel = panel();
+        crate::menus::invoke(&mut panel.app(), "object.path.offsetPath", json!({}));
+        panel.frame();
+        let before = path_fields(&panel, PathOp::OffsetPath);
+
+        panel.click_part("Offset", NumberField::STEP_UP, Modifiers::NONE);
+        panel.click_part("Miter Limit", NumberField::STEP_DOWN, Modifiers::NONE);
+
+        let after = path_fields(&panel, PathOp::OffsetPath);
+        assert!(after.number("offset").unwrap() > before.number("offset").unwrap());
+        assert!(after.number("miterLimit").unwrap() < before.number("miterLimit").unwrap());
     }
 }

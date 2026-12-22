@@ -4,9 +4,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath, shapes};
 
 use crate::{ArtBrush, ArtScale, Bristle, BristleShape, Brush, BrushKind, Calligraphic, Colorization, Direction, PatternBrush, PatternFit, Scatter};
 
@@ -173,6 +173,8 @@ pub fn defaults() -> &'static [Brush] {
                     rotation_relative_to_path: false,
                     colorization: Colorization::Tints,
                     hue_jitter: 0.0,
+                    saturation_jitter: 0.0,
+                    brightness_jitter: 0.0,
                     modes: None,
                 }),
             },
@@ -187,6 +189,8 @@ pub fn defaults() -> &'static [Brush] {
                     rotation_relative_to_path: true,
                     colorization: Colorization::None,
                     hue_jitter: 0.0,
+                    saturation_jitter: 0.0,
+                    brightness_jitter: 0.0,
                     modes: None,
                 }),
             },

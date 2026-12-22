@@ -4,7 +4,9 @@
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value};
+use std::sync::{Arc, RwLock};
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::Cms;
 
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
 use crate::VectorcraftApp;
@@ -24,8 +26,9 @@ pub(crate) struct EffectCx {
     pub editing: bool,
     /// The width over the height of the selection (Free Distort's box).
     pub aspect: f64,
-    /// The global and spot swatches a Duotone tone can be: (name, colour).
-    pub swatches: Vec<(String, Color)>,
+    /// The global swatches a Duotone tone can be: (name, color, whether it is a spot ink).
+    pub swatches: Vec<(String, Color, bool)>,
+    profiles: Arc<RwLock<Option<Arc<Cms>>>>,
 }
 
 impl EffectCx {
@@ -34,7 +37,7 @@ impl EffectCx {
         let swatches = app
             .session
             .active()
-            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?))).collect())
+            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?, w.spot))).collect())
             .unwrap_or_default();
         EffectCx {
             id: id.to_string(),
@@ -43,6 +46,17 @@ impl EffectCx {
             editing,
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
+            profiles: Arc::new(RwLock::new(app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc)))),
+        }
+    }
+
+    pub(super) fn profiles(&self) -> Option<Arc<Cms>> {
+        self.profiles.read().ok()?.clone()
+    }
+
+    pub(super) fn refresh_profiles(&self, doc: &vectorcraft_doc::Document) {
+        if let Ok(mut profiles) = self.profiles.write() {
+            *profiles = Some(vectorcraft_engine::cmd::colormgmt::doc_cms(doc));
         }
     }
 }
@@ -53,6 +67,13 @@ pub(super) const GLASS: &str = "distort.glass";
 pub(super) const TEXTURIZER: &str = "texture.texturizer";
 /// The Rough Pastels effect (Effect › Artistic › Rough Pastels…).
 pub(super) const ROUGH_PASTELS: &str = "artistic.roughPastels";
+
+/// Does effect `id` have Load Texture…? Its `texturePath` row is the dialog's and no parameter of the effect: any other
+/// effect's `texturePath` (a plug-in's) is a parameter like its others.
+pub(crate) fn loads_texture(id: &str) -> bool {
+    matches!(id, GLASS | TEXTURIZER | ROUGH_PASTELS)
+}
+
 /// The Transform effect (Effect › Distort & Transform › Transform…).
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).
@@ -185,11 +206,12 @@ pub(crate) fn heading(cx: &EffectCx) -> String {
 }
 
 /// The effect's name in the UI language as the Effect menu shows it ([`crate::i18n::effect_name`]).
-/// A plug-in effect's name is shown as it is.
+/// A plug-in effect's name is the plug-in's in the UI language
+/// ([`super::plugin::effect_name`]).
 pub(crate) fn label(id: &str) -> String {
     let name = vectorcraft_effects::effect_info(id).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_else(|| id.to_string());
     if vectorcraft_plugins::effect::plugin_id(id).is_some() {
-        return name;
+        return super::plugin::effect_name(id).unwrap_or(name);
     }
     crate::i18n::effect_name(crate::i18n::current(), id).unwrap_or(name)
 }
@@ -313,6 +335,8 @@ mod tests {
 
     #[test]
     fn gallery_cutout_setting_uses_its_localized_label() {
+        // The Japanese pass measures Cutout in one frame and clicks it in a later one.
+        crate::testing::wait_for_cjk_fonts();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
         let mut shown_labels = Vec::new();
         for (language, expected) in [("en", "Levels"), ("de", "Stufen"), ("ja", "レベル数")] {

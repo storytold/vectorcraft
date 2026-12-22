@@ -18,11 +18,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, Rect};
+use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
-use vectorcraft_geom::{FillRule, PathData, Rect};
-use vectorcraft_pathops::{self as po, PathfinderOp};
 
 use crate::reshape::SymbolNodes;
 
@@ -350,7 +350,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
 fn reshaped(src: &Node, n: &Node, doc: Option<&Document>) -> Node {
     let mut m = src.clone();
     if let Some((path, rule)) = geometry(src) {
-        let bounds = vectorcraft_geom::Shape::bounding_box(&path.to_bezpath());
+        let bounds = path.bounds().unwrap_or_default();
         let (g, carry) =
             crate::apply_geometry_carrying(&n.appearance.effects, &path, bounds, &crate::GeomContext { doc, ..crate::GeomContext::of(n) });
         m.kind = NodeKind::Path { path: g, rule, live: None, clipping: false, guide: false };
@@ -491,14 +491,12 @@ pub const PATHFINDER_MAX_OVERLAPS: usize = 16_384;
 /// Fenwick tree of counts over `n` slots, for counting the active boxes of [`within_budget`].
 struct Counts(Vec<isize>);
 
-// `isolate_lowest_one` is still unstable in Rust 1.96, and the workspace builds on 1.95 (rust-version).
-#[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
 impl Counts {
     fn add(&mut self, slot: usize, d: isize) {
         let mut i = slot + 1;
         while let Some(c) = self.0.get_mut(i) {
             *c += d;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
     }
 
@@ -507,7 +505,7 @@ impl Counts {
         let (mut i, mut s) = (end.min(self.0.len().saturating_sub(1)), 0);
         while i > 0 {
             s += self.0.get(i).copied().unwrap_or(0);
-            i -= i & i.wrapping_neg();
+            i -= i.isolate_lowest_one();
         }
         s
     }
@@ -566,13 +564,19 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect) it returns the children as they are. The swatches and patterns that live-effect
+/// each effect) it returns the children as they are, and a Trap effect with too many shapes near each
+/// other ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
+/// effects ([`crate::try_whole_effects`]). The swatches and patterns that live-effect
 /// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
+    let past_budget = || {
+        crate::note_incomplete_effect();
+        Some(source.to_vec())
+    };
     // A layer's ruler guides take no part in the operation: they stay above its result.
     let art = Node::guide_run_start(source);
     if art < source.len() {
@@ -607,7 +611,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return Some(source.to_vec()),
+            None => return past_budget(),
         }
     } else {
         source.to_vec()
@@ -619,7 +623,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 leaves(doc, c, hook, &nodes, &mut lv);
             }
             if nodes.spent() || !within_budget(&lv) {
-                return Some(source.to_vec());
+                return past_budget();
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -629,7 +633,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                     Some((l.id, crate::trap::TrapSource { path, rule, fill }))
                 })
                 .unzip();
-            let made = crate::trap::traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params));
+            let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
+                crate::note_incomplete_effect();
+                continue;
+            };
             stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(ids.get(p.from).copied().unwrap_or(NodeId(0)), p))));
             continue;
         }
@@ -647,7 +654,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
             })
             .collect();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return Some(source.to_vec());
+            return past_budget();
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
@@ -810,6 +817,14 @@ pub fn paints(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
+/// one that has a paint can, a stroke of no weight included (Rasterize's white background draws
+/// for it), and those of any visible one of a symbol instance, whose art takes them on its own
+/// fills and strokes.
+pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
+    item.visible() && (!item.paint().is_none() || matches!(n.kind, NodeKind::SymbolInstance { .. }))
+}
+
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
 fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
@@ -871,7 +886,8 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             out.extend(clip.and_then(|c| crate::clip::clip_outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
-        for c in n.children().into_iter().flatten() {
+        let stored = n.clip_paint_bounds();
+        for c in n.children().into_iter().flatten().filter(|c| stored.is_none_or(|bounds| !bounds.excludes(c.id))) {
             push(doc, c, out);
         }
     }
@@ -1073,7 +1089,12 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());
-        let target = if wrapped { m.children_mut().and_then(|ch| ch.first_mut()).map(Arc::make_mut) } else { Some(&mut m) };
+        let inner_id = wrapped.then(|| crate::reshape::painted_clip_inner(&m).map(|inner| inner.id)).flatten();
+        let target = if let Some(id) = inner_id {
+            m.children_mut().and_then(|ch| ch.iter_mut().find(|c| c.clips() && c.id == id)).map(Arc::make_mut)
+        } else {
+            Some(&mut m)
+        };
         if let Some(ch) = target.and_then(Node::children_mut) {
             let at = at.min(ch.len());
             ch.splice(at..at, below);
@@ -1166,7 +1187,7 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
         return Some(out);
     }
     let PreparedContainer { m, carry, .. } = prepare_container(Some(doc), n)?;
-    let bounds = m.geometric_bounds()?;
+    let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {

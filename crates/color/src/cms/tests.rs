@@ -9,17 +9,63 @@ fn cms_no_bpc() -> Cms {
     Cms::new(&ColorSettings { bpc: false, ..Default::default() }).unwrap()
 }
 
+#[test]
+fn os_opt_out_reconciles_only_unavailable_working_models() {
+    // Synthetic profiles stay in this test's memory. The local availability condition models
+    // clearing installed profiles without touching folders, global registries or the opt-out.
+    let rgb = IccProfile::from_bytes(Some("Reconciliation RGB".into()), &icc::builtin_rgb_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let press = GenericCmyk::new(generic::swop_like());
+    let separate = |l| press.from_lab(l, Intent::RelativeColorimetric, false);
+    let cmyk_bytes =
+        icc::encode(&icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate))
+            .unwrap();
+    let cmyk = IccProfile::from_bytes(None, &cmyk_bytes).unwrap();
+    let settings = ColorSettings {
+        rgb: rgb.name.clone(),
+        cmyk: cmyk.name.clone(),
+        intent: Intent::Saturation,
+        bpc: false,
+        rgb_policy: Policy::Convert,
+        cmyk_policy: Policy::PreserveNumbers,
+        ask_mismatch_open: true,
+        ask_mismatch_paste: true,
+        ask_missing_open: true,
+    };
+    for (keep_rgb, keep_cmyk) in [(true, true), (false, true), (true, false), (false, false)] {
+        let available = |name: &str, kind| {
+            (keep_rgb && name == rgb.name && kind == rgb.kind)
+                || (keep_cmyk && name == cmyk.name && kind == cmyk.kind)
+                || (name == SRGB && kind == ProfileKind::Rgb)
+                || (name == GENERIC_CMYK && kind == ProfileKind::Cmyk)
+        };
+        assert_eq!(reconcile_working_settings(&settings, false, available), settings, "ordinary lookup failures retain the working settings");
+        let defaults = ColorSettings::default();
+        assert_eq!(reconcile_working_settings(&defaults, true, available), defaults, "disabled startup keeps the built-in defaults");
+        let expected = ColorSettings {
+            rgb: if keep_rgb { rgb.name.clone() } else { SRGB.into() },
+            cmyk: if keep_cmyk { cmyk.name.clone() } else { GENERIC_CMYK.into() },
+            ..settings.clone()
+        };
+        let reconciled = reconcile_working_settings(&settings, true, available);
+        assert_eq!(reconciled, expected);
+        assert_eq!(reconcile_working_settings(&reconciled, true, available), expected, "repeated reconciliation preserves valid settings");
+    }
+}
+
 fn de(a: [f32; 3], b: [f32; 3]) -> f32 {
     delta_e2000(lab::srgb_to_lab(a), lab::srgb_to_lab(b))
 }
 
 #[test]
 fn intents_parse_and_name() {
-    for i in Intent::ALL {
-        assert_eq!(Intent::parse(i.id()), Some(i));
-        assert_eq!(Intent::parse(i.label()), Some(i));
-    }
+    // The id settings save and the label the menu shows both read back, in any case and spacing.
+    assert_eq!(Intent::RelativeColorimetric.id(), "relative");
+    assert_eq!(Intent::parse("relative"), Some(Intent::RelativeColorimetric));
+    assert_eq!(Intent::parse("Relative Colorimetric"), Some(Intent::RelativeColorimetric));
+    assert_eq!(Intent::parse("absolute_colorimetric"), Some(Intent::AbsoluteColorimetric));
+    assert_eq!(Intent::parse("PERCEPTUAL"), Some(Intent::Perceptual));
     assert_eq!(Intent::parse("bogus"), None);
+    assert_eq!(Intent::parse(""), None);
 }
 
 #[test]
@@ -322,21 +368,29 @@ fn bad_icc_rejected() {
     assert!(matches!(register_icc(b"not a profile", None), Err(CmsError::BadProfile(_))));
 }
 
-#[cfg(target_os = "macos")]
+/// A profile file is read and registered as its bytes are: a missing file is an I/O error naming
+/// the path, a file that is not a profile is refused as one, and a file holding a built-in
+/// profile is refused for its name.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn loads_system_cmyk_icc() {
-    let path = std::path::Path::new("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");
-    if !path.exists() {
-        return;
+fn loads_icc_files_and_refuses_bad_ones() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-color-icc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing.icc");
+    match load_icc_file(&missing) {
+        Err(CmsError::Io(e)) => assert!(e.contains("missing.icc"), "{e}"),
+        other => panic!("{other:?}"),
     }
-    let info = load_icc_file(path).unwrap();
-    assert_eq!(info.kind, ProfileKind::Cmyk);
-    assert!(profiles().iter().any(|p| p.name == info.name && !p.builtin));
-    let c = Cms::new(&ColorSettings { cmyk: info.name.clone(), ..Default::default() }).unwrap();
-    let rgb = [0.7, 0.5, 0.4];
-    let back = c.cmyk_to_srgb(c.srgb_to_cmyk(rgb, Intent::RelativeColorimetric), false);
-    assert!(de(rgb, back) < 5.0, "{back:?}");
-    assert_eq!(c.cmyk_to_srgb([0.0; 4], false).map(|v| (v * 255.0).round() as u8), [255, 255, 255]);
+    let junk = dir.join("junk.icc");
+    std::fs::write(&junk, b"not a profile").unwrap();
+    assert!(matches!(load_icc_file(&junk), Err(CmsError::BadProfile(_))));
+    let builtin = dir.join("generic.icc");
+    std::fs::write(&builtin, &*icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    match load_icc_file(&builtin) {
+        Err(CmsError::Unsupported(e)) => assert!(e.contains("built-in"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// With black-point compensation, sRGB black separates to the press's black point and that black
@@ -520,6 +574,66 @@ fn with_active_puts_settings_in_place_on_this_thread_only() {
 }
 
 #[test]
+fn with_active_keeps_its_working_settings_while_another_thread_sets_them() {
+    let before = working_settings();
+    let p3 = Arc::new(Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+    let (inside, after_other, other) = with_active(p3.clone(), || {
+        let inside = working();
+        // The same settings again, so other tests in this binary see the same values.
+        let again = before.clone();
+        let other = std::thread::spawn(move || {
+            set_active(&again).unwrap();
+            working()
+        })
+        .join()
+        .unwrap();
+        (inside, working(), other)
+    });
+    assert!(Arc::ptr_eq(&inside, &p3), "settings made from no others are their own working settings");
+    assert!(Arc::ptr_eq(&after_other, &p3), "a set_active on another thread leaves this thread's working settings");
+    assert!(!Arc::ptr_eq(&other, &p3), "the other thread has the settings it set");
+    assert_eq!(working_settings(), before, "the working settings come back after");
+    // A document's context keeps the working settings it was made from.
+    let doc = for_document(Some(DISPLAY_P3), None);
+    let (active, working) = with_active(doc, || (active_settings(), working_settings()));
+    assert_eq!(active.rgb, DISPLAY_P3, "the document's profile is active");
+    assert_eq!(working, before, "the working RGB space stays the working one");
+}
+
+#[test]
+fn repeated_document_sync_preserves_context_until_settings_or_profiles_change() {
+    const CHILD: &str = "VC_COLOR_CONTEXT_REUSE_CHILD";
+    const TEST: &str = "cms::tests::repeated_document_sync_preserves_context_until_settings_or_profiles_change";
+    if std::env::var_os(CHILD).is_none() {
+        // Active settings and profile generations are process-wide.
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    set_active(&ColorSettings::default()).unwrap();
+    assert!(use_document_profiles(Some(DISPLAY_P3), Some(DEVICE_CMYK)));
+    let first = active();
+    assert!(!use_document_profiles(Some(DISPLAY_P3), Some(DEVICE_CMYK)));
+    assert!(Arc::ptr_eq(&first, &active()), "command syncs preserve ink and proof cache identity");
+    assert!(Arc::ptr_eq(&first, &document_context(Some(DISPLAY_P3), Some(DEVICE_CMYK))), "selection reuses the active context before construction");
+    assert!(Arc::ptr_eq(&first, &for_document(Some(DISPLAY_P3), Some(DEVICE_CMYK))));
+
+    assert!(use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    let changed = active();
+    assert!(!Arc::ptr_eq(&first, &changed), "changed assignments replace the context");
+    let bytes = icc::builtin_rgb_bytes(DISPLAY_P3).unwrap();
+    let profile = register_icc(&bytes, Some("Context reuse generation".into())).unwrap();
+    assert!(!use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    let refreshed = active();
+    assert!(!Arc::ptr_eq(&changed, &refreshed), "a new profile generation invalidates the context");
+    assert_eq!(refreshed.generation, profiles_generation());
+    assert!(!use_document_profiles(Some(PROPHOTO_RGB), Some(DEVICE_CMYK)));
+    assert!(Arc::ptr_eq(&refreshed, &active()), "the refreshed context can be reused");
+    assert!(unregister_icc(&profile.name));
+}
+
+#[test]
 fn a_document_gets_the_same_context_for_the_same_profiles() {
     // Other tests load profiles meanwhile, and a load makes the contexts again: try until one pair
     // of calls sees none.
@@ -541,10 +655,10 @@ fn a_document_gets_the_same_context_for_the_same_profiles() {
 /// settings saved before the policies existed read with the default policy.
 #[test]
 fn policies_parse_and_default_in_saved_settings() {
-    for p in Policy::CMYK {
-        assert_eq!(Policy::parse(p.id()), Some(p));
-    }
+    assert_eq!(Policy::parse("preserveNumbers"), Some(Policy::PreserveNumbers));
+    assert_eq!(Policy::parse("convert"), Some(Policy::Convert));
     assert_eq!(Policy::parse("bogus"), None);
+    assert_eq!(Policy::parse("Preserve Numbers"), None, "only ids parse");
     assert!(!Policy::RGB.contains(&Policy::PreserveNumbers));
     let old: ColorSettings =
         serde_json::from_str(r#"{"rgb": "sRGB IEC61966-2.1", "cmyk": "Device CMYK (uncalibrated)", "intent": "perceptual", "bpc": false}"#).unwrap();
@@ -633,4 +747,18 @@ fn absolute_cmyk_conversion_keeps_the_absolute_appearance() {
         let d = delta_e2000(absolute(&generic, &ink), absolute(&other_generic, &moved));
         assert!(d < 2.0, "{ink:?} → {moved:?}: ΔE {d}");
     }
+}
+
+#[test]
+fn retained_sources_use_the_current_conversion_options() {
+    let source = Cms::new(&ColorSettings { cmyk: GENERIC_CMYK.into(), bpc: true, ..Default::default() }).unwrap();
+    let destination = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), bpc: false, ..Default::default() }).unwrap();
+    let retained = destination.with_source_profiles(&source);
+    let expected = Cms::new(&ColorSettings { bpc: destination.settings().bpc, ..source.settings().clone() }).unwrap();
+    let sample = Color::cmyk(0.4, 0.3, 0.2, 0.8);
+    let intent = destination.settings().intent;
+    let wanted = expected.convert_into(&destination, &sample, intent);
+    assert_ne!(wanted, source.convert_into(&destination, &sample, intent), "the fixture distinguishes changed black-point options");
+    assert_eq!(retained.convert_into(&destination, &sample, intent), wanted, "retaining profiles must not freeze conversion options");
+    assert!(retained.same_source_profile(&source, ProfileKind::Cmyk));
 }

@@ -27,7 +27,7 @@ fn click(s: &mut Session, x: f64, y: f64) -> Vec<NodeId> {
 }
 
 /// The artboard after Fit to Selected Art (which fits the selection's visual bounds).
-fn fitted(s: &mut Session) -> vectorcraft_geom::Rect {
+fn fitted(s: &mut Session) -> craft_geom::Rect {
     s.execute("artboard.fitToSelection", &json!({})).unwrap();
     s.doc().unwrap().doc.artboards[0].rect
 }
@@ -40,9 +40,10 @@ fn a_300_percent_arrowhead_grows_the_visual_bounds() {
     let plain = fitted(&mut s);
     s.execute("stroke.setAdvanced", &json!({"arrowScale": [100, 300]})).unwrap();
     let big = fitted(&mut s);
-    // The 24 pt head reaches past the end and 12 pt to each side of the line.
-    assert!(big.x1 > plain.x1 + 15.0 && big.y1 >= 212.0 && big.y0 <= 188.0, "{plain:?} → {big:?}");
-    assert_eq!(big.x0, plain.x0, "the start has no head");
+    // Extend places half of the solid triangle past the line end. Its 8 pt and
+    // 24 pt heads therefore project 4 pt and 12 pt, with the same half-width.
+    assert_eq!(plain, craft_geom::Rect::new(100.0, 196.0, 304.0, 204.0));
+    assert_eq!(big, craft_geom::Rect::new(100.0, 188.0, 312.0, 212.0));
 }
 
 #[test]
@@ -52,6 +53,9 @@ fn a_click_outside_an_outside_stroke_selects_it() {
     s.execute("paint.setFill", &json!({"none": true})).unwrap();
     s.execute("stroke.set", &json!({"weight": 20, "align": "outside"})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
+    // Object Selection by Path Only: the inside of the unfilled square takes no click of its own,
+    // so only the stroke is tested.
+    s.execute("prefs.set", &json!({"key": "objectSelectionByPathOnly", "value": true})).unwrap();
     // 0.8 × the weight outside the path: past where a centred stroke (plus the tolerance) reaches.
     assert_eq!(click(&mut s, 84.0, 200.0), [r]);
     s.execute("select.none", &json!({})).unwrap();
@@ -59,6 +63,13 @@ fn a_click_outside_an_outside_stroke_selects_it() {
     s.execute("stroke.set", &json!({"ids": [r.0], "align": "center"})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     assert!(click(&mut s, 84.0, 200.0).is_empty(), "a centred stroke doesn't reach");
+    // With it off, a click inside the unfilled square selects nothing by default, and selects the
+    // square with Select Inside Unfilled Shapes on (#9175).
+    s.execute("prefs.set", &json!({"key": "objectSelectionByPathOnly", "value": false})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(click(&mut s, 116.0, 200.0).is_empty(), "off by default");
+    s.execute("prefs.set", &json!({"key": "selectInsideUnfilledShapes", "value": true})).unwrap();
+    assert_eq!(click(&mut s, 116.0, 200.0), [r]);
 }
 
 #[test]

@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use crate::*;
 
@@ -185,8 +185,9 @@ fn set_bounds_measures_the_objects_in_an_instances_art_one_by_one() {
     // A symbol whose art is a group of a rectangle from x 0 to 10 with a 2 pt stroke and one from
     // x 3 to 10 with a 10 pt stroke, both 50 pt high, and an instance of it 100 pt down, in a group
     // when `grouped`, selected with an unstroked rectangle from x 100 to 110 when `plain`. The
-    // instance's visual box runs from (-2, 95) to (15, 155). With `own`, the art's group and the
-    // instance each have a 1 pt stroke of their own, which reaches 5 pt at its miter limit of 10.
+    // instance's visual box runs from (-2, 95) to (15, 155). With `own`, the art's group has a 20 pt
+    // miter-joined stroke of its own, which paints 10 pt past each rectangle's corners, and the
+    // instance a 1 pt stroke, which grows its box by the 5 pt it can reach at its miter limit of 10.
     let selection = |grouped: bool, plain: bool, own: bool| {
         let mut d = Document::new(400.0, 400.0);
         let stroked = |d: &mut Document, x0: f64, weight: f64| {
@@ -199,7 +200,7 @@ fn set_bounds_measures_the_objects_in_an_instances_art_one_by_one() {
         let mut art = Node::group(d.alloc_id(), vec![Arc::new(stroked(&mut d, 0.0, 2.0)), Arc::new(stroked(&mut d, 3.0, 10.0))]);
         let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mixed".into(), xf: Affine::translate((0.0, 100.0)) });
         if own {
-            *art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            *art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
             *instance.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         }
         d.symbols.push(Symbol { dynamic: false, name: "Mixed".into(), art: Arc::new(art) });
@@ -221,8 +222,8 @@ fn set_bounds_measures_the_objects_in_an_instances_art_one_by_one() {
     // With the unstroked rectangle, the visual box runs from (-2, 95) to (110, 155). Set to 224 wide
     // from its left edge, it is 224 wide and its left edge stays at -2, with strokes kept or
     // scaling, and with the instance in a group. The instance alone set to 37 wide is 37 wide. With
-    // the strokes of their own, which paint around each rectangle, the visual box runs from
-    // (-12, 85) to (110, 165): set to 224 wide, it is 224 wide and its left edge stays at -12.
+    // the strokes of their own, the visual box runs from (-15, 85) to (110, 165): set to 224 wide,
+    // it is 224 wide and its left edge stays at -15.
     let mut wrong = vec![];
     for (grouped, plain, own, width, strokes) in [
         (false, true, false, 224.0, false),
@@ -233,7 +234,7 @@ fn set_bounds_measures_the_objects_in_an_instances_art_one_by_one() {
         (false, true, true, 224.0, true),
     ] {
         let (mut s, ids) = selection(grouped, plain, own);
-        let (left, top, bottom) = if own { (-12.0, 85.0, 165.0) } else { (-2.0, 95.0, 155.0) };
+        let (left, top, bottom) = if own { (-15.0, 85.0, 165.0) } else { (-2.0, 95.0, 155.0) };
         let before = s.transform_bounds(&ids);
         if !close(before, Rect::new(left, top, if plain { 110.0 } else { 15.0 }, bottom)) {
             wrong.push(format!("grouped {grouped}, plain {plain}, own {own}, before: {before:?}"));
@@ -286,28 +287,33 @@ fn set_bounds_measures_an_instance_as_one_object_past_4096_objects_in_its_art() 
 }
 
 #[test]
-fn set_bounds_measures_a_turned_instance_by_the_box_around_its_turned_art_box() {
-    // A symbol whose art is a filled circle of radius 10 around the origin, and an instance of it
-    // turned 30° at (100, 100) whose bounding box stands square to the page: the box around the
-    // art's 20 × 20 box turned 30°, 27.32 wide. Set to 40 wide from its left edge, it is 40 wide.
+fn set_bounds_measures_a_turned_instance_by_its_placed_outline() {
+    // The placed curve gives the width of a turned circle. The corners of its cached
+    // unturned box extend beyond the curve when measured in page axes.
     let mut d = Document::new(400.0, 400.0);
     let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    let circle = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), filled);
+    let mut path = shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0));
+    let circle = Node::path(d.alloc_id(), path.clone(), filled);
     d.symbols.push(Symbol { dynamic: false, name: "Disc".into(), art: Arc::new(circle) });
     let xf = Affine::translate((100.0, 100.0)) * Affine::rotate(30f64.to_radians());
+    let cached = xf.transform_rect_bbox(path.bounds().unwrap());
+    path.transform(xf);
+    let drawn = path.bounds().unwrap();
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Disc".into(), xf });
     let (layer, id) = (d.layers[0].id, instance.id);
     d.insert(Some(layer), 0, instance).unwrap();
-    let mut s = Session::new();
-    s.add_document(d, None);
-    run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
-    run(&mut s, "select.set", json!({"ids": [id.0]}));
-    let before = s.transform_bounds(&[id]).unwrap();
-    let turned = 20.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
-    assert!((before.width() - turned).abs() < 1e-9, "{before:?}");
-    run(&mut s, "object.setBounds", json!({"width": 40, "reference": 0}));
-    let after = s.transform_bounds(&[id]).unwrap();
-    assert!((after.width() - 40.0).abs() < 1e-9 && (after.x0 - before.x0).abs() < 1e-9, "{before:?} {after:?}");
+    for (basis, strokes) in [("box", false), ("box", true), ("page", false), ("page", true)] {
+        let mut s = Session::new();
+        s.add_document(d.clone(), None);
+        run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let before = s.transform_bounds(&[id]).unwrap();
+        assert!(close(Some(before), drawn), "{basis}, strokes {strokes}: {before:?}");
+        assert!(cached.width() > before.width(), "{cached:?} vs {before:?}");
+        run(&mut s, "object.setBounds", json!({"width": 40, "reference": 0, "basis": basis, "strokes": strokes}));
+        let after = s.transform_bounds(&[id]).unwrap();
+        assert!((after.width() - 40.0).abs() < 1e-9 && (after.x0 - before.x0).abs() < 1e-9, "{basis}, strokes {strokes}: {before:?} {after:?}");
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -30,6 +30,7 @@ mod import_layers;
 mod import_lines;
 mod import_options;
 mod import_overprint;
+pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
@@ -298,6 +299,24 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
     let l = leaves(&out);
     assert_eq!(l.len(), 1, "the nib's art");
     assert!(close(l[0].geometric_bounds().unwrap(), Rect::new(-15.0, 30.0, 5.0, 70.0), 0.01), "{:?}", l[0].geometric_bounds());
+}
+
+#[test]
+fn an_instance_whose_character_strokes_reach_the_page_is_written() {
+    // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
+    // past the glyphs. The type's box ends 6 pt left of the page.
+    let mut d = doc(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
+    let place =
+        |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((x, 60.0)) * Affine::scale(10.0) });
+    for (gap, written) in [(6.0, true), (100.0, false)] {
+        let mut d = d.clone();
+        add(&mut d, place(-10.0 * right - gap));
+        assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "{gap} pt left of the page");
+    }
 }
 
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
@@ -580,7 +599,7 @@ fn roundtrip_stroke_params_merge_fill_and_stroke() {
 #[test]
 fn roundtrip_open_path_and_even_odd() {
     let mut d = doc(200.0, 200.0);
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, 10.0));
     bp.curve_to((50.0, 0.0), (80.0, 100.0), (150.0, 60.0));
     add(&mut d, Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0)));
@@ -604,7 +623,7 @@ fn roundtrip_open_path_and_even_odd() {
 trait Exact {
     fn bounding_box_exact(&self) -> Rect;
 }
-impl Exact for vectorcraft_geom::BezPath {
+impl Exact for craft_geom::BezPath {
     fn bounding_box_exact(&self) -> Rect {
         kurbo::Shape::bounding_box(self)
     }
@@ -642,7 +661,7 @@ fn gradients_exported_as_shadings_and_reimported() {
 #[test]
 fn smooth_revolve_exports_axial_vector_shading_without_images_and_keeps_the_source_live() {
     let mut d = doc(200.0, 200.0);
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
+    let bp = craft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
     let mut n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance.effects.push(vectorcraft_doc::Effect {
         id: "threeD.revolve".into(),
@@ -698,7 +717,7 @@ fn objects_outside_artboard_are_culled() {
 
 /// A line from (10, `y`) to (90, `y`).
 fn line(y: f64) -> PathData {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, y));
     bp.line_to((90.0, y));
     PathData::from_bezpath(&bp)
@@ -854,7 +873,7 @@ fn text_exported_as_outlines() {
     let l = leaves(&r.document);
     assert!(!l.is_empty());
     assert!(l.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
-    let b = l.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.geometric_bounds())).unwrap();
+    let b = l.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds())).unwrap();
     assert!(b.x0 >= 9.0 && b.x1 < 120.0 && b.y1 <= 56.0 && b.y0 > 25.0, "{b:?}");
 }
 
@@ -1308,8 +1327,10 @@ fn stroke_alignment_and_arrowheads_export() {
         }
     });
     assert!(widths.iter().any(|w| (w - 12.0).abs() < 1e-3), "inside stroke doubled and clipped: {widths:?}");
-    // The arrowhead is an extra filled object.
-    assert!(leaves(&out).len() >= 3);
+    // The arrowed line is one filled object, its head higher than its 2 pt line.
+    let filled = |n: &&Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none()));
+    let boxes: Vec<Rect> = leaves(&out).into_iter().filter(filled).filter_map(Node::geometric_bounds).collect();
+    assert!(matches!(boxes[..], [b] if b.height() > 4.0 && b.x0 < 11.0 && b.x1 > 149.0), "{boxes:?}");
 }
 
 #[test]

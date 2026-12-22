@@ -19,17 +19,19 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout::{RowAlign, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
-use super::export_for_screens::{drop_unread_screen_settings, editable_row, folders};
+use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
 use super::{form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -51,10 +53,6 @@ pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 14] = [
     ("AI", "ai", None, false),
     ("VectorCraft", "vectorcraft", None, false),
 ];
-/// The labels of [`FORMATS`], in order.
-pub(crate) const FORMAT_LABELS: [&str; 14] =
-    ["PNG", "PNG 8", "JPG 100", "JPG 80", "JPG 50", "WebP", "GIF", "TIFF", "SVG", "PDF", "PDF Print", "EPS", "AI", "VectorCraft"];
-
 /// The printer's marks a PDF Print row writes: trim marks, registration targets, colour bars and
 /// page information.
 pub(crate) fn print_marks() -> Value {
@@ -152,25 +150,31 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
 }
 
 /// The row that names a format preset being saved (Save Preset… in the ☰ menu) → Save, once a name
-/// is typed and Save is pressed. Cancel drops `__savePreset`.
-pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
+/// is typed and Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
+/// keyboard focus; `focus` clears once the field has it.
+pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut bool) -> Option<PresetPick> {
     if !fields.contains_key("__savePreset") {
         return None;
     }
-    let typed = text(fields, "__savePreset").to_string();
-    let (mut edited, mut pick, mut cancel) = (None, None, false);
+    let mut typed = text(fields, "__savePreset").to_string();
+    let (mut pick, mut cancel) = (None, false);
     Row::new().show(ui, |ui, _| {
         Text::new(tl!("Name:")).shade(Shade::Muted).show(ui);
-        edited = TextField::new(tl!("Name:"), Bind::given(typed.clone())).id_salt("efs-save-preset").show(ui).value().cloned();
+        let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
+        if *focus {
+            field = field.request_focus(FocusRequest::Take);
+        }
+        let shown = field.show(ui);
+        if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
+            *focus = false;
+        }
         let name = typed.trim();
         if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
             pick = Some(PresetPick::Save(name.to_string()));
         }
         cancel |= Button::new(tl!("Cancel")).show(ui).clicked();
     });
-    if let Some(name) = edited {
-        fields.insert("__savePreset".into(), json!(name));
-    }
+    fields.insert("__savePreset".into(), json!(typed));
     if cancel {
         fields.remove("__savePreset");
     }
@@ -215,10 +219,10 @@ pub(crate) fn export_preset(app: &mut VectorcraftApp, name: &str, then: impl FnO
 }
 
 /// The file name Export Preset… suggests for preset `name`: the name made safe as a file name, as
-/// Export Library… makes a library's (`library::file_stem_for`), with the `.vcexportpresets`
-/// extension.
+/// Export Library… makes a library's (`library::file_stem_for`), followed by today's date and
+/// the `.vcexportpresets` extension.
 pub(crate) fn preset_file_name(name: &str) -> String {
-    format!("{}.{}", vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
+    crate::io::dated_settings_filename(&vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
 }
 
 /// `list` (the rows of `document.exportPresets.list`) made the rows for the saved presets `saved`:
@@ -245,10 +249,9 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
     let name = text(fields, "exportPreset").to_string();
     let preset = presets.iter().find(|p| p["name"] == name.as_str()).cloned();
     match preset {
-        Some(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        Some(preset) => apply_preset(fields, &preset).inspect_err(|_| {
+            fields.insert("exportPreset".into(), json!(""));
+        }),
         None => {
             fields.insert("exportPreset".into(), json!(""));
             if name.is_empty() { Ok(()) } else { Err(format!("no export preset `{name}` (see document.exportPresets.list)")) }
@@ -260,10 +263,7 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
 /// preset's keys that the dialog does not show (a file name pattern, Full Document, a folder).
 pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Value>, pick: PresetPick) {
     let done = match pick {
-        PresetPick::Apply(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        PresetPick::Apply(preset) => apply_preset(fields, &preset),
         // The name as saved (trimmed and capped).
         PresetPick::Save(name) => {
             let applied = text(fields, "exportPreset");
@@ -279,6 +279,13 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
             settings.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
             settings.insert("prefix".into(), json!(text(fields, "prefix")));
+            if fields.contains_key("name") {
+                for key in NAMING_KEYS {
+                    if let Some(value) = fields.get(key) {
+                        settings.insert(key.into(), value.clone());
+                    }
+                }
+            }
             settings.insert("folders".into(), json!(folders(fields)));
             for key in ["includeBleed", "includeArtboardFill"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
@@ -302,10 +309,17 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
 }
 
 /// Set the dialog's `fields` to format preset `preset` (`{name, settings}`): its rows (or the mobile
-/// or density rows it names), their settings, the prefix and the sub-folders; what it doesn't name
-/// keeps the dialog's value.
-pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
+/// or density rows it names), their settings, the prefix and the sub-folders. A preset that
+/// replaces the filename pattern also supplies its naming defaults.
+pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> Result<(), String> {
     let st = &preset["settings"];
+    let mut naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
+    if naming.get("name").is_some_and(Value::is_null) {
+        naming.insert("name".into(), json!(""));
+    }
+    if fields.contains_key("name") {
+        fileio::validate_screen_naming(&Value::Object(naming.clone())).map_err(|error| error.to_string())?;
+    }
     if let Some(rows) = st["formats"].as_array() {
         fields.insert("formats".into(), json!(rows.iter().filter(|r| r.is_object()).map(editable_row).collect::<Vec<_>>()));
         fields.insert("preset".into(), json!(""));
@@ -338,12 +352,21 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
     if let Some(prefix) = st["prefix"].as_str() {
         fields.insert("prefix".into(), json!(prefix));
     }
+    if fields.contains_key("name") {
+        if naming.contains_key("name") {
+            for key in NAMING_KEYS {
+                fields.remove(key);
+            }
+        }
+        fields.extend(naming);
+    }
     for key in ["includeBleed", "includeArtboardFill"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
     }
     fields.insert("exportPreset".into(), json!(preset["name"]));
+    Ok(())
 }
 
 /// The dialog's format presets menu, drawn in the Formats row over the dialog's fields.
@@ -358,16 +381,27 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
-    let formats: Vec<Entry<usize>> = FORMAT_LABELS.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
+    let formats: Vec<Entry<usize>> = FORMATS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _, _, print))| {
+            if *print {
+                // This describes the choice. A saved PDF row can have its own marks.
+                Entry::new(i, tl!("PDF Print (adds printer's marks when chosen)")).closed_label(*label)
+            } else {
+                Entry::new(i, *label)
+            }
+        })
+        .collect();
     let (mut edited, mut add, mut open_settings) = (false, false, false);
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
     let shown = Stack::new().show(ui, |ui, _| {
-        // The buttons end at the right edge; a column too narrow for them puts them on more lines.
-        Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
-            Text::new(tl!("Formats:")).shade(Shade::Muted).show(ui);
-            Row::new().wrap(true).show(ui, |ui, _| {
+        // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
+        // them on more lines.
+        Field::new(tl!("Formats:")).id_salt("efs-formats").show(ui, |ui, _| {
+            Row::new().fill_width().wrap(true).align(RowAlign::End).show(ui, |ui, _| {
                 for (id, label) in PLATFORMS {
                     if Button::new(tl!(label)).selected(preset == id).id_salt(id).show(ui).clicked() {
                         platform = Some(id);
@@ -389,7 +423,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                 let raster = row["format"].as_str().and_then(fileio::format).is_none_or(|f| f.raster);
                 let scale = row["scale"].as_str().unwrap_or("1x").to_string();
                 let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes).id_salt(("efs-scale", i)).enabled(raster).show(ui);
-                if let Some(s) = typed.edit.value().filter(|s| **s != scale) {
+                if let Some(s) = typed.edit.events.committed().filter(|s| **s != scale) {
                     // The suffix follows the size while it is the automatic one.
                     let auto = |text: &str| ScreenSize::parse(text).map(ScreenSize::suffix);
                     if row["suffix"].as_str().is_none_or(|x| Some(x.to_string()) == auto(&scale))
@@ -402,7 +436,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                 }
                 let suffix = row["suffix"].as_str().unwrap_or_default().to_string();
                 let typed = TextField::new(tl!("Suffix"), Bind::given(suffix.clone())).id_salt(("efs-suffix", i)).show(ui);
-                if let Some(s) = typed.value().filter(|s| **s != suffix) {
+                if let Some(s) = typed.events.committed().filter(|s| **s != suffix) {
                     put(row, "suffix", json!(s));
                     edited = true;
                 }
@@ -414,7 +448,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                     .placeholder(format.to_uppercase())
                     .id_salt(("efs-fmt", i))
                     .show(ui);
-                if let Some((_, f, q, print)) = picked.value().and_then(|at| FORMATS.get(*at)) {
+                if let Some((_, f, q, print)) = picked.events.committed().and_then(|at| FORMATS.get(*at)) {
                     put(row, "format", json!(f));
                     if let Some(o) = row.as_object_mut() {
                         match q {
@@ -444,15 +478,8 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     if open_settings {
         fields.insert("__settings".into(), json!(first));
     }
-    if let Some(id) = platform
-        && let Some(preset_rows) = fileio::screen_preset_rows(id)
-    {
-        rows = preset_rows;
-        fields.insert("subfolders".into(), json!(true));
-        fields.insert("subfolderBy".into(), json!("scale"));
-        fields.remove("__itemFolders");
-        fields.insert("formats".into(), json!(rows));
-        fields.insert("preset".into(), json!(id));
+    if let Some(rows_of) = platform.and_then(|id| apply_platform(fields, id)) {
+        rows = rows_of;
     }
     if let Some(i) = remove.filter(|i| *i < rows.len()) {
         rows.remove(i);
@@ -478,6 +505,20 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     }
     shown.output
 }
+
+/// Sets `fields` to the rows of platform preset `id` (`mobile` or `density`), as the iOS and Android buttons do:
+/// those rows, sub-folders by scale, and `preset` set to `id` → the rows, or `None` (nothing changed) when `id` is not
+/// a platform preset.
+pub(crate) fn apply_platform(fields: &mut Map<String, Value>, id: &str) -> Option<Vec<Value>> {
+    let rows = fileio::screen_preset_rows(id)?;
+    fields.insert("subfolders".into(), json!(true));
+    fields.insert("subfolderBy".into(), json!("scale"));
+    fields.remove("__itemFolders");
+    fields.insert("formats".into(), json!(rows));
+    fields.insert("preset".into(), json!(id));
+    Some(rows)
+}
+
 /// The format Format Settings opens on for format rows `rows`: the first row's format when it has
 /// settings of its own, else PNG. Row spellings (`jpeg`, `tif`) give the canonical id.
 pub(crate) fn settings_format(rows: &[Value]) -> &'static str {
@@ -499,7 +540,7 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     let mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
     let params = match id {
-        "svg" => svg_options::svg_params(true, tiny),
+        "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
         "pdf" => Vec::new(),
         _ => png_options::raster_params(id, true, None),
     };
@@ -513,7 +554,7 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
         Text::new(tl!("Format Settings")).show(ui);
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Format:")).shade(Shade::Muted).show(ui);
-            if let Some(f) = Select::new(tl!("Format:"), Bind::given(id), &formats).id_salt("efs-settings-format").show(ui).value() {
+            if let Some(f) = Select::new(tl!("Format:"), Bind::given(id), &formats).id_salt("efs-settings-format").show(ui).events.committed() {
                 switch = Some(*f);
             }
         });
@@ -521,7 +562,9 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
             Row::new().show(ui, |ui, _| {
                 Text::new(tl!("PDF Preset:")).shade(Shade::Muted).show(ui);
                 let current = mine.get("preset").and_then(Value::as_str).unwrap_or_default().to_string();
-                if let Some(p) = Select::new(tl!("PDF Preset:"), Bind::given(current), &pdf_presets).id_salt("efs-pdf-preset").show(ui).value() {
+                if let Some(p) =
+                    Select::new(tl!("PDF Preset:"), Bind::given(current), &pdf_presets).id_salt("efs-pdf-preset").show(ui).events.committed()
+                {
                     let mut next = mine.clone();
                     next.insert("preset".into(), json!(p));
                     changed = Some(next);
@@ -554,6 +597,211 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn export_panel() -> Panel {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.services.download = Some(Box::new(|_, _| Ok(())));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1000.0));
+        panel.app().run("file.exportForScreens", json!({})).unwrap();
+        panel.frame();
+        panel
+    }
+
+    fn fields(panel: &Panel) -> Value {
+        super::super::tests_export::fields(&panel.app())
+    }
+
+    fn set(panel: &Panel, key: &str, value: Value) {
+        super::super::tests_export::set(&mut panel.app(), key, value);
+    }
+
+    /// "Formats:" stands on the line of the platform buttons after it.
+    #[test]
+    fn the_formats_label_is_centered_on_its_buttons() {
+        let panel = export_panel();
+        let (label, button) = (panel.painted("Formats:")[0], panel.rect_role("iOS", Role::BUTTON));
+        assert!((label.center().y - button.center().y).abs() <= 1.5, "the label {label:?}, the button {button:?}");
+    }
+
+    #[test]
+    fn print_pdf_choice_explains_its_defaults_and_does_not_describe_custom_marks_as_enabled() {
+        let mut panel = export_panel();
+        let label = "PDF Print (adds printer's marks when chosen)";
+        let row = json!({"format": "pdf", "scale": "1x", "suffix": ""});
+        set(&panel, "formats", json!([row]));
+
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION));
+        panel.click_role(label, Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0]["marks"], print_marks());
+        assert_eq!(fields(&panel)["formats"][0]["suffix"], "-print");
+
+        let custom = json!({
+            "format": "pdf", "scale": "1x", "suffix": "-custom",
+            "marks": {"trim": false, "registration": false, "colorBars": false, "pageInfo": false},
+        });
+        set(&panel, "formats", json!([custom.clone()]));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some(label));
+        assert_eq!(fields(&panel)["formats"][0], custom, "reading the choice leaves all four marks off");
+        panel.click_role("Format", Role::COMBO_BOX);
+        panel.click_role("PDF", Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0], json!({"format": "pdf", "scale": "1x", "suffix": "-custom"}));
+    }
+
+    #[test]
+    fn asset_export_offers_the_same_explanation_in_its_format_picker() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("assets.add", json!({"ids": [rect["id"]]})).unwrap();
+        // A populated panel places settings above the footer. The picker reveals the current PDF
+        // row on open, where plain PDF and PDF Print are next to each other.
+        app.run("assets.settings.set", json!({"formats": [{"format": "pdf", "scale": "1x", "suffix": ""}]})).unwrap();
+        let mut panel = Panel::new(app, crate::panels::asset_export::show);
+        panel.room(egui::vec2(420.0, 1000.0));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PDF"));
+
+        let print = "PDF Print (adds printer's marks when chosen)";
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION), "the format picker opens on the plain PDF row");
+        panel.click_role(print, Role::LIST_BOX_OPTION);
+        let settings = panel.app().run("document.exportSettings", json!({})).unwrap();
+        assert_eq!(settings["settings"]["formats"][0]["marks"], print_marks());
+    }
+
+    #[test]
+    fn cancelled_format_choices_preserve_the_complete_row_and_preset() {
+        for row in [
+            json!({"format": "pdf", "marks": print_marks(), "scale": "1x", "suffix": "-print"}),
+            json!({"format": "jpg", "quality": 100, "scale": "1x", "suffix": ""}),
+        ] {
+            let mut panel = export_panel();
+            set(&panel, "formats", json!([row]));
+            set(&panel, "preset", json!("mobile"));
+            let before = fields(&panel);
+            let document = panel.app().session.active().unwrap().doc.clone();
+            let undo = panel.app().session.active().unwrap().history.undo.len();
+            panel.click_role("Format", Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(fields(&panel), before, "Escape retains quality, marks, suffix and the applied platform preset");
+            panel.click_role("Format", Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            let after = fields(&panel);
+            assert_eq!(after["preset"], "");
+            assert_eq!(after["formats"][0]["suffix"], before["formats"][0]["suffix"]);
+            if before["formats"][0]["format"] == "pdf" {
+                assert_eq!(after["formats"][0]["format"], "eps");
+                assert!(after["formats"][0].get("marks").is_none());
+            } else {
+                assert_eq!(after["formats"][0]["format"], "jpg");
+                assert_eq!(after["formats"][0]["quality"], 80);
+            }
+            assert_eq!(panel.app().session.active().unwrap().doc, document);
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn cancelled_scale_suffix_and_preset_name_typing_keep_the_opening_values() {
+        for (label, role, key, typed) in [
+            ("Scale", Role::COMBO_BOX, "scale", "2x"),
+            ("Suffix", Role::TEXT_INPUT, "suffix", "-new"),
+            ("Name:", Role::TEXT_INPUT, "__savePreset", "Changed"),
+        ] {
+            let mut panel = export_panel();
+            set(&panel, "formats", json!([{"format": "png", "scale": "1x", "suffix": ""}]));
+            set(&panel, "preset", json!("mobile"));
+            if key == "__savePreset" {
+                set(&panel, key, json!("Original"));
+            }
+            let before = fields(&panel);
+            panel.click_role(label, role);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(Key::Escape, Modifiers::NONE);
+            if key == "scale" {
+                assert_eq!(fields(&panel), before, "Escape discards the Scale choice and its side effects");
+            } else {
+                assert!(fields(&panel).is_null(), "Escape from {label} cancels the current export dialog");
+                panel.app().run("file.exportForScreens", json!({})).unwrap();
+                panel.frame();
+                set(&panel, "formats", before["formats"].clone());
+                set(&panel, "preset", before["preset"].clone());
+                if key == "__savePreset" {
+                    set(&panel, key, before[key].clone());
+                }
+            }
+            assert!(panel.app().session.prefs.screen_export_presets.is_empty(), "Escape never saves a preset");
+            panel.click_role(label, role);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(Key::Tab, Modifiers::NONE);
+            let after = fields(&panel);
+            if key == "__savePreset" {
+                assert_eq!(after[key], typed);
+            } else {
+                assert_eq!(after["formats"][0][key], typed);
+                assert_eq!(after["preset"], "");
+                if key == "scale" {
+                    assert_eq!(after["formats"][0]["suffix"], "@2x");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_settings_format_and_pdf_preset_choices_keep_all_options() {
+        for pdf in [false, true] {
+            let mut panel = export_panel();
+            let presets = fileio::pdf::presets(&panel.app().session);
+            assert!(presets.len() > 1);
+            set(&panel, "settings", json!({"png": {"dpi": 144}, "pdf": {"preset": presets[0]}}));
+            set(&panel, "__settings", json!(if pdf { "pdf" } else { "png" }));
+            let before = fields(&panel);
+            let label = if pdf { "PDF Preset:" } else { "Format:" };
+            panel.click_role(label, Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(fields(&panel), before);
+            panel.click_role(label, Role::COMBO_BOX);
+            panel.key(Key::ArrowDown, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            let after = fields(&panel);
+            if pdf {
+                assert_eq!(after["settings"]["pdf"]["preset"], presets[1]);
+                assert_eq!(after["__settings"], "pdf");
+            } else {
+                assert_eq!(after["__settings"], "png8");
+                assert_eq!(after["settings"], before["settings"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_preset_name_can_be_saved_by_a_direct_click_without_tab() {
+        let mut panel = export_panel();
+        set(&panel, "__savePreset", json!(""));
+        panel.click_role("Name:", Role::TEXT_INPUT);
+        panel.type_text("Fleet");
+        assert!(panel.enabled("Save"), "typing a name enables Save before the field loses focus");
+        panel.click("Save");
+        panel.frame();
+        assert!(fields(&panel).get("__savePreset").is_none());
+        assert_eq!(fields(&panel)["exportPreset"], "Fleet");
+        let formats = fields(&panel)["formats"].clone();
+        let app = panel.app();
+        let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Fleet").expect("Save uses the name just typed");
+        assert_eq!(saved.settings["formats"], formats);
+    }
 
     #[test]
     fn the_browser_preset_picker_routes_by_content_without_opening_drawings() {
@@ -584,5 +832,26 @@ mod tests {
         assert_eq!(picked(&mut app, "different-extension.svg", bytes), Ok(vec!["Fleet".to_string()]));
         assert_eq!(app.ui.status, "Imported export presets: Fleet");
         assert_eq!(app.session.active().unwrap().uid, document);
+    }
+
+    /// With the framework's comfortable gaps between items on a line and between stacked rows, the options column keeps
+    /// the room its rows need: the Save Preset name field stands above the dialog's file count, and a click in it
+    /// takes the typed name.
+    #[test]
+    fn the_preset_name_field_stays_reachable_with_the_comfortable_gaps() {
+        crate::theme::with_comfortable_gaps(|| {
+            let mut panel = export_panel();
+            set(&panel, "__savePreset", json!(""));
+            panel.frame();
+            let name = panel.rect_role("Name:", Role::TEXT_INPUT);
+            let count = panel.rect("Selected: 1, Total number of files to export: 1");
+            assert!(name.bottom() <= count.top(), "the name field {name:?} stands above the file count {count:?}");
+            panel.click_role("Name:", Role::TEXT_INPUT);
+            panel.type_text("Fleet");
+            assert!(panel.enabled("Save"), "a click in the name field takes the typed name");
+            panel.click("Save");
+            panel.frame();
+            assert_eq!(fields(&panel)["exportPreset"], "Fleet");
+        });
     }
 }

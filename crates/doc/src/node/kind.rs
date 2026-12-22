@@ -63,7 +63,8 @@ pub enum NodeKind {
         /// Boxed: few paths are live shapes, and the shape is larger than the rest of the variant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         live: Option<Box<LiveShape>>,
-        /// This path acts as a clipping path inside a clip group.
+        /// This path is marked as the clipping path of the clip group or clipping layer that holds
+        /// it ([`Node::is_clipping_path`]).
         #[serde(default, skip_serializing_if = "crate::skip::is_default")]
         clipping: bool,
         /// Guide (non-printing) path.
@@ -126,9 +127,13 @@ pub enum NodeKind {
     /// screen only. It is always a direct child of a layer or sublayer, above the layer's other
     /// children, and has no bounds.
     RulerGuide {
-        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`.
+        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`, or an angled
+        /// one ([`crate::Guide::angle`]).
         vertical: bool,
         pos: f64,
+        /// The angle of a guide that is not vertical, as [`crate::Guide::angle`].
+        #[serde(default, skip_serializing_if = "crate::guides::level")]
+        angle: f64,
         /// The [`crate::Artboard::id`] of the artboard it runs across; None: across the canvas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artboard: Option<u32>,
@@ -141,15 +146,16 @@ pub enum NodeKind {
 /// straight from the file. Otherwise (hand-written files, values whose keys are sorted) the
 /// fields before `type` are buffered, and only those.
 pub use kind_de::{MAX_BUFFERED_VALUES, with_buffered_value_budget};
+pub(crate) use kind_de::{TaggedKind, deserialize_tagged_kind};
 
 mod kind_de {
     use std::fmt;
     use std::sync::Arc;
 
-    use serde::de::value::{MapAccessDeserializer, StringDeserializer};
+    use craft_geom::{Affine, FillRule, PathData};
+    use serde::de::value::{BorrowedStrDeserializer, MapAccessDeserializer, StrDeserializer, StringDeserializer};
     use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, VariantAccess, Visitor};
     use serde::{Deserialize, forward_to_deserialize_any};
-    use vectorcraft_geom::{Affine, FillRule, PathData};
 
     use super::{LayerColor, LiveShape, Node, NodeKind, yes};
     use crate::live::{BlendSpec, EnvelopeKind, GradientMesh};
@@ -230,31 +236,47 @@ mod kind_de {
             vertical: bool,
             pos: f64,
             #[serde(default)]
+            angle: f64,
+            #[serde(default)]
             artboard: Option<u32>,
         },
     }
 
     impl<'de> Deserialize<'de> for NodeKind {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            d.deserialize_map(KindVisitor)
+            deserialize_tagged_kind(d)
         }
     }
 
-    struct KindVisitor;
+    pub(crate) trait TaggedKind: Sized {
+        fn read_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error>;
+    }
 
-    impl<'de> Visitor<'de> for KindVisitor {
-        type Value = NodeKind;
+    impl TaggedKind for NodeKind {
+        fn read_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            KindDef::deserialize(d)
+        }
+    }
+
+    pub(crate) fn deserialize_tagged_kind<'de, D: Deserializer<'de>, T: TaggedKind>(d: D) -> Result<T, D::Error> {
+        d.deserialize_map(KindVisitor(std::marker::PhantomData))
+    }
+
+    struct KindVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: TaggedKind> Visitor<'de> for KindVisitor<T> {
+        type Value = T;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("an object kind (a map with `type`)")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<NodeKind, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
             let mut before = vec![];
             while let Some(key) = map.next_key::<String>()? {
                 if key == "type" {
                     let tag: String = map.next_value()?;
-                    return KindDef::deserialize(Tagged { tag, map: Buffered { before: before.into_iter(), value: None, map } });
+                    return T::read_kind(Tagged { tag, map: Buffered { before: before.into_iter(), value: None, map } });
                 }
                 before.push((key, map.next_value::<Counted>()?.0));
             }
@@ -393,6 +415,10 @@ mod kind_de {
             count()?;
             let mut out = serde_json::Map::new();
             while let Some(key) = map.next_key::<String>()? {
+                // A buffered object must not lose a duplicate tag when it becomes a Value map.
+                if key == "type" && out.contains_key(&key) {
+                    return Err(de::Error::duplicate_field("type"));
+                }
                 let Counted(v) = map.next_value()?;
                 out.insert(key, v);
             }
@@ -416,7 +442,7 @@ mod kind_de {
                     self.value = Some(value);
                     seed.deserialize(StringDeserializer::<A::Error>::new(key)).map(Some)
                 }
-                None => self.map.next_key_seed(seed),
+                None => self.map.next_key_seed(VariantField(seed)),
             }
         }
 
@@ -429,6 +455,39 @@ mod kind_de {
                 }
                 None => self.map.next_value_seed(seed),
             }
+        }
+    }
+
+    /// Check streamed field names before the variant can ignore them as unknown fields.
+    struct VariantField<K>(K);
+
+    impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for VariantField<K> {
+        type Value = K::Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_identifier(self)
+        }
+    }
+
+    impl<'de, K: DeserializeSeed<'de>> Visitor<'de> for VariantField<K> {
+        type Value = K::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a variant field name")
+        }
+
+        fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+            if key == "type" {
+                return Err(E::duplicate_field("type"));
+            }
+            self.0.deserialize(StrDeserializer::new(key))
+        }
+
+        fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
+            if key == "type" {
+                return Err(E::duplicate_field("type"));
+            }
+            self.0.deserialize(BorrowedStrDeserializer::new(key))
         }
     }
 

@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 log = { workspace = true }
@@ -35,5 +35,18 @@ web-time = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "fs"] }
 
+# The real path of a plug-in file once it is open (`registry::opened_path`), through
+# `GetFinalPathNameByHandleW`. Already in Cargo.lock through cap-primitives, so this adds no new
+# crate.
+[target.'cfg(windows)'.dependencies]
+winx = "0.36"
+
 [dev-dependencies]
 wat = { workspace = true }
+# The `steady` gate vectorcraft-engine's tests turn on, also when this crate is tested without
+# vectorcraft-engine (`cargo xtask ci shard`).
+vectorcraft-plugins = { path = ".", features = ["test-steady"] }
+
+[features]
+# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
+test-steady = []

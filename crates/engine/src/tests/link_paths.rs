@@ -100,6 +100,20 @@ fn places_named_from_a_share_are_not_followed_after_a_save_elsewhere() {
     assert_eq!(follow_from(link, on_share, Some(r"C:\b\poster.vectorcraft"), resolve), None);
 }
 
+#[test]
+fn capture_sources_exclude_paths_the_document_cannot_follow() {
+    let dir = Folder::new("capture-paths");
+    let mut paths = far(&dir);
+    paths.push(dir.file("local.png"));
+    let path = save_linked(&dir, &paths);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let st = s.active().unwrap();
+    let places = crate::cmd::links::link_read_places(&st.doc, crate::cmd::links::LinkBase::of(st));
+    assert_eq!(far_reads(&places), Vec::<&String>::new(), "{places:?}");
+    assert!(places.contains(&dir.file("local.png")), "local links remain capture sources: {places:?}");
+}
+
 /// The final path Windows gives a folder of the drive `Z:` mapped to `\\server\share`. The
 /// share's root folder has no trailing separator (`\\?\UNC\server\share`).
 fn on_share(folder: &str) -> Option<std::path::PathBuf> {
@@ -189,6 +203,7 @@ fn a_path_on_a_mapped_drive_is_on_the_share_behind_it() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_a_mapped_drives_share_are_followed() {
     use crate::cmd::fileio::{document_path_with, share_of};
@@ -208,6 +223,7 @@ fn links_on_a_mapped_drives_share_are_followed() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_a_drive_mapped_to_another_share_are_not_followed() {
     use crate::cmd::fileio::{document_path_on, drive_share_of, share_of};
@@ -228,6 +244,7 @@ fn links_on_a_drive_mapped_to_another_share_are_not_followed() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_the_documents_share_or_this_computer_are_followed() {
     use crate::cmd::fileio::{document_path_on, drive_share_of, share_of};
@@ -302,4 +319,45 @@ fn svg_images_on_other_computers_are_never_read() {
     let (_, seen) = touched(|| crate::cmd::fileio::import_svg(&svg, None).unwrap());
     assert_eq!(far_reads(&seen), Vec::<&String>::new());
     assert!(!seen.iter().any(|p| near(&p)), "{seen:?}");
+}
+
+/// A file packaged beside its document (`Links/a.png`) is found from a link stored as the absolute
+/// path of the computer that wrote it, on either system's separators.
+#[test]
+fn links_stored_as_absolute_paths_are_found_in_the_documents_links_folder() {
+    let dir = Folder::new("links-folder");
+    std::fs::create_dir_all(dir.0.join("Links")).unwrap();
+    std::fs::write(dir.file("Links/packaged.png"), png(8, 8, RED)).unwrap();
+    let found = [
+        r"C:\Users\someone\Work\Flyer\Links\packaged.png",
+        "/Users/someone/Work/Flyer/Links/packaged.png",
+        // A classic Mac path, which Windows' own path rules take for a URL.
+        "Disk:Work:Flyer:Links:packaged.png",
+    ];
+    let missing = [
+        r"C:\Users\someone\Work\Flyer\Links\absent.png",
+        // A URL names another computer, whatever the case of its scheme.
+        "FILE:/Users/someone/Work/Flyer/Links/packaged.png",
+        // Nor is a URL without `//` a path, with slashes or with colons.
+        "data:,old/Links/packaged.png",
+        "data:Work:Links:packaged.png",
+        "webdav:Work:Links:packaged.png",
+        "tel+data:Work:Links:packaged.png",
+    ];
+    let packaged = dir.file("Links/packaged.png");
+    // A script's image capture reads the places of the document as saved, before `document.open`
+    // rewrites a link it found: the folder is looked in for the found ones only.
+    for (stored, is_found) in found.iter().map(|p| (p, true)).chain(missing.iter().map(|p| (p, false))) {
+        let doc = save_linked(&dir, &[stored.to_string()]);
+        let saved = vectorcraft_format::load(&std::fs::read(&doc).unwrap()).unwrap();
+        let places = crate::cmd::links::link_read_places(&saved, crate::cmd::links::LinkBase::file(Some(&doc)));
+        assert_eq!(places.contains(&packaged), is_found, "{stored}: {places:?}");
+    }
+
+    let stored: Vec<String> = found.iter().chain(&missing).map(|p| p.to_string()).collect();
+    let doc = save_linked(&dir, &stored);
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": doc})).unwrap();
+    // Only the file that isn't in the folder and the URLs are missing.
+    assert_eq!(names(&r["missingLinks"]), missing, "{r}");
 }

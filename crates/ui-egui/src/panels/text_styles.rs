@@ -5,6 +5,8 @@
 //! ([`StylesPanels`]). Alt on New first asks for the style's name (`ui.newCharStyle`, `ui.newParaStyle`).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 // PLAN: the framework import paths below are assumed from the crate names; adjust to the app's re-exports.
 use craft::behavior::Selection;
@@ -81,7 +83,7 @@ pub(crate) struct StylesPanel {
 /// The styles highlighted in the panel, in the order they were picked, among the styles `listed`; a
 /// highlight made in another document is dropped. A highlight made before the panel first read one (an
 /// action from the panel menu before the list drew) is the active document's.
-fn highlighted(app: &mut VectorcraftApp, kind: Kind, listed: &[&str]) -> Vec<String> {
+fn highlighted<'a>(app: &'a mut VectorcraftApp, kind: Kind, listed: &[&str]) -> &'a [String] {
     let document = app.session.active().map(|st| st.uid);
     let panel = app.ui.text_styles.of(kind);
     if panel.document.is_some_and(|made| Some(made) != document) {
@@ -89,7 +91,7 @@ fn highlighted(app: &mut VectorcraftApp, kind: Kind, listed: &[&str]) -> Vec<Str
     }
     panel.document = document;
     panel.highlight.retain(|n| listed.contains(&n.as_str()));
-    panel.highlight.clone()
+    &panel.highlight
 }
 
 /// Highlights `names` in the panel; the first of them leads.
@@ -126,32 +128,72 @@ fn duplicate(app: &mut VectorcraftApp, kind: Kind, names: &[String]) {
     }
 }
 
-/// (name, attrs, uses) for every style, Normal first, listed once per document version.
-fn styles(app: &mut VectorcraftApp, kind: Kind) -> Vec<(String, Map<String, Value>, u64)> {
+type StyleRows = Vec<(String, Map<String, Value>, u64)>;
+
+struct DisplayRows {
+    rows: Vec<TextStyleRow>,
+    by_name: HashMap<String, u64>,
+}
+
+type DisplayCache = Option<(Weak<StyleRows>, crate::i18n::Lang, Rc<DisplayRows>)>;
+
+/// The list's display data, reused while the document style list and language are unchanged. Each kind keeps one
+/// presentation, and a weak reference keeps its source allocation identity from being reused after it is dropped.
+fn display_rows(all: &Rc<StyleRows>, kind: Kind) -> Rc<DisplayRows> {
     thread_local! {
-        static MEMO: RefCell<[Memo<Document, Value>; 2]> = RefCell::new([Memo::default(), Memo::default()]);
+        static DISPLAY: RefCell<[DisplayCache; 2]> = const { RefCell::new([None, None]) };
     }
-    let Some((doc, revision)) = app.session.active().map(|st| (st.doc.clone(), st.revision)) else { return vec![] };
+    let language = crate::i18n::current();
+    DISPLAY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entry = &mut cache[kind as usize];
+        if let Some((source, lang, rows)) = entry
+            && source.as_ptr() == Rc::as_ptr(all)
+            && *lang == language
+        {
+            return rows.clone();
+        }
+        let mut by_name = HashMap::with_capacity(all.len());
+        let rows = all
+            .iter()
+            .enumerate()
+            .map(|(i, style)| {
+                by_name.entry(style.0.clone()).or_insert(i as u64);
+                TextStyleRow::new(i as u64, super::label_or_name(&style.0, i == 0))
+            })
+            .collect();
+        let display = Rc::new(DisplayRows { rows, by_name });
+        *entry = Some((Rc::downgrade(all), language, display.clone()));
+        display
+    })
+}
+
+/// (name, attrs, uses) for every style, Normal first, listed and extracted once per document version.
+fn styles(app: &mut VectorcraftApp, kind: Kind) -> Rc<StyleRows> {
+    thread_local! {
+        static MEMO: RefCell<[Memo<Document, StyleRows>; 2]> = RefCell::new([Memo::default(), Memo::default()]);
+    }
+    let Some((doc, revision)) = app.session.active().map(|st| (st.doc.clone(), st.revision)) else { return Rc::default() };
     let list = || {
         #[cfg(test)]
         LISTED.with(|n| n.set(n.get() + 1));
-        app.session.execute(&format!("{}.list", kind.prefix()), &json!({})).unwrap_or_default()
+        let v = app.session.execute(&format!("{}.list", kind.prefix()), &json!({})).unwrap_or_default();
+        v["styles"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| {
+                        (
+                            s["name"].as_str().unwrap_or("").to_string(),
+                            s["attrs"].as_object().cloned().unwrap_or_default(),
+                            s["uses"].as_u64().unwrap_or(0),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     };
-    let v = MEMO.with(|m| m.borrow_mut()[kind as usize].get(&doc, revision, list));
-    v["styles"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|s| {
-                    (
-                        s["name"].as_str().unwrap_or("").to_string(),
-                        s["attrs"].as_object().cloned().unwrap_or_default(),
-                        s["uses"].as_u64().unwrap_or(0),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    MEMO.with(|m| m.borrow_mut()[kind as usize].get(&doc, revision, list))
 }
 
 #[cfg(test)]
@@ -245,42 +287,55 @@ fn take_made(app: &mut VectorcraftApp, kind: Kind) -> Option<String> {
 /// the Normal style.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
     let all = styles(app, kind);
+    let display = display_rows(&all, kind);
     let listed: Vec<&str> = all.iter().map(|s| s.0.as_str()).collect();
-    let id_of = |name: &str| listed.iter().position(|n| *n == name).map(|i| i as u64);
+    let id_of = |name: &str| display.by_name.get(name).copied();
     // Drops a highlight made in another document before the made style replaces it.
     highlighted(app, kind, &listed);
     if let Some(name) = take_made(app, kind) {
         highlight_made(app, kind, vec![name]);
+        highlighted(app, kind, &listed);
     }
-    let names = highlighted(app, kind, &listed);
     let panel = app.ui.text_styles.of(kind);
-    let (lead, anchor, reveal) = (panel.lead.clone(), panel.anchor.clone(), panel.reveal.take());
+    let reveal = panel.reveal.take();
     let scope = (panel.document, panel.scope_generation);
-    let mut sel = Selection::new(names.iter().filter_map(|n| id_of(n)).collect(), lead.as_deref().and_then(id_of), anchor.as_deref().and_then(id_of));
-    let rows: Vec<TextStyleRow> =
-        listed.iter().enumerate().map(|(i, name)| TextStyleRow::new(i as u64, super::label_or_name(name, i == 0))).collect();
+    let mut sel = Selection::new(
+        panel.highlight.iter().filter_map(|n| id_of(n)).collect(),
+        panel.lead.as_deref().and_then(id_of),
+        panel.anchor.as_deref().and_then(id_of),
+    );
     let cur_id = current(app, kind).and_then(|n| match n {
         None => Some(0),
         Some(n) => id_of(&n),
     });
     let overridden = cur_id.and_then(|i| all.get(i as usize)).is_some_and(|s| has_overrides(app, kind, &s.1));
     let label = if kind == Kind::Char { tl!("Character Styles") } else { tl!("Paragraph Styles") };
-    let mut list = TextStylesPanel::new(label, kind.panel_kind(), &rows, Bind::bound(&mut sel))
+    let mut list = TextStylesPanel::new(label, kind.panel_kind(), &display.rows, Bind::bound(&mut sel))
         .current(cur_id, overridden)
         .target(text_style(app).is_some() || selection_len(app) > 0)
         // A character style has nothing to apply to at a bare caret; the panel then reports a status instead.
         .text_selected(text_editing(app).is_none_or(|(_, a, b)| a != b))
+        // [Normal Character Style] takes Style Options, Duplicate and Redefine, as [Normal Paragraph Style] does.
+        .base_character_style(true)
         .highlighting(true);
     if let Some(id) = reveal.as_deref().and_then(id_of) {
         list = list.reveal(id);
     }
     // The framework's row menu and footer drag use list indices that are local to this document.
     let out = ui.push_id(("text-styles-document", kind.panel_kind(), scope), |ui| list.show(ui)).inner;
-    let name_of = |id: &u64| listed.get(*id as usize).map(|n| n.to_string());
+    let name_of = |id: &u64| listed.get(*id as usize).copied();
     let panel = app.ui.text_styles.of(kind);
-    panel.highlight = sel.items.iter().filter_map(name_of).collect();
-    panel.lead = sel.lead.as_ref().and_then(name_of);
-    panel.anchor = sel.anchor.as_ref().and_then(name_of);
+    if panel.highlight.iter().map(String::as_str).ne(sel.items.iter().filter_map(name_of)) {
+        panel.highlight = sel.items.iter().filter_map(name_of).map(str::to_owned).collect();
+    }
+    let lead = sel.lead.as_ref().and_then(name_of);
+    if panel.lead.as_deref() != lead {
+        panel.lead = lead.map(str::to_owned);
+    }
+    let anchor = sel.anchor.as_ref().and_then(name_of);
+    if panel.anchor.as_deref() != anchor {
+        panel.anchor = anchor.map(str::to_owned);
+    }
     if let Some(msg) = out.status {
         app.status(msg.text.as_str());
     }
@@ -350,9 +405,9 @@ pub(crate) fn run_action(app: &mut VectorcraftApp, kind: Kind, action: TextStyle
                 set_highlighted(app, kind, vec![]);
             }
         }
-        // Normal has no options for either kind.
+        // The Normal style of either kind opens its options too; its name stays fixed there.
         TextStyleAction::Options(id) => {
-            if let Some(n) = name(id).filter(|_| id != 0) {
+            if let Some(n) = name(id) {
                 open_style_options(app, kind, &n);
             }
         }

@@ -2,6 +2,9 @@
 
 The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers **Linear**,
 **Angular**, **Radial** and **Tool Options…** (double-clicking the tool opens Tool Options too).
+The floating strip's placement area excludes the scroll bar strips in modes that show them.
+Switching between Linear, Angular and Radial keeps the strip's width stable. On narrow canvases the
+hint wraps and Tool Options moves onto a separate row when necessary (#12002, #12107).
 
 - **Linear:** hover a path segment and drag outwards: releasing places the dimension. Or click two
   points (anchors snap, Shift constrains to 45°), then click to place. A click within 8 pixels of
@@ -13,10 +16,11 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   the point keeps its distance along and across the path: a reflection moves it as a half turn
   does, and a scale that is not uniform changes its distance across the path in proportion to the
   path's length. A press on an anchor picks it when the pointer moves less than 8 pixels
-  before the release; a longer drag drags out the dimension of the segment under the pointer. A
-  curved segment is measured from end to end. With Smart Guides on, both points also snap into line with other objects'
-  anchors and centres. With Snap to Perpendicular or Snap to Tangent on, the second point also
-  snaps onto a segment where the line from the first meets it square or grazes a curve. When the
+  before the release; a longer drag drags out the dimension of the segment under the pointer.
+  The hover label shows the length along the segment. A placed linear dimension measures the
+  distance between its ends along the chosen orientation. With Smart Guides on, both points also
+  snap into line with other objects' anchors and centres. With Snap to Perpendicular or Snap to
+  Tangent on, the second point also snaps onto a segment where the line from the first meets it square or grazes a curve. When the
   first point was picked on an anchor, the second also snaps onto the construction guides through
   it; any other first point has no construction guides through it. The guides
   show while hovering, before each click. VectorCraft's own rules decide where a point lands: an
@@ -36,19 +40,25 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   before the second click: the rubber band, Shift and the dimension start from where the art puts
   the point then. When that art is deleted before the second click, the point goes back to where
   it was picked.
-  With Use Preview Bounds on (Preferences › General), a Linear point can land on a corner of the
-  preview bounds of a path or compound path whose strokes or effects reach past its anchors. The
+  With Use Preview Bounds on (Preferences › General), a Linear point can land on the preview
+  bounds of a path, a compound path, stroked type, or a group or layer with fills, strokes or
+  effects of its own, wherever those bounds reach past the object's geometric bounds. The
   [linear dimensions help](https://helpx.adobe.com/illustrator/desktop/measure-and-align/plot-and-measure/plot-linear-dimensions-of-objects.html)
-  describes measuring a stroked segment by snapping onto its preview bounds. VectorCraft snaps to
-  the four corners of those bounds only, not to their edges, by its own rules: a click within 8
-  pixels of a corner lands on it instead of on the anchor at the same corner of the object's
-  geometric bounds, and any other anchor, of that object or of other art, that is nearer the
-  pointer than the corner takes the point instead. A corner that is also an anchor, as on a path
-  without a stroke, takes the anchor, and so does another path's anchor right on the corner. The
-  corners of a group's own strokes or effects, of type, of paths made into guides and of the
-  members of a compound path on their own are not snapped to. The point is linked to the path (in a compound path, to the member
-  whose own bounds reach nearest to the corner), is held against its anchors and shows the
-  "anchor" label. It does not start construction guides for the second point. For an object that
+  describes measuring a stroked segment by snapping onto its preview bounds. VectorCraft's own
+  rules decide where the point lands on them: a click within 8 pixels of a corner lands on it
+  instead of on the anchor at the same corner of the object's geometric bounds, and any other
+  anchor, of that object or of other art, that is nearer the pointer than the corner takes the
+  point instead. A corner that is also an anchor, as on a path without a stroke, takes the anchor,
+  and so does another path's anchor right on the corner. A click that no anchor, corner, line end,
+  guide, grid or pixel snapping places lands on the nearest point of an edge of the preview bounds
+  within 8 pixels when that edge is nearer the pointer than any segment or dimension line, and
+  shows the "path" label. The corners and edges of paths made into guides and of the members of a
+  compound path on their own are not snapped to. A point on a corner or an edge is linked to the
+  path (in a compound path, group or layer, to the member path whose own bounds reach nearest to
+  the corner, and for an edge to the member holding its nearer corner) and is held against its
+  anchors. A point on the preview bounds of type, or held by type in a group, has no link and
+  stays where it was picked. A point on a corner shows the "anchor" label. Neither kind of point
+  starts construction guides for the second point. For an object that
   is not rotated, a horizontal or vertical dimension between two such corners measures, when it
   is drawn, the outside of the stroke, the width or height that W and H show in the Transform and
   Properties panels. The point then moves with the path's anchors, so a later change to the
@@ -87,8 +97,8 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   The
   [linear dimensions help](https://helpx.adobe.com/illustrator/desktop/measure-and-align/plot-and-measure/plot-linear-dimensions-of-objects.html)
   describes plotting an object's horizontal and vertical dimensions by holding Alt
-  (Option on macOS) over its path. With Alt held, hovering a path shows a box through the path's
-  outermost points, as a Smart Guide when Smart Guides are on and in the tool's own color when
+  (Option on macOS) over its path. With Alt held, hovering a path shows the box the path's strokes
+  paint (described below), as a Smart Guide when Smart Guides are on and in the tool's own color when
   they are off, with its width and height beside the pointer when Measurement Labels are on.
   Clicking the path, then moving and clicking, places a dimension of the whole path; dragging out
   from the path places it on release. The rest is VectorCraft's own rule. With
@@ -99,7 +109,14 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   that starts no segment is left out. They are read again whenever the path changes, so a turned
   path shows its new overall width or height rather than that of its bounding box before the
   turn. The line keeps its distance from the whole path when the path changes or the dimension
-  changes orientation. Alt has this effect only before the first point is clicked.
+  changes orientation. With Use Preview Bounds on or off, the box and the dimension reach the
+  outside of the path's strokes, the width or height that W and H show with Use Preview Bounds
+  on: each outermost point moves out to the edge of the box the strokes paint (a member of a
+  compound path takes the compound path's strokes, with an arrowhead only where the compound path
+  draws one on that member), and a dimension placed that way measures to there again when the
+  path or its strokes change. Geometry effects are not included. A dimension of a whole path saved
+  without `"preview":true` keeps measuring between the outermost points. Alt has this effect only
+  before the first point is clicked.
 - **Angular:** hover a corner where two straight segments meet and drag outwards. Or click two
   straight lines that meet (or would, extended), then click to place.
 - **Radial:** hover a circle, or a segment that is a perfect arc, and drag: outwards gives its
@@ -130,7 +147,8 @@ pixels, centimetres, metres, feet, yards), precision (0–6 decimals), scale, th
 extension lines (weight, type, colour, arrows), and the text (font, size, colour, position and
 alignment). **Position** is **Away from the Line** (the label on the far side of the dimension line
 from the object) or **Between Line and Object**; **Alignment** is **Left**, **Center** or
-**Right** along the line. **Save** keeps them for new dimensions; existing ones don't change.
+**Right** along the line. **Save** keeps them for new dimensions; existing ones don't change. Confirming a control applies its
+choice. Escape dismisses the control and retains its opening value (#9742).
 
 **Arrow Style** lists **Filled**, **Open**, **Tick** and **None**, then every other built-in
 arrowhead of the Stroke panel, each with a drawn preview before its name. Custom arrowheads are not
@@ -142,8 +160,15 @@ Scale means **drawing : real size**, independent of zoom. At **1:10** a 1 in lin
 labelled 10 in; at **10:1**, 0.1 in. It scales lengths, not angles or the size of text and arrows.
 
 **Properties** shows a selected dimension's units, precision, line, arrows, text size, colour,
-position and alignment; changing one changes that dimension. **Apply to All** gives every
+position and alignment; changing one changes that dimension. Extension-line weight and color have independent controls (#8292).
+**Apply to All** gives every
 dimension in the document its style; **Set as Default** makes it the style of new dimensions.
+
+In a CMYK document, a dimension's line, extension-line and label colors retain their stored ink
+values when the option colors stay the same, even if the document's color settings change. Changing
+an option color converts it through the active settings, except that a new exact black uses 100% K
+only. Explicit profile conversions convert the saved inks along with the art. Existing dimensions
+saved without ink values acquire them when redrawn (#13204).
 
 Measurements follow the art they measure through moves, scaling and anchor and handle edits,
 undo and redo included. When the art is reflected, the line of a linked linear dimension goes to
@@ -193,10 +218,15 @@ another document.
   mode, the orientation of a linear dimension (`aligned`, the default, `horizontal` or
   `vertical`), offset and style; returns the group id and label. `{"kind":"extent","node":<id>}`
   measures a whole path, linear only: between its leftmost and rightmost points when horizontal
-  or aligned, and its topmost and bottommost points when vertical. A version without the extent
-  source does not open a file that holds one. `offset` is the distance of the dimension
-  line from the first point: along the left normal of a → b for an aligned dimension, downward
-  for a horizontal one and leftward for a vertical one. A negative offset goes the other way.
+  or aligned, and its topmost and bottommost points when vertical. With `"preview":true` (what
+  the tool records for an Alt-placed dimension; `false` when omitted, and any value other than
+  `true` or `false` is an error) those points move out to the outside of the path's strokes. A
+  version without the extent source does not open a file that holds one, and a version without
+  `preview` measures such a dimension between the points themselves. `offset` is the distance of
+  the dimension line from the first point: along the left normal of a → b for an aligned
+  dimension, downward for a horizontal one and leftward for a vertical one. A negative offset goes
+  the other way. An angular dimension sourced from a linked vertex anchor can use the vertex's
+  resolved position without supplying a duplicate top-level coordinate (#9031).
 - `dimension.update`: restyle or move existing dimensions, or change the orientation of linear
   ones. A new orientation keeps the line on the side of the points it was on. For a dimension of
   a whole path, a new orientation that would put the line more than 1,000,000 pt from its first
@@ -215,3 +245,11 @@ Recipes live on ordinary groups (the node's `dimension` field); rendering and ex
 generated children. Commands check options and bounds before changing anything. Linked
 dimensions refresh inside `Session::edit`, sharing the source edit's undo step; documents without
 any (`Document::dimensions` unset) skip that refresh.
+
+## Pending changes (2026-12-22 UTC)
+
+The command contract describes main. Contributor PR #10314 proposes inside, outside and automatic
+arrowhead positions for short linear dimensions. PR #13100 proposes an opt-in setting for
+per-document units, precision and scale. PR #13172 proposes CMYK-accurate display colors for
+Dimension swatches. PR #13306 proposes clearing idle hover guidance when the pointer leaves the
+canvas or moves under the interface. These remain open at this date.

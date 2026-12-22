@@ -14,15 +14,15 @@ use serde_json::{Value, json};
 use vectorcraft_engine::script::console::{Console, ConsoleLine, Ending, Entry};
 
 // PLAN: assumed paths of the framework items below, re-exported by craft-ui (behavior, theme and keymap types)
-use craft::behavior::{DisplayOrder, IconId, ItemSource};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection};
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, LeastWidth, Props as _, ScrollAnchor, Show, ShowCollection, ShowContainer, Sizing, clicked};
+use craft::ui::contract::{Bind, CollectionEvent, LeastWidth, Props as _, ScrollAnchor, Show, ShowCollection, ShowContainer, Sizing, clicked};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowInk};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -209,11 +209,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     selection.anchor = selection.anchor.take().filter(held);
     let buttons = buttons(count > 0, !selection.items.is_empty());
     let mut picked = None;
+    let mut menu_command = None;
     Stack::new().fill().footer(|ui, _| picked = footer(ui, buttons).or(picked)).show(ui, |ui, _| {
         if let Some(n) = notice(c) {
             Notice::new(Tone::Info, n).show(ui);
         }
-        List::<u64>::new(tl!("Script Console"))
+        let out = List::<u64>::new(tl!("Script Console"))
+            .id(ui.scope_id().with("console-lines"))
+            .row_menu()
             .sizing(Sizing::Fill)
             .scroll_anchor(ScrollAnchor::End)
             .selection(Bind::bound(&mut *selection))
@@ -227,9 +230,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Entry::Output(_) | Entry::Log(_) => row,
                 }
             });
+        if let Some(line) = out.menu.map(|request| request.key).filter(held) {
+            // The row's More button can open the menu without a selection gesture.
+            if out.events.iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_))) && !selection.items.contains(&line) {
+                *selection = Selection::single(line);
+            }
+            Menu::context(tl!("Script Console"), &out.response).show(ui, |ui, _| {
+                if MenuItem::new(tl!("Copy Line")).show(ui).ran {
+                    menu_command = Some((COMMANDS[2], json!({"first": line, "last": line})));
+                }
+                if MenuItem::new(tl!("Copy Selected")).enabled(!selection.items.is_empty()).show(ui).ran {
+                    menu_command = Some((COMMANDS[1], json!({})));
+                }
+            });
+        }
     });
-    if let Some(id) = picked {
-        run_ui(app, id, json!({}));
+    if let Some((id, params)) = menu_command.or_else(|| picked.map(|id| (id, json!({})))) {
+        run_ui(app, id, params);
     }
 }
 

@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use kurbo::{Affine, Point, Rect, Shape};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
-use vectorcraft_geom::PathData;
 
 use crate::harakat::{harakat_ranges, is_gdef_mark, is_harakat, own_chars, paint_only, paint_only_mark_boundary};
 use crate::{FontDb, FontFace, PositionedGlyph, TextLayout, layout};
@@ -227,6 +227,8 @@ fn paint_only_keeps_every_drawing_attribute_and_partial_equality() {
     field!(tcy_up_down, 1.0, false);
     field!(tcy_left_right, 1.0, false);
     field!(standard_vertical_roman, true, false);
+    field!(warichu_chars_before, 2, false);
+    field!(warichu_chars_after, 2, false);
     field!(digits, Digits::Hindi, false);
     field!(diacritic_horizontal, 100.0, true);
     field!(diacritic_vertical, -100.0, true);

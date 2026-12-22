@@ -383,7 +383,7 @@ fn threads(s: &Session) -> Vec<Vec<u64>> {
 }
 
 /// Bounds of area type `id`'s frame on the page.
-fn frame_box(s: &Session, id: u64) -> vectorcraft_geom::Rect {
+fn frame_box(s: &Session, id: u64) -> craft_geom::Rect {
     let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(id)) else { panic!("not area type") };
     let TextKind::Area { frame } = &t.kind else { panic!("not area type") };
     t.xf.transform_rect_bbox(frame.bounds().unwrap())
@@ -404,9 +404,9 @@ fn add_threads_into_a_path_a_frame_at_a_point_and_a_rectangle() {
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind, NodeKind::Path { .. }), "undo gives the path back");
 
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200]})).unwrap());
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the first frame's size, its top-left at the click");
     let d = new_id(s.execute("text.thread.add", &json!({"from": c, "rect": [10, 100, 300, 150]})).unwrap());
-    assert_eq!(frame_box(&s, d), vectorcraft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
+    assert_eq!(frame_box(&s, d), craft_geom::Rect::new(10.0, 100.0, 310.0, 250.0));
     assert_eq!(threads(&s), [[a, c, d]], "each new frame comes after the one it was threaded from");
     assert_eq!(format!("{}{}{}", text(&s, a), text(&s, c), text(&s, d)), TEXT.repeat(4));
     assert!(!text(&s, d).is_empty());
@@ -426,7 +426,7 @@ fn add_before_threads_the_story_from_the_new_frame_into_the_clicked_one() {
     let (mut s, a, b) = setup();
     let c = new_id(s.execute("text.thread.add", &json!({"from": a, "at": [400, 200], "before": true})).unwrap());
     assert_eq!(threads(&s), [[c, a]]);
-    assert_eq!(frame_box(&s, c), vectorcraft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
+    assert_eq!(frame_box(&s, c), craft_geom::Rect::new(400.0, 200.0, 550.0, 260.0), "the clicked frame's size at the click");
     assert!(TEXT.repeat(4).starts_with(&text(&s, c)) && !text(&s, c).is_empty(), "the story starts in the new frame: {:?}", text(&s, c));
     assert_eq!(format!("{}{}", text(&s, c), text(&s, a)), TEXT.repeat(4));
     assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a), NodeId(c)]);
@@ -836,27 +836,101 @@ fn type_that_expand_appearance_keeps_takes_its_frames_place() {
     }
 }
 
+/// A last frame whose ruby base crosses the visible boundary. Install it without reflowing,
+/// as the last frame keeps all overflow even when a ruby base does not fit.
+fn overflowing_frames_with_ruby(ruby: bool) -> (Session, [u64; 3]) {
+    let (mut s, frames) = three_frames(&TEXT.repeat(12), 100.0);
+    if ruby {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(frames[2])).map(|n| &mut n.kind) else { panic!("not area type") };
+        let len = t.plain_text().len();
+        t.ruby = vec![
+            vectorcraft_doc::RubySpan::new(0, 1, "shown"),
+            vectorcraft_doc::RubySpan::new(1, len - 1, "crossing"),
+            vectorcraft_doc::RubySpan::new(len - 1, len, "hidden"),
+        ];
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let end = laid.lines.last().unwrap().end;
+        assert!(1 < end && end < len - 1, "the ruby base crosses the rendered boundary");
+    }
+    (s, frames)
+}
+
+#[test]
+fn copied_last_frame_keeps_the_text_it_renders_across_a_ruby_base() {
+    let (s, [_, _, c]) = overflowing_frames_with_ruby(true);
+    let d = &s.doc().unwrap().doc;
+    let from = text_of(d, NodeId(c)).unwrap();
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), from);
+    let end = laid.lines.last().unwrap().end;
+    let mut cut = end;
+    let plain = from.plain_text();
+    while plain.as_bytes().get(cut) == Some(&b' ') {
+        cut += 1;
+    }
+    if plain.as_bytes().get(cut) == Some(&b'\n') {
+        cut += 1;
+    }
+    let mut art = d.node(NodeId(c)).unwrap().clone();
+    keep_shown_text(d, &mut art);
+    let NodeKind::Text(t) = &art.kind else { panic!("not area type") };
+    assert_eq!(t.plain_text(), plain[..cut], "copy includes every rendered base character");
+    assert_eq!(t.ruby, [from.ruby[0].clone(), vectorcraft_doc::RubySpan { end: cut, ..from.ruby[1].clone() }]);
+    assert_eq!(vectorcraft_text::edit::copy_range(from, 0, cut).ruby, [from.ruby[0].clone()], "selections still require the whole base");
+    let copied = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(copied.ruby.len(), laid.ruby.len(), "shown readings survive extraction");
+    for (a, b) in copied.ruby.iter().zip(&laid.ruby) {
+        assert_eq!(a.outline, b.outline, "shown reading geometry stays intact");
+    }
+    assert_eq!(text(&s, c), plain, "copy leaves the story intact");
+
+    let (mut s, [_, _, c]) = three_frames(&TEXT.repeat(12), 1.0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(c)).map(|n| &mut n.kind) else { panic!("not area type") };
+    for run in &mut t.runs {
+        run.style.size *= 2.0;
+    }
+    let style = t.first_style();
+    assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.is_empty(), "no line fits");
+    let mut art = d.node(NodeId(c)).unwrap().clone();
+    keep_shown_text(d, &mut art);
+    let NodeKind::Text(t) = &art.kind else { panic!("not area type") };
+    assert!(t.plain_text().is_empty(), "no hidden base characters go into the copy");
+    assert_eq!(t.first_style(), style, "an empty copy keeps its insertion style");
+}
+
 /// The text that does not fit a thread's last frame, which its outlines do not draw, stays in
 /// the story: when the last frame is outlined, the frame before it takes that text after its
 /// own.
 #[test]
 fn outlining_the_last_frame_keeps_the_text_it_has_no_room_for() {
-    let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(12), 100.0);
-    let shown = [a, b, c].map(|id| text(&s, id));
-    let laid = {
-        let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(c)) else { panic!("not area type") };
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
-    };
-    assert!(laid.overflow, "the last frame has more text than it shows");
-    let end = laid.lines.last().map_or(0, |l| l.end);
-    let hidden = shown[2][end..].trim_start_matches(' ');
-    s.execute("select.set", &json!({"ids": [c]})).unwrap();
-    s.execute("type.createOutlines", &json!({})).unwrap();
-    assert_eq!(text(&s, a), shown[0]);
-    assert_eq!(text(&s, b), format!("{}{hidden}", shown[1]), "the frame before it keeps its text and takes the rest");
-    assert_eq!(threads(&s), [[a, b]]);
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!([a, b, c].map(|id| text(&s, id)), shown);
+    for ruby in [false, true] {
+        let (mut s, [a, b, c]) = overflowing_frames_with_ruby(ruby);
+        let shown = [a, b, c].map(|id| text(&s, id));
+        let laid = {
+            let Some(t) = text_of(&s.doc().unwrap().doc, NodeId(c)) else { panic!("not area type") };
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+        };
+        assert!(laid.overflow, "the last frame has more text than it shows");
+        let end = laid.lines.last().map_or(0, |l| l.end);
+        let hidden = shown[2][end..].trim_start_matches(' ');
+        let before_ruby = text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().ruby.clone();
+        s.execute("select.set", &json!({"ids": [c]})).unwrap();
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        assert_eq!(text(&s, a), shown[0]);
+        assert_eq!(text(&s, b), format!("{}{hidden}", shown[1]), "the frame before it keeps its text and takes the rest");
+        assert_eq!(threads(&s), [[a, b]]);
+        if ruby {
+            let d = &s.doc().unwrap().doc;
+            let kept = vectorcraft_text::thread::story_ruby(&[text_of(d, NodeId(a)).unwrap(), text_of(d, NodeId(b)).unwrap()]);
+            assert_eq!(kept.len(), 1, "only wholly hidden ruby returns to the story");
+            assert_eq!(kept[0].text, "hidden");
+            assert_eq!(kept[0].end, text(&s, a).len() + text(&s, b).len(), "hidden ruby is rebased to the surviving text");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!([a, b, c].map(|id| text(&s, id)), shown);
+        assert_eq!(text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().ruby, before_ruby, "undo restores all readings");
+    }
 }
 
 /// Object › Rasterize on frames of threaded text takes them out of their thread with the text
@@ -1873,6 +1947,160 @@ fn list_levels_count_on_through_a_thread() {
     assert_eq!(numbers(&pasted).first().map(String::as_str), Some("1."), "a pasted copy counts from 1");
 }
 
+/// The list counts of type object `id`, area or point type.
+fn counts_of(s: &Session, id: u64) -> (u32, Vec<u32>) {
+    match s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => (t.list_count, t.list_level_counts.clone()),
+        _ => panic!("{id} is not type"),
+    }
+}
+
+/// An edit that leaves the threads as they were looks for list counts to restart only in the
+/// nodes it changed, not in every node of the document; a pasted copy of a frame still counts
+/// from 1.
+#[test]
+fn an_edit_looks_for_counts_to_restart_only_in_what_it_changed() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let items = (1..=10).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": items, "area": {"width": 150, "height": 60}})).unwrap());
+    let b = new_id(s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+    let rects: Vec<u64> = (0..200)
+        .map(|i| new_id(s.execute("shape.rectangle", &json!({"x": 400 + i % 20, "y": 200 + i / 20, "width": 5, "height": 5})).unwrap()))
+        .collect();
+    let nodes = s.doc().unwrap().doc.node_count();
+    assert!(nodes > 200, "{nodes}");
+    let visits = || COUNT_VISITS.with(std::cell::Cell::get);
+    let indexed = || COUNT_INDEXED.with(std::cell::Cell::get);
+    let indexed_at_start = indexed();
+    let start = visits();
+    // One character typed into the first frame: the layer and that frame changed.
+    s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": "x"})).unwrap();
+    assert_eq!(visits() - start, 2, "nodes looked at for one typed character, of {nodes}");
+    assert!(counts_of(&s, b).0 > 0, "the second frame counts on from the first");
+    // A rectangle added at the top of the layer: the layer and the rectangle.
+    let start = visits();
+    let added = new_id(s.execute("shape.rectangle", &json!({"x": 10, "y": 250, "width": 5, "height": 5})).unwrap());
+    assert_eq!(visits() - start, 2, "nodes looked at for a new rectangle, of {nodes}");
+    // The bottom object brought to the front moves every other object down one place: only the
+    // layer changed.
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let start = visits();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    assert_eq!(visits() - start, 1, "nodes looked at for Bring to Front, of {nodes}");
+    // And sent to the back again.
+    let start = visits();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    assert_eq!(visits() - start, 1, "nodes looked at for Send to Back, of {nodes}");
+    // The two bottom objects brought to the front together.
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let start = visits();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    assert_eq!(visits() - start, 1, "nodes looked at for Bring to Front of two objects, of {nodes}");
+    // Two neighbors deleted: only the layer changed.
+    s.execute("select.set", &json!({"ids": [rects[0], rects[1]]})).unwrap();
+    let start = visits();
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(visits() - start, 1, "nodes looked at for deleting two objects, of {nodes}");
+    // Objects deleted toward both ends of the layer, two near the bottom and one next to the top:
+    // only the layer changed.
+    s.execute("select.set", &json!({"ids": [rects[2], rects[3], added]})).unwrap();
+    let start = visits();
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(visits() - start, 1, "nodes looked at for deleting objects at both ends, of {nodes}");
+    assert!(indexed() - indexed_at_start < 10, "objects indexed by id to find what changed: {}", indexed() - indexed_at_start);
+    // A pasted copy of the second frame is a node the edit added: it counts from 1.
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let start = visits();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let copy = s.doc().unwrap().selection.objects.first().copied().unwrap();
+    assert!(visits() - start < 10, "nodes looked at for a paste: {}", visits() - start);
+    assert_eq!(counts_of(&s, copy.0), (0, vec![]), "a pasted copy counts from 1");
+}
+
+/// Every second object brought to the front in one edit is found among the objects passed over by
+/// one look each, not by a search of all of them, and without an index of the whole layer.
+#[test]
+fn alternate_objects_brought_to_front_are_matched_with_one_look_each() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let rects: Vec<u64> = (0..200)
+        .map(|i| new_id(s.execute("shape.rectangle", &json!({"x": 10 + i % 20, "y": 10 + i / 20, "width": 5, "height": 5})).unwrap()))
+        .collect();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let alternate: Vec<u64> = rects.iter().copied().step_by(2).collect();
+    s.execute("select.set", &json!({"ids": alternate})).unwrap();
+    let counts = || [&COUNT_VISITS, &COUNT_INDEXED, &COUNT_PASSED].map(|c| c.with(std::cell::Cell::get));
+    let start = counts();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let end = counts();
+    let [visited, indexed, passed] = std::array::from_fn(|i| end[i] - start[i]);
+    let order: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    let moved: Vec<u64> = rects.iter().skip(1).step_by(2).chain(&alternate).copied().collect();
+    assert_eq!(order, moved, "the moved objects are in front");
+    assert_eq!(visited, 1, "only the layer changed, of {nodes} nodes");
+    assert_eq!(indexed, 0, "objects of the layer indexed by id, of {nodes}");
+    assert!(passed > 0 && passed <= alternate.len(), "looks at objects passed over for {} moved ones: {passed}", alternate.len());
+}
+
+/// A frame converted to point type counts from 1, and still does after an edit elsewhere; the
+/// frames left in the thread keep counting on.
+#[test]
+fn a_frame_converted_to_point_type_counts_from_1_after_an_unrelated_edit() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 700, "height": 300})).unwrap();
+    let items = (1..=15).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": items, "area": {"width": 150, "height": 60}})).unwrap());
+    let b = new_id(s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 60})).unwrap());
+    let c = new_id(s.execute("shape.rectangle", &json!({"x": 400, "y": 10, "width": 150, "height": 200})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number"})).unwrap();
+    assert!(counts_of(&s, b).0 > 0 && counts_of(&s, c).0 > counts_of(&s, b).0, "{:?} {:?}", counts_of(&s, b), counts_of(&s, c));
+    s.execute("type.convertToPointType", &json!({"ids": [b]})).unwrap();
+    assert_eq!(threads(&s), [vec![a, c]]);
+    assert_eq!(counts_of(&s, b), (0, vec![]), "the frame converted to point type");
+    let c_counts = counts_of(&s, c);
+    assert!(c_counts.0 > 0, "the last frame counts on from the first");
+    let r = new_id(s.execute("shape.rectangle", &json!({"x": 600, "y": 250, "width": 10, "height": 10})).unwrap());
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(counts_of(&s, b), (0, vec![]), "after an unrelated edit");
+    assert_eq!(counts_of(&s, c), c_counts, "the thread's last frame after an unrelated edit");
+}
+
+/// An opened document whose type in no thread carries list counts (a file written with them)
+/// counts that type from 1 before any edit.
+#[test]
+fn an_opened_document_restarts_counts_of_type_in_no_thread() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let items = (1..=3).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+    let t = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": items, "area": {"width": 150, "height": 60}})).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [t], "list": "number"})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let Some(NodeKind::Text(text)) = doc.node_mut(NodeId(t)).map(|n| &mut n.kind) else { panic!("text") };
+    text.list_count = 5;
+    text.list_level_counts = vec![2];
+    let saved = vectorcraft_format::save(&doc, false);
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+    assert_eq!(counts_of(&opened, t), (0, vec![]), "opened");
+    let Some(back) = text_of(&opened.doc().unwrap().doc, NodeId(t)) else { panic!("area type") };
+    assert!(back.cached_bounds.is_some(), "measured again once opened");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), back);
+    assert_eq!(laid.markers.first().map(|m| m.text.as_str()), Some("1."));
+    // Listed in a thread with no other frame left, the type is in no thread either.
+    doc.text_threads = vec![vec![NodeId(t), NodeId(t + 1000)]];
+    let mut opened = Session::new();
+    opened.add_document(doc, None);
+    assert_eq!(counts_of(&opened, t), (0, vec![]), "opened as the one frame left of its thread");
+}
+
 /// New Symbol from a numbered thread keeps each frame's count in the symbol's art, so the art
 /// looks as it did; Break Link puts the frames in no thread, and each counts from 1.
 #[test]
@@ -2258,7 +2486,7 @@ fn paragraph_indents_check_every_entry_and_skip_a_change_that_changes_nothing() 
 /// carries none. Flowing the story and opening a file both set it.
 #[test]
 fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
-    let leads = |texts: &[&str], continues: &[bool]| first_para_leads(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), continues);
+    let leads = |texts: &[&str], continues: &[bool]| first_para_leads(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), continues, None);
     assert_eq!(leads(&["時", "々す"], &[false, true]), [None, Some('時')]);
     assert_eq!(leads(&["時", "々", "々"], &[false, true, true]), [None, Some('時'), Some('時')]);
     assert_eq!(leads(&["時\nか\u{3099}", "ゝ"], &[false, true]), [None, Some('か')]);
@@ -2297,11 +2525,34 @@ fn continued_frame_leads_go_through_each_frame_once() {
     texts.extend(std::iter::repeat_n("々\u{2028}".to_string(), n - 1));
     let continues: Vec<bool> = (0..n).map(|k| k > 0).collect();
     let before = lead_scans();
-    let leads = first_para_leads(&texts, &continues);
+    let leads = first_para_leads(&texts, &continues, None);
     assert!(lead_scans() - before <= n, "{} frame texts gone through for {n} frames", lead_scans() - before);
     assert_eq!(leads.first(), Some(&None));
     assert!(leads.iter().skip(1).all(|l| *l == Some('時')));
     // A paragraph break stops the carry, and a frame that starts a paragraph carries nothing.
-    let leads = first_para_leads(&["時".into(), "々\nす".into(), "々".into(), "日".into(), "々".into()], &[false, true, true, false, true]);
+    let leads = first_para_leads(&["時".into(), "々\nす".into(), "々".into(), "日".into(), "々".into()], &[false, true, true, false, true], None);
     assert_eq!(leads, [None, Some('時'), Some('す'), None, Some('日')]);
+}
+
+#[test]
+fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
+    let (mut session, a, b) = setup();
+    session.execute("text.thread.create", &json!({})).unwrap();
+    let before = (*session.doc().unwrap().doc).clone();
+    let mut doc = before.clone();
+    let (a, b) = (NodeId(a), NodeId(b));
+    let layer = doc.default_layer().unwrap();
+    // A layout refresh can change a frame without changing what fits.
+    doc.node_mut(a).unwrap().name = Some("First frame".into());
+    let mask_art = super::super::maskedit::mask_group(doc.layers[0].children().unwrap().clone());
+    let object = doc.alloc_id();
+    let mut host = Node::group(object, vec![]);
+    host.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+    doc.layers.push(std::sync::Arc::new(host));
+    doc.mask_edit = Some(vectorcraft_doc::MaskEdit { object, layer });
+    let editing = doc.clone();
+    reflow(&before, &mut doc);
+    assert!(!super::super::maskedit::sync(&mut doc), "a settled thread must leave the stored mask art alone");
+    assert!(doc.mask_edit.is_some());
+    assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
 }

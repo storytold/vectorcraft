@@ -67,14 +67,21 @@ fi
 
 echo "==> VectorCraft $VERSION for Linux $ARCH ($FORMATS, channel=${VECTORCRAFT_BUILD_CHANNEL:-stable})"
 
+# Nightly builds use Cargo.toml's nightly profile; stable releases keep the release profile.
+CARGO_PROFILE=release
+if [[ "$IS_NIGHTLY" = 1 ]]; then
+  CARGO_PROFILE=nightly
+  # Nightly programs compile their fonts in and have no font folder.
+  export VECTORCRAFT_EMBED_FONTS=1
+fi
 if [[ "$SKIP_BUILD" = 0 ]]; then
   if [[ -n "${CROSS_TARGET:-}" ]]; then
-    (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
+    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli --target "$CROSS_TARGET")
   else
-    (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli)
+    (cd "$ROOT" && cargo build --profile "$CARGO_PROFILE" --locked -p vectorcraft -p vectorcraft-cli)
   fi
 fi
-BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
+BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}$CARGO_PROFILE"
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -96,6 +103,7 @@ if [[ "$IS_NIGHTLY" = 1 ]]; then
   mv "$STAGE/usr/share/applications/$APP_ID.desktop.tmp" "$STAGE/usr/share/applications/$APP_ID.desktop"
 fi
 install -Dm644 "$HERE/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
+install -Dm644 "$HERE/$APP_ID.thumbnailer" "$STAGE/usr/share/thumbnailers/$APP_ID.thumbnailer"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$VECTORCRAFT_BUILD_DATE/g" \
   "$HERE/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
@@ -103,6 +111,10 @@ mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/vectorcraft"
 copy_docs "$STAGE/usr/share/doc/vectorcraft"
+if [[ "$IS_NIGHTLY" != 1 ]]; then
+  # The fonts the programs read from ../share/vectorcraft/fonts beside usr/bin.
+  write_font_folder "$STAGE/usr/share/vectorcraft/fonts" "$STAGE/usr/bin/vectorcraft" "$STAGE/usr/bin/vectorcraft-cli"
+fi
 
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -183,6 +195,7 @@ CLI_WRAPPER
         "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml" >"$NFPM_STAGE/usr/share/metainfo/$NIGHTLY_DESK_ID.metainfo.xml"
     rm -f "$NFPM_STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
     rm -rf "$NFPM_STAGE/usr/share/mime"
+    rm -rf "$NFPM_STAGE/usr/share/thumbnailers"
     rm -rf "$NFPM_STAGE/usr/share/icons/hicolor"
     NIGHTLY_ICON="$ROOT/assets/app-icon/vectorcraft-nightly.png"
     [[ -f "$NIGHTLY_ICON" ]] || NIGHTLY_ICON="$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png"
@@ -224,11 +237,12 @@ if has appimage; then
   fi
   APPDIR="$WORK/VectorCraft.AppDir"
   cp -R "$STAGE" "$APPDIR"
+  # AppRun starts usr/bin/vectorcraft-cli for a leading --cli or a vectorcraft-cli symlink, and
+  # usr/bin/vectorcraft otherwise: the GUI, or in a Nightly the launcher every other format uses,
+  # which finds the GUI at usr/bin/vectorcraft-bin.
+  install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
-    # A script, not a symlink: the same launcher every other format uses, which finds the GUI at
-    # usr/bin/vectorcraft-bin inside this AppDir.
-    install -Dm755 "$HERE/nightly-launch.sh" "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
         -e "s|^Name=VectorCraft$|Name=VectorCraft Nightly|" \
         -e '/^MimeType=/d' \
@@ -243,7 +257,6 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/vectorcraft "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -313,6 +326,15 @@ fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/vectorcraft-cli" --version
+  if has appimage; then
+    if ! appimage_cli_version="$("$APPDIR/AppRun" --cli --version)" ||
+      [[ "$appimage_cli_version" != "vectorcraft-cli "* ]]; then
+      printf '%s\n' "$appimage_cli_version" >&2
+      echo 'AppRun --cli --version failed to produce the vectorcraft-cli version line.' >&2
+      exit 2
+    fi
+    printf '%s\n' "$appimage_cli_version"
+  fi
 elif [[ -n "${EMULATOR:-}" ]]; then
   "$EMULATOR" "$STAGE/usr/bin/vectorcraft-cli" --version
 fi

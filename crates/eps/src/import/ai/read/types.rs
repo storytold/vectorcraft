@@ -89,6 +89,15 @@ pub(crate) struct GState {
     pub(super) show_center: Option<bool>,
 }
 
+impl GState {
+    /// Take the fill, the stroke, its attributes and the fill rule of `from`.
+    pub(super) fn take_paint(&mut self, from: &Self) {
+        (self.fill, self.stroke, self.dash) = (from.fill.clone(), from.stroke.clone(), from.dash.clone());
+        (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
+        (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
+    }
+}
+
 impl Default for GState {
     fn default() -> Self {
         let black = Paint::solid(vectorcraft_color::Color::BLACK);
@@ -201,6 +210,8 @@ pub(super) struct Frame {
     pub(super) pending_unread_stroke: bool,
     /// The operand stack's height when it opened.
     pub(super) base: usize,
+    /// Where what it holds starts in the data.
+    pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -245,9 +256,11 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
-    /// Art the reader left out (type, a placed file, non-native art, an image it can't read or
-    /// place, a gradient it can't read): the symbol isn't kept, and its instances come in as the
-    /// page draws them, within the box of the rest.
+    /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
+    pub(super) pattern_space: bool,
+    /// Art the reader left out (type it can't place, a placed file, non-native art, an image it
+    /// can't read or place, a gradient it can't read): the symbol isn't kept, and its instances come
+    /// in as the page draws them, within the box of the rest.
     pub(super) left_out: bool,
     /// A gradient instance the reader can't make a paint of (a gradient the file doesn't define,
     /// or one it can't place) is the next path's fill or stroke: the art is left out when that
@@ -289,6 +302,8 @@ pub(super) struct Raster {
     /// `XI`'s operands when its samples follow as hex in comment lines (`%FF00…`) up to
     /// `%AI5_EndRaster`, the form the version 7 specification documents (§8).
     pub(super) operands: Option<Vec<V>>,
+    /// A binary `XI` or linked `XF` header was read directly, without pending hex samples.
+    pub(super) header_read: bool,
     /// The bytes of those hex digits, up to `max`.
     pub(super) samples: Vec<u8>,
     /// The bytes of samples the image reads (0 when it isn't read).
@@ -312,6 +327,9 @@ pub(super) struct Place {
     pub(super) folder: Option<String>,
     /// The operand stack's height at `%AI28_BeginPlacedRelativePath`, until its end.
     pub(super) folder_at: Option<usize>,
+    /// The file's bytes, when the data includes them between `%%BeginDocument:` and
+    /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
+    pub(super) document: Option<Vec<u8>>,
     /// Its `` ` `` was read.
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
@@ -361,8 +379,26 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
+/// An included EPS whose linked preview becomes a placed document after variable binding.
+#[derive(Debug)]
+pub struct PlacedEps {
+    /// The linked image.
+    pub id: NodeId,
+    /// The document that replaces the image unless an image variable binds it.
+    pub placed: vectorcraft_doc::PlacedDocument,
+    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    pub blob: vectorcraft_doc::ImageBlob,
+}
+
+/// The largest placed file kept from the bytes the data includes (the largest file File › Place
+/// reads).
+pub(super) const MAX_PLACED_DOCUMENT: usize = 256 << 20;
+
+/// The type a placed EPS file's bytes are stored with.
+pub(super) const EPS_MIME: &str = "application/postscript";
+
 /// What the open result says of placed files: they show the preview the file keeps of them.
-pub(super) const LINKED_PREVIEWS: &str =
+pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a
@@ -428,6 +464,10 @@ pub(super) const SKIPPED: &[(&str, &str)] = &[
 /// The note for versioned content whose `%AI17_End_Versioned_Content` is missing: every
 /// alternative after the first is read too, so some art may come in twice.
 pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read whole: some art may come in twice";
+
+/// The note for a style list (`%AI9_BeginArtStyleList`) that lists something but yields no graphic
+/// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
+pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.
