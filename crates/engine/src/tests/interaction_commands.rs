@@ -1698,6 +1698,125 @@ fn typing_after_an_outside_edit_uses_the_caret_from_before_the_preview() {
     assert_eq!(plain_text(&s, a) + &plain_text(&s, b), expected);
 }
 
+/// A threaded story with tight leading, with the Type tool editing the second frame and bytes 1..2 selected. Looser
+/// leading moves more of the story into that frame, so the selected characters sit later in it.
+fn dialog_fill_selection() -> (Session, u64, u64) {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    edit_frame_at(&mut s, b, 1);
+    s.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    (s, a, b)
+}
+
+/// The byte offsets of frame `frame`'s text whose fill is #ff0000.
+fn red_bytes_in_frame(s: &Session, frame: u64) -> Vec<usize> {
+    let vectorcraft_doc::NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    let mut at = 0;
+    let mut red = Vec::new();
+    for run in &text.runs {
+        let end = at + run.text.len();
+        if run.style.fill.color().is_some_and(|color| color.to_hex() == "#ff0000") {
+            red.extend(at..end);
+        }
+        at = end;
+    }
+    red
+}
+
+#[test]
+fn successive_dialog_previews_fill_the_same_selected_characters() {
+    let (mut s, a, b) = dialog_fill_selection();
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    for leading in [120, 150] {
+        let batch = json!({"commands": [
+            {"command": "paint.setFill", "params": {"color": "#ff0000"}},
+            {"command": "text.setFormat", "params": {"ids": [a, b], "autoLeading": leading}},
+        ]});
+        s.preview("command.batch", &batch).unwrap();
+        let (frame, start, end) = text_place(&s);
+        assert_eq!(frame, b);
+        assert!(start > 1);
+        assert_eq!(end, start + 1);
+        assert_eq!(red_bytes_in_frame(&s, b), [start as usize]);
+    }
+}
+
+#[test]
+fn outside_fill_uses_the_base_range_and_a_no_op_restores_the_shown_range() {
+    let (mut s, a, b) = dialog_fill_selection();
+    let fill = json!({"color": "#ff0000"});
+    s.begin_interaction("Format").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    let format = json!({"ids": [a, b], "autoLeading": 120});
+    s.preview("text.setFormat", &format).unwrap();
+    let shown_place = text_place(&s);
+    assert!(shown_place.1 > 1);
+
+    s.execute("paint.setFill", &fill).unwrap();
+    assert_eq!(text_place(&s), (b, 1, 2));
+    assert_eq!(red_bytes_in_frame(&s, b), [1]);
+
+    s.preview("text.setFormat", &format).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    s.execute("paint.setFill", &fill).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &shown));
+    assert_eq!(text_place(&s), shown_place);
+    assert_eq!(red_bytes_in_frame(&s, b), [shown_place.1 as usize]);
+}
+
+#[test]
+fn a_dialog_base_move_leaves_ranges_that_do_not_fit_the_editing_frame() {
+    for (anchor, caret) in [(8, 8), (8, 2)] {
+        let (mut s, a, b) = two_frame_story();
+        edit_frame_at(&mut s, a, 2);
+        preview_tight_leading(&mut s, a, b, 20);
+        s.set_tool_option("select", &json!({"start": anchor, "end": caret}));
+        let shown_place = text_place(&s);
+        assert_eq!(shown_place, (a, anchor, caret));
+
+        s.move_dialog_text_place_to_base();
+        assert_eq!(text_place(&s), shown_place);
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(a)]);
+    }
+}
+
+#[test]
+fn an_outside_no_op_keeps_a_shown_range_that_spans_two_base_frames() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.set_tool_option("select", &json!({"start": 8, "end": 2}));
+    let story = s.preview_text_place().unwrap();
+
+    s.outside_interaction("layer.setProps", &json!({}), |_| Ok(json!({}))).unwrap();
+    assert_eq!(s.preview_text_place(), Some(story));
+    assert_eq!(text_place(&s), (a, 8, 2));
+}
+
+#[test]
+fn an_outside_command_that_moves_the_range_uses_its_own_document() {
+    let (mut s, a, b) = dialog_fill_selection();
+    s.begin_interaction("Format").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+    assert!(text_place(&s).1 > 1);
+
+    s.outside_interaction("layer.setProps", &json!({}), |s| {
+        s.edit("Rename", |doc, _| {
+            doc.node_mut(NodeId(b)).unwrap().name = Some("Second".into());
+            Ok(())
+        })?;
+        s.set_tool_option("select", &json!({"start": 2, "end": 3}));
+        Ok(json!({}))
+    })
+    .unwrap();
+    assert_eq!(text_place(&s), (b, 2, 3));
+}
+
 #[test]
 fn an_outside_text_edit_drops_the_tracked_story_place() {
     let (mut s, a, b) = long_two_frame_story();
@@ -1726,7 +1845,7 @@ fn an_outside_text_edit_drops_the_tracked_story_place() {
     s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": "X"})).unwrap();
     assert_eq!(plain_text(&s, a) + &plain_text(&s, b), format!("X{baseline}Z"));
     assert!(!s.has_preview_text_place());
-    assert_eq!(text_place(&s), place);
+    assert_eq!(text_place(&s), (b, 1, 1));
 }
 
 /// A caret placed before a dialog's preview and not moved is where it was after Cancel, even when the preview took its
@@ -1851,10 +1970,35 @@ fn a_tracking_step_during_a_dialog_preview_styles_the_baseline_selection() {
 
     s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap();
     let vectorcraft_doc::NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind else { panic!("not text") };
+    assert_eq!(text_place(&s), (b, 1, 2));
     let mut tracking = t.runs.iter().flat_map(|run| run.text.chars().map(move |_| run.style.tracking));
     assert_eq!(tracking.next(), Some(0.0));
     assert_eq!(tracking.next(), Some(s.prefs.tracking_increment));
     assert!(tracking.all(|value| value == 0.0));
+}
+
+/// A type step refuses a selection that a dialog's preview splits between two frames, and leaves the document and the
+/// Type tool's place as they were.
+#[test]
+fn a_tracking_step_refuses_a_selection_split_by_a_dialog_preview() {
+    let (mut s, a, b) = two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    edit_frame_at(&mut s, a, 2);
+    let tight = plain_text(&s, a);
+    let end = tight.find('B').unwrap() + 2;
+    s.set_tool_option("select", &json!({"start": 2, "end": end}));
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+    let len = plain_text(&s, a).len();
+    assert!(2 < len && len < end, "the preview splits the selection between the frames");
+    let shown = s.doc().unwrap().doc.clone();
+    let place = text_place(&s);
+    assert_eq!(place, (a, 2, end as u64));
+
+    assert_text_edit_refused(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()));
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert_eq!(text_place(&s), place);
 }
 
 /// Delete and Backspace require the same character with and without the preview.

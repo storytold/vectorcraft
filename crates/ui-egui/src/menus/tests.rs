@@ -1847,6 +1847,34 @@ fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
     assert_eq!(a, b, "nothing selected after Undo");
 }
 
+#[test]
+fn change_case_from_the_menu_keeps_the_selection_after_a_dialog_preview_reflows_text() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc\nDddd\nEeee", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let mut expected = case_text(&app, b).plain_text();
+    assert!(expected.as_bytes()[1].is_ascii_lowercase());
+    let upper = expected[1..2].to_ascii_uppercase();
+    expected.replace_range(1..2, &upper);
+
+    app.session.select_tool("type", app.view_info()).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+    preview.keep_outside_edits(&mut app);
+    let (frame, start, _) = crate::panels::character::text_editing_shown(&app).unwrap();
+    assert_eq!(frame, vectorcraft_doc::NodeId(b));
+    assert!(start > 1);
+
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(case_text(&app, b).plain_text(), expected);
+    assert_eq!(crate::panels::character::text_editing_shown(&app), Some((vectorcraft_doc::NodeId(b), 1, 2)));
+}
+
 /// #8521: in threaded text, Type > Change Case keeps exactly the changed characters selected, when
 /// the case makes them wider and the characters after them flow into the next frame, and when it
 /// makes them narrower and characters flow back.

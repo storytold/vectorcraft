@@ -1576,6 +1576,21 @@ impl Session {
             }
             return Ok(vec![]);
         }
+        // Read the tracked range before the tool clamps its offsets to the frame on show.
+        let step_place = (mods.alt
+            && matches!(key, ToolKey::Left | ToolKey::Right | ToolKey::Up | ToolKey::Down)
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+            && self.has_preview_text_place())
+        .then(|| {
+            self.tool_text_offsets().map(|shown| {
+                let baseline = self.preview_text_place().and_then(|story| {
+                    self.visible_text_place(story)?;
+                    Some((story, self.preview_text_offsets()?))
+                });
+                (shown, baseline)
+            })
+        })
+        .flatten();
         // Keys that move the caret read the layout on show, and so does Cmd+Enter, which ends the edit.
         let ends_edit = key == ToolKey::Enter && mods.cmd && !mods.shift && !mods.alt;
         let mut acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) && !ends_edit {
@@ -1592,18 +1607,18 @@ impl Session {
             self.with_tool_cx(view, |t, cx| t.key(cx, key, mods))
         };
         self.take_tool_panic()?;
-        // A type step uses baseline offsets because running it takes the preview off.
-        if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) && self.has_preview_text_place() {
+        // Move the tool and the command's range to the document the step edits.
+        if let Some((shown, baseline)) = step_place {
             for action in &mut acts {
                 if let Action::Exec(cmd, params) = action
                     && cmd == "type.step"
                     && params.get("id").is_some()
                 {
-                    let (frame, anchor, caret) = self
-                        .preview_text_place()
-                        .and_then(|story| self.visible_text_place(story))
-                        .and_then(|_| self.preview_text_offsets())
-                        .ok_or_else(|| EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()))?;
+                    let Some((story, place @ (frame, anchor, caret))) = baseline else {
+                        self.put_tool_text_place(shown);
+                        return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+                    };
+                    self.stage_baseline_text_place(story, shown.0, place);
                     params["id"] = Value::from(frame.0);
                     params["start"] = Value::from(anchor.min(caret));
                     params["end"] = Value::from(anchor.max(caret));

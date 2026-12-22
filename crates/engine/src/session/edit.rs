@@ -1167,7 +1167,9 @@ impl Session {
     /// document removed, and without a path
     /// whose selected anchors the preview renumbered. A selection of only preview objects becomes
     /// empty. The journal records that selection before the command, and records the dialog's
-    /// own selection again when the command is refused. The interaction stays as it is, and the command runs
+    /// own selection again when the command is refused. A dialog's live preview set aside moves the Type tool's range
+    /// to its characters in the base document first, when the frame it edits holds them all there.
+    /// The interaction stays as it is, and the command runs
     /// inside it, for an interaction a panel or
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
@@ -1193,7 +1195,7 @@ impl Session {
         if copying && id == "object.transform" && params.get("copy").and_then(Value::as_bool) == Some(true) {
             return f(self);
         }
-        let Some(interaction) = st.interaction.take() else { return f(self) };
+        let Some(mut interaction) = st.interaction.take() else { return f(self) };
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
@@ -1217,6 +1219,14 @@ impl Session {
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
+        if let Some((shown_doc, _)) = shown.as_ref().filter(|_| outside_dialog && interaction.dialog_preview)
+            && let Some(story) = self.stored_text_place(&interaction, shown_doc)
+        {
+            if let Some(place) = self.text_place_in_editing_frame(&interaction.doc, story) {
+                self.put_tool_text_place(place);
+            }
+            interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
+        }
         let paint = self.paint.clone();
         if previewed
             && let Some(row) = interaction.active_appearance_item.as_ref()
@@ -1288,6 +1298,9 @@ impl Session {
     /// than a move, and a drag of points of a mesh it added lines to or removed lines from. A
     /// document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
+    /// The Type tool's range in threaded type goes to the same characters in the document on show afterwards: its story
+    /// positions are measured in the document the command left when the command moved the range, and a dialog's live
+    /// preview on show again takes the range back to its characters there when the frame it edits holds them all.
     /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
     /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
     /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
@@ -1364,7 +1377,7 @@ impl Session {
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
         let baseline_item = self.active_appearance_item.clone();
-        let text_place = shown.as_ref().filter(|_| active && it.dialog_preview).and_then(|(doc, _)| self.stored_text_place(&it, doc));
+        let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -1407,6 +1420,9 @@ impl Session {
                 self.journal_in_undo_groups(Some(uid), &grouped, from);
             }
             if previewed {
+                if active && self.text_place_follows_preview() {
+                    self.show_preview_text_place(text_place);
+                }
                 self.sync_shown_preview(active);
             }
             return;
@@ -1780,11 +1796,13 @@ impl Session {
 
     /// Run the preview, keeping the Type tool's place in threaded type as byte positions in its story
     /// ([`Self::preview_text_place`]). During a dialog's live preview, the tool's anchor and caret move to those positions
-    /// on show when the frame it edits holds both there.
+    /// in the base document before the command runs ([`Self::move_dialog_text_place_to_base`]), and to them on show
+    /// after it, when the frame it edits holds both there.
     fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.put_back_interaction();
         let place = self.preview_text_place();
         let had_place = self.has_preview_text_place();
+        self.move_dialog_text_place_to_base();
         let r = self.apply_preview(cmd, params, stored_snap_warning);
         if let Some(it) = self.active_mut().and_then(|st| {
             let shown = &st.doc;
@@ -1797,15 +1815,7 @@ impl Session {
             }
             return r;
         }
-        if let Some((story, now)) = place.zip(self.tool_text_offsets())
-            && self.text_place_follows_preview()
-            && let Some(st) = self.active()
-            && let Some((shown, true)) = self.text_frame_bytes(&st.doc, (now.0, story.1, story.2), TextAffinity::Current)
-            && shown.0 == now.0
-        {
-            self.put_tool_text_place(shown);
-        }
-        self.keep_preview_text_place(place);
+        self.show_preview_text_place(place);
         r
     }
 
@@ -2384,7 +2394,7 @@ impl Session {
     }
 
     /// The Type tool's frame and its marked range or selection, outside a typing session or a story-wide selection.
-    fn tool_text_offsets(&self) -> Option<TextPlace> {
+    pub(crate) fn tool_text_offsets(&self) -> Option<TextPlace> {
         if !self.tool.wants_text() {
             return None;
         }
@@ -2425,12 +2435,55 @@ impl Session {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.text_place.is_some()) && self.tool_text_offsets().is_some()
     }
 
+    /// Whether a dialog's live preview changes the document on show and the Type tool's visible place differs from
+    /// its tracked story positions.
+    pub fn preview_hides_text_place(&self) -> bool {
+        self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| it.dialog_preview && !Arc::ptr_eq(&st.doc, &it.doc)))
+            && self.has_preview_text_place()
+            && self.preview_text_place().is_some_and(|story| self.visible_text_place(story).is_none())
+    }
+
     /// Whether the interaction's previews and OK move the Type tool's place to its characters on show: only a dialog's
-    /// live preview does. A panel's preview keeps the frame and the offsets the tool holds. When a preview is taken off
+    /// live preview does. A panel's preview keeps the frame and the offsets the tool holds. A panel's preview that takes
+    /// a dialog's preview over starts with the place at its characters in the base document
+    /// ([`Self::move_dialog_text_place_to_base`]). When a preview is taken off
     /// and the document without it stays on show (Cancel, a preview that changes nothing), a place the keys moved on
     /// show goes back to the same characters for either.
     fn text_place_follows_preview(&self) -> bool {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+    }
+
+    /// During a dialog's live preview, moves the Type tool's range to its characters in the base document when the frame
+    /// it edits holds them all there, and keeps their story positions. The next preview's command runs on that document,
+    /// and so does the preview of a panel that takes the dialog's preview over.
+    pub fn move_dialog_text_place_to_base(&mut self) {
+        let Some(st) = self.active().filter(|_| self.text_place_follows_preview()) else { return };
+        let Some(it) = st.interaction.as_ref() else { return };
+        if let Some(story) = self.preview_text_place()
+            && let Some(place) = self.text_place_in_editing_frame(&it.doc, story)
+        {
+            self.put_tool_text_place(place);
+            self.keep_preview_text_place(Some(story));
+        }
+    }
+
+    /// During a dialog's live preview, moves the Type tool's range to the characters at `story` on show when the frame it
+    /// edits holds them all there. `story` is kept with the place the tool holds then.
+    fn show_preview_text_place(&mut self, story: Option<TextPlace>) {
+        if let Some(story) = story
+            && let Some(st) = self.active().filter(|_| self.text_place_follows_preview())
+            && let Some(place) = self.text_place_in_editing_frame(&st.doc, story)
+        {
+            self.put_tool_text_place(place);
+        }
+        self.keep_preview_text_place(story);
+    }
+
+    /// The story positions `story` as offsets in the frame the Type tool edits, in `doc`, when that frame holds them all.
+    fn text_place_in_editing_frame(&self, doc: &Document, story: TextPlace) -> Option<TextPlace> {
+        let (frame, _, _) = self.tool_text_offsets()?;
+        let (place, whole) = self.text_frame_bytes(doc, (frame, story.1, story.2), TextAffinity::Current)?;
+        (whole && place.0 == frame).then_some(place)
     }
 
     /// The stored Type tool place mapped to the frame and offsets a preview command edits, if it fits in one frame.
@@ -2485,19 +2538,24 @@ impl Session {
         let Some(st) = self.active() else { return false };
         let Some(it) = st.interaction.as_ref().filter(|it| it.dialog_preview && !Arc::ptr_eq(&st.doc, &it.doc)) else { return false };
         let Some(now) = self.visible_text_place(story) else { return true };
-        let (baseline, selection) = (it.doc.clone(), st.selection.clone());
-        let Some((place, whole)) = self.text_frame_bytes(&baseline, story, affinity) else { return true };
+        let Some((place, whole)) = self.text_frame_bytes(&it.doc, story, affinity) else { return true };
         if !whole || ((stay_in_frame || self.tool_composing()) && now.0 != place.0) {
             return true;
         }
-        let shown_frame = now.0;
+        self.stage_baseline_text_place(story, now.0, place);
+        false
+    }
+
+    /// Moves the Type tool's place to `place` in the document without the preview and holds `story`, its story
+    /// positions. The art selection and `shown_frame`, the frame on show, are kept for [`Self::text_place_back_on_show`].
+    pub(crate) fn stage_baseline_text_place(&mut self, story: TextPlace, shown_frame: NodeId, place: TextPlace) {
+        let selection = self.active().map(|st| st.selection.clone());
         self.put_tool_text_place(place);
         let now = self.tool_text_offsets();
         if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.text_place = now.map(|now| (now, story));
-            it.text_place_on_baseline = Some((selection, shown_frame));
+            it.text_place_on_baseline = selection.map(|selection| (selection, shown_frame));
         }
-        false
     }
 
     /// Checks the story ranges an IME deletes against the editing frame without the preview.
@@ -2592,7 +2650,7 @@ impl Session {
 
     /// Move the Type tool's selection or marked range to `place`. A marked range stays in its editing frame.
     /// When the selection moves to another frame, that frame becomes selected unless it or an ancestor is selected.
-    fn put_tool_text_place(&mut self, place: TextPlace) {
+    pub(crate) fn put_tool_text_place(&mut self, place: TextPlace) {
         let Some(now) = self.tool_text_offsets() else { return };
         if now == place {
             return;

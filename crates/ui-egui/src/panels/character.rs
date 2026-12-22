@@ -436,7 +436,7 @@ pub(crate) fn run_format_at_target(app: &mut VectorcraftApp, p: Value, target: &
 
 /// Refuses when the text the panels act on now is not `target`, the text a settings dialog opened on.
 pub(crate) fn check_format_target(app: &VectorcraftApp, target: &FormatTarget) -> Result<(), String> {
-    same_format_target(format_target(app, text_editing(app)), target)
+    same_format_target(format_target(app, command_text_editing(app)?), target)
 }
 
 fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<(), String> {
@@ -535,7 +535,7 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
         range_style(app, json!({"kerning": value}));
         return;
     }
-    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| edited_doc(st).node(id)).map(|n| &n.kind) else { return };
+    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| command_text_doc(st).node(id)).map(|n| &n.kind) else { return };
     let Some((target, before)) = vectorcraft_text::edit::caret_kerning_target(&t.plain_text(), a) else { return };
     let params = if before {
         json!({"id": id.0, "start": target.start, "end": target.end, "kerningBefore": value.as_f64().unwrap_or(0.0)})
@@ -866,6 +866,7 @@ fn edits_threaded_frame(app: &VectorcraftApp) -> bool {
 fn begin_gesture_preview(app: &mut VectorcraftApp) -> Result<(), String> {
     font_menu::cancel_preview(app);
     app.begin_interaction(GESTURE_LABEL)?;
+    app.session.move_dialog_text_place_to_base();
     if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
         it.label = GESTURE_LABEL.into();
         it.dialog = true;
@@ -885,6 +886,13 @@ fn gesture_base(st: &DocState) -> Option<&Arc<vectorcraft_doc::Document>> {
 /// other characters than they show, else the document.
 pub(crate) fn edited_doc(st: &DocState) -> &Arc<vectorcraft_doc::Document> {
     gesture_base(st).unwrap_or(&st.doc)
+}
+
+/// The document a panel or menu text command changes: the document without a dialog's live preview while that preview
+/// keeps outside edits as steps of their own ([`crate::dialogs::preview::LivePreview::keep_outside_edits`]), else
+/// [`edited_doc`].
+pub(crate) fn command_text_doc(st: &DocState) -> &Document {
+    st.interaction.as_ref().filter(|it| it.dialog && it.dialog_preview).map_or(edited_doc(st).as_ref(), |it| it.doc.as_ref())
 }
 
 /// Runs `cmd` with `params` on the text the Type tool edits: as the preview of the gesture whose value
@@ -1031,8 +1039,23 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
     Some((id, g("start"), g("end")))
 }
 
-/// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
-/// steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
+/// The Type tool's frame and range in [`command_text_doc`]. Returns an error if the range cannot be mapped to one
+/// frame there, or if a dialog preview that keeps outside edits shows the tool on different characters.
+fn command_text_editing(app: &VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
+    if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.dialog_preview)
+        && app.session.preview_hides_text_place()
+    {
+        return Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned());
+    }
+    let editing = app.session.active().and_then(|st| editing_in(app, command_text_doc(st)));
+    if editing.is_none() && text_editing_shown(app).is_some() {
+        return Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned());
+    }
+    Ok(editing)
+}
+
+/// The Type tool's range in the document the edit changes, after keeping typing and an owned text-field preview as
+/// separate undo steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
 /// the edit's command would before it runs, with the selected characters kept ([`lay_out_in_fonts_now`]).
 /// A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
@@ -1059,7 +1082,7 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
         app.status(e);
         return Err(e.into());
     }
-    Ok(text_editing(app))
+    command_text_editing(app).inspect_err(|e| app.status(e.clone()))
 }
 
 /// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
