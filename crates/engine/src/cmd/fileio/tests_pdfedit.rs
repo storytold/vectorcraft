@@ -1320,7 +1320,13 @@ fn ai_native_copy_combinations_keep_only_the_requested_representations() {
                 assert_eq!(file.has_illustrator_data(), other, "{p}");
                 let opened = open(&mut s, "choice.ai", &bytes);
                 assert_eq!(opened["restored"], native, "{p}: {opened}");
-                assert!(!s.doc().unwrap().doc.layers.is_empty(), "a retained representation reopens: {p}");
+                let doc = &s.doc().unwrap().doc;
+                assert!(!doc.layers.is_empty(), "a retained representation reopens: {p}");
+                // A PDF-page fallback also has layers, but not these editable definitions.
+                if native || other {
+                    assert!(doc.symbols.iter().any(|s| s.name == "Mark"), "the editing copy keeps the symbol: {p}");
+                    assert!(doc.pattern("Dots").is_some(), "the editing copy keeps the pattern: {p}");
+                }
             }
         }
     }
