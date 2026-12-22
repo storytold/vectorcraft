@@ -21,8 +21,12 @@ use crate::{Error, Kind, Result};
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
 /// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
-/// level 7 adds a filter's input scope ([`SCOPE_API`]).
-pub const API_LEVEL: u32 = 7;
+/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 9 adds explicit deletion of typed
+/// filter inputs ([`DELETE_INPUTS_API`]).
+pub const API_LEVEL: u32 = 9;
+
+/// The API level for a filter's `deleteInputs` declaration. Earlier hosts refuse the manifest.
+pub const DELETE_INPUTS_API: u32 = 9;
 
 /// The API level that reads `inputScope` ([`crate::InputScope`]). Earlier hosts refuse the
 /// manifest rather than approve the same bytes while silently ignoring its broader input.
@@ -271,21 +275,13 @@ pub(crate) fn is_bidi_or_separator(c: char) -> bool {
 /// separator characters written as `\u{202E}` escapes, and at most `max` characters, the last of
 /// them `…` when it was cut.
 pub fn display_text(s: &str, max: usize) -> String {
-    use std::fmt::Write as _;
     let mut out = String::new();
     // Characters written so far, and the byte length of the longest prefix of whole pieces
     // shorter than `max` characters, where the ellipsis goes when the text is cut.
     let mut count = 0;
     let mut cut = 0;
     for c in s.chars() {
-        let start = out.len();
-        let n = if c.is_control() || is_bidi_or_separator(c) {
-            let _ = write!(out, "\\u{{{:04X}}}", c as u32);
-            out.len() - start
-        } else {
-            out.push(c);
-            1
-        };
+        let n = push_display_char(&mut out, c);
         if count + n > max {
             out.truncate(cut);
             out.push('…');
@@ -297,6 +293,39 @@ pub fn display_text(s: &str, max: usize) -> String {
         }
     }
     out
+}
+
+/// Escapes text as [`display_text`] does, keeping the end with a leading `…` when cut to `max`
+/// characters.
+pub fn display_text_tail(s: &str, max: usize) -> String {
+    let mut piece = String::new();
+    let mut count = 0;
+    // The longest suffix of whole pieces that leaves room for the ellipsis.
+    let mut cut = s.len();
+    for (index, c) in s.char_indices().rev() {
+        piece.clear();
+        count += push_display_char(&mut piece, c);
+        if count > max {
+            return format!("…{}", display_text(&s[cut..], max));
+        }
+        if count < max {
+            cut = index;
+        }
+    }
+    display_text(s, max)
+}
+
+/// Appends `c` as prompt text and returns the number of characters written.
+fn push_display_char(out: &mut String, c: char) -> usize {
+    use std::fmt::Write as _;
+    if c.is_control() || is_bidi_or_separator(c) {
+        let start = out.len();
+        let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+        out.len() - start
+    } else {
+        out.push(c);
+        1
+    }
 }
 
 /// The SHA-256 of `bytes`, in lower-case hexadecimal.

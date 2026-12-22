@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::extras::Extras;
 use super::ids::{LayerColor, NodeId};
 use super::kind::NodeKind;
@@ -5,6 +7,35 @@ use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 use craft_geom::Vec2;
+
+/// The blend keys of composite art that one transform has already transformed. On a separation
+/// plate, the source keys of a blend ([`crate::BlendSpec::plate_source_keys`]) hold the keys of the
+/// blends inside them, and those blends' own source keys are the same shared nodes. Each is
+/// transformed once and stays shared. The source art of a Repeat is transformed with its own record.
+#[derive(Default)]
+struct PlacedSources {
+    /// Whether the transform is inside a blend's source keys.
+    in_sources: bool,
+    /// Each shared key by its address: the key, held so that the address stays its own, and its
+    /// transformed copy.
+    keys: HashMap<*const Node, (Arc<Node>, Arc<Node>)>,
+}
+
+impl PlacedSources {
+    /// Transform `key`, or take its transformed copy when this transform has made one.
+    fn transform(&mut self, key: &mut Arc<Node>, a: Affine, sc: &Scaling) {
+        if let Some((_, copy)) = self.keys.get(&Arc::as_ptr(key)) {
+            *key = copy.clone();
+            return;
+        }
+        // Nothing else can hold a key that is not shared.
+        let shared = (Arc::strong_count(key) > 1).then(|| key.clone());
+        Arc::make_mut(key).transform_scaled(a, sc, self);
+        if let Some(original) = shared {
+            self.keys.insert(Arc::as_ptr(&original), (original, key.clone()));
+        }
+    }
+}
 
 impl Node {
     pub fn new(id: NodeId, kind: NodeKind) -> Self {
@@ -749,7 +780,7 @@ impl Node {
     /// `scaling` says what else scales by the transform's mean scale (a bool: stroke weights
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
-        self.transform_scaled(a, &scaling.into());
+        self.transform_scaled(a, &scaling.into(), &mut PlacedSources::default());
     }
 
     /// Keep the Global Edit grid frame with an affine geometry change.
@@ -809,9 +840,20 @@ impl Node {
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
-    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
-        for c in children.iter_mut().chain(&mut spec.plate_source_keys) {
-            Arc::make_mut(c).transform_scaled(a, sc);
+    /// The source keys go first: they hold the source keys of the blends inside the live keys, which
+    /// then take the transformed ones from `placed`.
+    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
+        let in_sources = std::mem::replace(&mut placed.in_sources, true);
+        for c in &mut spec.plate_source_keys {
+            placed.transform(c, a, sc);
+        }
+        placed.in_sources = in_sources;
+        for c in children.iter_mut() {
+            if in_sources {
+                placed.transform(c, a, sc);
+            } else {
+                Arc::make_mut(c).transform_scaled(a, sc, placed);
+            }
         }
         if let Some(s) = &mut spec.spine {
             s.transform(a);
@@ -826,7 +868,10 @@ impl Node {
     }
 
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
-    fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
+    /// `placed` has the plate source keys this transform has reached so far.
+    fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
+        #[cfg(test)]
+        super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
         self.transform_port_frame(a);
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
@@ -883,7 +928,7 @@ impl Node {
             | NodeKind::Compound { children, .. }
             | NodeKind::Intertwine { children } => {
                 for c in children.iter_mut() {
-                    Arc::make_mut(c).transform_scaled(a, sc);
+                    Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
             }
             NodeKind::Text(t) => {
@@ -899,10 +944,10 @@ impl Node {
             NodeKind::Image(im) => im.xf = a * im.xf,
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
-            NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc),
+            NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc, placed),
             NodeKind::Envelope { content, kind, frame, .. } => {
                 for c in content.iter_mut() {
-                    Arc::make_mut(c).transform_scaled(a, sc);
+                    Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
                 **frame = crate::live::envelope_frame(a * **frame);
                 match &mut **kind {
@@ -941,7 +986,7 @@ impl Node {
         if let Some(m) = self.extras_if_any().and_then(|e| e.mask.as_mut())
             && m.linked
         {
-            Arc::make_mut(&mut m.art).transform_scaled(a, sc);
+            Arc::make_mut(&mut m.art).transform_scaled(a, sc, placed);
         }
         if self.extras().graph.is_some() {
             for c in self.children_mut().into_iter().flatten() {
