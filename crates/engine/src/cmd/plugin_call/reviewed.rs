@@ -77,6 +77,8 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pathtools.setAnchor",
     "addon.pathtools.shape.convert",
     "addon.pathtools.shape.create",
+    "addon.pathtools.shape.duplicateReverseSlice",
+    "addon.pathtools.shape.reverseSlice",
     "addon.pathtools.shape.set",
     "addon.pathtools.slideAnchor",
     "addon.pathtools.smooth",

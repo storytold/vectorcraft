@@ -1299,6 +1299,13 @@ pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     roots_within(doc, ids, |_, _| false)
 }
 
+/// [`roots_of`] the objects of `ids` that are in `doc`, in paint order whatever the order they are
+/// listed in.
+pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, ids);
+    roots_placed(doc, ids, &paths, |_, _| false)
+}
+
 /// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
 /// compound's id or the member's id.
 fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {

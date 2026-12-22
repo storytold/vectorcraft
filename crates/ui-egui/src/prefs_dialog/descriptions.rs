@@ -351,6 +351,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
+    (
+        "measureCurveNormals",
+        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
+    ),
+    (
+        "measureCurveNormalDivisions",
+        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
+    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
         "drawingSpacingGuides",
@@ -365,6 +373,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
