@@ -1,4 +1,5 @@
 use super::{Deserialize, DrawingSelection, Point, Serialize, Value};
+use vectorcraft_doc::NodeId;
 
 /// Modifier keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +266,8 @@ pub enum Action {
     Preview(String, Value),
     /// Finish the interaction: keep the last preview as one undo step.
     Commit,
+    /// Finish the tool's interaction and select one mesh and its points when it is still open.
+    CommitMeshClick { id: NodeId, points: Vec<usize> },
     /// Abort the interaction: restore the snapshot.
     Cancel,
     /// Execute a command immediately (its own undo step, if it edits).

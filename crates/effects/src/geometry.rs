@@ -234,6 +234,11 @@ enum CarryStep {
 }
 
 impl Carry {
+    /// Bytes owned by the steps and skipped-effect index allocations, excluding the value itself.
+    pub fn allocated_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<CarryStep>() + self.1.capacity() * std::mem::size_of::<usize>()
+    }
+
     /// Does effect `id` with merged params `p` on geometry with reference box `b` (`seed` for
     /// Random) move placed gradients? Free Distort does unless it leaves every corner in place, a
     /// Warp effect unless it has no bend and no distortion, and the Transform effect does without
@@ -542,15 +547,39 @@ pub fn apply_geometry_bez(effects: &[Effect], path: &BezPath, bounds: Rect, ctx:
 
 /// Geometry effect `id` with params `p` on `path`, whose reference box is `b`; `None` when its
 /// result would not fit `budget` (the effects that multiply anchors build within its anchors),
-/// or a plug-in fails to return geometry when `strict`.
+/// or a plug-in fails to return geometry when `strict`. An effect left incomplete is reported to the
+/// enclosing evaluation that requires whole effects ([`try_whole_effects`]), except a plug-in whose
+/// pieces name a swatch or pattern when `ctx` has no document to look it up in. Roughen, Zig Zag and
+/// the other effects that space their points to fit the anchors they are given are whole.
 pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
+    let out = apply_one_unreported(id, p, path, b, ctx, budget, strict);
+    if requires_whole_effects() && out.as_ref().is_none_or(|out| makes_fewer_copies(id, p, path, b, ctx, out)) {
+        note_incomplete_effect();
+    }
+    out
+}
+
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
+    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+}
+
+/// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
+fn apply_one_unreported(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, budget: Budget, strict: bool) -> Option<PathData> {
     let out = if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
         crate::params::check_returned_effects();
         let paints = Paints { at: ctx.stage, ..ctx.paints() };
         match vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc) {
             Some(out) => out,
             None if strict => return None,
-            None => path.clone(),
+            None => {
+                if requires_whole_effects()
+                    && (ctx.doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, p, path, b, ctx.rule, paints))
+                {
+                    note_incomplete_effect();
+                }
+                path.clone()
+            }
         }
     } else {
         apply_unchecked(id, p, path, b, ctx, budget.anchors)
@@ -618,6 +647,69 @@ pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLa
         LIVE_OUTLINE_FAILED.set(Some(true));
         PathData::default()
     })
+}
+
+thread_local! {
+    /// Whether the current caller requires whole geometry effects, and whether one was left
+    /// incomplete.
+    static EFFECT_INCOMPLETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A geometry effect that could not be applied in full ([`try_whole_effects`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncompleteEffect;
+
+/// Run `evaluate` with [`EFFECT_INCOMPLETE`] set to `state`, and return what it leaves there. The
+/// enclosing evaluation gets its own state back.
+fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EFFECT_INCOMPLETE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(EFFECT_INCOMPLETE.replace(state));
+    let output = evaluate();
+    (output, EFFECT_INCOMPLETE.get())
+}
+
+/// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
+/// geometry effect in it could not be applied in full: its result passed the geometry budget, a
+/// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
+/// is turned off, or an object's linked opacity mask could not take the effect with it.
+pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
+    let (output, state) = with_effect_state(Some(false), evaluate);
+    if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }
+}
+
+/// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?
+pub(crate) fn requires_whole_effects() -> bool {
+    EFFECT_INCOMPLETE.get().is_some()
+}
+
+/// Report a geometry effect left incomplete as a failure of the enclosing evaluation that requires
+/// whole effects ([`try_whole_effects`]); nothing outside one.
+pub(crate) fn note_incomplete_effect() {
+    if requires_whole_effects() {
+        EFFECT_INCOMPLETE.set(Some(true));
+    }
+}
+
+/// Evaluate geometry whose result may be dropped (a trial or a measurement): whether an effect in it
+/// was left incomplete is returned instead of failing the enclosing evaluation. Always `false`
+/// outside an evaluation that requires whole effects.
+pub(crate) fn trial_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
+    let state = requires_whole_effects().then_some(false);
+    let (output, state) = with_effect_state(state, evaluate);
+    (output, state == Some(true))
+}
+
+/// Measure art whose effects are evaluated only for the measurement, such as its bounds: one left
+/// incomplete does not fail the enclosing evaluation that requires whole effects
+/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn.
+pub fn measuring_effects<T>(measure: impl FnOnce() -> T) -> T {
+    trial_effects(measure).0
 }
 
 /// Does geometry effect `id` build within the anchors it is given?

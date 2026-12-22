@@ -17,6 +17,7 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback,
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
+use super::oncanvas::holding;
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -137,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             outline_stroke
         ),
@@ -1986,6 +1987,9 @@ pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, ble
 /// The error reported when a stroke's outline cannot be completed.
 pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
+/// The error reported when a stroked path's geometry effect could not be applied in full.
+const OUTLINE_EFFECT_INCOMPLETE: &str = "Outline Stroke: a geometry effect could not be applied in full";
+
 const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
 
 /// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
@@ -2245,9 +2249,17 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
 /// how many paths changed).
-/// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
+/// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
+/// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
+/// rolls back.
 pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_brush::Brush], root: NodeId) -> Result<(NodeId, usize)> {
-    replace_leaves(d, root, |d, l| if matches!(l.kind, NodeKind::Text(_)) { Ok(None) } else { try_outline_strokes(d, brushes, l) })
+    replace_leaves(d, root, |d, l| {
+        if matches!(l.kind, NodeKind::Text(_)) {
+            return Ok(None);
+        }
+        vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))
+            .map_err(|_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into()))?
+    })
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it).
@@ -2265,7 +2277,13 @@ pub(crate) fn replace_leaves(
     for l in lv {
         let Some(new) = f(d, &l)? else { continue };
         let nid = new.id;
+        let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
+        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
+        {
+            *paint = nid;
+        }
         changed += 1;
         if l.id == root {
             replacement = nid;
@@ -2338,6 +2356,7 @@ type PartSelection = Option<(BTreeSet<AnchorRef>, Option<BTreeSet<SegmentRef>>)>
 /// returns unchanged is left as it is, with its live shape and its direct selection; a replaced
 /// path loses its live shape and has the direct selection `f` gives it, and the key anchor `f`
 /// gives it: where the key anchor's point is in the new path, or `None` when that point is gone.
+/// Turned blend keys that hold the replaced paths keep their placement ([`holding`]).
 fn edit_paths(
     s: &mut Session,
     roots: &[NodeId],
@@ -2365,25 +2384,28 @@ fn edit_paths(
     }
     // When no path changes, the document and its undo history stay as they are.
     if !changed.is_empty() {
-        s.edit(label, |d, sel| {
-            for (id, np, part, key) in changed {
-                if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-                    // Refit and subdivision change what the old component indexes refer to: the
-                    // path is selected whole, or with the part `f` says.
-                    sel.anchors.remove(&id);
-                    sel.segments.remove(&id);
-                    sel.renumber_key_anchor(id, |_| key);
-                    if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
-                        sel.anchors.insert(id, anchors);
-                        if let Some(segments) = segments {
-                            sel.segments.insert(id, segments);
+        let changed_ids: Vec<NodeId> = changed.iter().map(|(id, ..)| *id).collect();
+        holding(s, changed_ids, |s| {
+            s.edit(label, |d, sel| {
+                for (id, np, part, key) in changed {
+                    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+                        // Refit and subdivision change what the old component indexes refer to: the
+                        // path is selected whole, or with the part `f` says.
+                        sel.anchors.remove(&id);
+                        sel.segments.remove(&id);
+                        sel.renumber_key_anchor(id, |_| key);
+                        if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
+                            sel.anchors.insert(id, anchors);
+                            if let Some(segments) = segments {
+                                sel.segments.insert(id, segments);
+                            }
                         }
+                        *path = np;
+                        *live = None;
                     }
-                    *path = np;
-                    *live = None;
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
     }
     Ok((ids, before, after))

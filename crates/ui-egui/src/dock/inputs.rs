@@ -91,7 +91,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             (
                 st.and_then(|st| ui.asset_export_panel.docs.get(&st.uid)).map(|doc| {
                     (
-                        doc.selection.items.clone(),
+                        borrowed(ctx, "asset-export-selection", &doc.selection.items),
                         doc.selection.lead,
                         doc.selection.anchor,
                         doc.applied.clone(),
@@ -183,7 +183,16 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 app.host.files().can_pick(),
             ),
         ),
-        "stroke" => generation(ctx, id, (stroke_profiles(app), session.arrowheads.heads().to_vec(), text_context(app, ctx))),
+        "stroke" => {
+            let arrowheads = keep(
+                ctx,
+                "stroke-arrowheads",
+                session.arrowheads.heads(),
+                |previous: &Vec<_>, heads| previous.as_slice() == *heads,
+                |heads| heads.to_vec(),
+            );
+            generation(ctx, id, (stroke_profiles(app), arrowheads, text_context(app, ctx)))
+        }
         "layers" => generation(
             ctx,
             id,
@@ -228,7 +237,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.override_char_color,
                 ),
                 (character(app, ctx), stroke_profiles(app), length_format(app)),
-                file_capabilities(app),
+                (file_capabilities(app), crate::place::selection_can_edit_original(app)),
                 panels::properties::memo_quick_actions(app),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
                 (vectorcraft_render::effects::stroke::trim_key(), borrowed(ctx, "new-doc-presets", &prefs.new_doc_presets)),

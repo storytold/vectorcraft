@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, Os, Source};
+use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
@@ -361,6 +361,49 @@ impl FontDb {
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
         self.add_font_from(bytes, None, None)
+    }
+
+    /// Add user-supplied bytes for this session to both the catalog used by font pickers and
+    /// the loaded faces used to draw documents. Both share the catalog's file data.
+    pub fn add_session_font(&self, bytes: Vec<u8>) -> Result<usize, FontFileError> {
+        let candidates = enumerate_faces(&bytes);
+        #[cfg(any(test, feature = "test-fonts"))]
+        let _change = (!candidates.is_empty()).then(crate::test_fonts::font_change);
+        let catalog = self.catalog();
+        let mut faces = self.write_faces();
+        let mut candidates = candidates;
+        candidates.retain(|(index, spec)| {
+            let Ok(font) = skrifa::FontRef::from_index(&bytes, *index) else { return false };
+            let supported = [b"glyf", b"CFF ", b"CFF2", b"VARC"].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
+                || crate::bitmap::has_colour_bitmaps(&font);
+            let version = name(&font, &[StringId::VERSION_STRING]).unwrap_or_default();
+            supported
+                && harfrust::FontRef::from_index(&bytes, *index).is_ok()
+                && !faces.iter().any(|face| {
+                    face.family.eq_ignore_ascii_case(&spec.family) && face.style.eq_ignore_ascii_case(&spec.style) && face.version == version
+                })
+        });
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let entries = catalog.add_bytes_with_color_bitmaps(bytes, Source::User, &craft::font_catalog::Limits::default())?;
+        let Some(entry) = entries.first() else { return Ok(0) };
+        let data = catalog.load(entry)?;
+        let before = faces.len();
+        for (index, spec) in candidates {
+            if entries.iter().any(|entry| entry.index == index)
+                && let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
+                && !faces
+                    .iter()
+                    .any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version)
+            {
+                faces.push(Arc::new(face));
+            }
+        }
+        let added = faces.len() - before;
+        drop(faces);
+        self.changed();
+        Ok(added)
     }
 
     /// [`FontDb::add_font`] for the bytes of the file at `path` (when known), with the file's size

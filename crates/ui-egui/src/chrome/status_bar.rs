@@ -1,6 +1,7 @@
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
+use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
@@ -56,17 +57,32 @@ impl Navigation {
     }
 }
 
-fn pointer_readout(app: &VectorcraftApp) -> ([String; 2], &'static str) {
+fn readout_format(app: &VectorcraftApp) -> std::sync::Arc<craft::i18n::Format> {
+    app.host.i18n().map_or_else(|| crate::i18n::shared().format(), craft::i18n::I18n::format)
+}
+
+fn pointer_readout(app: &VectorcraftApp, format: &craft::i18n::Format) -> ([String; 2], &'static str) {
     let unit = app.session.general_unit();
     let origin = app.ruler_origin();
     let pointer = [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))]
-        .map(|(axis, value)| value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default());
+        .map(|(axis, value)| value.map(|v| format!("{axis}: {} {}", format.number_ungrouped(unit.from_pt(v), 2), unit.suffix())).unwrap_or_default());
     (pointer, unit.suffix())
 }
 
-fn timing_readout(app: &VectorcraftApp, render: &str, ui_name: &str) -> [String; 3] {
-    let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
-    [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps]
+fn timing_readout(app: &VectorcraftApp, format: &craft::i18n::Format, render: &str, ui_name: &str) -> [String; 3] {
+    let fps = if app.perf.fps > 0.0 { format!("{} fps", format.number_ungrouped(app.perf.fps, 0)) } else { "\u{2013} fps".into() };
+    [
+        format!("{render} {} ms", format.number_ungrouped(app.perf.render_ms, 1)),
+        format!("{ui_name} {} ms", format.number_ungrouped(app.perf.frame_ms, 1)),
+        fps,
+    ]
+}
+
+/// The navigator and its surrounding status slot share the reading of the artboard names.
+fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
+    crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
+        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+    })
 }
 
 /// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
@@ -82,9 +98,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         let notes = status_notes(&app.ui);
         (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
     });
-    let artboards = crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
-        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
-    });
+    let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
         ctx,
         "status-slot",
@@ -92,8 +106,9 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             Navigation::of(app),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
-            // bar. The interface language they named stays in.
+            // bar. Language and number format changes can resize their reserved rooms.
             lang,
+            readout_format(app).generation(),
             super::control_bar::SnapChecks::of(app),
             app.ui.status_bar_show,
             info_text(app, &held).0,
@@ -118,28 +133,29 @@ fn timings_room() -> LiveRoom {
 /// Shows the status bar's pointer position readout and timings in the rooms the bar left for them in this pass. Call
 /// it after the window's shell, outside the status slot, so the slot replays while only these readouts change.
 pub fn status_readouts(app: &VectorcraftApp, ui: &mut Ui) {
-    pointer_room().show(ui, |ui| pointer_content(app, ui));
-    timings_room().show(ui, |ui| timings_content(app, ui));
+    let format = readout_format(app);
+    pointer_room().show(ui, |ui| pointer_content(app, &format, ui));
+    timings_room().show(ui, |ui| timings_content(app, &format, ui));
 }
 
 /// The pointer position readout in its room.
-fn pointer_content(app: &VectorcraftApp, ui: &mut Ui) {
+fn pointer_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut Ui) {
     // With no hover point the axes stay empty and keep their width.
-    let (pointer, suffix) = pointer_readout(app);
+    let (pointer, suffix) = pointer_readout(app, format);
     Row::new().gap(Gap::Item).show(ui, |ui, _| {
-        let pointer = PointerReadout { texts: &pointer, suffix };
+        let pointer = PointerReadout { texts: &pointer, suffix, format_version: format.generation(), format };
         let _ = MemoView::new("status-bar-pointer", pointer, show_pointer).show(ui);
     });
 }
 
 /// The timings in their room.
-fn timings_content(app: &VectorcraftApp, ui: &mut Ui) {
+fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut Ui) {
     let lang = crate::i18n::current();
     let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
-    let times = timing_readout(app, render, ui_name);
+    let times = timing_readout(app, format, render, ui_name);
     Row::new().gap(Gap::Item).show(ui, |ui, _| {
-        let timings = Timings { times: &times, render_name: render, ui_name };
+        let timings = Timings { times: &times, render_name: render, ui_name, format_version: format.generation(), format };
         let _ = MemoView::new("status-bar-timings", timings, show_timings).show(ui);
     });
 }
@@ -174,12 +190,13 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // timings change in nearly every frame: their rows leave a room each, which `status_readouts` fills after the
     // bar, so the bar replays while only they change.
     let shown: &VectorcraftApp = app;
+    let format = readout_format(shown);
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
-            let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, ui));
+            let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
-            let _ = timings_room().reserve(ui, |ui| timings_content(shown, ui));
+            let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
@@ -209,8 +226,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
-        let artboards = st.map_or_else(Vec::new, |d| d.doc.artboards.iter().map(|a| a.name.as_str()).collect());
-        let navigator = ArtboardNavigator { cur: nav.cur, artboards, lang, picked: Outbox::new(&mut picks) };
+        let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
+        let names_version = artboard_names_version(app, ui.ctx());
+        let navigator = ArtboardNavigator { cur: nav.cur, artboards, names_version, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
@@ -378,7 +396,9 @@ struct ArtboardNavigator<'a> {
     cur: usize,
     /// The names of the active document's artboards, in order, which the navigator lists. Edits that leave them
     /// alone, such as the frames of a drag, replay the controls.
-    artboards: Vec<&'a str>,
+    #[memo_props(covered_by = "names_version", reason = "the artboard names and their order are sampled for this version")]
+    artboards: &'a [vectorcraft_doc::Artboard],
+    names_version: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// What the controls chose in the pass.
@@ -435,7 +455,7 @@ fn show_artboards(p: &mut ArtboardNavigator<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::Artboard(json!(to)));
         }
     }
-    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, name)| Entry::new(i, format!("{}  {}", i + 1, name))).collect();
+    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, board)| Entry::new(i, format!("{}  {}", i + 1, board.name))).collect();
     let mut go = None;
     Field::new(tl!("Artboard")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
         // With no document the navigator shows a dash, as the info readout does.
@@ -468,14 +488,23 @@ struct PointerReadout<'a> {
     texts: &'a [String; 2],
     /// The General unit's suffix, which sizes each readout's room.
     suffix: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
+}
+
+/// The formatted numeric sample that reserves space for each pointer coordinate.
+pub(super) fn pointer_sample(format: &craft::i18n::Format) -> String {
+    format.number_ungrouped(-8888.88, 2)
 }
 
 /// The pointer position readout of the status bar, from [`PointerReadout`].
 fn show_pointer(p: &mut PointerReadout<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::POINTER_RUNS.with(|n| n.set(n.get() + 1));
+    let sample = pointer_sample(p.format);
     for (axis, text) in ["X", "Y"].into_iter().zip(p.texts) {
-        Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: -8888.88 {}", p.suffix)).show(ui);
+        Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: {sample} {}", p.suffix)).show(ui);
     }
 }
 
@@ -489,6 +518,9 @@ struct Timings<'a> {
     render_name: &'a str,
     /// The name the UI readout starts with, which sizes its room.
     ui_name: &'a str,
+    format_version: u64,
+    #[memo_props(covered_by = "format_version", reason = "the generation identifies the immutable regional number formatter")]
+    format: &'a craft::i18n::Format,
 }
 
 /// The timings of the status bar, from [`Timings`].
@@ -497,9 +529,11 @@ fn show_timings(p: &mut Timings<'_>, ui: &mut Ui) {
     tests::TIMING_RUNS.with(|n| n.set(n.get() + 1));
     let [render, frame, fps] = p.times;
     let readout = |text: &str, sample: String| Text::new(text.to_owned()).shade(Shade::Faint).sample(sample);
-    readout(render, format!("{} 8888.8 ms", p.render_name)).show(ui);
-    readout(frame, format!("{} 8888.8 ms", p.ui_name)).show(ui);
-    readout(fps, "8888 fps".into()).show(ui);
+    let format = p.format;
+    let sample = format.number_ungrouped(8888.8, 1);
+    readout(render, format!("{} {sample} ms", p.render_name)).show(ui);
+    readout(frame, format!("{} {sample} ms", p.ui_name)).show(ui);
+    readout(fps, format!("{} fps", format.number_ungrouped(8888.0, 0))).show(ui);
 }
 
 /// What the status bar's snapping toggles and Snapping menu read. The bar replays each while these hold still and
@@ -542,6 +576,17 @@ fn show_snapping_menu(p: &mut Snapping<'_>, ui: &mut Ui) {
     if let Some(ran) = ran {
         p.picked.send(ran);
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::I18n;
+    use std::sync::Arc;
+    let (i18n, problems) = I18n::from_owned([], &[]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_format(craft::i18n::Format::from_tag(tag));
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
 }
 
 #[cfg(test)]
@@ -721,6 +766,7 @@ mod tests {
     /// A status bar over a new 300 by 200 point document, settled.
     fn settled_status_bar() -> Panel {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        test_readout_region(&mut app, "en-US");
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
         let mut panel = Panel::new(app, shell_status_bar);
@@ -1297,12 +1343,15 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (name.unwrap_or_default(), None)
         }
         StatusBarShow::DateTime => {
-            let (text, next) = date_time_now();
+            let dates = app.host.i18n().map_or_else(|| crate::i18n::shared().dates(), craft::i18n::I18n::dates);
+            let (text, next) = date_time_now(&dates);
             (text, Some(next))
         }
         StatusBarShow::Undos => {
             let (undos, redos) = (crate::i18n::colon(tl!("Undos")), crate::i18n::colon(tl!("Redos")));
-            let text = st.map(|d| format!("{undos} {}  {redos} {}", d.history.undo.len(), d.history.redo.len()));
+            let format = readout_format(app);
+            let text = st
+                .map(|d| format!("{undos} {}  {redos} {}", format.integer(d.history.undo.len() as u64), format.integer(d.history.redo.len() as u64)));
             (text.unwrap_or_default(), None)
         }
         StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
@@ -1323,33 +1372,24 @@ pub(super) fn color_profile_name(doc: &vectorcraft_doc::Document) -> String {
     vectorcraft_color::cms::canonical_name(name).to_string()
 }
 
-/// `[year, month, day, hour, minute, second]` as the info field shows it: `2026-11-15 14:03`.
-pub(super) fn date_time_label([y, mo, d, h, mi, _]: [i64; 6]) -> String {
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+/// The info field's date and time, in the host's formatting region and to the minute.
+pub(super) fn date_time_label(dates: &DateFormat, at: DateTime) -> String {
+    dates.format(at, DateStyle::DATE_TIME)
 }
 
 /// The local date and time ([`date_time_label`]) and the seconds until the minute ends.
 #[cfg(not(target_arch = "wasm32"))]
-fn date_time_now() -> (String, u64) {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
-    let parts = [
-        i64::from(now.year()),
-        i64::from(now.month()),
-        i64::from(now.day()),
-        i64::from(now.hour()),
-        i64::from(now.minute()),
-        i64::from(now.second()),
-    ];
-    (date_time_label(parts), 60 - u64::from(now.second().min(59)))
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
+    let now = DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    (date_time_label(dates, now), 60 - u64::from(now.second))
 }
 
 /// The web build reads no time zone, so it shows the date and time in UTC.
 #[cfg(target_arch = "wasm32")]
-fn date_time_now() -> (String, u64) {
+fn date_time_now(dates: &DateFormat) -> (String, u64) {
     let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let parts = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
-    (format!("{} UTC", date_time_label(parts)), 60 - u64::try_from(parts[5].clamp(0, 59)).unwrap_or(0))
+    let now = DateTime::from_unix(i64::try_from(secs).unwrap_or(i64::MAX), TimeZone::Utc);
+    (format!("{} UTC", date_time_label(dates, now)), 60 - u64::from(now.second))
 }
 
 /// The status message in the interface language. While it is the error of the last script run

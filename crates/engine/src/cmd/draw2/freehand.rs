@@ -1,6 +1,6 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    stroke_paint, subpath_len, target_paths, within_input_bound,
+    smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
 };
 use super::{
     Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
@@ -957,7 +957,14 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         samples.clone()
     };
-    let pressure = size_profile(p, &mapped_samples, C)?;
+    let mut pressure = size_profile(p, &mapped_samples, C)?;
+    if p.get("sizeMode").and_then(Value::as_str) == Some("pressure")
+        && let Some(fidelity) = fidelity
+        && let Some((profile, _)) = &mut pressure
+        && let Some(smoothed) = smooth_blob_pressure(&samples, &mapped_samples, fidelity)
+    {
+        *profile = smoothed;
+    }
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
     // The widest the brush gets: the area merges look in.

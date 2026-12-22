@@ -12,7 +12,7 @@
 //! clicked, a checkbox or dropdown changed, a field's text or number committed and a file picked
 //! with a file field ([`pick_file`]) are events too, sent with the values of all the panel's fields,
 //! and the answer is drawn from then on. A plug-in that asks for automatic events (`panelEvents`)
-//! is also sent them when the selection or document content changes while its panel shows ([`automatic_event`]). A
+//! is also sent them when the selection, document content or interface theme changes while its panel shows ([`automatic_event`]). A
 //! failed event leaves the panel as it was and says why under it. Plug-in text is shown as it is,
 //! never translated.
 
@@ -27,7 +27,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
@@ -52,13 +52,22 @@ pub const PREFIX: &str = "plugin:";
 pub const NO_PANELS: &str = "No panel plug-ins installed";
 
 /// Most items one panel draws, rows' and groups' included.
-const MAX_ITEMS: usize = 500;
+const MAX_ITEMS: usize = vectorcraft_plugins::panel::MAX_ITEMS;
 
 /// How deep rows and groups nest.
-const MAX_DEPTH: usize = 6;
+const MAX_DEPTH: usize = vectorcraft_plugins::panel::MAX_DEPTH;
 
 /// The shortest time between automatic events to one panel, in seconds.
 const SELECTION_INTERVAL: f64 = 0.25;
+
+/// What the interface draws, including contrast. Only the light/dark bit leaves the host.
+type PanelTheme = (craft::theme::ThemeId, craft::theme::ModeChoice, Option<craft::theme::Rgba>, bool);
+
+fn theme_key(app: &VectorcraftApp) -> PanelTheme {
+    let prefs = &app.session.prefs;
+    let (id, mode, accent) = crate::theme::root_theme(prefs);
+    (id, mode, accent, prefs.ui_contrast == "high")
+}
 
 /// What a plug-in's panel shows.
 #[derive(Clone, Debug, Default)]
@@ -76,7 +85,9 @@ pub struct PluginPanel {
     pub seen: Option<u64>,
     /// The active document at the last manual or document event, for subscribed panels.
     pub content: Option<(u64, Arc<vectorcraft_doc::Document>)>,
-    /// The last automatic event, to alternate when both subscriptions are pending.
+    /// The last interface theme supplied or observed by this panel.
+    theme: Option<PanelTheme>,
+    /// The last automatic event, to rotate among pending subscriptions.
     pub last_auto: Option<PanelEvent>,
     /// When it was last sent an automatic event (egui's input time, in seconds).
     pub selection_at: Option<f64>,
@@ -197,8 +208,10 @@ fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
     let plugin = installed(id);
     let serial = plugin.as_ref().map_or(0, |p| p.serial());
     let kind = event.get("type").and_then(Value::as_str);
-    let update_selection = kind != Some("document");
-    let update_content = kind != Some("selection");
+    let manual = !matches!(kind, Some("selection" | "document" | "theme"));
+    let update_selection = manual || kind == Some("selection");
+    let update_content = manual || kind == Some("document");
+    let theme = plugin.as_ref().filter(|p| p.manifest().panel_events.contains(&PanelEvent::Theme)).map(|_| theme_key(app));
     let content = plugin
         .as_ref()
         .filter(|p| p.manifest().panel_events.contains(&PanelEvent::Document))
@@ -212,6 +225,9 @@ fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
     }
     if update_content {
         view.content = content;
+    }
+    if matches!(kind, Some("open" | "theme")) {
+        view.theme = theme;
     }
     view.serial = serial;
     match r {
@@ -249,6 +265,13 @@ fn selection_key(app: &VectorcraftApp) -> u64 {
     h.finish()
 }
 
+/// What an edit held in a panel's slider is for: the selection ([`selection_key`]) and the active
+/// artboard, which the app gives the commands that act on one.
+fn edit_target(app: &VectorcraftApp) -> (u64, usize) {
+    let artboards = app.session.active().map_or(0, |d| d.doc.artboards.len());
+    (selection_key(app), super::artboards::selected(app, artboards))
+}
+
 /// Sends one pending automatic event, sharing the refresh interval between subscriptions.
 fn automatic_event(app: &mut VectorcraftApp, ctx: &egui::Context, plugin: &Plugin) {
     if app.session.in_interaction() || ctx.text_edit_focused() {
@@ -264,13 +287,11 @@ fn automatic_event(app: &mut VectorcraftApp, ctx: &egui::Context, plugin: &Plugi
             (None, None) => false,
             _ => true,
         };
-    let event = match (selection, document) {
-        (false, false) => return,
-        (true, false) => PanelEvent::Selection,
-        (false, true) => PanelEvent::Document,
-        (true, true) if view.last_auto == Some(PanelEvent::Selection) => PanelEvent::Document,
-        (true, true) => PanelEvent::Selection,
-    };
+    let theme = subscriptions.contains(&PanelEvent::Theme).then(|| theme_key(app));
+    let changed_theme = theme.as_ref().is_some_and(|theme| view.theme.as_ref() != Some(theme));
+    let ready = [(PanelEvent::Selection, selection), (PanelEvent::Document, document), (PanelEvent::Theme, changed_theme)];
+    let start = ready.iter().position(|(event, _)| Some(*event) == view.last_auto).map_or(0, |i| i + 1);
+    let Some(event) = ready.iter().cycle().skip(start).take(ready.len()).find_map(|(event, ready)| ready.then_some(*event)) else { return };
     let now = ctx.input(|i| i.time);
     if let Some(wait) = view.selection_at.map(|at| at + SELECTION_INTERVAL - now).filter(|w| *w > 0.0) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -280,11 +301,12 @@ fn automatic_event(app: &mut VectorcraftApp, ctx: &egui::Context, plugin: &Plugi
         v.selection_at = Some(now);
         v.last_auto = Some(event);
     }
-    let kind = match event {
-        PanelEvent::Selection => "selection",
-        PanelEvent::Document => "document",
+    let payload = match event {
+        PanelEvent::Selection => json!({ "type": "selection" }),
+        PanelEvent::Document => json!({ "type": "document" }),
+        PanelEvent::Theme => json!({ "type": "theme", "dark": theme.is_some_and(|t| t.1 == craft::theme::ModeChoice::Dark) }),
     };
-    send(app, id, json!({ "type": kind }));
+    send(app, id, payload);
     // The panel was drawn before the answer came: drawn again, it shows it.
     ctx.request_repaint();
 }
@@ -435,12 +457,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     let mut pick = None;
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
+    let target = edit_target(app);
     // Items taller than the panel scroll, the error under them included.
     Stack::new().id_salt((panel, "scroll")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         if let Some(items) = view.panel.get("items").and_then(Value::as_array) {
             let mut f = Fields {
                 panel: &id,
                 serial: plugin.serial(),
+                target,
                 values: &mut values,
                 groups: &mut groups,
                 events: &mut events,
@@ -546,6 +570,8 @@ struct Fields<'a> {
     panel: &'a str,
     /// The installation of the plug-in drawn ([`Plugin::serial`]).
     serial: u64,
+    /// What an edit held in a slider is for ([`edit_target`]).
+    target: (u64, usize),
     values: &'a mut Map<String, Value>,
     groups: &'a mut BTreeMap<String, bool>,
     events: &'a mut Vec<Value>,
@@ -625,8 +651,27 @@ impl Fields<'_> {
                 let NumberBounds { min, max, fits } = number_bounds(it);
                 let now = self.values.get(id).and_then(Value::as_f64).unwrap_or(0.0);
                 let (step, unit) = (num("step").filter(|s| *s > 0.0), s("unit"));
+                // Answers are validated before they are kept. A number-only row keeps its old path.
+                let slider = vectorcraft_plugins::panel::numeric_slider(it).ok().flatten();
                 let mut typed = None;
                 Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
+                    if let Some(spec) = &slider {
+                        let mut field = SliderField::new(label.clone(), Bind::given(now), spec.range.clone())
+                            .layout(SliderFieldLayout::Inline)
+                            .id_salt(key.clone())
+                            .edit_target(self.target)
+                            .enabled(enabled)
+                            .typed_decimals(if spec.integer { 0 } else { 12 })
+                            .commit_typed(true);
+                        if let Some(step) = spec.step {
+                            field = field.step(step);
+                        }
+                        if !unit.is_empty() {
+                            field = field.unit(unit.to_string());
+                        }
+                        typed = field.show(ui).edit.events.committed().copied();
+                        return;
+                    }
                     let mut field = NumberField::new(label.clone(), Bind::given(Some(now))).range(min..=max).id_salt(key.clone());
                     if let Some(step) = step {
                         field = field.step(step);
