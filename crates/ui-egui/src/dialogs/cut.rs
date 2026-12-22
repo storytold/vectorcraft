@@ -338,14 +338,17 @@ fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
     Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone(), layout: Some(LayoutStamp::now()) })
 }
 
-/// A preview recomputed after the click has not been seen yet.
-fn require_current_layout(app: &VectorcraftApp) -> Result<(), String> {
-    if let Some(layout) = app.cut_dialog.as_ref().and_then(|open| open.reviewed_layout)
-        && layout != LayoutStamp::now()
-    {
+/// Build in memory. A font can arrive while the engine lays out the text, so check the
+/// finished program before passing its bytes to a file writer or the sender.
+fn reviewed_program<T>(app: &mut VectorcraftApp, build: impl FnOnce(&mut VectorcraftApp) -> Result<(T, bool), String>) -> Result<T, String> {
+    // A selection change alone does not require confirmation. With no prior text
+    // layout to compare, still catch a font change during encoding.
+    let expected = app.cut_dialog.as_ref().and_then(|open| open.reviewed_layout).unwrap_or_else(LayoutStamp::now);
+    let (program, uses_text_layout) = build(app)?;
+    if uses_text_layout && expected != LayoutStamp::now() {
         return Err(tl!("Text layout changed. Review the updated cut preview and try again.").into());
     }
-    Ok(())
+    Ok(program)
 }
 
 /// The open Cut dialog: what its preview and Dry Run were last made from, and the machine its fields were set up
@@ -354,7 +357,7 @@ pub(crate) struct Open {
     catalog: Arc<Catalog>,
     /// What the shown preview was made from.
     shown: Option<Made>,
-    /// Layout of the preview on screen when the frame's actions were taken.
+    /// Text layout of the preview or Dry Run shown before the frame's actions.
     reviewed_layout: Option<LayoutStamp>,
     /// What the shown Dry Run was made from.
     transcript: Option<Made>,
@@ -843,7 +846,6 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
     require_canceled_worker_finished(app)?;
-    require_current_layout(app)?;
     // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
@@ -865,43 +867,44 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         }
     }
     let fields = &fields;
-    let mut p = params(catalog, fields);
+    let p = params(catalog, fields);
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     let ext = machine.file_extension.as_deref().or_else(|| catalog.language(&machine, fields).map(|l| l.extension.as_str())).unwrap_or("plt");
-    if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
-        // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
-        // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
-        if let Some(losses) = app.session.active().and_then(|st| fileio::overwrite_losses(st, path, &p)) {
-            let what = fileio::losses_summary(losses);
-            return Err(format!(
-                "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
-            ));
-        }
-        p["path"] = json!(path);
-        io::run_to_file(app, "cut.export", ext, p, exported)?;
-    } else {
-        // Encoded before the save panel opens, so a refused setting keeps the dialog open. The
-        // document it was made from is the one whose source file is checked, and the bytes encoded
-        // now are the ones written: the panel and the question can answer after another document,
-        // or another selection, is active, or after that document has closed.
-        let st = app.session.active().ok_or("no document")?;
-        let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+    let st = app.session.active().ok_or("no document")?;
+    let path = fields.text(PATH).filter(|p| !p.is_empty());
+    // The engine only returns bytes, so check a typed destination here.
+    if let Some(path) = path
+        && let Some(losses) = fileio::overwrite_losses(st, path, &p)
+    {
+        let what = fileio::losses_summary(losses);
+        return Err(format!(
+            "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
+        ));
+    }
+    // Keep the original document's source and the checked bytes across the save panel.
+    let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+    let (mut reply, recorded) = reviewed_program(app, |app| {
         let at = app.session.journal.len();
-        let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
-        // The cutter language comes from the job settings. The picked file's extension does not select it.
+        let reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
-        let bytes = io::export::take_output(&mut reply)?;
+        let uses_text_layout = reply["usesTextLayout"].as_bool() != Some(false);
+        Ok(((reply, recorded), uses_text_layout))
+    })?;
+    let bytes = io::export::take_output(&mut reply)?;
+    let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
+        let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
+        io::save::write_reporting(app, &picked, bytes)?;
+        let r = exported(app, picked, reply);
+        // After the status: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = step {
+            step.journal(app);
+        }
+        r
+    };
+    if let Some(path) = path {
+        write(app, path.to_string(), &bytes, reply, recorded)?;
+    } else {
         io::save::target_path(app, None, ext, move |app, picked| {
-            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
-                let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
-                io::save::write_reporting(app, &picked, bytes)?;
-                let r = exported(app, picked, reply);
-                // After the status: a recording whose steps no longer fit names its limit there.
-                if let Some(step) = step {
-                    step.journal(app);
-                }
-                r
-            };
             let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
             let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1, later.2));
             if let Some(asked) = io::save::ask_before_losing_then(app, uid, source.as_ref(), &picked, then) {
@@ -966,7 +969,6 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     require_canceled_worker_finished(app)?;
-    require_current_layout(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err("a job is being sent already".into());
@@ -985,7 +987,11 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let (plan, program) = reviewed_program(app, |app| {
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+        let uses_text_layout = plan.uses_text_layout;
+        Ok(((plan, program), uses_text_layout))
+    })?;
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());
@@ -1388,7 +1394,8 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(mut open) = app.cut_dialog.take() else { return };
     // Send runs here and the host handles OK after this pump has updated the preview.
-    open.reviewed_layout = open.shown.as_ref().or(open.transcript.as_ref()).and_then(|made| made.layout);
+    // A path-only preview has no stamp and may sit beside a newer text Dry Run.
+    open.reviewed_layout = open.shown.as_ref().and_then(|m| m.layout).or_else(|| open.transcript.as_ref().and_then(|m| m.layout));
     let Some(action) =
         app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
     else {

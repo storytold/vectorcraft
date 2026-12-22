@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), …the keys of cut.preview} writes the cut of the visible paths and text outlines among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks in a Silhouette language, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), …the keys of cut.preview} writes the cut of the visible paths and text outlines among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, usesTextLayout: bool, waitAtByte?: with registration marks in a Silhouette language, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
@@ -669,6 +669,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({
         "language": plan.language.id(),
         "bytes": bytes.len(),
+        "usesTextLayout": plan.uses_text_layout,
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
         "seconds": round(plan.estimated_seconds(speed, plan.language)),

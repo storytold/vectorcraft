@@ -9,7 +9,7 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use crate::Error;
 
-const TEXT_ART: &str = "colour glyphs and inline graphics are left out: only text outlines are cut";
+const TEXT_ART: &str = "color glyphs and inline graphics are left out: only text outlines are cut";
 const IMAGES: &str = "placed images are left out: a cutter traces only lines";
 const CLIPPED: &str = "clipping masks are not applied: the art they clip is cut whole, and the clipping path is cut too";
 const MASKS: &str = "opacity masks are not applied: the art they mask is cut whole";
