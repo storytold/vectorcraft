@@ -751,6 +751,10 @@ fn actions_enabled(app: &mut VectorcraftApp, shown: bool) -> ([bool; 4], Option<
 #[cfg(test)]
 thread_local! { static MAKE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// The key [`make_eligible`] keeps its result for: document uid, revision, full selection and
+/// plug-in revision.
+pub(crate) type MakeKey = (u64, u64, vectorcraft_doc::Selection, u64);
+
 /// [`vectorcraft_engine::cmd::can_make_repeater`] for the active document's selection, kept for
 /// (document uid, revision, full selection, plug-in revision). During an interaction the check
 /// does not run and the result kept for the active document stands. `None` with no document open,
@@ -761,7 +765,7 @@ fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
     if app.session.in_interaction() {
         return app.canvas.repeater_make.as_ref().filter(|(cached, _)| cached.0 == st.uid).map(|(_, value)| value);
     }
-    let key = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision());
+    let key: MakeKey = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision());
     if app.canvas.repeater_make.as_ref().is_none_or(|(cached, _)| *cached != key) {
         #[cfg(test)]
         MAKE_READS.with(|n| n.set(n.get() + 1));
