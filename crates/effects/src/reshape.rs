@@ -2655,7 +2655,7 @@ fn reshape_leaves_checked(
 
 /// Run `f` on `art` with the unlinked opacity masks of the graphs' copies of designs in it linked,
 /// so that they follow what `f` does to the art as linked masks do, then unlink them again. `art`
-/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by a mark on
+/// is where [`MaskScope`] starts, and its own mask keeps its Link setting. The masks are told by a mark on
 /// their objects ([`vectorcraft_doc::NodeExtras::design_mask_link`]), which copies keep, also those
 /// of a Repeat, whose ids are 0, and by their [`MaskIds`], which the copies that effects make share.
 /// In generated art, whose objects can share an id, a design's object whose mask has the ids of
@@ -2679,6 +2679,11 @@ pub(crate) fn linking_design_masks<T>(
     for c in art.children().into_iter().flatten() {
         masks.find(c, scope);
     }
+    // A projection takes the linked mask of an image it is given ([`project_image_masks`]).
+    let own = h.is_some() && matches!(art.kind, NodeKind::Image(_)) && art.extras().mask.as_ref().is_some_and(|m| m.linked);
+    if own && let Some(m) = &art.extras().mask {
+        masks.find(&m.art, scope.mask_art());
+    }
     if masks.design.is_empty() {
         return f(art);
     }
@@ -2691,13 +2696,22 @@ pub(crate) fn linking_design_masks<T>(
     for c in art.children_mut().into_iter().flatten() {
         masks.link(c, scope);
     }
+    if own && let Some(m) = art.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        masks.link(&mut m.art, scope.mask_art());
+    }
     let out = f(art);
     let mut holders = HashSet::new();
     for c in art.children().into_iter().flatten() {
         masks.find_linked(c, &mut holders);
     }
+    if own && let Some(m) = &art.extras().mask {
+        masks.find_linked(&m.art, &mut holders);
+    }
     for c in art.children_mut().into_iter().flatten() {
         masks.unlink(c, &holders);
+    }
+    if own && let Some(m) = art.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        masks.unlink(&mut m.art, &holders);
     }
     out
 }

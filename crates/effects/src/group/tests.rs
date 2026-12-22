@@ -1678,6 +1678,25 @@ fn a_mask_that_stays_keeps_the_art_it_shares_with_one_that_moves() {
     assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
 }
 
+/// A projected image takes its linked mask along, with the unlinked masks of the design copies of a
+/// graph in that mask's art.
+#[test]
+fn unlinked_masks_of_a_graph_in_a_projected_images_mask_follow_the_projection() {
+    let mut copy = masked_by(white_square(1), white_square(4), false);
+    copy.extras_mut().graph_design_art = true;
+    let mut graph = Node::group(NodeId(10), vec![Arc::new(copy)]);
+    graph.extras_mut().graph = Some(Default::default());
+    let mut image = masked_by(image_node(2), graph, true);
+    let map = craft_geom::Homography::from_array([1.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    crate::reshape::project_leaves(&mut image, &map, None);
+    let mask = image.extras().mask.as_deref().unwrap();
+    let copy = &mask.art.children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(mask.linked && !design.linked, "the masks keep their Link settings");
+    let moved = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+    assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
+}
+
 /// Linking the masks of a graph's design copies and unlinking them again copies the objects that
 /// hold those masks and the outlined art of the masks that move, and no other object.
 #[test]

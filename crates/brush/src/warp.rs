@@ -47,8 +47,9 @@ struct Warp<'a> {
     source_origin: Vec2,
     /// Which opacity masks bend with the art they mask.
     scope: MaskScope,
-    /// The art is that of an opacity mask, whose objects that can't bend are kept ([`keeps_kind`]).
-    in_mask: bool,
+    /// The bounds of the object an opacity mask is on, for the mask's art, whose objects that can't
+    /// bend are kept ([`keeps_kind`]). `None` outside masks.
+    masks: Option<Rect>,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -61,10 +62,14 @@ struct Warp<'a> {
 /// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
 /// ([`MaskScope`]), bends with the object it masks. An image, type or other object in it that can't
 /// bend moves, turns and scales as the bend does at its center ([`affine_at`]), as without it the
-/// mask would hide the art.
+/// mask would hide the art. A symbol instance does so at the center of the masked object, since its
+/// own bounds need the document.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
-    if warp.in_mask && keeps_kind(n) {
-        let a = affine_at(f, n.geometric_bounds()?)?;
+    if let Some(masked) = warp.masks
+        && keeps_kind(n)
+    {
+        let own = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { None } else { n.geometric_bounds() };
+        let a = affine_at(f, own.unwrap_or(masked), warp.width_scale)?;
         let mut out = prepared(n, warp.width_scale, warp.scope, true)?;
         warp.scope.transform(&mut out, a, false);
         return Some(out);
@@ -94,7 +99,10 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         }
         _ => return None,
     }
-    map_mask(&mut out, warp.scope, |art, scope| warp_node(art, f, Warp { scope, in_mask: true, ..warp }));
+    map_mask(&mut out, warp.scope, |art, scope| {
+        let masks = Some(n.geometric_bounds().unwrap_or_default());
+        warp_node(art, f, Warp { scope, masks, ..warp })
+    });
     Some(out)
 }
 
@@ -108,15 +116,19 @@ fn keeps_kind(n: &Node) -> bool {
 }
 
 /// The affine map that moves, turns and scales box `b` as `f` does at its center, from points a
-/// sixteenth of the box to each side of it. `None` when `f` can't place them or flattens the box.
-fn affine_at(f: &dyn Fn(Point) -> Point, b: Rect) -> Option<Affine> {
+/// sixteenth of the box to each side of it. Where `f` flattens the box there, as on the inside of a
+/// tight bend, the map moves the box and scales it by `scale`. `None` when `f` can't place the center.
+fn affine_at(f: &dyn Fn(Point) -> Point, b: Rect, scale: f64) -> Option<Affine> {
     let c = b.center();
     let (dx, dy) = (Vec2::new(b.width() / 16.0, 0.0), Vec2::new(0.0, b.height() / 16.0));
     let u = (f(c + dx) - f(c - dx)) / (2.0 * dx.x);
     let v = (f(c + dy) - f(c - dy)) / (2.0 * dy.y);
-    let to = f(c).to_vec2();
-    let a = Affine::translate(to) * Affine::new([u.x, u.y, v.x, v.y, 0.0, 0.0]) * Affine::translate(-c.to_vec2());
-    (a.is_finite() && a.determinant().abs() > 1e-12).then_some(a)
+    let mut turn = Affine::new([u.x, u.y, v.x, v.y, 0.0, 0.0]);
+    if !turn.is_finite() || turn.determinant().abs() <= 1e-3 * scale * scale {
+        turn = Affine::scale(scale);
+    }
+    let a = Affine::translate(f(c).to_vec2()) * turn * Affine::translate(-c.to_vec2());
+    a.is_finite().then_some(a)
 }
 
 /// Replace the art of `n`'s opacity mask, if it has one that follows `n` in `scope`, with what
@@ -589,7 +601,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             breaks: &[],
             source_origin: t.source_origin,
             scope: MaskScope::default(),
-            in_mask: false,
+            masks: None,
         },
     )
 }
@@ -626,7 +638,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             breaks: &breaks,
             source_origin: t.source_origin,
             scope: MaskScope::default(),
-            in_mask: false,
+            masks: None,
         },
     )
 }
@@ -1242,7 +1254,7 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
         let (source_origin, scope) = (t.source_origin, MaskScope::default());
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin, scope, in_mask: false })
+        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin, scope, masks: None })
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1730,7 +1742,7 @@ mod tests {
                     breaks: &[],
                     source_origin: Vec2::ZERO,
                     scope: MaskScope::default(),
-                    in_mask: false,
+                    masks: None,
                 },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
@@ -1808,6 +1820,48 @@ mod tests {
             }
         }
         assert_eq!(anchors_of(&masked(true)), 8, "the anchor budget counts the mask's art");
+    }
+
+    /// An image in a mask's art stays drawn where the bend folds at its center, and a symbol
+    /// instance there, whose bounds need the document, is placed by the object that the mask is on.
+    #[test]
+    fn a_masks_image_survives_a_fold_and_its_symbol_goes_with_the_masked_object() {
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let placed = |art: Node, f: &dyn Fn(Point) -> Point| {
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(b), Appearance::default());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            let warp = Warp {
+                flat_tol: 0.25,
+                max_du: 1.5,
+                doc_tol: 0.25,
+                width_scale: 2.0,
+                breaks: &[],
+                source_origin: Vec2::ZERO,
+                scope: MaskScope::default(),
+                masks: None,
+            };
+            let out = warp_node(&n, f, warp).expect("the art is drawn");
+            (*out.extras().mask.as_deref().expect("the mask is kept").art).clone()
+        };
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 40,
+            height: 40,
+            xf: Affine::translate((0.0, -20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let out = placed(Node::new(NodeId(2), NodeKind::Image(Box::new(image))), &|p| Point::new(100.0 + (p.x - 20.0).abs(), p.y));
+        let want = Rect::new(60.0, -40.0, 140.0, 40.0);
+        assert_eq!(out.geometric_bounds(), Some(want), "the image is moved to the fold and scaled as strokes are");
+
+        let xf = Affine::translate((-500.0, 0.0));
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf });
+        let out = placed(symbol, &|p| if p.x < 0.0 { Point::new(p.x, p.y + 1000.0) } else { Point::new(p.x + 7.0, p.y) });
+        let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
+        let origin = got * Point::ORIGIN;
+        assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
     }
 
     /// An image in a mask's art can't bend. On a straight run it takes the art's transform, and on a
