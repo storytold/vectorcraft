@@ -274,8 +274,11 @@ impl Document {
     /// an instance of a symbol without art measures as a default square.
     pub fn empty_artless_objects(&self, layers: &mut [Arc<Node>]) {
         let changed: Vec<Option<Arc<Node>>> = {
-            let (symbols, mut known) = (self.symbol_boxes(), std::collections::HashMap::new());
-            layers.iter().map(|n| with_artless_objects_emptied(&symbols, n, &mut known)).collect()
+            let symbols = self.symbol_boxes();
+            // The callers measure with this document's symbols, which hold no copies.
+            let (known, painted) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+            let mut artless = ArtlessObjects { symbols: &symbols, known, painted };
+            layers.iter().map(|n| artless.emptied(n, false, None)).collect()
         };
         for (layer, new) in layers.iter_mut().zip(changed) {
             if let Some(new) = new {
