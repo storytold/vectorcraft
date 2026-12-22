@@ -224,8 +224,9 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
 
 /// Finds the exact family and style. Among files naming the style in a family, prefers the matching
 /// italic flag, then a static file, then the first in list order.
-/// For an unknown family, tries the family and style joined as in `FontDb::canonical_alias`, followed
-/// by the family alone as a PostScript name.
+/// Then tries the family and style joined as in `FontDb::canonical_alias`. If the family was
+/// found, the joined name must belong to that same family. Only unknown families can use the
+/// family alone as a PostScript name.
 fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     let mut family_found = false;
     let italic = parse_style(&font.style).map_or_else(
@@ -242,15 +243,16 @@ fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
             return Some(Face { family, file });
         }
     }
-    if family_found {
-        return None;
-    }
     let family = plain(&font.family);
     let style = plain(&font.style);
     if !style.is_empty()
         && let Some(face) = list.by_postscript(&format!("{family}{style}"))
+        && (!family_found || face.family.family.eq_ignore_ascii_case(&font.family))
     {
         return Some(face);
+    }
+    if family_found {
+        return None;
     }
     // A PostScript name that is also its family's name, written another way, gives only the style asked for.
     list.by_postscript(&family).filter(|face| plain(&face.family.family) != family || names_style(face.family, face.file, &font.style))
@@ -533,12 +535,6 @@ impl Runtime {
         if let Some(job) = &self.job {
             job.cancel.cancel();
         }
-    }
-
-    /// Whether a finished download installed a font; `None` while there is no finished download.
-    pub(crate) fn end_needs_rescan(&self) -> Option<bool> {
-        let job = self.job.as_ref().filter(|job| job.worker.is_finished())?;
-        Some(lock(&job.shared).results.iter().any(Result::is_ok))
     }
 
     /// The download that ended since the last call.

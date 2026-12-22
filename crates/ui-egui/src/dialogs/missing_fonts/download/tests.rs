@@ -264,30 +264,6 @@ fn a_downloaded_font_reaches_every_document_and_changes_none() {
 }
 
 #[test]
-fn a_finished_download_waits_for_the_script_before_rescanning() {
-    let store = Fake::new(Access::On);
-    let mut app = app_with(&folder("download-during-script"), &store);
-    dialog_on(&mut app, &["Zz Static"]);
-    set_field(&app, "download", json!(true)).unwrap();
-    assert!(answer_ok(&mut app));
-
-    app.session.script_frames = true;
-    app.run("script.run", json!({"source": "$.writeln('running')", "name": "download.js"})).unwrap();
-    assert!(app.session.script_running());
-    app.font_downloads.join();
-    assert_eq!(installed(&store), ["Zz Static"]);
-    finish(&mut app);
-    assert!(app.font_downloads.progress().is_some(), "the finished download still needs a rescan");
-
-    assert!(app.session.script_abandon());
-    let measured = |app: &VectorcraftApp| app.session.doc().unwrap().doc.type_measured.get();
-    let before = measured(&app);
-    pump(&mut app);
-    assert!(app.font_downloads.progress().is_none());
-    assert_ne!(measured(&app), before, "the document was laid out again");
-}
-
-#[test]
 fn download_announcements_leave_percentages_out_of_the_live_region() {
     use std::{cell::Cell, rc::Rc};
 
@@ -335,6 +311,28 @@ fn a_font_that_fails_stays_listed_with_the_reason() {
     downloaded(&mut app);
     assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
     assert_eq!(installed(&store), ["Partial Sans3", "Refused Sans3"]);
+}
+
+/// A running script holds the documents, so they take up the downloaded font once it ended.
+#[test]
+fn a_download_that_ends_during_a_script_waits_for_it() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("during-script"), &store);
+    dialog_on(&mut app, &["Scripts Sans3"]);
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "during-download.js"})).unwrap();
+    assert!(app.session.script_running());
+
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Scripts Sans3"]);
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"), "the dialog still lists the font");
+
+    assert!(app.session.script_abandon());
+    assert!(!app.session.script_running());
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
 }
 
 /// A file that installs but doesn't have the style the document names is not reported as a success.

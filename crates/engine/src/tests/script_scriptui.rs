@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use vectorcraft_js::{Data, HostError};
 
-use crate::script::scriptui::{self, MAX_CONTROLS, MAX_DEPTH, MAX_EXTENT, MAX_TEXT_BYTES};
+use crate::script::scriptui::{self, MAX_CONTROLS, MAX_DEPTH, MAX_DRAW_OPS, MAX_EXTENT, MAX_PATH_POINTS, MAX_TEXT_BYTES, UiShape};
 use crate::script::{ScriptUiDialog, UiEvent, UiKind, UiValue};
 use crate::*;
 
@@ -337,6 +337,160 @@ fn refused(d: &Data) -> String {
     }
 }
 
+/// A path part as the description gives it.
+fn part(kind: &str, numbers: &[f64]) -> Data {
+    Data::Array(
+        std::iter::once(Data::String(kind.into())).chain(numbers.iter().map(|n| if n.is_nan() { Data::Null } else { Data::Number(*n) })).collect(),
+    )
+}
+
+fn solid(rgba: [f64; 4]) -> Data {
+    Data::Object(vec![("type".into(), Data::String("solid".into())), ("color".into(), Data::Array(rgba.map(Data::Number).to_vec()))])
+}
+
+fn op(kind: &str, path: Vec<Data>) -> Data {
+    Data::Object(vec![("op".into(), Data::String(kind.into())), ("paint".into(), solid([0.0, 0.0, 0.0, 1.0])), ("path".into(), Data::Array(path))])
+}
+
+fn fill(path: Vec<Data>) -> Data {
+    op("fill", path)
+}
+
+/// A `graphics` part whose `onDraw` drew `ops`, with the control drawn after the first `control`.
+fn drawn(ops: Vec<Data>, control: f64) -> Data {
+    let drawing = Data::Object(vec![("ops".into(), Data::Array(ops)), ("control".into(), Data::Number(control)), ("error".into(), Data::Null)]);
+    Data::Object(vec![("drawing".into(), drawing)])
+}
+
+/// The area the pieces of node 1's first drawn shape cover, and whether they cover `point`.
+fn filled(g: Data, point: [f32; 2]) -> (f32, bool) {
+    let sized = with(with(node("group", 0.0), "size", Data::Array(vec![Data::Number(40.0), Data::Number(30.0)])), "graphics", g);
+    let d = scriptui::parse(&description(vec![node("dialog", -1.0), sized])).unwrap();
+    let drawing = d.nodes[1].graphics.as_ref().and_then(|g| g.drawing.clone()).unwrap();
+    let Some(UiShape::Fill { pieces, .. }) = drawing.shapes.first() else { panic!("no fill: {drawing:?}") };
+    let mut area = 0.0;
+    let mut inside = false;
+    for p in pieces {
+        let twice: f32 = (0..p.len()).map(|k| p[k][0] * p[(k + 1) % p.len()][1] - p[(k + 1) % p.len()][0] * p[k][1]).sum();
+        area += twice.abs() / 2.0;
+        let (lo, hi) = (p.iter().map(|q| q[1]).fold(f32::MAX, f32::min), p.iter().map(|q| q[1]).fold(f32::MIN, f32::max));
+        if point[1] > lo && point[1] < hi {
+            let t = (point[1] - lo) / (hi - lo);
+            let (left, right) = (p[0][0] + (p[3][0] - p[0][0]) * t, p[1][0] + (p[2][0] - p[1][0]) * t);
+            inside |= point[0] > left && point[0] < right;
+        }
+    }
+    (area, inside)
+}
+
+#[test]
+fn a_filled_path_covers_its_area_by_the_nonzero_rule() {
+    let square = |x: f64, y: f64, s: f64, clockwise: bool| {
+        let mut corners = [(x, y), (x + s, y), (x + s, y + s), (x, y + s)];
+        if !clockwise {
+            corners.reverse();
+        }
+        corners.iter().enumerate().map(|(k, (a, b))| part(if k == 0 { "moveto" } else { "lineto" }, &[*a, *b])).collect::<Vec<_>>()
+    };
+    let (one, _) = filled(drawn(vec![fill(square(0.0, 0.0, 10.0, true))], -1.0), [5.0, 5.0]);
+    let mut overlap = square(0.0, 0.0, 10.0, true);
+    overlap.extend(square(5.0, 5.0, 10.0, true));
+    let (union, middle) = filled(drawn(vec![fill(overlap)], -1.0), [7.0, 7.0]);
+    assert!(union > one && union < 2.0 * one && middle, "overlapping figures turning the same way cover their union: {union}");
+    let mut holed = square(0.0, 0.0, 10.0, true);
+    holed.extend(square(3.0, 3.0, 4.0, false));
+    let (ring, hole) = filled(drawn(vec![fill(holed)], -1.0), [5.0, 5.0]);
+    assert!(ring < one && !hole, "a figure turning the other way cuts a hole: {ring}");
+    let star: Vec<Data> = [(10.0, 0.0), (16.0, 20.0), (0.0, 7.0), (20.0, 7.0), (4.0, 20.0)]
+        .iter()
+        .enumerate()
+        .map(|(k, (a, b))| part(if k == 0 { "moveto" } else { "lineto" }, &[*a, *b]))
+        .collect();
+    let (_, centre) = filled(drawn(vec![fill(star)], -1.0), [10.0, 10.0]);
+    assert!(centre, "the middle of a path that crosses itself twice around is filled");
+    let (whole, _) = filled(drawn(vec![fill(vec![part("rect", &[10.0, 10.0, f64::NAN, f64::NAN])])], -1.0), [20.0, 20.0]);
+    assert!((whole - 30.0 * 20.0).abs() < 0.5, "a rectangle without a size reaches to the control's edges: {whole}");
+}
+
+#[test]
+fn a_drawing_s_colors_fonts_and_sizes_are_checked() {
+    let dialog = node("dialog", -1.0);
+    let with_g = |g: Data| description(vec![dialog.clone(), with(node("button", 0.0), "graphics", g)]);
+    let bad_color = Data::Object(vec![("background".into(), solid([2.0, 0.0, 0.0, 1.0]))]);
+    assert!(refused(&with_g(bad_color)).contains("outside 0 to 1"));
+    let unknown = Data::Object(vec![("background".into(), Data::Object(vec![("type".into(), Data::String("gradient".into()))]))]);
+    assert!(refused(&with_g(unknown)).contains("does not exist"));
+    let big_font = Data::Object(vec![(
+        "font".into(),
+        Data::Object(vec![
+            ("name".into(), Data::String("x".into())),
+            ("style".into(), Data::String("BOLD".into())),
+            ("size".into(), Data::Number(1e9)),
+        ]),
+    )]);
+    assert!(refused(&with_g(big_font)).contains("font size"));
+    let long: Vec<Data> = (0..=MAX_PATH_POINTS).map(|k| part("lineto", &[k as f64, 0.0])).collect();
+    assert!(refused(&with_g(drawn(vec![fill(long)], -1.0))).contains("points"));
+    let many: Vec<Data> = (0..=MAX_DRAW_OPS).map(|_| fill(vec![part("moveto", &[0.0, 0.0])])).collect();
+    assert!(refused(&with_g(drawn(many, -1.0))).contains("operations"));
+    let big = with(
+        node("statictext", 0.0),
+        "graphics",
+        Data::Object(vec![(
+            "font".into(),
+            Data::Object(vec![
+                ("name".into(), Data::String("x".into())),
+                ("style".into(), Data::String("REGULAR".into())),
+                ("size".into(), Data::Number(24.0)),
+            ]),
+        )]),
+    );
+    let d = scriptui::parse(&description(vec![dialog.clone(), node("statictext", 0.0), big])).unwrap();
+    assert!(d.nodes[2].rect.w > d.nodes[1].rect.w && d.nodes[2].rect.h > d.nodes[1].rect.h, "a larger font makes static text larger");
+}
+
+#[test]
+fn an_on_draw_that_throws_is_reported_and_the_dialog_still_runs() {
+    let mut s = one_doc();
+    let source = "var w = new Window('dialog', 'Draw'); var c = w.add('checkbox', undefined, 'Bold'); w.add('button', undefined, 'OK'); \
+        c.onDraw = function () { throw new Error('broken brush'); }; var r = w.show(); vc.log([r, c.value]);";
+    let r = headless(&mut s, source, window(json!([{"control": "Bold", "event": "click"}, {"control": "OK", "event": "click"}]))).unwrap();
+    assert_eq!(r["log"], json!([[1, true]]));
+    let errors = &r["dialogs"][0]["drawErrors"];
+    assert_eq!(errors.as_array().map(Vec::len), Some(1), "the same error is kept once: {r}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("broken brush") && e.contains("Bold")), "{errors}");
+    for given in [json!([]), json!([{"kind": "alert", "value": "ok"}])] {
+        assert!(headless(&mut s, source, given.clone()).is_err(), "{given}");
+        let report = s.script_report().unwrap();
+        let errors = &report["dialogs"][0]["drawErrors"];
+        assert!(errors[0].as_str().is_some_and(|e| e.contains("broken brush")), "a dialog without an answer keeps its error: {given}: {report}");
+    }
+    let quiet = headless(&mut s, &format!("{FORM} vc.log(w.show());"), window(json!([{"event": "close"}]))).unwrap();
+    assert!(quiet["dialogs"][0].get("drawErrors").is_none(), "{quiet}");
+}
+
+#[test]
+fn a_text_color_or_font_on_a_control_that_does_not_draw_it_is_reported() {
+    let mut s = one_doc();
+    let source = "var w = new Window('dialog', 'Style'); var t = w.add('statictext', undefined, 'Shown'); var b = w.add('button', undefined, 'OK'); \
+        t.graphics.font = ScriptUI.newFont('x', 'BOLD', 20); \
+        b.graphics.foregroundColor = b.graphics.newPen(b.graphics.PenType.SOLID_COLOR, [1, 0, 0]); \
+        b.graphics.backgroundColor = b.graphics.newBrush(b.graphics.BrushType.SOLID_COLOR, [0, 1, 0]); \
+        var e = w.add('edittext', undefined, 'x', {name: 'field'}); e.graphics.backgroundColor = e.graphics.newBrush(e.graphics.BrushType.SOLID_COLOR, [0, 1, 0]); \
+        var h = w.add('group'); h.visible = false; var ht = h.add('statictext', undefined, 'Hidden'); ht.graphics.font = ScriptUI.newFont('x', 'BOLD', 20); \
+        var hb = h.add('button', undefined, 'Away'); hb.graphics.foregroundColor = hb.graphics.newPen(hb.graphics.PenType.SOLID_COLOR, [1, 0, 0]); \
+        vc.log(w.show());";
+    let r = headless(&mut s, source, window(json!([{"control": "OK", "event": "click"}]))).unwrap();
+    let errors = &r["dialogs"][0]["drawErrors"];
+    let has = |what: &str, about: &str| {
+        errors.as_array().is_some_and(|a| a.iter().any(|e| e.as_str().is_some_and(|e| e.contains(what) && e.contains(about))))
+    };
+    assert_eq!(errors.as_array().map(Vec::len), Some(3), "nothing is noted for the controls of the hidden group: {r}");
+    assert!(has("OK", "text color"), "the button's text color: {errors}");
+    assert!(has("field", "background"), "the field's background: {errors}");
+    assert!(has("Shown", "interface's face"), "the static text's font family: {errors}");
+}
+
 #[test]
 fn a_description_out_of_order_too_large_too_deep_or_too_long_is_refused() {
     let dialog = node("dialog", -1.0);
@@ -465,12 +619,14 @@ fn any_description() -> impl proptest::strategy::Strategy<Value = Data> {
     let text = prop_oneof![2 => Just(String::new()), 8 => "[ -~]{0,40}", 1 => Just("x".repeat(MAX_TEXT_BYTES + 1))];
     let bounds = proptest::option::of(proptest::collection::vec(number.clone(), 4..=4));
     let size = proptest::option::of(proptest::collection::vec(number.clone(), 2..=2));
+    // A drawn path's corners, filled and stroked.
+    let corners = proptest::collection::vec((number.clone(), number.clone()), 0..8);
     // The container is a share of the controls before this one, or with a share past 1, one after it.
-    let fields = (kind, 0.0..1.1f64, text, bounds, size, 0..4usize, number);
+    let fields = (kind, 0.0..1.1f64, text, bounds, size, 0..4usize, number, corners);
     proptest::collection::vec(fields, 0..40).prop_map(|nodes| {
         let mut containers = vec![0usize];
         let mut out = Vec::new();
-        for (i, (kind, share, text, bounds, size, items, value)) in nodes.into_iter().enumerate() {
+        for (i, (kind, share, text, bounds, size, items, value, corners)) in nodes.into_iter().enumerate() {
             let kind = if i == 0 { "dialog" } else { kind };
             let parent = match i {
                 0 => -1.0,
@@ -485,6 +641,11 @@ fn any_description() -> impl proptest::strategy::Strategy<Value = Data> {
             n = with(n, "size", numbers(size));
             n = with(n, "items", Data::Array((0..items).map(|k| Data::String(k.to_string())).collect()));
             n = with(n, "selection", Data::Number(value));
+            if !corners.is_empty() {
+                let parts: Vec<Data> =
+                    corners.iter().enumerate().map(|(k, (x, y))| part(if k == 0 { "moveto" } else { "lineto" }, &[*x, *y])).collect();
+                n = with(n, "graphics", drawn(vec![fill(parts.clone()), op("stroke", parts)], 1.0));
+            }
             out.push(with(with(n, "minvalue", Data::Number(0.0)), "value", Data::Number(value)));
         }
         description(out)
@@ -504,6 +665,11 @@ proptest::proptest! {
                     proptest::prop_assert!(v.is_finite() && v.abs() <= MAX_EXTENT, "{:?}", n.rect);
                 }
                 proptest::prop_assert!(n.value.is_finite() && n.selection.is_none_or(|k| k < n.items.len()));
+                for shape in n.graphics.iter().filter_map(|g| g.drawing.as_ref()).flat_map(|d| &d.shapes) {
+                    if let UiShape::Fill { pieces, .. } = shape {
+                        proptest::prop_assert!(pieces.iter().flatten().all(|p| p.iter().all(|v| v.is_finite())), "{pieces:?}");
+                    }
+                }
             }
         }
     }

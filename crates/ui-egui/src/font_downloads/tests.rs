@@ -35,30 +35,42 @@ fn test_index() -> Index {
         { "name": "SemiBold", "coordinates": { "wght": 600.0 } },
         { "name": "Bold", "coordinates": { "wght": 700.0 } },
     ]);
-    let mut leaning = file("ofl/leaning/Leaning-Italic[wght].ttf", 23, "italic", 400, &["ZzLeaningItalic-Bold", "ZzLeaningItalic-Book"]);
+    let mut leaning = file("ofl/leaning/Leaning-Italic[wght].ttf", 25, "italic", 400, &["ZzLeaningItalic-Bold", "ZzLeaningItalic-Book"]);
     leaning["axes"] = variable["axes"].clone();
-    let mut upright = file("ofl/leaning/Leaning[wght].ttf", 24, "normal", 400, &["ZzLeaning-Regular"]);
+    let mut upright = file("ofl/leaning/Leaning[wght].ttf", 26, "normal", 400, &["ZzLeaning-Regular"]);
     upright["axes"] = variable["axes"].clone();
     upright["instances"] = json!([{ "name": "Bold", "coordinates": { "wght": 700.0 } }]);
+    let mut proto_nl = file("ofl/proto/Proto-Bold-NL.ttf", 22, "normal", 700, &["0xProtoBoldNL"]);
+    proto_nl["width"] = json!(87.5);
     let index = json!({
         "schema": 1, "version": "1.0", "source": "google/fonts", "commit": COMMIT,
         "base_url": format!("https://cdn.jsdelivr.net/gh/google/fonts@{COMMIT}/"),
         "fallback_base_url": format!("https://raw.githubusercontent.com/google/fonts/{COMMIT}/"),
         "languages": [], "scripts": [],
         "families": [
+            { "family": "0xProto", "license": "OFL", "license_path": null,
+              "files": [
+                proto_nl,
+                file("ofl/proto/Proto-Regular.ttf", 23, "normal", 400, &["0xProto-Regular"]),
+              ] },
+            { "family": "0xProto Other", "license": "OFL", "license_path": null,
+              "files": [file("ofl/protoother/Proto-Light.ttf", 24, "normal", 300, &["0xProto-Light"])] },
             one_file_family("Arrival Sans3", "arrival", 5),
             one_file_family("Closing Sans3", "closing", 6),
+            { "family": "Dosis-v2007", "license": "OFL", "license_path": null,
+              "files": [file("ofl/dosis/Dosis-v2007-Medium.ttf", 21, "normal", 500, &["Dosis-v2007-Medium"])] },
             one_file_family("Fetchme Sans3", "fetchme", 1),
             one_file_family("Halfway Sans3", "halfway", 2),
-            one_file_family("Likable Sans3", "likable", 7),
+            one_file_family("Likable Sans3", "likable", 14),
             one_file_family("Partial Sans3", "partial", 3),
             one_file_family("Refused Sans3", "refused", 4),
+            one_file_family("Scripts Sans3", "scripts", 7),
             one_file_family("Similar Sans3", "similar", 8),
             { "family": "Stylish Sans3", "license": "OFL", "license_path": null,
               "files": [file("ofl/stylish/Stylish-Bold.ttf", 9, "normal", 700, &["StylishSans3-Bold"])] },
             { "family": "Zz Narrow Kin", "license": "OFL", "license_path": null, "files": [
-                narrow(file("ofl/kin/Kin.ttf", 21, "normal", 400, &["ZzNarrow-Kin"])),
-                narrow(file("ofl/kin/KinBold.ttf", 22, "normal", 700, &["ZzNarrow-KinBold"])),
+                narrow(file("ofl/kin/Kin.ttf", 27, "normal", 400, &["ZzNarrow-Kin"])),
+                narrow(file("ofl/kin/KinBold.ttf", 28, "normal", 700, &["ZzNarrow-KinBold"])),
             ] },
             { "family": "Zz Book", "license": "OFL", "license_path": null,
               "files": [file("ofl/book/Book.ttf", 16, "normal", 400, &["ZzBook-Book"])] },
@@ -223,6 +235,8 @@ fn only_the_exact_family_and_style_is_offered() {
     for family in ["Zz One", "Zz-One"] {
         assert_eq!(path(family, "Regular").as_deref(), Some("ofl/one/One.ttf"), "{family}: One is in the family's name");
     }
+    assert_eq!(path("0xProto", "Bold-NL").as_deref(), Some("ofl/proto/Proto-Bold-NL.ttf"));
+    assert_eq!(path("Dosis-v2007", "Medium").as_deref(), Some("ofl/dosis/Dosis-v2007-Medium.ttf"));
     assert_eq!(path("Zz Variable", "SemiBold").as_deref(), Some("ofl/variable/Variable[wght].ttf"));
     assert_eq!(path("Zz Leaning", "Bold").as_deref(), Some("ofl/leaning/Leaning[wght].ttf"));
     assert_eq!(path("Zz Leaning", "Book").as_deref(), Some("ofl/leaning/Leaning-Italic[wght].ttf"));
@@ -244,6 +258,9 @@ fn only_the_exact_family_and_style_is_offered() {
         ("Zz One", "One", "a part of the family's name"),
         ("Zz Static", "Book", "another name for the weight"),
         ("Zz Book", "Regular", "the weight is 400 but the PostScript style is Book"),
+        ("0xProto", "Light", "a joined PostScript name belonging to a different family"),
+        ("0xProto", "Bold", "a whole PostScript name does not authorize an abbreviated style"),
+        ("Dosis-v2007", "v2007-Medium", "the family's version is not part of the style"),
         ("Zz Variable", "Medium", "a weight on the axis with no name in the font"),
         ("Zz Static", "—", "no letters"),
     ] {

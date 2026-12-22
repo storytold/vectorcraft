@@ -428,7 +428,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(status) = status {
         Notice::new(Tone::Neutral, status).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
-    if similar.rows.iter().any(|row| row.state != State::Installed) && download::consent(ui, access) {
+    if similar.rows.iter().any(|row| row.state != State::Installed) && download::explain(ui, access) {
         ask = Some(Ask::TurnOn);
     }
     let live = super::live_text_selected(app);
