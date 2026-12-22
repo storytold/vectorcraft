@@ -5375,6 +5375,9 @@ fn install_reading(s: &mut Session, src: &str) -> Value {
 #[test]
 fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     use cmd::plugin::FilterRun;
+    if !in_own_process("an_unselected_filter_reads_the_document_context_it_asks_for") {
+        return;
+    }
     let mut s = session();
     run(&mut s, "artboard.new", json!({"x": 500, "y": 0, "width": 100, "height": 50}));
     let hidden = run(&mut s, "layer.new", json!({"name": "Hidden", "visible": false}))["id"].as_u64().unwrap();
