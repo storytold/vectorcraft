@@ -409,6 +409,38 @@ fn export_as_with_a_range_then_png_options_writes_one_file_per_artboard() {
 }
 
 #[test]
+fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separate() {
+    let (mut app, written) = app(2);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "jpg", "useArtboards": true, "range": "2"})).unwrap();
+    set(&mut app, "quality", json!(60));
+    set(&mut app, "format", json!("png"));
+    assert!(try_set(&mut app, "quality", json!(50)).is_err());
+    assert_eq!(fields(&app)["background"], "transparent");
+    set(&mut app, "ppi", json!(144));
+    set(&mut app, "interlaced", json!(true));
+    confirm(&mut app);
+    assert!(kind(&app).is_none(), "a raster options dialog no longer follows");
+    assert_eq!(names(&written), ["/out/Untitled-1.png"]);
+    let png = &written.borrow()[0].1;
+    assert_eq!(png[28], 1, "interlaced");
+    assert_eq!(rgba(png).dimensions(), (120, 80), "144 ppi");
+}
+
+#[test]
+fn cancelling_the_inline_raster_destination_leaves_export_defaults_untouched() {
+    let (mut app, written) = app(1);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "webp", "useArtboards": true})).unwrap();
+    on_save(|_| None);
+    confirm(&mut app);
+    assert!(written.borrow().is_empty());
+    assert!(app.ui.export_as_last.is_none());
+    app.run("file.exportAs", json!({"format": "pdf"})).unwrap();
+    assert!(try_set(&mut app, "ppi", json!(144)).is_err(), "PDF retains its own options");
+}
+
+#[test]
 fn a_bad_range_keeps_export_as_open() {
     let (mut app, written) = app(2);
     app.run("file.exportAs", json!({"useArtboards": true, "range": "5"})).unwrap();
