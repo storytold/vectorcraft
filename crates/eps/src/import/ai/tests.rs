@@ -3967,6 +3967,19 @@ fn an_image_mask_ending_with_f_takes_the_fill_an_earlier_path_left() {
     assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
 }
 
+/// The name written after an image mask's `F` is the image's, as one after another image's `N` is,
+/// and a later `N` that paints no path leaves the mask its color.
+#[test]
+fn an_image_mask_ending_with_f_takes_the_name_after_it() {
+    // GUARDS: the `F` ended the image, so the name after it was lost.
+    let text = String::from_utf8(masked_gray("0 0 0 0 (White) 0 x\n", 1, 1, 4, b"60")).unwrap();
+    let name = "%AI5_EndRaster\r\nF\r\n%_/ArtDictionary :\r\n%_/XMLUID : (Texture) ; (AI10_ArtUID) ,\r\n%_;\r\nN\r\n";
+    let text = text.replacen("%AI5_EndRaster\r\nF\r\n", name, 1);
+    let doc = read(text.as_bytes()).unwrap().doc;
+    assert_eq!(art(&doc)[0].name.as_deref(), Some("Texture"));
+    assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
+}
+
 /// An image mask that ends with `N` is one Illustrator didn't colorize: its pixels paint black,
 /// whatever fill an earlier path left, and it stays an image mask a fill can colorize.
 #[test]
