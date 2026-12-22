@@ -1216,7 +1216,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(live) } = clips
+            if let Clips::Part { live: Some(live), .. } = clips
                 && let Some(region) = outline_live_clip(d, tid, live, &mut live_clips)?
             {
                 let kept = new_sel.len();

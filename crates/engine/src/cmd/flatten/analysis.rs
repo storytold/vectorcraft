@@ -963,7 +963,8 @@ fn live_clip_region(n: &Node, left: &mut u64) -> Result<Option<Node>, TooManyLiv
 pub(crate) struct LiveClipWork {
     /// Objects left for the ones that show.
     shown: u64,
-    /// Objects left for the hidden ones, which do not take from the others.
+    /// Objects left for the ones that are hidden or clip art that paints nothing, which do not take
+    /// from the others.
     hidden: u64,
     refused: HashSet<NodeId>,
 }
@@ -975,13 +976,14 @@ impl Default for LiveClipWork {
 }
 
 impl LiveClipWork {
-    /// The region of live object `live` of `d` ([`live_clip_region`]), with the object.
-    fn region(&mut self, d: &Document, live: NodeId) -> Result<Option<(Node, Node)>, TooManyLiveObjects> {
+    /// The region of live object `live` of `d` ([`live_clip_region`]), with the object. `shows`
+    /// tells whether it is visible and clips art that paints.
+    fn region(&mut self, d: &Document, live: NodeId, shows: bool) -> Result<Option<(Node, Node)>, TooManyLiveObjects> {
         if self.refused.contains(&live) {
             return Err(TooManyLiveObjects);
         }
         let Some(n) = d.node(live) else { return Ok(None) };
-        let left = if d.is_visible(live) { &mut self.shown } else { &mut self.hidden };
+        let left = if shows { &mut self.shown } else { &mut self.hidden };
         let region = live_clip_region(n, left);
         if region.is_err() {
             self.refused.insert(live);
@@ -1016,7 +1018,7 @@ pub(crate) fn outline_text_in_place(
 ) -> Result<Option<OutlinedInPlace>, TooManyLiveObjects> {
     let clips = clips_by(d, id);
     let live = match clips {
-        Clips::Part { live: Some(live) } => work.region(d, live)?,
+        Clips::Part { holder, live: Some(live) } => work.region(d, live, d.is_visible(live) && !fully_transparent(d, holder))?,
         _ => None,
     };
     Ok(outline_text_as(d, id, clips, live, finish))
@@ -1257,30 +1259,40 @@ pub(crate) enum Clips {
     Nothing,
     /// It is the clipping path of this group or layer, which is in no other clipping path.
     Holder(NodeId),
-    /// It is in a clipping path, in this outermost live object there if any.
+    /// It is in the clipping path of the group or layer `holder`, which is in no other clipping
+    /// path, and in the outermost live object `live` there if any.
     Part {
+        holder: NodeId,
         live: Option<NodeId>,
     },
+}
+
+/// Whether type `id` of `d` is in the clipping path of a group or layer that paints nothing
+/// ([`fully_transparent`]). The opacity of what is in the clipping path does not count: it clips at
+/// any opacity.
+pub(super) fn clips_unpainted_art(d: &Document, id: NodeId) -> bool {
+    matches!(clips_by(d, id), Clips::Part { holder, .. } if fully_transparent(d, holder))
 }
 
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
 pub(crate) fn clips_by(d: &Document, id: NodeId) -> Clips {
     let mut nodes = &d.layers;
-    let (mut holder, mut part, mut live) = (None, false, None);
+    // `part` is the group or layer whose clipping path holds the objects reached.
+    let (mut holder, mut part, mut live) = (None, None, None);
     for i in d.index_path(id).unwrap_or_default() {
         let Some(n) = nodes.get(i) else { break };
         let first = holder.filter(|_| i == 0);
         // A clip group clips by its clipping path alone: its other art is no part of a region.
-        part &= live.is_some() || holder.is_none() || first.is_some();
+        part = part.filter(|_| live.is_some() || holder.is_none() || first.is_some());
         if n.id == id {
-            return match first {
-                _ if part => Clips::Part { live },
-                Some(holder) => Clips::Holder(holder),
-                None => Clips::Nothing,
+            return match (part, first) {
+                (Some(holder), _) => Clips::Part { holder, live },
+                (None, Some(holder)) => Clips::Holder(holder),
+                (None, None) => Clips::Nothing,
             };
         }
-        part |= first.is_some();
-        if part && live.is_none() && vectorcraft_doc::live::is_live(n) {
+        part = part.or(first);
+        if part.is_some() && live.is_none() && vectorcraft_doc::live::is_live(n) {
             live = Some(n.id);
         }
         holder = n.clips().then_some(n.id);
@@ -2721,6 +2733,7 @@ mod tests {
         let live_id = live.id;
         let shown = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
         let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(live), Arc::new(shown)], clip: true });
+        let group_id = group.id;
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, group).unwrap();
 
@@ -2731,6 +2744,12 @@ mod tests {
 
         let mut spent = LiveClipWork { shown: 1, ..Default::default() };
         assert!(outline_text_in_place(&mut d, first, &mut spent, &|_| {}).is_err(), "the edit's budget is spent");
+
+        let mut unpainted = d.clone();
+        unpainted.node_mut(group_id).unwrap().opacity = 0.0;
+        let mut work = LiveClipWork::default();
+        assert!(outline_text_in_place(&mut unpainted, first, &mut work, &|_| {}).unwrap().is_some());
+        assert!(work.shown == MAX_SYMBOL_NODES && work.hidden < MAX_SYMBOL_NODES, "art that paints nothing leaves the budget of the others");
 
         let mut work = LiveClipWork::default();
         assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).unwrap().is_some());

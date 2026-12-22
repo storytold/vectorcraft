@@ -6,9 +6,9 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, effects_source, finite, flatten_groups,
-    fully_transparent, has_effects, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
-    painted, reach, shows_transparent_tiles,
+    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_unpainted_art, effects_source, finite,
+    flatten_groups, fully_transparent, has_effects, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn,
+    overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -3252,9 +3252,15 @@ fn outline_kept(
         if let Step::Text { id, leaf } = *step {
             let out = match outline_text_in_place(d, id, live_clips, &finish) {
                 Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page.
-                Err(TooManyLiveObjects) if regions.is_none() && d.is_visible(id) => return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into())),
-                // One that is hidden or outside the output stays live, its type included.
+                // For output, the plan has reported each of these objects that shows on a page. As
+                // there, one that clips art at 0% opacity counts when strokes become outlines.
+                Err(TooManyLiveObjects)
+                    if regions.is_none() && d.is_visible(id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
+                {
+                    return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+                }
+                // One that is hidden, clips art that paints nothing or is outside the output stays
+                // live, its type included.
                 Err(TooManyLiveObjects) => None,
             };
             if let Some(out) = out {

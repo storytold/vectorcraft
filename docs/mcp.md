@@ -10901,7 +10901,8 @@ leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
 The command also fails without changes when a blend, envelope or repeat that shows makes too many objects to flatten,
-one in a clipping path included. A hidden one it keeps stays live, with its type.
+one in a clipping path included. A hidden one it keeps stays live, with its type. With `strokesToOutlines` off,
+so does one in the clipping path of a group or layer that the next rule leaves out for its 0% opacity.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are

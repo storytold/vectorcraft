@@ -574,6 +574,40 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     assert!(s.doc().unwrap().doc.node(text).is_some(), "the hidden repeat keeps its type");
 }
 
+/// With strokes kept, Flatten Transparency leaves a clipping repeat that makes too many objects
+/// live when the art it clips is at 0% opacity and knocks nothing out. The opacity of the repeat
+/// itself does not change what it clips to.
+#[test]
+fn flattening_type_in_a_clipping_repeat_of_unpainted_art_keeps_it_past_the_object_limit() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let _fonts = adding_fonts();
+    for (case, art, repeat, knockout, strokes, kept) in [
+        ("unpainted art", 0.0, 1.0, false, false, true),
+        ("repeat at 0%", 1.0, 0.0, false, false, false),
+        ("unpainted art that knocks out", 0.0, 1.0, true, false, false),
+        ("unpainted art with strokes to outlines", 0.0, 1.0, false, true, false),
+    ] {
+        let (mut s, mask) = type_clip(bars, false, Some("repeat.grid"), false);
+        let text = the_type(&s.doc().unwrap().doc);
+        s.edit("Opacity", |d, _| {
+            let layer = d.ancestry(mask).unwrap()[0];
+            d.node_mut(layer).unwrap().knockout = if knockout { Knockout::On } else { Knockout::Neutral };
+            let mask = d.node_mut(mask).unwrap();
+            mask.opacity = art;
+            Arc::make_mut(&mut mask.children_mut().unwrap()[0]).opacity = repeat;
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"ids": [text.0], "textToOutlines": true, "strokesToOutlines": strokes});
+        let error = with_generation_budget(1, || s.execute("object.flattenTransparency", &params)).err().map(|e| e.to_string());
+        let refusal = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
+        assert_eq!(error.as_deref(), (!kept).then_some(refusal), "{case}");
+        assert!(s.doc().unwrap().doc.node(text).is_some(), "{case}: the repeat keeps its type");
+    }
+}
+
 /// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
 /// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
 /// its letters alone.
