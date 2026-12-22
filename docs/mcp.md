@@ -1361,7 +1361,8 @@ more than one pixel is an error that names both sizes. The render and the image 
 total `total`. `diffPath` writes a PNG of each pixel's absolute R, G and B differences (black where the two
 match) and adds `diffPath` to the reply. As in a PNG export, linked images and placed documents are drawn
 from their files rather than from the previews saved for them, the artboard's background color is drawn behind
-its art, and the temporary layer of symbol or opacity mask editing is left out. The reply's `warnings` are a
+its art, the temporary layer of symbol or opacity mask editing is left out, and pure CMYK black is drawn as the
+`blackOutput` preference sets it. The reply's `warnings` are a
 PNG export's, in the same order: type on the artboard that doesn't fit its frame, an embedded image that
 couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked
 file that can't be read (its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
@@ -14661,7 +14662,8 @@ stroke paints up to half its width along the curve's normals. `blackOnScreen`
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
 Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
-`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`) and for
+`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`), for the
+artboard renders of `screenshot`, `render_preview` and `document.compare`, which draw as a PNG export does, and for
 Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink exports and the document's
 colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.

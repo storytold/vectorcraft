@@ -1067,6 +1067,34 @@ fn render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
     }
 }
 
+/// `ui.render` draws pure CMYK black as Appearance of Black › Printing / Exporting (`blackOutput`)
+/// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
+#[test]
+fn render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    for (command, params) in [
+        ("file.new", json!({"width": 20, "height": 20, "units": "Points", "colorMode": "cmyk"})),
+        ("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 20})),
+    ] {
+        app.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
+        app.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
+        app.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
+        let (req, reply) = ControlRequest::new("ui.render", json!({}));
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        let drawn = pixels(&reply.try_recv().unwrap()["result"]["pngBase64"]);
+        assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
+        let exported = pixels(&app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);
+        assert!(drawn == exported, "{output}: the pixels of a PNG export");
+    }
+}
+
 /// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
 /// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
 /// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
