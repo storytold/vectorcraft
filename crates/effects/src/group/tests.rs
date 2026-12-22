@@ -1728,34 +1728,56 @@ fn linking_design_masks_copies_only_the_objects_that_hold_them() {
 
 /// Masked objects that share an id take a Transform effect's copies each by the art of its own mask,
 /// in either order and through a second effect: as objects with ids of their own do. The masks are
-/// linked ones, or the unlinked ones of a graph's design copies.
+/// linked ones, or the unlinked ones of a graph's design copies. Side by side, the objects are
+/// copied whole with their masks. One in the other, they hold one path, which is copied in its
+/// place, and each mask takes the copies on its own.
 #[test]
 fn masks_of_objects_that_share_an_id_are_copied_each_by_their_own_art() {
     let transform = |by: f64| effect("distort.transform", serde_json::json!({"moveH": by, "copies": 1, "strokes": true}));
-    for in_graph in [false, true] {
-        for flip in [false, true] {
-            let masks = |ids: [u64; 2]| -> Vec<Node> {
-                let mut art = [white_square(4), Node::group(NodeId(5), vec![Arc::new(white_square(6)), sq(7, 5.0, Color::WHITE)])];
-                if flip {
-                    art.reverse();
-                }
-                let members = ids.into_iter().zip(art).map(|(id, art)| {
-                    let mut n = masked_by(Node::group(NodeId(id), vec![Arc::new(white_square(1))]), art, !in_graph);
-                    n.extras_mut().graph_design_art = in_graph;
-                    Arc::new(n)
-                });
-                let mut g = Node::group(NodeId(10), members.collect());
-                g.extras_mut().graph = in_graph.then(Default::default);
-                g.appearance.effects.extend([transform(30.0), transform(100.0)]);
-                let out = evaluate_container(None, &g).unwrap();
-                vectorcraft_doc::swatches::walk_with_masks(&out, &mut |n| assert_eq!(n.extras().mask_copied_whole, None, "no mark is left"));
-                out.children().unwrap().iter().map(|n| (*n.extras().mask.as_deref().unwrap().art).clone()).collect()
-            };
-            let apart = masks([2, 3]);
-            assert_ne!(apart[0], apart[1]);
-            for id in [0, 2] {
-                assert!(masks([id, id]) == apart, "objects with id {id}, in a graph: {in_graph}, flipped: {flip}");
+    for (in_graph, flip, nested) in [false, true].into_iter().flat_map(|g| [(g, false, false), (g, true, false), (g, false, true), (g, true, true)]) {
+        let what = format!("in a graph: {in_graph}, flipped: {flip}, nested: {nested}");
+        let masks = |[first, second]: [u64; 2]| -> Vec<Node> {
+            let mut art = [white_square(4), Node::group(NodeId(5), vec![Arc::new(white_square(6)), sq(7, 5.0, Color::WHITE)])];
+            if flip {
+                art.reverse();
             }
+            let [a, b] = art;
+            let member = |id: u64, child: Node, art: Node| {
+                let mut n = masked_by(Node::group(NodeId(id), vec![Arc::new(child)]), art, !in_graph);
+                n.extras_mut().graph_design_art = in_graph;
+                n
+            };
+            let members = if nested {
+                vec![Arc::new(member(first, member(second, white_square(1), b), a))]
+            } else {
+                vec![Arc::new(member(first, white_square(1), a)), Arc::new(member(second, white_square(1), b))]
+            };
+            let mut g = Node::group(NodeId(10), members);
+            g.extras_mut().graph = in_graph.then(Default::default);
+            g.appearance.effects.extend([transform(30.0), transform(100.0)]);
+            let out = evaluate_container(None, &g).unwrap();
+            let mut found = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(&out, &mut |n| {
+                assert_eq!(n.extras().mask_copied_whole, None, "no mark is left, {what}");
+                found.extend(n.extras().mask.as_deref().map(|m| (*m.art).clone()));
+            });
+            found
+        };
+        let apart = masks([2, 3]);
+        // Copied whole, the two objects are there twice after the first effect and four times after
+        // the second.
+        assert_eq!(apart.len(), if nested { 2 } else { 8 }, "the masks of the result, {what}");
+        assert_ne!(apart[0], apart[1], "{what}");
+        if nested {
+            // Each mask holds the squares of its art four times.
+            for (mask, squares) in apart.iter().zip(if flip { [2, 1] } else { [1, 2] }) {
+                let mut count = 0;
+                vectorcraft_doc::swatches::walk_with_masks(mask, &mut |n| count += usize::from(n.path_data().is_some()));
+                assert_eq!(count, 4 * squares, "the copies in a mask, {what}");
+            }
+        }
+        for id in [0, 2] {
+            assert!(masks([id, id]) == apart, "objects with id {id}, {what}");
         }
     }
 }

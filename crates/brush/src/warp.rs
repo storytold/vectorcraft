@@ -63,13 +63,13 @@ struct Warp<'a> {
 /// ([`MaskScope`]), bends with the object it masks. An image, type or other object in it that can't
 /// bend moves, turns and scales as the bend does at its center ([`affine_at`]), as without it the
 /// mask would hide the art. A symbol instance does so at the center of the masked object, since its
-/// own bounds need the document.
+/// own bounds need the document. The strokes such an object holds scale by `width_scale` too
+/// ([`scale_held_strokes`]).
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
     if let Some(masked) = warp.masks
         && keeps_kind(n)
     {
-        let own = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { None } else { n.geometric_bounds() };
-        let a = affine_at(f, own.unwrap_or(masked), warp.width_scale)?;
+        let a = affine_at(f, placed_box(n).unwrap_or(masked), warp.width_scale)?;
         let mut out = prepared(n, warp.width_scale, warp.scope, true)?;
         warp.scope.transform(&mut out, a, false);
         return Some(out);
@@ -113,6 +113,34 @@ fn keeps_kind(n: &Node) -> bool {
         n.kind,
         NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. }
     )
+}
+
+/// The bounds of `n`. `None` for a symbol instance, whose bounds need the document: in the art of an
+/// opacity mask it goes with the masked object.
+fn placed_box(n: &Node) -> Option<Rect> {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) { None } else { n.geometric_bounds() }
+}
+
+/// Scale by `k` the strokes of `n`, an object that is moved as one ([`keeps_kind`]), and of
+/// everything it holds: the art of an envelope, blend, Repeat or Intertwine object, the path of type
+/// on a path, the art a symbol instance draws, and the art of the opacity masks that move with
+/// `n`. Nothing is bent or left out. The transform that places `n` leaves these strokes alone.
+/// `outer` is the scope around `n`.
+fn scale_held_strokes(n: &mut Node, k: f64, outer: MaskScope) {
+    let scope = outer.at(n);
+    n.appearance.scale_strokes(k);
+    n.scale_art_strokes(k);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        path.scale_strokes(k);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        scale_held_strokes(Arc::make_mut(c), k, scope);
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| scope.moves(m)) {
+        scale_held_strokes(Arc::make_mut(&mut m.art), k, scope.mask_art());
+    }
 }
 
 /// The affine map that moves, turns and scales box `b` as `f` does at its center, from points a
@@ -545,8 +573,12 @@ fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
 /// `outer` is the scope around `n`, and `in_mask` tells that `n` is in the art of a mask.
 fn prepared(n: &Node, width_scale: f64, outer: MaskScope, in_mask: bool) -> Option<Node> {
-    let scope = outer.at(n);
     let mut out = n.clone();
+    if in_mask && keeps_kind(n) {
+        scale_held_strokes(&mut out, width_scale, outer);
+        return Some(out);
+    }
+    let scope = outer.at(n);
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -562,7 +594,6 @@ fn prepared(n: &Node, width_scale: f64, outer: MaskScope, in_mask: bool) -> Opti
             }
             *children = kids;
         }
-        _ if in_mask && keeps_kind(n) => {}
         _ => return None,
     }
     map_mask(&mut out, scope, |art, scope| prepared(art, width_scale, scope, true));
@@ -617,8 +648,8 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         let s = along.at(p.x - x0);
         t.map(s, (p.y - cy) * cross * widen(s))
     };
-    let factor = |n: &Node| n.geometric_bounds().map_or(1.0, |r| widen(along.at(r.center().x - x0)));
-    let art = widen_strokes(art, &factor, MaskScope::default());
+    let factor = |r: Rect| widen(along.at(r.center().x - x0));
+    let art = widen_strokes(art, &factor, MaskScope::default(), None);
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
     // A change of `dw` in `widen` moves the art's top and bottom edges `dw × reach` across.
@@ -675,16 +706,26 @@ fn pen_breaks(marks: &[f64], (s0, s1): (f64, f64), widen: &dyn Fn(f64) -> f64, t
     pts.iter().zip(keep).filter(|&(_, k)| k).map(|(p, _)| p.0).collect()
 }
 
-/// `n` with the strokes of it and of everything inside it scaled by `factor` of the object they
-/// belong to. `outer` is the scope around `n`.
-fn widen_strokes(n: &Node, factor: &dyn Fn(&Node) -> f64, outer: MaskScope) -> Node {
-    let scope = outer.at(n);
+/// `n` with the strokes of it and of everything inside it scaled by `factor` at the box of the
+/// object they belong to. An object that can't bend ([`keeps_kind`]) takes one factor for all it
+/// holds, at the box [`warp_node`] moves it by ([`placed_box`]). `outer` is the scope around `n`,
+/// and `masked` the bounds of the object an opacity mask is on, for the mask's art.
+fn widen_strokes(n: &Node, factor: &dyn Fn(Rect) -> f64, outer: MaskScope, masked: Option<Rect>) -> Node {
+    let k = placed_box(n).or(masked).map_or(1.0, factor);
     let mut out = n.clone();
-    out.appearance.scale_strokes(factor(n));
-    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
-        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope))).collect();
+    if keeps_kind(n) {
+        scale_held_strokes(&mut out, k, outer);
+        return out;
     }
-    map_mask(&mut out, scope, |art, scope| Some(widen_strokes(art, factor, scope)));
+    let scope = outer.at(n);
+    out.appearance.scale_strokes(k);
+    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
+        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope, masked))).collect();
+    }
+    map_mask(&mut out, scope, |art, scope| {
+        let masked = Some(n.geometric_bounds().unwrap_or_default());
+        Some(widen_strokes(art, factor, scope, masked))
+    });
     out
 }
 
@@ -1862,6 +1903,81 @@ mod tests {
         let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
         let origin = got * Point::ORIGIN;
         assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
+    }
+
+    /// The strokes of what an envelope, blend, Repeat or Intertwine object in a mask's art holds, of
+    /// a type path and of a symbol's art scale as the art's own strokes do, on a straight, a bent and
+    /// a widened run. An unlinked mask in an envelope there keeps its strokes.
+    #[test]
+    fn strokes_held_in_the_art_of_a_mask_scale_as_the_arts_do() {
+        use vectorcraft_doc::{EnvelopeKind, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+        let b = Rect::new(0.0, -20.0, 40.0, 20.0);
+        let ink = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = || Appearance::basic(vectorcraft_color::Paint::None, ink.clone(), 2.0);
+        let stroked = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(b), stroke());
+        let masked = |n: Node, art: Node, linked: bool| {
+            let mut mask = OpacityMask::new(art, true);
+            mask.linked = linked;
+            n.with_mask(Some(Box::new(mask)))
+        };
+        let held = |linked: bool| vec![Arc::new(masked(stroked(3), stroked(4), linked))];
+        let envelope = |linked: bool| NodeKind::Envelope {
+            content: held(linked),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let radial = RepeatKind::Radial {
+            instances: 2,
+            radius: 5.0,
+            center: Point::ORIGIN,
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let mut text = TextObject::point(b.center(), "a", Default::default());
+        text.type_path_paint = Some(Box::new(stroke()));
+        // How many strokes of each scale, and how many after them keep their width.
+        let kinds = [
+            ("envelope", envelope(true), 2, 0),
+            ("envelope with an unlinked mask", envelope(false), 1, 1),
+            ("blend", NodeKind::Blend { children: held(true), spec: Default::default() }, 2, 0),
+            ("repeat", NodeKind::Repeat(RepeatSpec { kind: radial, source: held(true) }), 2, 0),
+            ("intertwine", NodeKind::Intertwine { children: held(true) }, 2, 0),
+            ("type path", NodeKind::Text(Box::new(text)), 1, 0),
+            ("symbol", NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((-500.0, 0.0)) }, 1, 0),
+        ];
+        let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 400.0, 400.0)).to_bezpath();
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((320.0, 0.0));
+        let along = AlongMap::linear(b.width(), 100.0, 140.0);
+        // The instance's own box is before the start of the run, where the pen would be lighter.
+        let widen = |s: f64| if s < 0.0 { 0.25 } else { 0.75 };
+        for (name, t) in [("bent", tracks(&round, 0.05).remove(0)), ("straight", tracks(&line, 0.01).remove(0))] {
+            for (what, kind, scaled, kept) in &kinds {
+                let art = masked(stroked(1), Node::new(NodeId(2), kind.clone()), true);
+                let runs = [("placed", 2.0, bend(&t, &art, b, along, 2.0)), ("widened", 1.5, bend_widened(&t, &art, b, along, 2.0, &widen, &[]))];
+                for (how, k, out) in runs {
+                    let out = out.expect("the art is drawn");
+                    let width = |a: &Appearance| a.stroke().map(|s| s.width / 2.0);
+                    assert_eq!(width(&out.appearance), Some(k), "{what}, {name} run, {how}: the art's own stroke");
+                    let mut factors = vec![];
+                    vectorcraft_doc::swatches::walk_with_masks(&out.extras().mask.as_deref().expect("the mask is kept").art, &mut |n| {
+                        factors.extend(width(&n.appearance));
+                        match &n.kind {
+                            NodeKind::Text(t) => factors.extend(t.type_path_paint.as_deref().and_then(width)),
+                            NodeKind::SymbolInstance { .. } => factors.push(n.art_stroke_scale()),
+                            _ => {}
+                        }
+                    });
+                    let want = [vec![k; *scaled], vec![1.0; *kept]].concat();
+                    assert_eq!(factors, want, "{what}, {name} run, {how}: the strokes it holds");
+                }
+            }
+        }
     }
 
     /// An image in a mask's art can't bend. On a straight run it takes the art's transform, and on a
