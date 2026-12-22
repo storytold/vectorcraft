@@ -3436,8 +3436,10 @@ fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_
     };
     let kinds = ["path", "symbol", "tile"];
     let made = ["own effect", "group effect", "envelope"];
-    for ((kind, made), nested) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| [(c, false), (c, true)]) {
-        let case = format!("{kind}, {made}, nested {nested}");
+    // Whether the file is placed in another placed file, and whether the document has a "Band" too.
+    let places = [(false, true), (true, true), (true, false)];
+    for ((kind, made), (nested, same_name)) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| places.map(|p| (c, p))) {
+        let case = format!("{kind}, {made}, nested {nested}, brush of that name {same_name}");
         let mut d = Document::new(100.0, 50.0);
         d.swatches.extend([spot("Gold", gold), spot("Mint", mint)]);
         // The brush is 40 pt across: gold along the first half of a stroke and mint along the other.
@@ -3468,12 +3470,12 @@ fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_
             write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
         }
         let mut s = session();
-        // The document has a Mint of its own, of another color, and in half of the cases a red brush
-        // named as the file's.
+        // The document has a Mint of its own, of another color, and may have a red brush named as the
+        // file's.
         let own = spot("Mint", Color::rgb8(0, 80, 0));
         let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         host.swatches.push(own.clone());
-        if !nested {
+        if same_name {
             let art = Node::path(host.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)), look(RED));
             vectorcraft_brush::store(host, &[band(art)]);
         }
