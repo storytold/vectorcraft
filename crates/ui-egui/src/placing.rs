@@ -353,6 +353,9 @@ struct PendingSwatch {
     clipboard: Clipboard,
     /// What `clipboard` was decoded from, when its colors were converted for the document.
     source: Option<CopySource>,
+    /// What `clipboard` was when its question was asked, once it is decoded again ([`decode_again`]):
+    /// while the internal clipboard is still that copy, `clipboard` replaces it when the paste runs.
+    replaced: Option<Clipboard>,
     insertion: Insertion,
     selection: Vec<vectorcraft_doc::NodeId>,
     doc: u64,
@@ -650,14 +653,17 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
         if cancel::is_cancelled() {
             return Ok(read);
         }
-        // The earlier copy is dropped before the new one is made: both can hold large images.
         match &mut read {
             Read::Paste(paste) => {
+                // The earlier copy is dropped before the new one is made: both can hold large images.
                 paste.pasted = Ok(None);
                 paste.pasted = source.decode(&now).map(|copy| Some(Pasted::Copy(copy)));
             }
             Read::Answered(paste) => {
-                paste.waiting.clipboard = Clipboard::default();
+                // The copy its question was asked about is kept: it shares its images with the internal
+                // clipboard. A later one is dropped before the new one is made.
+                let earlier = std::mem::take(&mut paste.waiting.clipboard);
+                paste.waiting.replaced.get_or_insert(earlier);
                 let copy = source.decode(&now)?;
                 paste.waiting.clipboard = *copy.clip;
                 paste.waiting.source = copy.source;
@@ -1038,7 +1044,8 @@ fn defer_question(
         return false;
     };
     let clipboard = app.session.clipboard.clone();
-    app.placing.swatch_paste = Some(PendingSwatch { clipboard, source, insertion: insertion.clone(), selection, doc, reverts, chain, asked });
+    app.placing.swatch_paste =
+        Some(PendingSwatch { clipboard, source, replaced: None, insertion: insertion.clone(), selection, doc, reverts, chain, asked });
     true
 }
 
@@ -1188,6 +1195,9 @@ pub(crate) fn confirm_swatch_paste(
     app.session.set_active(index);
     app.sync_views();
     let current = std::mem::replace(&mut app.session.clipboard, waiting.clipboard);
+    // The internal clipboard gets back what it holds now, unless that is the copy this paste put there
+    // and has decoded again: the new one then stays, as it does for a paste that asks nothing.
+    let kept = (waiting.replaced.as_ref() != Some(&current)).then_some(current);
     let changed = Insertion::of(app);
     let now = app.session.doc().map(|st| st.selection.objects.clone()).unwrap_or_default();
     let selected: Vec<u64> =
@@ -1208,13 +1218,17 @@ pub(crate) fn confirm_swatch_paste(
         if let Some(changed) = changed {
             changed.restore_changed(&insertion, app);
         }
-        app.session.clipboard = current;
+        if let Some(kept) = kept {
+            app.session.clipboard = kept;
+        }
         return result;
     }
     if let Some(changed) = changed {
         changed.restore_changed(&insertion, app);
     }
-    app.session.clipboard = current;
+    if let Some(kept) = kept {
+        app.session.clipboard = kept;
+    }
     let left = if result.is_ok() { app.session.doc().ok().map(|st| st.selection.objects.clone()) } else { Some(waiting.selection) };
     let context = app.session.doc().ok().map(|st| st.selection.objects.clone()).zip(Insertion::of(app));
     if let Some(ch) = app.placing.chains.get_mut(&waiting.chain) {
