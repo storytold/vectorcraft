@@ -47,10 +47,21 @@ pub(crate) enum Tagging {
     Inside(Shown),
 }
 
+impl Tagging {
+    /// Brush art or pattern tiles were drawn as part of what is being drawn. Type in them is written
+    /// inside the marks of the type object they paint, so its paragraph spells its own characters out.
+    pub fn spell_out(&mut self) {
+        if let Self::Inside(shown) = self {
+            shown.written = false;
+        }
+    }
+}
+
 /// What a type object being drawn shows.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
-    /// Whether all its characters are written as text in reading order, in one pass per run.
+    /// Whether all its characters, and no others, are written as text in reading order, in one pass
+    /// per run.
     /// Characters in inline graphics also require replacement text.
     pub written: bool,
     /// The characters in each inline graphic drawn so far, by the graphic's place in the text.

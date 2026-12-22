@@ -2842,6 +2842,7 @@ the stack to the top, and the frames of threaded text on one page together, in t
 painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
 are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
 stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
+or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those),
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
 pattern tile or brush art isn't in the tree, nor are links, and type that a geometry effect turned into paths is an
 artifact. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.

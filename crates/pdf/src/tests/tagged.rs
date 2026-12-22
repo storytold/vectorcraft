@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, Symbol, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, Document, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, StrokeLayer, Symbol,
+    TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -419,6 +420,31 @@ fn type_in_brush_art_is_an_artifact() {
     assert!(String::from_utf8_lossy(&pdf).matches("TJ").count() >= 2, "the brush and the page draw text");
     let paragraphs = read(&pdf);
     assert_eq!(paragraphs.len(), 1, "{paragraphs:?}");
+}
+
+/// Type in the brush art or the large pattern tiles that paint a type object is written inside its
+/// paragraph, which spells out the type object's own characters.
+#[test]
+fn type_painted_with_art_that_holds_type_spells_only_itself_out() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut brushed = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    brushed.brush = Some("Words".into());
+    let tiled = FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Words"));
+    for item in [AppearanceItem::Stroke(brushed), AppearanceItem::Fill(tiled)] {
+        let mut host = type_at(100.0, "Read");
+        host.appearance.items.push(item.clone());
+        let mut d = doc(vec![host, type_at(200.0, "Plain")]);
+        let brush = Brush { name: "Words".into(), kind: BrushKind::Scatter(Scatter { art: type_at(30.0, "Stamp"), ..Default::default() }) };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Words", vec![Arc::new(type_at(100.0, "Tile"))]);
+        pattern.tile = Rect::new(0.0, 0.0, 2.0e9, 2.0e9);
+        d.patterns.push(pattern);
+        let paragraphs = read(&tagged(&d, json!({})));
+        let [host, plain] = &paragraphs[..] else { panic!("two paragraphs: {paragraphs:?}") };
+        assert!(host.content.matches("TJ").count() >= 2, "{item:?}: the art and the characters are text: {host:?}");
+        assert_eq!((host.actual.as_deref(), plain.actual.as_deref()), (Some("Read"), None), "{item:?}");
+    }
 }
 
 #[test]

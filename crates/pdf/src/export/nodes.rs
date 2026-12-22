@@ -1077,6 +1077,7 @@ impl Exporter<'_> {
                 self.node(s, &inst, area, true);
             }
             self.tagging = tagging;
+            self.tagging.spell_out();
         }
         for _ in 0..pushes {
             s.pop();
@@ -1356,6 +1357,7 @@ impl Exporter<'_> {
                 ex.node(s, piece, page, false);
             }
             ex.tagging = tagging;
+            ex.tagging.spell_out();
             for _ in 0..pushes {
                 s.pop();
             }
