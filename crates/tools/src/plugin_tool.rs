@@ -496,7 +496,7 @@ mod tests {
 
     fn manifest(id: &str, more: Value) -> String {
         let mut m = json!({
-            "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 7, "kind": "tool", "toolGroup": "rectangle",
+            "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle",
             "permissions": ["doc.read", "doc.write", "ui.tool"],
         });
         for (k, v) in more.as_object().unwrap() {

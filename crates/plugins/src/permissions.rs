@@ -22,11 +22,11 @@ use crate::{Error, Kind, Result};
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
 /// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
-/// level 7 adds a filter's input scope ([`SCOPE_API`]) and tools ([`TOOL_API`]).
-pub const API_LEVEL: u32 = 7;
+/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 tools ([`TOOL_API`]).
+pub const API_LEVEL: u32 = 8;
 
 /// The API level that adds plug-ins of kind `tool` and the permission `ui.tool` ([`crate::tool`]).
-pub const TOOL_API: u32 = 7;
+pub const TOOL_API: u32 = 8;
 
 /// The API level that reads `inputScope` ([`crate::InputScope`]). Earlier hosts refuse the
 /// manifest rather than approve the same bytes while silently ignoring its broader input.

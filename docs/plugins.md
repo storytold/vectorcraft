@@ -441,12 +441,12 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 
 ### Tools
 
-A tool plug-in (`"kind": "tool"`, `"api": 7`) is a tool in the toolbar, and its answers can draw and change paths. It
+A tool plug-in (`"kind": "tool"`, `"api": 8`) is a tool in the toolbar, and its answers can draw and change paths. It
 never runs a command, and it sees a press, a drag, a release, an arrow key or a double click only while it is chosen.
 A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
 
 ```json
-{"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 7,
+{"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 8,
  "permissions": ["doc.write", "ui.tool"], "toolGroup": "rectangle", "icon": "sparkles", "cursor": "crosshair",
  "params": {"rays": {"type": "int", "label": "Rays", "min": 3, "max": 200, "default": 12}}}
 ```
@@ -680,7 +680,7 @@ capability model proposed for PhotoCraft plug-ins
 | `commands` | filter, panel | Run the commands its `commandAllowlist` lists on the document ([command calls](#command-calls), [panels](#panels)). Needs `api` 2. |
 | `events` | all but tool | Run on its own when the selection, a document or a layer changes, for the `events` it names ([events](#events-api-level-2)). Needs `api` 2. |
 | `ui.panel` | panel | Show a panel of its own in Window › Plug-ins ([panels](#panels)). |
-| `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 7. |
+| `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 8. |
 
 - A manifest without `permissions` gets the ones its kind implies, as plug-ins did before the key existed: a filter
   `doc.read`, `doc.write` and `state`; an effect `doc.read` and `effect.render`, and also `doc.write` and `state`
@@ -809,9 +809,9 @@ capability model proposed for PhotoCraft plug-ins
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
-  `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; and `7`, which adds
-  filter and command [input scopes](#input) and [tools](#tools). A higher level is refused. `plugin.list` and
-  `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
+  filter and command [input scopes](#input); and `8`, which adds [tools](#tools). A higher level is refused.
+  `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no

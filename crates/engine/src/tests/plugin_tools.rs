@@ -24,7 +24,7 @@ fn session() -> Session {
 
 fn manifest(id: &str, permissions: &[&str]) -> String {
     json!({
-        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 7, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     })
     .to_string()
 }

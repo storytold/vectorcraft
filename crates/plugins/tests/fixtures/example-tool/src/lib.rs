@@ -16,7 +16,7 @@ const MANIFEST: &str = r#"{
   "name": "Burst",
   "version": "1.0.0",
   "kind": "tool",
-  "api": 7,
+  "api": 8,
   "permissions": ["doc.write", "ui.tool"],
   "toolGroup": "rectangle",
   "icon": "sparkles",

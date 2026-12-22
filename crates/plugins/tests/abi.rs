@@ -716,7 +716,7 @@ fn a_sectioned_module_s_imports_and_exports_are_checked_before_it_runs() {
 #[test]
 fn a_tool_s_initial_memory_fits_the_limit_of_its_runs() {
     let manifest =
-        r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":7,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+        r#"{"id":"test.tool.memory","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
     let most = (vectorcraft_plugins::tool::MAX_MEMORY >> 16) as u32;
     for text in [tpl::module, tpl::sectioned] {
         let load = |pages: u32| Plugin::load(&build(&text(manifest, tpl::ECHO, "", pages)), Limits::default());
@@ -1360,7 +1360,7 @@ fn a_handler_and_its_start_function_share_the_event_budget() {
 #[test]
 fn a_tool_s_start_function_allocations_and_run_share_the_event_budget() {
     let manifest =
-        r#"{"id":"test.tool.shared","name":"T","version":"1.0.0","abi":1,"api":7,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+        r#"{"id":"test.tool.shared","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
     let run = |start: u32, alloc: u32, run: u32| {
         let extra = format!(
             r#"(func $burn (param $k i32) (block $b (loop $l
