@@ -1054,7 +1054,7 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Trim at Crossings Tool's Control bar: Join (the stretches a trimmed path keeps side by side
 /// stay one path), set through `tool.setOption`.
-fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.tool_options()["join"].as_bool().unwrap_or(true);
     let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
     if let Some(value) = picked.filter(|value| *value != on) {
@@ -1080,7 +1080,7 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Circle tool's Control bar: From Center (the first point is the circle's center and the
 /// outline passes through the second), with it on the size typed on the canvas (the Radius or the
 /// Diameter), and Round Sizes, set through `tool.setOption`.
-fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = app.session.tool_options();
     let mut set = None;
     let mut switch = |ui: &mut Ui, key: &'static str, label: &'static str| {

@@ -52,8 +52,8 @@ use vectorcraft_doc::hit::{
     selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
-use vectorcraft_effects::preview::{Measure, bounds_of_with, oriented_bounds_with};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -770,6 +770,7 @@ struct HoverPointKey {
     scope: Option<NodeId>,
     outline: bool,
     path_only: bool,
+    painted_live_art_only: bool,
     type_path_only: bool,
     unfilled_interiors: bool,
     skip_guides: bool,
@@ -786,6 +787,7 @@ struct BehindKey {
     scope: Option<NodeId>,
     outline: bool,
     path_only: bool,
+    painted_live_art_only: bool,
     unfilled_interiors: bool,
     type_path_only: bool,
     skip_guides: bool,
@@ -807,6 +809,7 @@ impl BehindKey {
             scope: cx.isolation,
             outline: opt.outline,
             path_only: opt.path_only,
+            painted_live_art_only: opt.painted_live_art_only,
             unfilled_interiors: opt.unfilled_interiors,
             type_path_only: opt.type_path_only,
             skip_guides: opt.skip_guides,
@@ -989,6 +992,28 @@ fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
         });
     }
     ids
+}
+
+/// The width and height of [`selection_box`], in its frame `angle`, after `object.transform` scales
+/// the selection in proportion by `k`: the strokes and effects scale as the preferences say. `None`
+/// when the measurement had to stop at an estimate.
+pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f64; 2]> {
+    let doc = shown_selection(cx.doc, cx.selection);
+    let symbols = doc.symbol_boxes().with_exact_geometry();
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let scaling = Scaling {
+        strokes: cx.scale_strokes,
+        effects: cx.scale_strokes.then_some(vectorcraft_effects::scale_effect),
+        keep_type_strokes: !cx.scale_strokes,
+        symbol_art_strokes: cx.scale_strokes && cx.scale_symbol_art_strokes,
+        ..Scaling::default()
+    };
+    let size = measurement_ids(cx).iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
+        let mut n = n.clone();
+        n.transform(Affine::scale(k), scaling);
+        craft_geom::union_opt(acc, bounds_in_with(&symbols, &n, to_local, cx.bounds_measure()))
+    })?;
+    (!symbols.bounds_work_limit_hit()).then(|| [size.width(), size.height()])
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
@@ -1872,6 +1897,7 @@ impl SelectionTool {
             scope: opt.scope,
             outline: opt.outline,
             path_only: opt.path_only,
+            painted_live_art_only: opt.painted_live_art_only,
             type_path_only: opt.type_path_only,
             unfilled_interiors: opt.unfilled_interiors,
             skip_guides: opt.skip_guides,
@@ -3062,7 +3088,7 @@ pub(crate) fn release_guide_at(cx: &ToolContext, p: Point, m: Mods) -> Option<Ac
     if let Some(i) = crate::rulerguide::guide_at(cx, p) {
         return Some(Action::Exec("view.guides.release".into(), json!({ "index": i })));
     }
-    let leaf = hit_test(cx.doc, p, cx.hit_options())?.leaf;
+    let leaf = hit_test(cx.doc, p, cx.double_click_hit_options())?.leaf;
     let guide = cx.doc.node(leaf).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: true, .. }));
     guide.then(|| Action::Exec("view.guides.release".into(), json!({ "ids": [leaf.0] })))
 }
@@ -3184,7 +3210,7 @@ impl SelectionTool {
             return vec![];
         }
         // A double-click edits what is drawn: not a clipping path's outline.
-        if let Some(h) = hit_test(cx.doc, p, cx.hit_options()) {
+        if let Some(h) = hit_test(cx.doc, p, cx.double_click_hit_options()) {
             let top = h.top_object(cx.isolation);
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
@@ -3271,7 +3297,9 @@ impl SelectionTool {
                     // What the handle moves snaps as a dragged point does: to pixels or the
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
-                    self.targets = Some(PointSnap::scaling_selection(cx));
+                    let snap = PointSnap::scaling_selection(cx);
+                    // Selected anchors scale by a matrix, with Use Preview Bounds on too.
+                    self.targets = Some(if cx.selection.anchors.is_empty() { snap } else { snap.by_matrix() });
                     self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };
