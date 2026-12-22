@@ -2482,6 +2482,85 @@ fn threaded_tabs_at_caret() -> (VectorcraftApp, u64, u64, usize) {
     (app, a, b, caret)
 }
 
+/// Changes the first-line indent during a dialog's live preview that moved the selected paragraphs: from the ruler when the
+/// dialog keeps outside edits as steps of their own (`marked`), else from the X field. Either one indents the paragraphs
+/// the Type tool's range selects in the text without the preview.
+fn indent_edit_over_dialog_preview(marked: bool) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let text = "Aaaa\nBbbb\nCccc\nDddd\nEeee\nFfff\nGggg\nHhhh\nIiii\nJjjj";
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let baseline = text_of(&app, b).plain_text();
+    let second = baseline.find('\n').unwrap() + 1;
+    app.run("text.setFormat", json!({"paragraphIndents": [{"id": b, "start": second, "leftIndent": 10}]})).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": second + 1}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
+    if marked {
+        preview.keep_outside_edits(&mut app);
+    }
+    let (_, start, _) = super::super::character::text_editing_shown(&app).unwrap();
+    assert!(start > 1);
+
+    if marked {
+        let (node, para, span) = current_para(&app).unwrap();
+        let before = ruler_values(&para, &para.tabs);
+        let mut after = before.clone();
+        after.first_line_indent += 20.0;
+        apply_ruler_edit(&mut app, &node, &para, span, &before, &after, false);
+    } else {
+        app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+        type_position(&mut app, 20.0);
+        assert!(!app.text_preview);
+    }
+
+    let text = text_of(&app, b);
+    assert_eq!(text.plain_text(), baseline);
+    let first = text.paragraphs_in(1, 1).start;
+    let second = text.paragraphs_in(second, second).start;
+    let first_line = |i| text.para_at(i).laid_out_left_indent() + text.para_at(i).first_line_indent;
+    assert!(first_line(first) > 0.0);
+    assert_eq!(first_line(first), first_line(second));
+    assert_eq!(text.para_at(second + 1).first_line_indent, 0.0);
+}
+
+#[test]
+fn ruler_indent_edit_uses_the_paragraphs_before_a_dialog_preview() {
+    indent_edit_over_dialog_preview(true);
+}
+
+#[test]
+fn position_field_uses_the_paragraphs_before_an_unmarked_dialog_preview() {
+    indent_edit_over_dialog_preview(false);
+}
+
+/// The X field refuses a range that is in one frame on show and in two frames without the dialog's live preview, and says
+/// so in the status bar.
+#[test]
+fn position_field_refuses_a_range_split_between_base_frames() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 2, "caret": 2}));
+    let mut preview = crate::dialogs::preview::LivePreview::default();
+    preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap().unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 8}));
+    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+
+    assert!(position_start(&mut app).is_none());
+    assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+    assert!(!app.text_preview);
+}
+
 /// Delete Tab uses the paragraph at the caret after a size scrub reflows threaded text.
 /// The other paragraph keeps its stops, and the size and stop edits undo separately.
 #[test]

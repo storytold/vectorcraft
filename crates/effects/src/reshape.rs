@@ -1742,7 +1742,7 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
         if let Some(bounds) = n.clip_paint_bounds().cloned()
             && let Some(children) = n.children_mut()
         {
-            children.retain(|child| !bounds.excludes(child.id));
+            children.retain(|child| !bounds.excludes_node(child));
         }
         for c in n.children_mut().into_iter().flatten() {
             if holds(c) {
@@ -4698,7 +4698,7 @@ fn group_marks(
                 let counts = if let Some(index) = clip_index {
                     i == index
                 } else {
-                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes(c.id))
+                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes_node(c))
                 };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
@@ -5397,6 +5397,18 @@ mod review11_marks {
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.len(), 2);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
+
+        let separated = Arc::clone(&wrapper.children().unwrap()[0]);
+        wrapper.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(12), vec![separated]));
+        assert_eq!(clip_bounds(&wrapper), expected, "a group containing only separated paint still contributes no bounds");
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        let new_art = shape(13, Rect::new(250.0, 150.0, 270.0, 160.0));
+        Arc::make_mut(&mut wrapper.children_mut().unwrap()[0]).children_mut().unwrap().push(new_art);
+        let mixed = Some(Rect::new(0.0, 0.0, 270.0, 160.0));
+        assert_eq!(clip_bounds(&wrapper), mixed, "ordinary artwork added to the group contributes to the effect bounds");
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, mixed);
+        let shapes = crate::group::member_shapes(None, &wrapper);
+        assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), mixed);
     }
 }
 

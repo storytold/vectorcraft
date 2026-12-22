@@ -504,6 +504,9 @@ impl Tool for ArtboardTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // Artboards go to the grid whenever it is on: snap targets take priority only for artwork
+        // and ruler guides.
+        let cx = &ToolContext { prefer_snap_targets_over_grid: false, ..*cx };
         let p = ev.pos;
         let m = ev.mods;
         // Set by the canvas on the second click of a double-click, and only for the release that

@@ -314,6 +314,7 @@ impl VectorcraftApp {
             effect_dialogs: Default::default(),
             three_d_dialog: None,
             three_d: Default::default(),
+            export_as_scope: None,
             export_dialogs: Default::default(),
             cut_dialog: None,
             canceled_cut_worker: None,
@@ -486,6 +487,8 @@ impl VectorcraftApp {
         plugin_runs::poll(self);
         trace_runs::poll(self);
         crate::panels::concept_vector::poll(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI

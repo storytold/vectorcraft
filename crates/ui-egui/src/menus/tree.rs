@@ -249,6 +249,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 Sep,
+                c("Duplicate Linked", "symbol.duplicateLinked"),
                 c("Group", "object.group"),
                 c("Ungroup", "object.ungroup"),
                 sub(
@@ -771,6 +772,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
                         Sep,
+                        sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
                     ],
                 ),

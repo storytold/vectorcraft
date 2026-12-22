@@ -240,7 +240,7 @@ impl PointSnap {
     }
 
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
-        let targets = if cx.snaps_to_pixel(op) || cx.snap_to_grid {
+        let targets = if cx.snaps_to_pixel(op) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
             // Snap to Point keeps pulling points onto the ruler guides with Smart Guides on (#812).
@@ -291,6 +291,11 @@ impl PointSnap {
             return (q, vec![], [hit; 2]);
         }
         if cx.snap_to_grid {
+            if !cx.grid_overrides_snap_targets()
+                && let Some(hit) = self.target_hit(cx, p, from)
+            {
+                return hit;
+            }
             let raw = cx.snap_grid_point(p);
             let q = keep(raw);
             let step = cx.grid_step();
@@ -301,6 +306,20 @@ impl PointSnap {
             Some((t, tol)) => t.drawing_hit(p, from, cx.tol(tol)),
             None => (keep(p), vec![], [false; 2]),
         }
+    }
+
+    /// Try the preferred artwork targets before a grid-specific fallback.
+    pub(crate) fn preferred_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Option<(Point, Vec<Overlay>)> {
+        if !cx.snap_to_grid || cx.grid_overrides_snap_targets() {
+            return None;
+        }
+        self.target_hit(cx, p, from).map(|(point, guides, _)| (point, guides))
+    }
+
+    fn target_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Option<(Point, Vec<Overlay>, [bool; 2])> {
+        let (targets, tolerance) = self.shown(cx)?;
+        let hit = targets.drawing_hit(p, from, cx.tol(tolerance));
+        hit.2.contains(&true).then_some(hit)
     }
 
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
@@ -328,6 +347,12 @@ impl PointSnap {
         } else {
             None
         };
+        if cx.snap_to_grid && !cx.grid_overrides_snap_targets() {
+            let (out, guides, hit) = self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center);
+            if hit {
+                return (out, guides);
+            }
+        }
         if let Some(step) = step {
             let moved = Handle::ALL.map(|h| bx.to_doc() * (a * h.pos(bx.rect)));
             let tolerance = if pixel { step } else { cx.grid_tolerance() };
@@ -350,14 +375,16 @@ impl PointSnap {
             }
             return (snapped, guides);
         }
-        self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center)
+        let (out, guides, _) = self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center);
+        (out, guides)
     }
 
     /// Snap the resize `a` of `bx`, which `hold` has scaled before it, with the edges of the
     /// selection's geometric bounds on the targets ([`Targets::snap_scale_edges`]), or those of
-    /// `bx` without them. The geometric box goes where the command for the drag puts it: a matrix
-    /// (`object.transform`) scales it with `bx`, while `object.setBounds` sizes the visual box, whose
-    /// margins keep their size or scale with the strokes ([`stroke_scale`]).
+    /// `bx` without them, and whether they land on one. The geometric box goes where the command
+    /// for the drag puts it: a matrix (`object.transform`) scales it with `bx`, while
+    /// `object.setBounds` sizes the visual box, whose margins keep their size or scale with the
+    /// strokes ([`stroke_scale`]).
     #[allow(clippy::too_many_arguments)]
     fn snap_edges(
         &self,
@@ -368,11 +395,11 @@ impl PointSnap {
         a: Affine,
         proportional: bool,
         from_center: bool,
-    ) -> (Affine, Vec<Overlay>) {
-        let Some((targets, tol)) = self.shown(cx) else { return (a, vec![]) };
+    ) -> (Affine, Vec<Overlay>, bool) {
+        let Some((targets, tol)) = self.shown(cx) else { return (a, vec![], false) };
         let r = bx.rect;
         let held = OrientedBox { rect: hold.transform_rect_bbox(r), ..*bx };
-        let snap = |a, edges| targets.snap_scale_edges(&held, edges, handle, a, proportional, from_center, cx.tol(tol));
+        let snap = |a, edges| targets.snap_scale_edges_hit(&held, edges, handle, a, proportional, from_center, cx.tol(tol));
         // The geometric box lines up when it turns with the box the handle drags.
         let Some(g) = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| g.rect) else { return snap(a, None) };
         let scales = |a: Affine| {
@@ -421,7 +448,7 @@ impl PointSnap {
                 break;
             }
         }
-        (a, vec![])
+        (a, vec![], false)
     }
 
     /// `marked` with the axis a marked size leaves free snapped to the targets: a corner whose
@@ -447,7 +474,7 @@ impl PointSnap {
         let [sx, _, _, sy, _, _] = marked.as_coeffs();
         // The box at its marked size, which the side then resizes along the free axis alone.
         let (hold, free) = if held[0] { (about(sx, 1.0), about(1.0, sy)) } else { (about(1.0, sy), about(sx, 1.0)) };
-        let (along, guides) = self.snap_edges(cx, bx, hold, side, free, false, from_center);
+        let (along, guides, _) = self.snap_edges(cx, bx, hold, side, free, false, from_center);
         let [x, _, _, y, _, _] = along.as_coeffs();
         (if held[0] { about(sx, y) } else { about(x, sy) }, guides)
     }
@@ -681,7 +708,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 10],
+    view: [bool; 11],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -702,6 +729,7 @@ impl SnapKey {
                 cx.snaps_to_pixel(PixelOp::Drawing),
                 cx.snap_to_grid,
                 cx.snap_to_grid && cx.force_snap_to_grid,
+                cx.grid_overrides_snap_targets(),
                 cx.guides,
                 cx.guides_visible,
                 cx.snap_tangent,
@@ -724,7 +752,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 10],
+    view: [bool; 11],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -807,7 +835,7 @@ impl DrawSnap {
     /// reach, or an anchor, center or crossing in reach of `p` or at `corner`.
     pub fn circle_radius(&mut self, cx: &ToolContext, center: Point, p: Point, corner: Point, r: f64) -> Option<f64> {
         let (_, snap) = self.targets.as_ref()?;
-        if !cx.smart_guides || !cx.snap_tangent || cx.snaps_to_pixel(snap.op) || cx.snap_to_grid {
+        if !cx.smart_guides || !cx.snap_tangent || cx.snaps_to_pixel(snap.op) || cx.grid_overrides_snap_targets() {
             return None;
         }
         let (t, tol) = snap.shown(cx)?;
@@ -879,7 +907,7 @@ impl DrawSnap {
         let Some((_, snap)) = &self.targets else { return false };
         cx.smart_guides
             && !cx.snaps_to_pixel(snap.op)
-            && !cx.snap_to_grid
+            && !cx.grid_overrides_snap_targets()
             && snap.shown(cx).is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(tol)).2)
     }
 

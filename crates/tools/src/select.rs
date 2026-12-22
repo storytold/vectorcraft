@@ -387,8 +387,9 @@ impl MoveSnap {
     }
 
     fn gather(cx: &ToolContext, for_move: fn(&ToolContext, &[NodeId]) -> Targets) -> Self {
-        let guides = cx.smart_guides && !cx.snap_to_grid;
-        let points = |exclude: &[NodeId]| if cx.snap_to_grid { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
+        let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let points =
+            |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
@@ -412,8 +413,8 @@ impl MoveSnap {
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let smart = cx.smart_guides && !cx.snap_to_grid;
-        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let smart = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
         let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
@@ -421,16 +422,16 @@ impl MoveSnap {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
-        if cx.snap_to_grid
-            && let Some(b) = self.bounds
-        {
-            let pull = grid_pull(b + d, cx.grid_step());
-            d += Vec2::new(cx.grid_adjustment(pull.x), cx.grid_adjustment(pull.y));
-        }
+        let unsnapped = d;
         if let Some(t) = points {
-            let (q, ov) = t.snap_point(start + d, cx.tol(cx.snap_tolerance));
-            d = q - start;
-            guides = ov;
+            let (q, ov, hit) = t.snap_hit(start + d, None, cx.tol(cx.snap_tolerance));
+            if hit && cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
+                return (q - start, ov);
+            }
+            if hit {
+                d = q - start;
+                guides = ov;
+            }
         }
         // The axes (x, y) Smart Guides already put in line with other art.
         let mut taken = [false; 2];
@@ -467,8 +468,10 @@ impl MoveSnap {
         // A ruler guide within reach of the grabbed point wins over lining the bounds up; on an
         // axis without one that Smart Guides left free, the bounds line up with the ruler guides
         // (#5746), alongside the Smart Guides.
+        let mut ruler_hit = false;
         if let Some(t) = rulers.filter(|_| !on_path) {
-            let (adj, ov, held) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
+            let (adj, ov, held, hit) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
+            ruler_hit = hit;
             if adj != Vec2::ZERO {
                 d += adj;
                 if held {
@@ -478,12 +481,22 @@ impl MoveSnap {
                 }
             }
         }
+        if cx.snap_to_grid
+            && d == unsnapped
+            && guides.is_empty()
+            && !taken.contains(&true)
+            && !ruler_hit
+            && let Some(b) = self.bounds
+        {
+            let pull = grid_pull(b + d, cx.grid_step());
+            d += Vec2::new(cx.grid_adjustment(pull.x), cx.grid_adjustment(pull.y));
+        }
         if cx.snaps_to_pixel(PixelOp::Moving)
             && let Some(b) = self.bounds
         {
             d = Vec2::new((b.x0 + d.x).round() - b.x0, (b.y0 + d.y).round() - b.y0);
             guides.clear();
-        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid) {
+        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)
@@ -506,8 +519,8 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let smart = cx.smart_guides && !cx.snap_to_grid;
-        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let smart = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
         let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
@@ -515,41 +528,58 @@ impl MoveSnap {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
-        if cx.snap_to_grid
-            && let Some(b) = self.bounds
-        {
-            d += u * cx.grid_adjustment_along(grid_pull(b + d, cx.grid_step()), u);
-        }
+        let mut held_target = false;
         if let Some(t) = points {
-            let (q, ov) = t.snap_point_along(start + d, u, cx.tol(cx.snap_tolerance));
-            d = q - start;
-            guides = ov;
+            let from = start + d;
+            let tol = cx.tol(cx.snap_tolerance);
+            let (q, ov, hit) = t.snap_point_along_hit(from, u, tol);
+            if hit {
+                if cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
+                    return (q - start, ov);
+                }
+                d = q - start;
+                guides = ov;
+            }
         }
         if let (Some(t), Some(b)) = (targets, self.edges) {
             if t.has_point_near(start + d, cx.snap_tol()) {
                 let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
+                held_target = true;
                 d = q - start;
                 guides = ov;
             } else {
-                let (adj, ov) = t.snap_rects_along(&[b + d], u, cx.snap_tol());
+                let (adj, ov, hit) = t.slide_rects_along(&[b + d], u, cx.snap_tol(), (f64::NEG_INFINITY, f64::INFINITY));
+                held_target = hit;
                 d += adj;
                 guides = ov;
             }
         }
         if let Some(t) = rulers {
-            let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
-            if q != start + d {
-                d = q - start;
-                guides = ov;
+            let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
+            if hit {
+                // A ruler guide the point is already on keeps the guides that lined the bounds up.
+                if q != start + d || guides.is_empty() {
+                    d = q - start;
+                    guides = ov;
+                }
+                held_target = true;
             } else if guides.is_empty()
                 && let Some(b) = self.bounds
             {
                 // Nothing else lined up: the bounds slide along the line onto a ruler guide, as
                 // they do without Shift (#4312).
-                let (adj, ov) = t.snap_moved_along_to_rulers(start + d, b + d, u, cx.snap_tol());
+                let (adj, ov, hit) = t.slide_moved_along_to_rulers(start + d, b + d, u, cx.snap_tol(), (f64::NEG_INFINITY, f64::INFINITY));
                 d += adj;
                 guides = ov;
+                held_target |= hit;
             }
+        }
+        if cx.snap_to_grid
+            && !held_target
+            && guides.is_empty()
+            && let Some(b) = self.bounds
+        {
+            d += u * cx.grid_adjustment_along(grid_pull(b + d, cx.grid_step()), u);
         }
         if cx.snaps_to_pixel(PixelOp::Moving)
             && let Some(b) = self.bounds
@@ -557,7 +587,7 @@ impl MoveSnap {
             let at = Point::new(b.x0, b.y0) + d;
             d += u * along(Vec2::new(at.x.round() - at.x, at.y.round() - at.y));
             guides.clear();
-        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid) {
+        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)

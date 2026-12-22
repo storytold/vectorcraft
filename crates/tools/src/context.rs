@@ -252,6 +252,8 @@ pub struct ToolContext<'a> {
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
+    /// Allow guides and artwork to snap before falling back to the grid.
+    pub prefer_snap_targets_over_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -349,6 +351,9 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
+    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
+    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -429,6 +434,8 @@ pub struct ToolContext<'a> {
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
     /// Smart Guides → Spacing Guides: a moved selection snaps to spacing equal to the gap between
@@ -563,6 +570,10 @@ impl ToolContext<'_> {
                 PixelOp::Moving => self.pixel_snap.moving,
                 PixelOp::Scaling => self.pixel_snap.scaling,
             }
+    }
+    /// Whether the grid excludes nearby artwork and Smart Guide targets.
+    pub(crate) fn grid_overrides_snap_targets(&self) -> bool {
+        self.snap_to_grid && !self.prefer_snap_targets_over_grid
     }
     /// What Snap to Grid snaps to: the grid's subdivisions (or its lines without any).
     pub fn grid_step(&self) -> f64 {
