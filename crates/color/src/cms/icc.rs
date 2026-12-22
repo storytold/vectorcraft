@@ -146,8 +146,8 @@ fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
 }
 
 /// The SHA-256 of the RGB and gray files that versions up to 0.25 wrote for the built-in spaces,
-/// whose primaries they rounded otherwise. The last four have no name or copyright: they are the
-/// RGB working spaces as those versions held them.
+/// whose primaries they rounded otherwise. The last four are the RGB working
+/// spaces as those versions held them, some under other names.
 const EARLIER_FILES: [(&str, &str); 9] = [
     (super::SRGB, "b4bbf9c90f5a08f889a91bda159d1c01b0745cc6f13fff741f059c2f810ae26d"),
     (super::DISPLAY_P3, "b7100c7bea0f970d4386d6741671465db37514ccc3e3747c6a698ca21b4e026e"),
@@ -336,6 +336,7 @@ impl IccProfile {
 
     pub fn from_bytes(name: Option<String>, bytes: &[u8]) -> Result<Self, CmsError> {
         if let Some(present) = present_file(bytes) {
+            let name = name.or_else(|| description(&Profile::parse(bytes).ok()?).map(str::to_string));
             return Ok(Self { source: Some(Arc::new(bytes.to_vec())), identity: digest(&present).into(), ..Self::from_bytes(name, &present)? });
         }
         check_header(bytes)?;
