@@ -126,6 +126,14 @@ fn square(change: impl FnOnce(&mut Node)) -> Node {
     n
 }
 
+/// [`square`] filled with a gradient whose first stop is half transparent.
+fn fading_square() -> Node {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut gradient = Gradient::default();
+    gradient.stops[0].opacity = 0.5;
+    square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(gradient)))))
+}
+
 #[test]
 fn hidden_pdf_layers_count_for_the_cmyk_page_group() {
     for nested in [false, true] {
@@ -197,7 +205,8 @@ fn transparent_symbol_art_puts_a_cmyk_page_in_a_group() {
     let mask = |n: &mut Node| {
         n.extras_mut().mask = Some(Box::new(OpacityMask::new(rect(Rect::new(0.0, 0.0, 50.0, 100.0), Color::WHITE), true)));
     };
-    let cases: [(&str, Node); 4] = [
+    let cases: [(&str, Node); 5] = [
+        ("transparent gradient stop", fading_square()),
         ("opacity", square(|n| n.opacity = 0.5)),
         ("blend mode", square(|n| n.blend = BlendMode::Multiply)),
         ("opacity mask", square(mask)),
@@ -333,10 +342,7 @@ fn unwritten_layers_leave_a_cmyk_page_without_a_group() {
 
 #[test]
 fn a_repeater_color_that_makes_symbol_art_opaque_leaves_a_cmyk_page_without_a_group() {
-    use vectorcraft_color::{Gradient, GradientPaint};
-    let mut gradient = Gradient::default();
-    gradient.stops[0].opacity = 0.5;
-    let art = square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(gradient)))));
+    let art = fading_square();
     for repainted in [false, true] {
         let mut d = magenta(ColorMode::Cmyk);
         let first = symbol(&mut d, "Art", art.clone());
@@ -344,6 +350,84 @@ fn a_repeater_color_that_makes_symbol_art_opaque_leaves_a_cmyk_page_without_a_gr
         n.extras_mut().repeater_color = repainted.then(|| Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0))));
         add(&mut d, n);
         assert_eq!(text(&d).contains("/CS/DeviceCMYK"), !repainted, "repainted {repainted}");
+    }
+}
+
+#[test]
+fn an_instance_change_that_makes_symbol_art_transparent_puts_a_cmyk_page_in_a_group() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    // The change, and whether the page's group is isolated (`None` without a group).
+    let cases = [
+        (None, None),
+        (Some(SymbolOverride { opacity: Some(0.5), ..Default::default() }), Some(true)),
+        (Some(SymbolOverride { blend: Some(BlendMode::Multiply), ..Default::default() }), Some(false)),
+    ];
+    for (change, isolated) in cases {
+        let mut d = magenta(ColorMode::Cmyk);
+        let unchanged = symbol(&mut d, "Art", square(|_| ()));
+        d.symbols[0].dynamic = true;
+        let mut n = unchanged.clone();
+        n.extras_mut().symbol_overrides.extend(change.clone());
+        // The symbol's unchanged art is searched first.
+        add(&mut d, unchanged);
+        add(&mut d, n);
+        let t = text(&d);
+        assert_eq!(t.contains("/Transparency"), isolated.is_some(), "{change:?}: group");
+        assert_eq!(t.contains("/CS/DeviceCMYK"), isolated.is_some(), "{change:?}: CMYK group");
+        assert_eq!(t.contains("/Itrue"), isolated == Some(true), "{change:?}: isolated");
+        assert_eq!(t.contains("/S/Alpha"), isolated == Some(false), "{change:?}: non-isolated");
+    }
+}
+
+#[test]
+fn a_repeater_boundary_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    for clipped in [false, true] {
+        for in_symbol in [false, true] {
+            for blend_source in [false, true] {
+                let mut d = magenta(ColorMode::Cmyk);
+                let multiply = |n: &mut Node| n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+                let mut source = square(|n| {
+                    if blend_source {
+                        multiply(n);
+                    }
+                });
+                source.id = d.alloc_id();
+                let mut boundary = square(multiply);
+                boundary.id = d.alloc_id();
+                let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                grid.clipped = clipped;
+                grid.fixed_tile_count = true;
+                let mut n = Node::new(NodeId(0), NodeKind::Repeat(spec));
+                if in_symbol {
+                    n = symbol(&mut d, "Art", n);
+                }
+                add(&mut d, n);
+                let t = text(&d);
+                assert_eq!(t.contains("/Transparency"), blend_source, "clipped {clipped}, in symbol {in_symbol}, source blends {blend_source}");
+                // The copies' blending is written when it counts.
+                assert_eq!(t.contains("/BM/Multiply"), blend_source, "clipped {clipped}, in symbol {in_symbol}, source blends {blend_source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_graphics_of_an_unpainted_clipping_path_do_not_count_for_the_cmyk_page_group() {
+    for painted in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        symbol(&mut d, "Art", square(|n| n.blend = BlendMode::Multiply));
+        let fill = if painted { Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)) } else { Paint::None };
+        let style = CharStyle { size: 40.0, fill, ..Default::default() };
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "A", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Art"), style));
+        let mut clip = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        clip.id = d.alloc_id();
+        let mut art = square(|_| ());
+        art.id = d.alloc_id();
+        add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+        assert_eq!(text(&d).contains("/CS/DeviceCMYK"), painted, "painted {painted}");
     }
 }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-use vectorcraft_doc::symbol_overrides::{instance_art, stain};
+use vectorcraft_doc::symbol_overrides::instance_art;
 
 use super::exporter::address;
 use super::{BlendMode, Exporter, HashSet, Node, NodeKind, SymbolBoxes};
@@ -41,7 +41,7 @@ impl Written<'_> {
             layer.visible = true;
             layer.shows_own_transparency()
         };
-        own || n.children().is_some_and(|children| children.iter().any(|c| self.shows_transparency(c)))
+        own || drawn_children(n).iter().any(|c| self.shows_transparency(c))
     }
 
     /// Whether the written art blends with what is below it.
@@ -49,10 +49,28 @@ impl Written<'_> {
         self.writes(n)
             && (n.blend != BlendMode::Normal
                 || (!isolates(n)
-                    && match n.children() {
-                        Some(children) if !matches!(n.kind, NodeKind::Compound { .. }) => children.iter().any(|c| self.blends_out(c)),
-                        _ => n.blends_through(),
+                    && if n.is_container() && !matches!(n.kind, NodeKind::Compound { .. }) {
+                        drawn_children(n).iter().any(|c| self.blends_out(c))
+                    } else {
+                        n.blends_through()
                     }))
+    }
+}
+
+/// The objects in `n` whose paint is drawn: all but a Repeater's boundary and a clipping path
+/// that paints nothing ([`Node::clip_paint`]). A Repeater's source is as it is before the Repeater
+/// colors its copies.
+fn drawn_children(n: &Node) -> &[Arc<Node>] {
+    let children = match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    match children.split_first() {
+        Some((clip, rest)) if n.clips() => {
+            let paint = clip.clip_paint();
+            if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() { rest } else { children }
+        }
+        _ => children,
     }
 }
 
@@ -122,13 +140,14 @@ impl<'s, 'a> SymbolSearch<'s, 'a> {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                let changed = !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some();
+                // A stain mixes solid paints only, which leaves the art's transparency as it is.
+                let changed = !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
                 self.symbol(symbol, changed.then_some(n), depth, inline_depth)
             }
             NodeKind::Text(t) if inline_depth < super::MAX_INLINE_DEPTH => {
                 t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol(&g.symbol, None, 0, inline_depth + 1))
             }
-            _ => n.children().into_iter().flatten().any(|c| self.node(c, depth + 1, inline_depth)),
+            _ => drawn_children(n).iter().any(|c| self.node(c, depth + 1, inline_depth)),
         }
     }
 
