@@ -200,7 +200,7 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 /// `SAMPLESANS`, and `SampleSerif-Bold` isn't `SampleSerifBold`), and of those the one in
 /// `version` when it is installed. When only aliases match the name, the page's
 /// `widths` may disambiguate them if exactly one face in that version matches
-/// and the list of faces is shorter than the lookup limit.
+/// and neither the family nor the face lookup reached its limit.
 /// Without a version take the first copy that sets the characters of `widths` at
 /// their widths ([`sets_page_widths`] compares up to 512 characters). Otherwise
 /// keep the first copy. `None` when no installed face has the name.
@@ -211,17 +211,24 @@ pub(crate) fn postscript_face(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> Option<Arc<vectorcraft_text::FontFace>> {
-    let db = vectorcraft_text::FontDb::global();
+    postscript_face_in(vectorcraft_text::FontDb::global(), name, version, widths)
+}
+
+pub(super) fn postscript_face_in(
+    db: &vectorcraft_text::FontDb,
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
     let found = db.find_postscript(name)?;
     let on_page = |f: &vectorcraft_text::FontFace| version.is_some() || widths.is_none_or(|w| sets_page_widths(f, w));
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let faces = db.postscript_faces(name);
+    let (faces, limited) = db.postscript_faces_with_status(name);
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_name() == name).cloned().collect();
-    // A full list can hide another matching alias beyond the lookup limit.
     if named.is_empty()
-        && faces.len() < vectorcraft_text::FontDb::MAX_POSTSCRIPT_FACES
+        && !limited
         && let (Some(v), Some(w)) = (version, widths)
         && !w.is_empty()
         && faces.iter().filter(|f| f.version == v).nth(1).is_some()

@@ -4798,6 +4798,33 @@ fn a_full_alias_list_cannot_prove_a_unique_width_match() {
     assert_eq!(at_limit, previous);
 }
 
+/// The family limit can hide a second match even when an unreadable file leaves
+/// fewer faces than the limit. Scanning and loading the test fonts can take over 0.1 s.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_short_face_list_from_a_capped_family_scan_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+    let dir = vectorcraft_testkit::TempDir::new("alias-limit");
+    let limit = FontDb::MAX_POSTSCRIPT_FACES;
+    let name = "CappedWidthReg";
+    let path = |i| dir.join(format!("{i:02}.ttf"));
+    for i in 0..=limit {
+        let family = format!("Capped Width {i:02}");
+        let alias = format!("Capped{}WidthReg", "-".repeat(i + 1));
+        let font = named_copy(i == 1 || i == limit, (&family, "Regular", "1.0", &alias)).unwrap();
+        std::fs::write(path(i), font).unwrap();
+    }
+    let db = FontDb::with_font_dirs((0..=limit).map(path).collect());
+    let first = db.find_postscript(name).unwrap();
+    // The catalog already includes the file, but loading it will now fail.
+    std::fs::remove_file(path(2)).unwrap();
+    let faces = db.postscript_faces(name);
+    assert_eq!(faces.len(), limit - 1);
+    let widths = "Hamburg".chars().map(|c| (c, advance(&faces[1], c) as f32)).collect();
+    let chosen = super::text::postscript_face_in(&db, name, Some("1.0"), Some(&widths)).unwrap();
+    assert_eq!(chosen.family, first.family);
+}
+
 /// Two installed copies of one font can share its PostScript name, family and style, and differ
 /// in their glyphs' widths alone. Type from the text document of a `.ai` whose font record keeps no
 /// version is set in the copy that sets the characters its PDF part draws at the widths the PDF

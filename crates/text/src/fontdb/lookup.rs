@@ -276,7 +276,13 @@ impl FontDb {
     /// only in case. Each family that has one is loaded from the system fonts whole, as
     /// [`versions`](Self::versions) loads one. Empty when no installed font has the name.
     pub fn postscript_faces(&self, name: &str) -> Vec<Arc<FontFace>> {
-        let Some(first) = self.find_postscript(name) else { return vec![] };
+        self.postscript_faces_with_status(name).0
+    }
+
+    /// The faces from [`Self::postscript_faces`] and whether either lookup limit was reached.
+    /// A family selected before the limit can contribute no face if its file becomes unreadable.
+    pub fn postscript_faces_with_status(&self, name: &str) -> (Vec<Arc<FontFace>>, bool) {
+        let Some(first) = self.find_postscript(name) else { return (vec![], false) };
         let key = norm(name);
         let mut families: Vec<String> = vec![first.family.clone()];
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
@@ -292,7 +298,8 @@ impl FontDb {
         let faces = self.read_faces();
         let others = faces.iter().filter(|f| f.id != first.id && f.keys.postscript.contains(&key));
         out.extend(others.take(Self::MAX_POSTSCRIPT_FACES - 1).cloned());
-        out
+        let limited = families.len() == Self::MAX_POSTSCRIPT_FACES || out.len() == Self::MAX_POSTSCRIPT_FACES;
+        (out, limited)
     }
 
     /// The (family, style) of the installed face whose PostScript name is `name` (ignoring ASCII
