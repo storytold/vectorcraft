@@ -1047,9 +1047,9 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     }
     split_row(app, ui);
 
-    let data = RowsData::of_selection(app);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
     let (main, advanced) = rows::settings_group(ui, |ui| {
+        let data = RowsData::of_selection(app, &st.params);
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
         let advanced = Section::new(tl!("Advanced"))
             .open(Bind::bound(&mut app.ui.image_trace_advanced))

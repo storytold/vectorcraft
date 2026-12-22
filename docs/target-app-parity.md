@@ -290,7 +290,176 @@ the work list made from it. Deep areas have their own checklists: [UI and intera
 [file formats](file-format-parity.md), [hardware](hardware-parity.md), [languages](localization-parity.md),
 [effects](effects-parity.md) and [type](type-parity.md).
 
+## Current status review (2026-12-22)
+
+This review records the current main branch and work still in pull requests.
+A merge makes a behavior part of main. Release availability and successful
+runtime validation need their own evidence.
+
+### Requested feature cohort
+
+Seven of the following nine tracked reports are closed (**7 of 9, 77.8%**).
+Six closed reports name their merged implementation directly. The seventh,
+timed Hold shortcuts, is present in the current shortcut controls and
+[command documentation](mcp.md). Two reports remain open with partial
+implementations.
+
+| Request | Status on main | Remaining scope |
+|---|---|---|
+| [#11238](https://github.com/storytold/vectorcraft/issues/11238), Blend Options and Make Blend | Merged [#11297](https://github.com/storytold/vectorcraft/pull/11297), closed | Blend opens the options with a live preview and OK makes the blend. |
+| [#11075](https://github.com/storytold/vectorcraft/issues/11075), solo separation ink color | Merged [#11711](https://github.com/storytold/vectorcraft/pull/11711), closed | A single ink appears in its own color. |
+| [#10857](https://github.com/storytold/vectorcraft/issues/10857), app-wide transparency grid | Partial, [#11977](https://github.com/storytold/vectorcraft/pull/11977) merged | Appearance override exists; default visibility remains in open contributor PR [#10358](https://github.com/storytold/vectorcraft/pull/10358). |
+| [#11180](https://github.com/storytold/vectorcraft/issues/11180), Select by Path | Merged [#11304](https://github.com/storytold/vectorcraft/pull/11304), closed | Select by Path tool exists. |
+| [#10724](https://github.com/storytold/vectorcraft/issues/10724), circle pie angle guide | Merged [#11621](https://github.com/storytold/vectorcraft/pull/11621), closed | A dragged pie widget shows angle ticks and snaps to them. |
+| [#10485](https://github.com/storytold/vectorcraft/issues/10485), timed Hold shortcuts | Closed; current implementation and [#11985](https://github.com/storytold/vectorcraft/pull/11985) documentation | Preference enables timed Hold shortcuts alongside ordinary key mappings. |
+| [#9180](https://github.com/storytold/vectorcraft/issues/9180), polygon and star edge length | Merged [#11643](https://github.com/storytold/vectorcraft/pull/11643), closed | Polygon and star size can be specified by edge length. |
+| [#8255](https://github.com/storytold/vectorcraft/issues/8255), smart connectors | Merged [#11968](https://github.com/storytold/vectorcraft/pull/11968), closed | Connectors attach to shapes and symbol instances. |
+| [#6410](https://github.com/storytold/vectorcraft/issues/6410), live SVG and XML editor | Partial, [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940) merged | The SVG Source panel edits IDs, classes, ordinary path geometry and opacity. Broader native document editing through XML remains to be designed. |
+
+This closure rate measures these nine requests only. The headline breadth,
+depth and readiness figures below use different denominators and remain the
+last recorded estimates. A fresh scored pass across the complete feature-area
+matrix is required before changing those figures or the remaining-hour estimates.
+
+### Current built-in inventory
+
+The current built-in tool catalog contains **113 entries** (103 in toolbar
+groups and 10 in separate add-on groups). The built-in effect catalog contains
+**134 definitions**, of which 56 appear in its pixel-effect classification.
+These counts include VectorCraft-specific add-ons and omit installed plug-in
+entries. They measure current catalog coverage. Matching the corresponding
+reference workflows and validating their interactions and output requires a
+separate assessment.
+
+### Release-candidate behavior review (0.28.0 RC20, 2026-12-22)
+
+[VectorCraft 0.28.0 RC20](https://github.com/blamejs/next.vectorcraft.cloud/releases/tag/v0.28.0-rc.20)
+exposes **1,772 built-in command entries**. The effect catalog reports 134
+entries, of which 63 carry its runtime raster flag. This flag counts a different
+property from the 56 pixel-classified definitions in the source inventory above.
+These inventories measure availability. The following representative workflows
+record behavior observed in the candidate, independently of newer changes on main
+and pending pull requests.
+
+Twenty of the 23 feature-area rows below have at least one observed
+command or output result. Three rows have no runtime sample. The coverage is
+uneven across areas and does not establish a comparative depth score.
+
+| Feature area | Observed behavior in RC20 | Coverage still required |
+|---|---|---|
+| Selection, transform and align | Moving a rectangle 40 pt right and 10 pt up preserves its 100 × 60 pt size and places it at (50, 10). | Selection hits, modifiers, align and distribute interactions. |
+| Drawing tools | Polygon and Star accept edge lengths of 30 and 24 pt respectively, with the expected six and ten edges. A cubic path translates with all points preserved. Draw Behind places a new ellipse behind existing artwork, and Draw Normal places the next rectangle on top. SVG paint order matches this order. | Pen handle gestures, freehand drawing, Shaper and tool modifiers. |
+| Path operations | Unite combines overlapping rectangles into one 120 × 60 pt outline. Joining open paths retains the first path and its paint. | Shape Builder, Live Paint, complex Pathfinder inputs and native gestures. |
+| Color, swatches, gradients, patterns and mesh | A linear fill retains three gradient stops and the specified gradient vector. | Color management, patterns, mesh and Recolor Artwork. |
+| Strokes, brushes and width profiles | Variable width retains the requested asymmetric factors on a 4 pt stroke and its closed-path start. Outline export succeeds. | Brush behavior, stroke caps and joins, Width tool gestures and complex paths. |
+| Appearance, transparency, graphic styles and masks | A named style captures a blue fill and applies it to a second rectangle. Both exported SVG rectangles have the same fill. | Mixed appearance stacks, transparency, masking and Properties interactions. |
+| Type core | A text object changes from 18 to 24 pt, with its bounds increasing in proportion. The SVG preserves the text, size, underline and chosen fill. | Shaping, bidirectional text, threaded stories and native text interactions. |
+| Advanced type | English spelling flags a misspelled word and accepts its correction. Arial exposes populated glyph categories and two alternates for a selected letter. Applying an alternate preserves the text, undo restores the default, and redo and reopen retain the choice. Ruby text, vertical orientation and custom Kinsoku settings persist through native reopen with identical PNG output. | Native Glyphs, spelling and East Asian controls, visual CJK typography, font variation and broader language coverage. |
+| Symbols, blends, envelopes, Repeat and perspective | A static symbol has two placed instances and retains its centered registration. A two-object blend reports four specified steps and page orientation. | The combined Blend dialog, symbol marks, envelope editing, Repeat, and perspective interactions. |
+| Image Trace, graphs and image tools | A column graph accepts new data on the existing object and exports SVG. A three-color trace ignoring white yields two colored paths with eight anchors. Expand retains two paths and Release restores the source image. | Graph geometry, labels, advanced tracing, and image fidelity. |
+| Live vector effects | Arc Warp can be applied and removed from a rectangle. Its effect entry exists until removal. | Effect settings, appearance-stack ordering and visual fidelity. |
+| 3D and Materials | Extrude & Bevel can be added as a visible live effect. | Render geometry, materials, lighting, ray tracing and Turntable. |
+| Raster effects | Gaussian Blur can be applied and removed from a rectangle. Its effect entry exists until removal. | Pixel output, parameter ranges, resolution-dependent behavior and the Effect Gallery. |
+| Layers, artboards and document setup | A nested layer retains its ellipse and the default layer retains its rectangle. Two different-size artboards retain their names and positions. | Layer selection, isolation, artboard interactions and document setup combinations. |
+| View and navigation | No navigation workflow measured in this candidate pass. | Native zoom, pan, fit, display modes and navigation interaction fidelity. |
+| File formats | A simple SVG rectangle retains its coordinates and size through import and re-export. Native reopen preserves the sample's object order; PDF and PNG export succeed. | Real-file corpus, editable PDF and AI fidelity, color and round-trip appearance. |
+| Guides, grids, smart guides, snapping and rulers | A vertical guide created at 72 pt is listed at 72 pt. | Interactive rulers, guide edits, snapping thresholds and grid display. |
+| Export for Screens, Asset Export, slices and Save for Web | A 120 × 80 pt sample exports to native, SVG, PDF and PNG. The PNG is 120 × 80 pixels. | Multiple assets, preset and scale combinations, slices and Save for Web interactions. |
+| Print, color management and separations | Turning on Separations Preview for Cyan alone reports just that plate visible and single-plate ink color enabled. | Visual ink color, proofing, overprint, flattening and printer output. |
+| Automation | A sequence of document edits and exports completes successfully. | Actions recording and playback, Variables data sets, and batch interaction workflows. |
+| User interface chrome | No native panel interaction assessment in this candidate pass. | Panels, menus, workspaces, accessibility and preferences. |
+| Libraries, Links and Package | A symbol library saved from one document opens in another. Its placed symbol retains the static type and original registration. | Linked resources, packaging, panel interactions and libraries containing complex resources. |
+| Generative AI | No generation workflow measured in this candidate pass. | Shared provider capabilities and verified generation workflows. |
+
+The corresponding product workflows for [symbol creation and placement](https://helpx.adobe.com/in/illustrator/desktop/manage-objects/traces-mockups-symbols/create-and-place-symbols.html),
+[graph creation](https://helpx.adobe.com/in/illustrator/desktop/automate-visualize-data/visualize-data/create-graphs.html),
+and [editable effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)
+provide useful behavioral expectations. These sample results establish individual
+command and output behavior. The weighted depth, interaction-fidelity and
+readiness estimates below retain their historical assessment date until the
+remaining workflows receive comparable coverage.
+
+### Other changes now on main
+
+- The object context menu includes Expand and Expand Appearance
+  ([#13419](https://github.com/storytold/vectorcraft/pull/13419)). Its available
+  actions follow selection eligibility.
+- Quick Actions has a separate dockable panel
+  ([#13351](https://github.com/storytold/vectorcraft/pull/13351)), and menu
+  toggles can use fixed labels with checkmarks
+  ([#13343](https://github.com/storytold/vectorcraft/pull/13343)). Artboard
+  Properties exposes Guide Label color
+  ([#13454](https://github.com/storytold/vectorcraft/pull/13454)).
+- Retype can open its panel from the Type and context menus
+  ([#13461](https://github.com/storytold/vectorcraft/pull/13461)) and rank
+  installed fonts for readable raster lettering
+  ([#13471](https://github.com/storytold/vectorcraft/pull/13471)). The ranking
+  feature uses the existing matching workflow.
+- Settings exports include the date in suggested filenames
+  ([#13331](https://github.com/storytold/vectorcraft/pull/13331)); a web user can
+  add font files for the current browser session
+  ([#13217](https://github.com/storytold/vectorcraft/pull/13217)).
+- The Attributes flyout activation
+  ([#13423](https://github.com/storytold/vectorcraft/pull/13423)) and shortcut
+  editor compact layout ([#13485](https://github.com/storytold/vectorcraft/pull/13485))
+  have corrective commits on main. The Locate Object offscreen regression
+  ([#13466](https://github.com/storytold/vectorcraft/pull/13466),
+  [#13492](https://github.com/storytold/vectorcraft/pull/13492)) is also present;
+  the original user report remains open for confirmation.
+
+### Area-by-area review (2026-12-22)
+
+All 23 feature areas have a current status entry. The examples below identify
+merged work or existing behavior and specific remaining work. Performance
+changes count as improvements to existing workflows. The earlier weighted
+scores require a separate comparative behavior and runtime assessment.
+
+| Area | Current main or existing workflow | Remaining work |
+|---|---|---|
+| Selection, transform and align | Group expansion batches path lookups ([#13264](https://github.com/storytold/vectorcraft/pull/13264)) | Select blends and envelopes by painted artwork ([#13099](https://github.com/storytold/vectorcraft/pull/13099)) |
+| Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)) | Curvature hover preview cleanup ([#13297](https://github.com/storytold/vectorcraft/pull/13297)) |
+| Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Remaining path editing and Shape Builder gaps in the detailed assessment |
+| Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)) | Translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) |
+| Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)) | Retain brushes used by styles ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) |
+| Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)) | Preserve clipping effect bounds when grouping separate type paint ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) |
+| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)) | Draw inline graphics in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) |
+| Advanced type | Retype ranks installed fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)) | Favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) |
+| Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)) | Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) |
+| Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance | Photo presets and Paths/Corners control behavior ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) |
+| Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Editing effects on several selected objects ([#10825](https://github.com/storytold/vectorcraft/issues/10825)) |
+| 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)) | Material catalog and Turntable ([#13072](https://github.com/storytold/vectorcraft/pull/13072), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Effect fidelity and remaining filter coverage in the detailed assessment |
+| Layers, artboards and document setup | Artboard Guide Label color ([#13454](https://github.com/storytold/vectorcraft/pull/13454)) | Locate Object report confirmation ([#13273](https://github.com/storytold/vectorcraft/issues/13273)) |
+| View and navigation | Menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)) | Infinite canvas tile caching and transparency grid defaults ([#13124](https://github.com/storytold/vectorcraft/pull/13124), [#10857](https://github.com/storytold/vectorcraft/issues/10857)) |
+| File formats | Existing AI, EPS and PDF exchange workflows | AI layer count report, mirrored type import and live symbol type save ([#951](https://github.com/storytold/vectorcraft/issues/951), [#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) |
+| Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)) | Nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) |
+| Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)) | Remember successful format and artboard choices ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) |
+| Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)) | Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)) |
+| Automation | Actions, Variables and scripting workflows | Replay type-path paint targets and bulk ID workflow ([#13126](https://github.com/storytold/vectorcraft/pull/13126), [#6029](https://github.com/storytold/vectorcraft/issues/6029)) |
+| UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)) | Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) |
+| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Retain stroke and pattern tile brushes in style libraries ([#13012](https://github.com/storytold/vectorcraft/pull/13012), [#13133](https://github.com/storytold/vectorcraft/pull/13133)) |
+| Generative AI | Shared provider contracts provide groundwork | Provider availability and Turntable scope ([#4596](https://github.com/storytold/vectorcraft/issues/4596), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+
+The application still builds its local `vectorcraft-trace` crate. Adoption of
+shared trace improvements requires a separate integration and output validation
+pass. See [architecture.md](architecture.md) and [image-trace-quality.md](image-trace-quality.md)
+for implementation and quality guidance.
+
+
+### In progress
+
+The [roadmap's open work snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc)
+lists open first-party PRs separately from merged behavior. Work in progress
+includes the material catalog, variable CFF2 font exports, CMYK preview
+improvements, font menu preferences, symbol and blend editing, and plug-in host
+and file exchange work. These items do not increase the measured cohort or any
+scored dimension until their behavior is validated and incorporated into main.
+
 ## Headline
+
+The figures in this section come from the prior scored assessment. See the
+[current status review](#current-status-review-2026-12-22) for the latest
+inventory and remaining feature work.
 
 | Number | Value | Kind |
 |---|---|---|
