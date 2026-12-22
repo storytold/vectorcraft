@@ -336,7 +336,7 @@ fn load_into(
         if comp_given {
             return Err(bad(cmd, LAYER_COMP_ONLY));
         }
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
@@ -348,7 +348,7 @@ fn load_into(
     if !fileio::importer::built_in(format, &src.bytes)
         && let Some(plugin) = fileio::importer::for_place(src.name)
     {
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     let Some(format) = format else {
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
@@ -605,10 +605,15 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 
 /// The file `src` (named `name`) holding `bytes`, read by importer plug-in `plugin` with `p`'s
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
-/// box is the bounds of what they draw. It is embedded: an importer reads the file once, so there is
-/// nothing to link to.
-fn plugin_art(name: String, src: &str, bytes: &[u8], plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, bytes, plugin, p, cmd)?;
+/// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
+fn plugin_art(
+    name: String,
+    src: &fileio::importer::PlaceSource<'_, '_>,
+    plugin: &vectorcraft_plugins::Plugin,
+    p: &Value,
+    cmd: &str,
+) -> Result<Loaded> {
+    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes = art_of(layer_art(&layers));
     let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)

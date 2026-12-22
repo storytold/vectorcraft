@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
@@ -6,7 +9,7 @@ use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
     json, roots_of, shape_node, str_param, targets,
 };
-use crate::cmd::switch_or;
+use crate::cmd::{named_ids, switch_or};
 
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
 /// contents; hidden and locked objects and clipping paths are left alone.
@@ -143,7 +146,8 @@ impl Overprints {
 /// What flattening would do (Window → Flattener Preview, `flattener.preview`).
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
-    /// Scratch document with selected Repeat source copies placed, when needed.
+    /// The document the report was made from, when it is not the live one: without its template
+    /// layers, or with selected Repeat source copies placed.
     prepared: Option<Document>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
@@ -310,6 +314,21 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
     Ok(r)
 }
 
+/// Whether `n` holds art, hidden or not: whether it has bounds ([`Node::visual_bounds`]), with a
+/// symbol instance, which has bounds without any art, looked for in its symbol. `walked`: the
+/// symbols already looked in, which hold none when the walk comes to them again.
+fn holds_art<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, walked: &mut std::collections::HashSet<&'a str>) -> bool {
+    match &n.kind {
+        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+            n.editing_children().iter().any(|c| holds_art(symbols, c, walked))
+        }
+        NodeKind::SymbolInstance { symbol, .. } => {
+            walked.insert(symbol.as_str()) && symbols.symbol(symbol).is_some_and(|s| holds_art(symbols, &s.art, walked))
+        }
+        _ => n.visual_bounds().is_some(),
+    }
+}
+
 impl Session {
     /// What flattening would do with the options `p` asks for (as `flattener.preview`): the
     /// options and the report.
@@ -323,15 +342,29 @@ impl Session {
         }
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
-        // document leaves out the template sublayers inside a layer or group with a fill, stroke or
-        // effect that is not hidden. The art of other template layers can still count.
-        let (roots, art) = if p.get("ids").is_some() {
-            (target_roots(self, p)?, std::borrow::Cow::Borrowed(doc))
+        // document flattens as an export flattens it, without its template layers.
+        let (roots, art) = if named_ids(p)?.is_some() {
+            (target_roots(self, p)?, Cow::Borrowed(doc))
         } else {
             let layers: Vec<u64> = doc.layers.iter().map(|l| l.id.0).collect();
-            (target_roots(self, &json!({ "ids": layers }))?, doc.without_template_sublayers())
+            let mut roots = target_roots(self, &json!({ "ids": layers }))?;
+            let art = doc.without_template_layers();
+            if matches!(art, Cow::Owned(_)) {
+                // A layer, group or symbol instance whose art is all in template layers has nothing
+                // left to flatten.
+                let draws = |symbols: &SymbolBoxes, id| {
+                    symbols.document().node(id).is_some_and(|n| holds_art(symbols, n, &mut std::collections::HashSet::new()))
+                };
+                let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
+                roots.retain(|&id| art.is_visible(id) && (draws(&after, id) || !draws(&before, id)));
+            }
+            (roots, art)
         };
-        let r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
+        let mut r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
+        // The highlight and its bounds leave out the template layers too.
+        if let Cow::Owned(art) = art {
+            r.prepared.get_or_insert(art);
+        }
         Ok((o, r))
     }
 }

@@ -1166,6 +1166,141 @@ fn blob_brush_pressure_fill_ignores_stroke_trimming() {
     assert_eq!(draw(true), swept);
 }
 
+/// Rapid pressure changes along a Blob Brush stroke keep the full swept disk at each sample
+/// (including around the sides where a perpendicular width offset would pinch or kink) and
+/// duplicate positions produced by rounding stay smooth without dropping the peak disk.
+#[test]
+fn blob_brush_pressure_transitions_contain_full_swept_disks() {
+    let mut s = session();
+    let samples = [(100.0, 200.0, 0.0), (125.0, 200.0, 1.0), (150.0, 200.0, 0.0), (180.0, 200.0, 0.0), (205.0, 200.0, 1.0), (230.0, 200.0, 0.2)];
+    let points: Vec<_> = samples.iter().map(|&(x, y, p)| json!([x, y, p])).collect();
+    let (size, variation) = (20.0, 18.0);
+    let id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "fidelity": 0.05, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let bp = path(&s, id).to_bezpath();
+    assert!(!bp.elements().is_empty());
+    // Every sample's disk must be contained inside the swept region.
+    for &(x, y, p) in &samples {
+        let r = vectorcraft_tools::draw2::pressure_size(size, variation, p) * 0.5;
+        let check_r = (r - 0.5).max(0.0);
+        for k in 0..16 {
+            let ang = f64::from(k) * std::f64::consts::TAU / 16.0;
+            let q = Point::new(x + check_r * ang.cos(), y + check_r * ang.sin());
+            assert!(
+                craft_geom::hit::fill_contains(&bp, FillRule::NonZero, q),
+                "sample ({x}, {y}) p={p} r={r} should contain ({:.2}, {:.2})",
+                q.x,
+                q.y
+            );
+        }
+    }
+    // Check that near-coincident samples whose normalized positions round to the same `1e-4`
+    // bucket keep the larger disk and do not collapse or produce empty output.
+    let close_points = json!([[100.0, 400.0, 0.1], [200.0, 400.0, 0.1], [200.001, 400.0, 1.0], [300.0, 400.0, 0.1],]);
+    let close_id = NodeId(
+        s.execute("path.blob", &json!({"points": close_points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let close_bp = path(&s, close_id).to_bezpath();
+    assert!(
+        craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(200.0, 418.0)),
+        "near-coincident peak pressure disk must remain inside the blob"
+    );
+    assert!(
+        !craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(150.0, 410.0)),
+        "low-pressure span before a step must not widen into the peak disk"
+    );
+    assert!(!craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(100.0, 410.0)), "light-pressure end should stay thin");
+    // A tiny pressure-sized eraser drag whose endpoints merge into one sampled disk still erases.
+    rect(&mut s, 90.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[100.0, 100.0, 0.5], [100.0000005, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let still_filled = paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(100.0, 100.0)));
+    assert!(!still_filled, "tiny single-disk pressure eraser drag must still erase");
+    // Repeated identical pressure-sized eraser samples collapse to one point and still erase.
+    rect(&mut s, 290.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[300.0, 100.0, 0.5], [300.0, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let repeated_filled =
+        paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(300.0, 100.0)));
+    assert!(!repeated_filled, "repeated identical pressure eraser samples must still erase");
+    // Pressure crossing MIN_BRUSH_SIZE between profile knots places a station at the crossing.
+    let floor_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 300.0, 0.0], [200.0, 300.0, 1.0]], "size": 2, "sizeMode": "pressure", "sizeVariation": 8, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let floor_bp = path(&s, floor_id).to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 300.8)), "midpoint should contain radius 0.8");
+    assert!(!craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 301.2)), "midpoint radius is 1.0, not ~2.5");
+    // Full disks emitted by containment obey SWEEP_TOL (fixed 4-cubic reaches ~1000.27 near 19.44°).
+    let big_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.9], [110.0, 100.0, 1.0]], "size": 1000, "sizeMode": "pressure", "sizeVariation": 1000, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let big_bp = path(&s, big_id).to_bezpath();
+    let ang = 19.44_f64.to_radians();
+    assert!(
+        !craft_geom::hit::fill_contains(&big_bp, FillRule::NonZero, Point::new(110.0 + 1000.1 * ang.cos(), 100.0 + 1000.1 * ang.sin())),
+        "large full disk must stay within SWEEP_TOL of radius 1000"
+    );
+    // Combined center displacement and radius excess exceeding SWEEP_TOL must keep the station.
+    let combined_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.5], [150.0, 100.049, 0.549], [200.0, 100.0, 0.5]], "size": 10, "sizeMode": "pressure", "sizeVariation": 1, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    assert!(
+        craft_geom::hit::fill_contains(&path(&s, combined_id).to_bezpath(), FillRule::NonZero, Point::new(150.0, 105.09)),
+        "middle station with combined center+radius error 0.098 > 0.05 must be kept"
+    );
+    // A light-pressure valley between two heavy ends must not be simplified away.
+    let valley_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 200.0, 1.0], [200.0, 200.0, 0.0], [300.0, 200.0, 1.0]], "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let valley_bp = path(&s, valley_id).to_bezpath();
+    assert!(!craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(165.0, 209.0)), "light-pressure valley must stay narrow");
+    assert!(craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(100.0, 218.0)), "heavy-pressure end must stay wide");
+    // Coordinates outside the input bound are rejected before pressure_region flattens the spine.
+    let before = paths(&s).len();
+    assert!(s.execute("path.blob", &json!({"points": [[1e10, 0.0], [1e10 + 10.0, 0.0]]})).is_err());
+    assert_eq!(paths(&s).len(), before);
+}
+
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
 /// airbrush pen's finger wheel was at 0 and Size + Variation where it was at 1, in a drag, a click
 /// and with a tip that is not round. A stroke without a wheel keeps the Size, pressure does not
@@ -1830,6 +1965,117 @@ fn scissors_with_alt_adds_an_anchor_point() {
     let p = path(&s, id);
     assert!(!p.is_closed());
     assert_eq!(p.anchor_count(), 7);
+}
+
+#[test]
+fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
+    let mut s = session();
+    assert!(!s.prefs.scissors_cut_width_profile);
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Default off: Alt+Shift behaves like Alt (PenAdd cursor, inserts an anchor without splitting).
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::PenAdd);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    assert_eq!(paths(&s).len(), 1);
+    assert_eq!(path(&s, id).anchor_count(), 3);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Enabled: Alt+Shift shows Scissors and splits the width profile.
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    let right_prof = s.doc().unwrap().doc.node(ps[1].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    let orig = vectorcraft_doc::WidthProfile { points: lens.to_vec() };
+    assert_eq!(left_prof.points.first(), Some(&(0.0, 0.0, 0.0)));
+    assert_eq!(left_prof.points.last(), Some(&(1.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.first(), Some(&(0.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.last(), Some(&(1.0, 0.0, 0.0)));
+    assert!((left_prof.at(0.5).0 - orig.at(0.25).0).abs() <= 0.005);
+    assert!((right_prof.at(0.5).0 - orig.at(0.75).0).abs() <= 0.005);
+    // Undo restores the single path and original profile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_alt_shift_rotates_closed_path_width_profile() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
+    // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
+    let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let bulge = [(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": bulge.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.25})).unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Cut at anchor 2 (200, 200), path_t = 0.5 -> profile u = 0.25.
+    gesture(&mut s, &[(200.0, 200.0)], alt_shift);
+    let p = path(&s, id);
+    assert!(!p.is_closed());
+    let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+    assert_eq!(st.profile_start, 0.0);
+    let orig = vectorcraft_doc::WidthProfile { points: bulge.to_vec() };
+    let w25 = orig.at(0.25);
+    let prof = st.profile.unwrap();
+    assert_eq!(prof.points.first(), Some(&(0.0, w25.0, w25.1)));
+    assert_eq!(prof.points.last(), Some(&(1.0, w25.0, w25.1)));
+    assert!((prof.at(0.125).0 - orig.at(0.375).0).abs() <= 0.005);
+    assert!((prof.at(0.25).0 - orig.at(0.5).0).abs() <= 0.005);
+    assert!((prof.at(0.75).0 - orig.at(0.0).0).abs() <= 0.005);
+}
+
+#[test]
+fn scissors_without_alt_shift_and_multi_subpath_keep_vsw_unchanged() {
+    let mut s = session();
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    click(&mut s, "scissors", 200.0, 100.0);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    for (nid, _) in ps {
+        assert_eq!(s.doc().unwrap().doc.node(nid).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+    }
+
+    // Multi-subpath path with Alt+Shift leaves shared VSW unchanged.
+    let multi = two_subpaths(&mut s);
+    s.execute("select.set", &json!({"ids": [multi.0]})).unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [multi.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("path.split", &json!({"id": multi.0, "subpath": 0, "anchor": 1, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(multi).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_cut_width_profile_preserves_global_edit_peer_profile() {
+    let mut s = session();
+    let a = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    let b = line(&mut s, 100.0, 200.0, 300.0, 200.0);
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    let taper = [(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [a.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": taper.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    s.execute("path.split", &json!({"id": a.0, "segment": 0, "t": 0.5, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, taper);
 }
 
 #[test]

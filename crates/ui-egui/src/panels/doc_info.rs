@@ -214,7 +214,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let localized = app.ui.doc_info.localized_values(&i);
-    let DocInfoView { selection_only: sel_only, category, .. } = app.ui.doc_info.clone();
+    let sel_only = app.ui.doc_info.selection_only;
+    let category = &app.ui.doc_info.category;
     let mut copy = None;
     // The sections fill the panel's width, so each row's value stands at its end, and a section gap sets the
     // dividers apart from the sections around them.

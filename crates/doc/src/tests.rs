@@ -1085,6 +1085,17 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // Every template layer, with or without an appearance around it.
+    let effects = std::mem::take(&mut d.node_mut(art).unwrap().appearance.effects);
+    let out = d.without_template_layers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 0, 2));
+    assert!(matches!(out.without_template_layers(), std::borrow::Cow::Borrowed(_)), "no template layer has art");
+    // A layer with an effect inside a template layer: the outer layer keeps its art, the inner
+    // template sublayer does not.
+    d.move_node(plain, Some(top), 0).unwrap();
+    d.node_mut(plain).unwrap().appearance.effects = effects;
+    let out = d.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
 }
 
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
