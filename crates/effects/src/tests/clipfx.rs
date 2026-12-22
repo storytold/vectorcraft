@@ -522,9 +522,78 @@ fn geometry_effects_in_an_envelope_reshape_the_region_it_clips_to() {
     }
 }
 
+/// A grid of one copy of `clip`'s clip group.
+fn single_repeat(clip: Node) -> Node {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let mut spec = RepeatSpec::grid(vec![Arc::new(clip_group(20, clip))], 20.0, 20.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 1);
+    Node::new(NodeId(21), NodeKind::Repeat(spec))
+}
+
+/// Asserts that a Transform effect on the clip group of `clip`, on a group around it or on a group
+/// around a repeat of it moves the region of `clip`, on the canvas and in a direct export.
+fn assert_region_moves_with_the_groups_around_it(clip: &Node, what: &str) {
+    let moved = fx("distort.transform", json!({"moveH": 30}));
+    let mut expected = crate::reshape::clip_region_path(clip).unwrap();
+    expected.appearance.effects.push(moved.clone());
+    let held = clip_group(22, Node::group(NodeId(23), vec![Arc::new(clip.clone())]));
+    let around = |n: Node| Node::group(NodeId(24), vec![Arc::new(n)]);
+    for mut outer in [clip_group(22, clip.clone()), held, around(clip_group(22, clip.clone())), around(single_repeat(clip.clone()))] {
+        outer.appearance.effects.push(moved.clone());
+        let canvas = crate::evaluate_container(None, &outer).unwrap();
+        assert_same_region(&clips_in([&canvas])[0], &expected, what);
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, outer).unwrap();
+        assert_same_region(&baked_clip(&d), &expected, what);
+    }
+}
+
+#[test]
+fn an_envelopes_own_effect_reshapes_its_region_before_the_effects_around_it() {
+    let offset = || fx("path.offsetPath", json!({"offset": 10}));
+    for on in [true, false] {
+        let what = if on { "Distort Appearance on" } else { "Distort Appearance off" };
+        let mut clip = distorting_appearance(arched_square(10, Appearance::basic(Paint::None, Paint::None, 0.0)), on);
+        let mut late = crate::reshape::clip_region_path(&clip).unwrap();
+        late.appearance.effects.push(offset());
+        clip.appearance.effects.push(offset());
+        assert_same_region(&clip, &late, what);
+        assert_same_region(&exported_clip(&clip), &late, what);
+        assert_region_moves_with_the_groups_around_it(&clip, what);
+        for live in repeat_and_blend(&clip) {
+            let canvas = clips_in(&crate::expand_live(None, &live));
+            let exported = clips_in([&crate::expand_live_deep(None, &live)]);
+            assert!(canvas.len() > 1);
+            assert_eq!(canvas.len(), exported.len());
+            for (live, written) in canvas.iter().zip(&exported) {
+                assert_same_region(live, written, what);
+            }
+        }
+    }
+}
+
+#[test]
+fn effects_on_the_fill_of_type_in_a_clipping_envelope_leave_its_region_as_it_is() {
+    vectorcraft_text::register_envelope_ink();
+    let clip = |effects: Vec<Effect>| {
+        let mut text = painted_type(11, false, false);
+        text.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+        text.appearance.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| i.effects_mut().extend(effects.iter().cloned()));
+        let mut envelope = arched_square(10, Appearance::default());
+        *envelope.children_mut().unwrap() = vec![Arc::new(text)];
+        envelope
+    };
+    let (plain, offset) = (clip(vec![]), clip(vec![fx("path.offsetPath", json!({"offset": 2}))]));
+    let what = "type in an envelope";
+    assert_same_region(&offset, &plain, what);
+    assert_same_region(&exported_clip(&offset), &plain, what);
+    assert_region_moves_with_the_groups_around_it(&offset, what);
+}
+
 #[test]
 fn an_envelope_clip_in_a_repeat_keeps_its_region_under_a_group_effect() {
-    use vectorcraft_doc::{RepeatKind, RepeatSpec};
     let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
     appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
     let envelope = arched_square(10, appearance);
@@ -532,12 +601,7 @@ fn an_envelope_clip_in_a_repeat_keeps_its_region_under_a_group_effect() {
     let mut expected = crate::reshape::clip_region_path(&envelope).unwrap();
     expected.appearance.effects.push(moved.clone());
 
-    let mut spec = RepeatSpec::grid(vec![Arc::new(clip_group(20, envelope))], 20.0, 20.0);
-    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
-    *rows = 1;
-    *cols = 1;
-    let repeat = Node::new(NodeId(21), NodeKind::Repeat(spec));
-    let mut outer = Node::group(NodeId(22), vec![Arc::new(repeat)]);
+    let mut outer = Node::group(NodeId(22), vec![Arc::new(single_repeat(envelope))]);
     outer.appearance.effects.push(moved);
     let mut d = Document::new(400.0, 400.0);
     let layer = d.layers[0].id;

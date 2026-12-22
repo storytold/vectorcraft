@@ -85,6 +85,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        clip_region: Some(&crate::clip::live_clip_region),
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()

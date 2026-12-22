@@ -1294,8 +1294,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
-    let preserved = crate::clip::preserve_live_clips(n);
-    let mut m = crate::reshape::evaluated(Some(d), preserved.as_ref().unwrap_or(n));
+    let mut m = crate::reshape::evaluated(Some(d), n);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {

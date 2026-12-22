@@ -559,6 +559,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
     let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
     let clip_appearance = |node: &Node| charge(0).then(|| crate::live::bake_clip_appearance(node)).flatten();
+    let clip_region = |node: &Node| charge(0).then(|| crate::clip::live_clip_region_reserving(node, Some(&charge))).flatten().filter(|_| charge(1));
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
@@ -568,6 +569,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&clip_appearance),
+        clip_region: Some(&clip_region),
         separate_clip: Some(&separate_clip),
         symbols: transfer.doc,
         reserve: Some(&charge),
@@ -1109,11 +1111,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         _ => outline_text(m),
     };
     let nodes = SymbolNodes::default();
-    let mut graphic = noting_refusals(true, || {
-        let group = Node::group(id, vec![Arc::new(placed)]);
-        let preserved = crate::clip::preserve_live_clips(&group);
-        evaluated_with(doc, preserved.as_ref().unwrap_or(&group), &instance, &nodes)
-    });
+    let mut graphic = noting_refusals(true, || evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes));
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
     if nodes.spent() {
@@ -1521,6 +1519,7 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
         symbols: doc,
         placed_art: Some(&placed),
         clip_appearance: Some(&crate::live::bake_clip_appearance),
+        clip_region: Some(&crate::clip::live_clip_region),
         ..Default::default()
     };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
@@ -1597,7 +1596,12 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
 /// effects of its fills and strokes reshape what they paint and leave that region as it is.
 /// `None` when it has nothing to clip by.
 pub fn clip_region_path(clip: &Node) -> Option<Node> {
-    let (bp, rule) = crate::clip_outline(clip)?;
+    clip_region_path_reserving(clip, None)
+}
+
+/// [`clip_region_path`] with the live art it generates charged to `reserve`.
+pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArtwork<'_>>) -> Option<Node> {
+    let (bp, rule) = crate::clip::clip_outline_reserving(clip, reserve)?;
     let mut p = Node::path(clip.id, PathData::from_bezpath(&bp), Appearance::default());
     if let NodeKind::Path { rule: r, clipping, .. } = &mut p.kind {
         (*r, *clipping) = (rule, true);
@@ -5285,8 +5289,7 @@ pub(crate) fn outlined_members_with(
     outline: OutlineHook,
     nodes: &SymbolNodes,
 ) -> Node {
-    let preserved = crate::clip::preserve_live_clips(n);
-    let mut art = evaluated_with(symbols, preserved.as_ref().unwrap_or(n), outline, nodes);
+    let mut art = evaluated_with(symbols, n, outline, nodes);
     outline_nested_text(paint_doc, &mut art, false);
     art
 }
@@ -5873,6 +5876,82 @@ mod inline_frame_tests {
 #[cfg(test)]
 mod row_effect_transfer_tests {
     use super::*;
+
+    #[test]
+    fn print_row_art_reserves_live_clipping_geometry() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+        let mut clip = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let art = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), key(4, 5.0)], clip: true });
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        // Two keys, eight steps and one resulting clipping path fit in the larger allowance.
+        for budget in [2_usize, 11] {
+            let remaining = Cell::new(budget);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+            if budget == 2 {
+                assert!(result.is_none(), "the intermediate blend steps exceed the print allowance");
+            } else {
+                let result = result.unwrap();
+                let path = result.children().unwrap()[0].path_data().unwrap();
+                assert!(!path.is_empty(), "affordable live clipping geometry becomes a path");
+                assert_eq!(remaining.get(), 0, "each blend member and the resulting path consume the allowance once");
+            }
+        }
+    }
+
+    #[test]
+    fn print_row_art_reserves_live_members_under_clipping_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(32), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let mut group = Node::group(NodeId(4), vec![Arc::new(blend)]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(group)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let clip = Node::new(NodeId(5), NodeKind::Repeat(repeat));
+        let (expected, _) = crate::clip_outline(&clip).unwrap();
+        let art = Node::new(NodeId(7), NodeKind::Group { children: vec![Arc::new(clip), key(6, 5.0)], clip: true });
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        // The smaller allowance holds the repeat's source but not the generated blend steps.
+        for budget in [16_usize, 1000] {
+            let remaining = Cell::new(budget);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+            if budget == 16 {
+                assert!(result.is_none(), "blend steps under the group effect exceed the print allowance");
+            } else {
+                let result = result.unwrap();
+                let clip = &result.children().unwrap()[0];
+                assert!(clip.path_data().is_some(), "affordable live clipping geometry becomes a path");
+                let (actual, _) = crate::clip_outline(clip).unwrap();
+                let (p, q) = (actual.bounding_box(), expected.bounding_box());
+                assert!([p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1].iter().all(|d| d.abs() < 1e-3));
+                assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+            }
+        }
+    }
 
     #[test]
     fn print_outline_refuses_run_paths_before_placing_later_inline_art() {

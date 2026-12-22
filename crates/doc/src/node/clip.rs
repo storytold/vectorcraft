@@ -23,6 +23,8 @@ pub struct ClipHooks<'a> {
     /// The object is in the art of a live object, where a placed document clips by its art instead
     /// of its frame.
     pub in_live: bool,
+    /// Charge generated live artwork, or check cancellation with zero. After refusal, keep returning false.
+    pub reserve: Option<&'a dyn Fn(usize) -> bool>,
 }
 
 impl Node {
@@ -98,6 +100,9 @@ impl Node {
 
     /// [`Self::clip_shapes`] with everything `hooks` supplies.
     fn push_clip_shapes(&self, hooks: ClipHooks, out: &mut Vec<(BezPath, FillRule)>) {
+        if hooks.reserve.is_some_and(|reserve| !reserve(0)) {
+            return;
+        }
         match &self.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => {}
             NodeKind::Path { path, rule, .. } => out.push((path.to_bezpath(), *rule)),
@@ -169,10 +174,13 @@ impl Node {
             clip_appearance: bake,
             visible_appearance_only: true,
             without_masks: true,
+            reserve: hooks.reserve,
             ..Default::default()
         };
         with_generation_budget(MAX_GENERATED, || {
-            if let Some(art) = expanded_clip_group(self, live) {
+            if let Some(art) = expanded_clip_group(self, live)
+                && hooks.reserve.is_none_or(|reserve| reserve(0))
+            {
                 let applied = hooks.live_effects.and_then(|f| f(&art));
                 applied.as_ref().unwrap_or(&art).push_clip_shapes(ClipHooks { in_live: true, ..hooks }, out);
             }
@@ -198,6 +206,9 @@ impl Node {
             _ => Some((unite(&shapes), FillRule::NonZero)),
         };
         let mut parts = self.clip_parts_with(hooks);
+        if hooks.reserve.is_some_and(|reserve| !reserve(0)) {
+            return None;
+        }
         if parts.len() == 1 {
             return parts.pop().and_then(one);
         }

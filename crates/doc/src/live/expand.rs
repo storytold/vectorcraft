@@ -48,6 +48,10 @@ pub struct Hooks<'a> {
     /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
     /// whether or not it paints, and keep its fills and strokes.
     pub clip_appearance: Outliner<'a>,
+    /// A live object that supplies a clip region in the art that [`expand_deep_hooks`] evaluates, as
+    /// a path of that region with the object's own geometry effects and those in its source applied
+    /// (`None` when it has none, and its art supplies the region).
+    pub clip_region: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
     /// Leave the opacity mask of the live object itself and the masks of the art an envelope bends
@@ -979,7 +983,11 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             }
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.member(index == 0 && clips);
-                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
+                // The group of a live object's art does not take the object's own effects, so an
+                // object with geometry effects gives its region instead.
+                let clips_by = hooks.clipping && is_live(c) && (c.visible || index < geometry_children) && !hooks.skips(c);
+                let region = hooks.clip_region.filter(|_| clips_by).and_then(|h| h(c));
+                *c = Arc::new(region.unwrap_or_else(|| expand_deep_drawing(c, hooks, keep_mounted)));
             }
         }
     }
