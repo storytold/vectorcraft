@@ -945,7 +945,8 @@ fn renumber(doc: &mut Document, n: &mut Node) {
 
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
 /// amounts as they are, other images' sRGB pixels in the working RGB space (the color that shows
-/// as that pixel).
+/// as that pixel). An image in the art that a blend or an envelope makes of a placed file, the file's
+/// saved preview included, is looked up in that file.
 fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
     let NodeKind::Image(im) = &n.kind else { return None };
     // A distorted image's pixel under `p` is found through its projective map.
@@ -957,8 +958,8 @@ fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
         }
         im.xf.inverse() * p
     };
-    let blob = s.doc.images.get(&im.key)?;
-    sample_image_blob(blob, px, (im.width, im.height), s.raster_sample)
+    let blob = s.doc.placed_blob(&im.key)?;
+    sample_image_blob(&blob, px, (im.width, im.height), s.raster_sample)
 }
 
 /// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
@@ -1907,6 +1908,14 @@ mod tests {
             Some(pd.key.as_bytes().to_vec())
         });
         placed::set_read_check(|path| !path.contains("denied") && !DENY_LINKED_READS.with(std::cell::Cell::get));
+        placed::set_scope_capture(|| {
+            let deny = DENY_LINKED_READS.with(std::cell::Cell::get);
+            Box::new(move |f| {
+                let before = DENY_LINKED_READS.with(|d| d.replace(deny));
+                f();
+                DENY_LINKED_READS.with(|d| d.set(before));
+            })
+        });
     }
 
     fn linked_page_test_loader() {
@@ -2728,6 +2737,52 @@ mod tests {
             assert!(sample_with_work(&cx, at, true, work).is_none(), "nested resolution shares the work limit");
         }
         assert!(sample_at(&cx, Point::new(80.0, 80.0), true).is_none());
+    }
+
+    /// A sample over an envelope or a blend that holds a placed file stored as just its preview takes
+    /// the file's color only where the caller may read the file, and the preview's elsewhere.
+    #[test]
+    fn live_art_of_a_linked_page_keeps_the_callers_read_scope() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        linked_page_test_reader();
+        // The file shows blue and its preview red, over 120 × 20 pt at (300, 300).
+        let mut page = test_page("live-scope-page");
+        page.xf = Affine::translate((300.0, 300.0)) * Affine::scale_non_uniform(6.0, 1.0);
+        let mut proxy = test_page_art(&page, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        assert!(proxy.is_proxy() && placed::full_bytes(&page, &proxy).is_some(), "the file is read and kept");
+        let envelope = |content: Node| {
+            let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let (content, options) = (vec![Arc::new(content)], Default::default());
+            NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame: Box::new(Affine::IDENTITY) }
+        };
+        let blend = |key: Node| {
+            let mut below = key.clone();
+            below.id = NodeId(key.id.0 + 1);
+            below.transform(Affine::translate((0.0, 100.0)), false);
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            NodeKind::Blend { children: vec![Arc::new(key), Arc::new(below)], spec: Box::new(spec) }
+        };
+        for (name, live) in [("envelope", &envelope as &dyn Fn(Node) -> NodeKind), ("blend", &blend)] {
+            let mut d = Document::new(500.0, 500.0);
+            d.images.insert(page.key.clone(), proxy.clone());
+            let [content, _second_key, id] = std::array::from_fn(|_| d.alloc_id());
+            let live = Node::new(id, live(Node::new(content, NodeKind::PlacedDocument(Box::new(page.clone())))));
+            d.insert(Some(d.layers[0].id), 0, live).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let cx = cx(&d, &selection, &paint);
+            let at = Point::new(364.3, 309.1);
+            for read_files in [false, true] {
+                assert_eq!(sample_at(&cx, at, read_files), Some((Color::rgb8(0, 0, 255), id)), "{name}: the file");
+                let access = placed::ReadAccess::some_files();
+                DENY_LINKED_READS.with(|deny| deny.set(true));
+                let denied = sample_at(&cx, at, read_files);
+                DENY_LINKED_READS.with(|deny| deny.set(false));
+                drop(access);
+                assert_eq!(denied, Some((Color::rgb8(255, 0, 0), id)), "{name}: the preview of a refused file");
+            }
+        }
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.

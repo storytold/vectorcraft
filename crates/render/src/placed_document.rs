@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::MAX_DEPTH;
+use vectorcraft_doc::placed_document::{MAX_DEPTH, Scoped, capture_scope};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -342,17 +342,6 @@ impl Bitmaps {
         }
         false
     }
-}
-
-/// Runs a closure in the file-access scope of whoever scheduled a job (see [`set_scope_capture`]).
-pub type Scoped = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
-
-static SCOPE_CAPTURE: std::sync::OnceLock<fn() -> Scoped> = std::sync::OnceLock::new();
-
-/// Register how the scope the caller reads files in is carried to the background workers, which
-/// read placed files too (the first registration stays). The engine registers its automation roots.
-pub fn set_scope_capture(f: fn() -> Scoped) {
-    let _ = SCOPE_CAPTURE.set(f);
 }
 
 /// What a bitmap is made from.
@@ -1091,7 +1080,7 @@ impl Renderer {
             // It can't be made: the one made before, another step's, or the placeholder.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|n| n.0)),
             _ => {
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
+                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
                 // Made here and now (no threads), or meanwhile the one made before or another step's.
                 let mut b = lock(&BITMAPS);
                 let made_now = b.for_display(&key).filter(|(_, stale)| !stale).map(|(pm, _)| pm);

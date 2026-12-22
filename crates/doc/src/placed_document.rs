@@ -561,6 +561,35 @@ pub fn read_access() -> u64 {
     READ_ACCESS.get()
 }
 
+/// Runs a closure in the file-access scope of the thread it was captured on ([`capture_scope`]).
+pub type Scoped = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
+
+static SCOPE_CAPTURE: OnceLock<fn() -> Scoped> = OnceLock::new();
+
+/// Register how the scope a thread reads files in, which [`set_read_check`] answers by, is carried
+/// to another thread (the first registration stays). The engine registers its automation roots and
+/// script gates.
+pub fn set_scope_capture(f: fn() -> Scoped) {
+    let _ = SCOPE_CAPTURE.set(f);
+}
+
+/// What this thread may read, to carry to another thread that does part of its work: the scope
+/// [`set_scope_capture`] captures, under the same number ([`read_access`]).
+pub fn capture_scope() -> Scoped {
+    let access = read_access();
+    let scope = SCOPE_CAPTURE.get().map(|capture| capture());
+    Box::new(move |f| {
+        let mut run = || {
+            let _access = ReadAccess::enter(access);
+            f();
+        };
+        match scope {
+            Some(scope) => scope(&mut run),
+            None => run(),
+        }
+    })
+}
+
 /// The most bytes of files read again kept.
 const FULL_BYTES: usize = 512 << 20;
 
@@ -1094,9 +1123,10 @@ impl Document {
         read_preview(key, read.frame, saved_preview(&blob)?)
     }
 
-    /// The bytes stored for the placed document of `key`: this document's own, or for one in the art
-    /// of a placed file whose resources are not in this document, that file's.
-    fn placed_blob(&self, key: &str) -> Option<ImageBlob> {
+    /// The bytes stored for the image or placed document of `key`: this document's own, or for one in
+    /// the art of a placed file whose resources are not in this document, those of the read whose art
+    /// that file shows here ([`PlacedDocument::art_read`]).
+    pub fn placed_blob(&self, key: &str) -> Option<ImageBlob> {
         if let Some(blob) = self.images.get(key) {
             return Some(blob.clone());
         }
@@ -1733,6 +1763,32 @@ mod tests {
     /// From now on, files in `/guarded/` can be read only where [`GUARDED`] is set.
     fn refuse_guarded() {
         set_read_check(|path| !path.starts_with("/guarded/") || GUARDED.get());
+        set_scope_capture(|| {
+            let allowed = GUARDED.get();
+            Box::new(move |f| {
+                let before = GUARDED.replace(allowed);
+                f();
+                GUARDED.set(before);
+            })
+        });
+    }
+
+    /// Work on a thread with a deep stack may read what its caller may read, under the caller's
+    /// number.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_callers_read_access() {
+        refuse_guarded();
+        let there = || crate::depth::with_deep_stack(|| (read_access(), READ_CHECK.get().is_none_or(|ok| ok("/guarded/a"))));
+        let outside = read_access();
+        assert_eq!(there(), (outside, false));
+        {
+            let _access = ReadAccess::some_files();
+            GUARDED.set(true);
+            assert_ne!(read_access(), outside);
+            assert_eq!(there(), (read_access(), true));
+            GUARDED.set(false);
+        }
+        assert_eq!(there(), (outside, false));
     }
 
     /// A document of one placed document `key`, showing an 8×4 `color` preview: its blob is just the

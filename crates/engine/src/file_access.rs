@@ -1798,6 +1798,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Work moved to a thread with a deep stack reads only the files its caller may read, under the
+    /// caller's number for them.
+    #[test]
+    fn a_deep_stack_thread_reads_in_the_callers_scope() {
+        use vectorcraft_doc::placed_document::read_access;
+        // A session registers how the scope is carried.
+        let _session = crate::Session::new();
+        let (base, roots) = folders("deep-stack");
+        let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/secret.svg")));
+        let there = || vectorcraft_doc::depth::with_deep_stack(|| (check_read(&inside).is_ok(), check_read(&outside).is_ok(), read_access()));
+        confine(Some(&roots), || {
+            assert_eq!(there(), (true, false, read_access()));
+            unconfined(|| assert_eq!(there(), (true, true, read_access())));
+        });
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in")),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        with_script_gate(gate, || assert_eq!(there(), (true, false, read_access()), "a script's command"));
+        assert_eq!(there(), (true, true, read_access()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// Work captured with [`ScopeHandle::capture_now`] before the process is confined stays
     /// unconfined when it runs after; work captured with [`ScopeHandle::capture`] is confined then.
     #[test]
