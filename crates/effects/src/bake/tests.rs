@@ -1966,12 +1966,14 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
     let instance_of = |name: &str, xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf });
     let instance = |xf| instance_of("Type", xf);
     d.symbols.push(symbol("Stretched", instance_of("Narrow type", uneven)));
-    // Copies that a black backdrop turns by 30° in grid axes stretched by `aspect`.
-    let turned = |aspect| {
+    // Copies that a black backdrop turns by `tone` degrees and Copy Rotation by `copy` in grid axes
+    // stretched by `aspect`.
+    let turned = |tone, copy, aspect| {
         let boundary = Node::path(NodeId(866), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
         let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(instance(Affine::IDENTITY))], Arc::new(boundary));
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, 30.0, aspect);
+        (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, tone, aspect);
+        grid.copy_rotation = copy;
         grid.backdrop.sample = Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         Node::new(NodeId(867), NodeKind::Repeat(spec))
     };
@@ -1996,8 +1998,12 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
     assert!(!found(&d, &envelope(placed(100.0), true)), "in the stroke of type in a placed document");
     assert!(found(&d, &envelope(placed(200.0), true)), "in the stroke of type in a placed document scaled unevenly");
     for (what, n, bent) in [
-        ("the stroke of type in turned copies", turned(1.0), false),
-        ("the stroke of type in sheared copies", turned(4.0), true),
+        ("the stroke of type in copies turned by tone", turned(30.0, 0.0, 1.0), false),
+        ("the stroke of type in copies sheared by a tone turn", turned(30.0, 0.0, 4.0), true),
+        ("the stroke of type in copies turned by Copy Rotation", turned(0.0, 30.0, 1.0), false),
+        ("the stroke of type in copies sheared by Copy Rotation", turned(0.0, 30.0, 4.0), true),
+        ("the stroke of type in copies that Copy Rotation turns halfway round", turned(0.0, 180.0, 4.0), false),
+        ("the stroke of type in copies that Copy Rotation turns all the way round", turned(0.0, 360.0, 4.0), false),
         ("the stroke of type in an instance", instance(even), false),
         ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
         ("the stroke of narrow type in an instance", instance_of("Narrow type", even), true),
