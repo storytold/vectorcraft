@@ -1114,6 +1114,7 @@ enum MaskedIn {
 /// appearance of the masked object and of the layer that holds it don't count.
 #[test]
 fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance() {
+    use vectorcraft_color::Paint;
     let doc = |fill_mask: bool, fill_layer: bool, holder: MaskedIn| {
         let red = || Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
         let square = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
@@ -1126,7 +1127,7 @@ fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearanc
         }
         let mut art = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
         if fill_mask {
-            art.appearance = red();
+            art.appearance = red().into();
         }
         let mut masked = square(&mut d);
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
@@ -1140,7 +1141,7 @@ fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearanc
         }
         d.insert(Some(layer), 0, masked).unwrap();
         if fill_layer {
-            d.node_mut(layer).unwrap().appearance = red();
+            d.node_mut(layer).unwrap().appearance = red().into();
         }
         d
     };
