@@ -469,6 +469,10 @@ pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read
 /// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
 pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
 
+/// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
+/// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
+pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
+
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.
 pub const NON_NATIVE_ART_UNREAD: &str = "non-native art (a placed PDF's content) that VectorCraft can't read is left out";
