@@ -155,6 +155,42 @@ fn a_hosted_plug_in_dialog_applies_a_saved_parameter_preset() {
     remove(&mut h, id);
 }
 
+/// A saved preset whose values the current manifest rejects is not applied, and the row menu in the open Preset list
+/// still renames and deletes it.
+#[test]
+fn an_incompatible_parameter_preset_is_renamed_and_deleted_from_the_preset_list() {
+    use crate::tests::panel_harness::Panel;
+    let id = "test.ui.fields.preset_stale";
+    let _guard = LayoutFixtureGuard::new(id);
+    let key = format!("plugin/{id}");
+    for (command, left) in [("Rename…", vec!["Fresh"]), ("Delete", vec![])] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let wasm = wat::parse_str(tpl::module(&manifest(id), tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+        let stale = Map::from_iter([("pattern".into(), json!("removed"))]);
+        app.ui.plugin_presets.entry(key.clone()).or_default().insert("Old Dots".into(), stale.clone());
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 800.0));
+        panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+        panel.frame();
+        panel.click("Preset");
+        panel.secondary_click("Old Dots");
+        panel.click_menu_item(command);
+        if command == "Rename…" {
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("Fresh");
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        }
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(fields(&app)["pattern"], "lines", "{command}: the rejected values are not applied");
+        let saved: Vec<_> = app.ui.plugin_presets.get(&key).into_iter().flatten().map(|(name, values)| (name.as_str(), values)).collect();
+        let left: Vec<_> = left.into_iter().map(|name| (name, &stale)).collect();
+        assert_eq!(saved, left, "{command} reaches the saved presets and keeps their values");
+    }
+}
+
 #[test]
 fn a_declared_preset_parameter_keeps_its_existing_field() {
     let id = "test.ui.fields.preset_key";
