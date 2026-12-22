@@ -11,6 +11,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft::cms::convert::CmykConverter;
+use craft::color_ui::{CmykModel, GrayModel};
+use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
 
 use super::{full_name, last_segment, without_ellipsis};
@@ -414,7 +417,8 @@ const SHARED: &[(&str, &[(&str, &str)])] = &[
             ("character.diacriticY", "Vertical Diacritic Position"),
         ],
     ),
-    ("panel:color", &[("colorPanel.hexColor", "Hex color")]),
+    // The panel shows its channel sliders too; [`entries`] adds them.
+    ("panel:color", &[("colorPanel.hexColor", "Hex color"), ("colorPanel.tint", "Tint")]),
     ("panel:navigator", &[("navigator.zoom", "Zoom")]),
     (
         "panel:paragraph",
@@ -1250,6 +1254,11 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let order = if target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
         found.add(target, None, order, names);
     }
+    // The Color panel shows the sliders of one color model at a time.
+    let cmyk = CmykModel::new(CmykConverter::coated().clone());
+    let models: [&dyn ColorModel; 5] = [&RgbModel, &HsbModel, &cmyk, &GrayModel, &LabModel];
+    let channels: Vec<_> = models.iter().flat_map(|model| model.channels()).map(|channel| in_both(lang, channel.name)).collect();
+    found.add("panel:color", None, PANEL_ORDER, channels);
     for dialog in DIALOGS {
         let names = dialog.labels.iter().filter(|label| setting_shown(app, dialog.command, label)).map(|label| in_both(lang, label));
         let grouped = dialog.groups.iter().flat_map(|(heading, labels)| labels.iter().map(|label| in_group(lang, heading, label)));

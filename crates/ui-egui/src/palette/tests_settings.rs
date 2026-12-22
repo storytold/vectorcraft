@@ -378,6 +378,14 @@ fn a_toolbars_search_finds_a_near_spelling_with_settings_listed() {
 
 /// A label that several rows of a dialog have is shown after the heading of its group.
 #[test]
+fn the_color_panel_lists_the_sliders_of_every_color_model() {
+    let built = built_for(&listing());
+    for slider in ["Red", "Cyan", "Tint"] {
+        assert_eq!(label(&built, &format!("panel:color#{slider}")), format!("{slider}, in Color"));
+    }
+}
+
+#[test]
 fn a_label_that_needs_its_heading_is_shown_with_it() {
     let app = listing();
     let built = built_for(&app);
