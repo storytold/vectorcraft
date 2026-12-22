@@ -71,6 +71,7 @@ mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
 mod opacitymask;
+pub(crate) mod openfont;
 mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1018,6 +1019,8 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 #[cfg(test)]
 pub(crate) use effectcmd::effect_lists_matched;
 
+/// A centerline traced off the UI thread for the dialog's preview, and what it traced.
+pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};

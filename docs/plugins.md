@@ -71,6 +71,9 @@ removed elsewhere while they loaded are not listed.
 same permission and budget checks. A folder file's row in the folder report then moves to `loaded`, or keeps its new
 error. Each row of the reply says whether this retry installed the file. Under automation read roots, a file outside
 them is not read again and stays listed, and its row says why, naming the file and its folder by their names.
+On Linux, Android, Apple platforms and Windows a file is checked again by its real path once it is open, so a link put
+in its place is not read where it leads outside them. `plugin.list` then lists a file of the `Plug-ins` folder with a
+reason that names no path. On other systems, such as FreeBSD, only the file's path is checked, before it is opened.
 Installing or removing a plug-in whose module is stored in a file that didn't load, or a later load that installs it,
 takes that file off the list. In Safe Mode `plugin.retry` returns an error. Object › Plug-ins › Plug-ins That Didn't
 Load… lists the files by name with why, and its Retry All loads them again under the read roots the list opened
@@ -695,7 +698,8 @@ capability model proposed for PhotoCraft plug-ins
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; and `7`, which adds
-  filter and command [input scopes](#input). A higher level is refused. `plugin.list` and `plugin.info` give it
+  filter and command [input scopes](#input). Level `9` adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs).
+  A higher level is refused. `plugin.list` and `plugin.info` give it
   as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1087,6 +1091,9 @@ or the document's contents.
   on another kind, below `api` 3, or without `doc.write` in `permissions`, is refused when the plug-in is installed.
   Hosts from before `api` 3 refuse the manifest. A host at `api` 3 that doesn't read `writes` installs the filter,
   ignores the key and keeps everything the filter reads read-only, so an output that changes those objects is refused.
+- `deleteInputs` (filters at `api` 9 or later): the typed kinds among `inputs` that the filter may
+  [explicitly delete](#deleting-typed-filter-inputs). Each kind can appear once, and the filter needs
+  `doc.read` and `doc.write`.
 - `context` (filters, and live effects with `commands`, at `api` 3 only): the parts of the active document a run reads
   in `_context.document`, any of `"settings"`, `"artboards"`, `"layers"` and `"swatches"`, each at most once
   (`"context": ["artboards", "layers"]`). Left out or `[]`, a run gets none, as before. An unknown, repeated or wrongly
@@ -1422,10 +1429,19 @@ exactly as given, or with the fields it changes; a field it leaves out keeps its
   Symbol does.
 
 Every other field, including `type`, `bounds`, `text.kind` and an image's pixels, stays read-only, and objects of these
-kinds can't be added or left out. A changed read-only field or a value out of range refuses the whole output, naming
+kinds can't be added or left out. To remove one, see [deleting typed filter inputs](#deleting-typed-filter-inputs). A changed read-only field or a value out of range refuses the whole output, naming
 the object and the field (`objects[2] (id 18).opacity: must be a number from 0 to 1`), and the document and undo history
 stay as they were. The changes of one run are one undo step, with the type laid out again; an output that changes
 nothing records no undo step. The host never reads or gives a linked image's file when a filter writes.
+
+### Deleting typed filter inputs
+
+A filter at API level 9 can declare `deleteInputs` for the types of input it may delete, such as
+`"deleteInputs": ["type", "image", "symbolInstance"]`. These kinds must also appear in `inputs`, and
+the user must grant both `doc.read` and `doc.write`. To delete one, return an entry such as
+`{"id": 17, "delete": true}` in the `objects` array. The ID must belong to a typed object the current
+run received and must appear exactly once. Omitting a typed object or combining deletion with edits
+refuses the entire filter output. A successful run applies deletions and other changes as one undo step.
 
 ### Document information
 
