@@ -14,6 +14,17 @@
 > **Last updated:** 2026-10-14 · **Change:** leaving out the bundled fonts (`bundled-fonts` feature).
 > **Last updated:** 2026-10-14 · **Change:** document-font registration for all explicitly supplied faces.
 
+## Current workspace requirements (2026-12-22)
+
+The workspace manifest specifies Rust 1.100 and edition 2024.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.100.0
+with rustfmt, Clippy and the WebAssembly target.
+[`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
+shared library and UI dependency revisions. The committed
+[`Cargo.lock`](../Cargo.lock) records the resolved dependency set.
+Use those files as the authority for the source checkout; older revision
+notes in this guide describe the configuration at the time of those changes.
+
 ## Web build
 
 `apps/vectorcraft-web` runs the same `VectorcraftApp` in the browser through eframe's web runner. The renderer is wgpu: WebGPU where the browser has it, WebGL2 otherwise. It is Rust only; the only JavaScript is the glue wasm-bindgen generates.
