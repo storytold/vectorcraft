@@ -1020,7 +1020,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     let mut enc = Encoded::one_with_notes(bytes, notes);
     enc.warnings.extend(placed_warnings);
     if !other_apps.native_copy.unwrap_or(true) {
-        enc.setting_notes.push("nativeCopy: false leaves out the native VectorCraft document; reopening uses the other editing data or PDF pages and their format limits".into());
+        enc.setting_notes.push("nativeCopy: false leaves out the native VectorCraft document; reopening imports only the representations written to this file, with their format limits".into());
     }
     // A note on the options: `pdfCompatible: false` writes blank pages.
     if !pdf_compatible {

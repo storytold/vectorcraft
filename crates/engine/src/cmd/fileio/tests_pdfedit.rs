@@ -517,6 +517,12 @@ fn ai_export_of_some_artboards_keeps_only_those_pages() {
     let bytes = b64(&r);
     assert!(vectorcraft_pdf::editing(&bytes).is_none());
     assert!(r["warnings"].as_array().unwrap().contains(&json!(super::pdf::EDITING_NEEDS_EVERY_ARTBOARD)));
+    let compact = s.execute("document.export", &json!({"format": "ai", "range": "2", "nativeCopy": false})).unwrap();
+    let compact_bytes = b64(&compact);
+    let compact_pdf = vectorcraft_pdf::open_pdf(&compact_bytes, None).unwrap();
+    assert!(!compact_pdf.has_editing_file() && !compact_pdf.has_illustrator_data());
+    assert!(compact["warnings"].as_array().unwrap().contains(&json!(super::pdf::EDITING_NEEDS_EVERY_ARTBOARD)));
+    assert!(compact["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("nativeCopy: false"))));
     open(&mut s, "one.ai", &bytes);
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
     let mut s = Session::new();
@@ -572,7 +578,9 @@ fn an_ai_of_the_arts_bounds_carries_no_editing_data() {
     let left_out = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w == super::save::AI_EDITING_NEEDS_THE_ARTBOARDS);
     let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
     let path = tmp(&scratch, "art-bounds.ai");
-    for extra in [json!({}), json!({"range": "2"}), json!({"editingData": false}), json!({"path": path})] {
+    for extra in
+        [json!({}), json!({"range": "2"}), json!({"editingData": false}), json!({"nativeCopy": false, "editingData": true}), json!({"path": path})]
+    {
         let mut params = json!({"format": "ai", "useArtboards": false});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let r = s.execute("document.export", &params).unwrap();

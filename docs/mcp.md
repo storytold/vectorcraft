@@ -17479,15 +17479,19 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
-  (default true) with false write blank pages around the native document (smaller; other apps show empty pages).
+  (default true) with false write blank PDF pages; only apps that read a retained editing copy can show the art.
   Native files without artboards and Data Recovery copies omit the PDF.
   Reopening a native file keeps its saved PDF preference, falling back to whether it declared a PDF in older files.
   Existing files saved without a PDF remain compact.
 - `.ai` only: `compress` (default true) is the PDF option `compression.compressText`.
 - Modern `.ai` and `.ait`: `nativeCopy` (default true, Include Native VectorCraft Document) carries the native
-  document for exact reopening. Set false to omit only `vectorcraft-editing.vectorcraft`, keeping the printable
-  PDF and the independent `editingData` copy for other apps. Reopening uses those representations and their
-  format limits. `convert --no-native-copy` makes the same choice. A legacy version 7 file does not read it.
+  document for exact reopening when the save is eligible. Set false to omit `vectorcraft-editing.vectorcraft`
+  without changing the other representation options: `pdfCompatible: false` writes blank PDF pages, and
+  `editingData: false` omits the editing copy for other apps. Both editing copies require every artboard in
+  document order; a subset (such as `convert --range 2` on a multi-artboard document) or `useArtboards: false`
+  omits them with a warning. Reopening imports only the representations the file carries, with their format
+  limits. Revert reloads that on-disk file, so native-only state omitted by the last save cannot be recovered
+  through Revert. `convert --no-native-copy` makes the same choice. A legacy version 7 file does not read it.
   With `pdfCompatible: false`, at least one of `nativeCopy` and `editingData` must stay on.
 - The editing copy of a `.ai` or `.ait` file (`editingData`) names its active artboard (`CropAreaActive`): the active
   artboard of the app's view when the app saves or exports the file, otherwise the artboard the document opened on (the

@@ -143,12 +143,13 @@ private editing data. VectorCraft:
   data alone, with the PDF part's error as its first warning, and without the bleed and File Info the PDF
   part would give (part of #4366).
 - **Writes** a PDF-compatible `.ai` (Save As › `ai`). `nativeCopy` defaults to true and embeds
-  `vectorcraft-editing.vectorcraft` for exact reopening. Turning off Include Native VectorCraft Document
-  (`nativeCopy: false`, CLI convert `--no-native-copy`) omits that attachment independently of the printable PDF
-  and editing data for other apps. Reopening then uses those representations and their documented limits,
-  rather than restoring the original native document. Save, Save As, Save a Copy and `.ait` templates take
+  `vectorcraft-editing.vectorcraft` for exact reopening when the save is eligible. Turning off Include Native VectorCraft Document
+  (`nativeCopy: false`, CLI convert `--no-native-copy`) omits that attachment without changing the other options:
+  `pdfCompatible: false` writes blank PDF pages, and `editingData: false` omits the editing copy for other apps.
+  Reopening and Revert use only the representations that were written, with their documented format limits,
+  rather than restoring omitted native-only state. Save, Save As, Save a Copy and `.ait` templates take
   the option; legacy version 7 does not. Both editing copies require every artboard in document order;
-  saving or exporting only some artboards omits them even when the options are on. With the
+  saving or exporting only some artboards or exporting the bounds of the art omits them even when the options are on. With the
   option `editingData` (on by default, Include Editing Data for Other Apps), when saving every artboard
   in document order each page's `PieceInfo` also carries an editing copy of the art in
   `AIPrivateData` streams, in the form VectorCraft's `.ai` reader reads: layers and sublayers, groups, paths with
