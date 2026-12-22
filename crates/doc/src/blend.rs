@@ -3315,6 +3315,7 @@ fn char_style_weight(s: &crate::text::CharStyle) -> usize {
         s.font_family.len(),
         s.font_style.len(),
         s.font_version.as_ref().map_or(0, String::len),
+        s.font_postscript.as_ref().map_or(0, String::len),
         s.style_name.as_ref().map_or(0, String::len),
         s.language.as_ref().map_or(0, String::len),
         s.glyph_alternate.as_ref().map_or(0, |g| g.font.len().saturating_add(g.version.len())),
@@ -3745,7 +3746,14 @@ fn point_pair_reach_with(
     measure: &impl Fn(&Node) -> Option<Rect>,
 ) -> (Option<Rect>, f64) {
     // Whether the strokes of steps between `x` and `y`, which reach `step`, reach past both their own.
-    let outgrows = |step: f64, x: &Appearance, y: &Appearance| step > painted_stroke_reach(x).max(painted_stroke_reach(y));
+    let outgrows = |step: f64, x: &Appearance, y: &Appearance| {
+        // An inside stroke may reach as far as an open stroke in the conservative
+        // estimate, but its closed key's measured bounds have no outside stroke.
+        // A step with the other key's alignment can therefore exceed both key boxes.
+        let strokes = || x.painted_strokes().chain(y.painted_strokes());
+        step > painted_stroke_reach(x).max(painted_stroke_reach(y))
+            || (strokes().any(|s| s.align == crate::StrokeAlign::Inside) && strokes().any(|s| s.align != crate::StrokeAlign::Inside))
+    };
     match member_pairing(a, b) {
         Some((clip, pairs)) => {
             let (ga, gb) = (group_appearance(a), group_appearance(b));
@@ -12765,6 +12773,33 @@ mod tests {
         for (a, b) in [(&point, &v), (&v, &point)] {
             let Some(r) = point_pair_reach(a, b, None) else { panic!("the steps are stroked") };
             assert_steps_within(a, b, r);
+        }
+    }
+
+    #[test]
+    fn blend_bounds_cover_mixed_alignment_strokes_before_and_after_a_move() {
+        let key = |id, bounds, align| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+            stroke.align = align;
+            stroke.join = LineJoin::Round;
+            Arc::new(Node::path(
+                NodeId(id),
+                shapes::rectangle(bounds),
+                Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() },
+            ))
+        };
+        let a = key(1, Rect::new(0.0, -40.0, 80.0, 40.0), crate::StrokeAlign::Inside);
+        let b = key(2, Rect::new(200.0, -35.0, 270.0, 35.0), crate::StrokeAlign::Center);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
+        let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![a, b], spec: Box::new(spec) });
+        for offset in [(0.0, 0.0), (300.0, 100.0)] {
+            blend.transform(Affine::translate(offset), false);
+            let bounds = blend.visual_bounds().expect("the blend has bounds").inflate(1e-9, 1e-9);
+            let NodeKind::Blend { children, spec } = &blend.kind else { panic!("the moved blend stays editable") };
+            for child in blend_expand(children, spec) {
+                let step = child.visual_bounds().expect("the stroked step has bounds");
+                assert!(bounds.contains_rect(step), "at {offset:?}, step {step:?} lies outside {bounds:?}");
+            }
         }
     }
 

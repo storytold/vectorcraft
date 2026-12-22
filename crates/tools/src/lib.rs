@@ -23,7 +23,7 @@ pub mod dimension;
 pub mod direct;
 pub mod distort;
 pub mod draw2;
-mod drawn;
+pub mod drawn;
 pub mod extra;
 pub mod guides;
 pub mod intertwine;
@@ -113,6 +113,8 @@ pub enum Overlay {
     Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
+    /// An insertion caret or its direction tick, drawn in the canvas theme.
+    TextCaret { a: Point, b: Point, dashed: bool },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
     /// A Curvature tool point, drawn as a circle; filled = the last touched point.

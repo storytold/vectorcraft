@@ -15,15 +15,14 @@
 //!   Shift-click mesh points to pick several (Shift-click a picked one to drop it): a drag of one
 //!   moves them all (`object.mesh.movePoints`) and the arrow keys nudge them. Alt-click a mesh
 //!   point → `object.mesh.deletePoint`. The anchors of a top object envelope's outline pick, drag
-//!   and delete the same way; a click on one selects the envelope, and a click elsewhere on the
-//!   envelope adds no line. Clicking a gradient mesh's point selects the mesh, and the
-//!   next solid fill color or Transparency panel opacity goes to just the picked points. Escape
-//!   during a drag cancels it.
+//!   and delete the same way; a click elsewhere on the envelope adds no line. Clicking a point
+//!   selects its mesh or envelope, and Delete then removes the mesh lines through the picked points,
+//!   or the picked anchors (`edit.clear`). On a gradient mesh the next solid fill color or
+//!   Transparency panel opacity goes to just the picked points. Escape during a drag cancels it.
 
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
-use vectorcraft_doc::live::envelope_outline;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -312,10 +311,15 @@ impl Tool for BlendTool {
     }
 }
 
-#[derive(Default)]
 pub struct MeshTool {
     edit: MeshEdit,
     slide: Option<SlidePress>,
+}
+
+impl Default for MeshTool {
+    fn default() -> Self {
+        Self { edit: MeshEdit::for_mesh_tool(), slide: None }
+    }
 }
 
 /// Shift is captured at the press. A click still toggles selection; a real drag locks one of
@@ -434,10 +438,18 @@ impl MeshTool {
                 rest.push(n.id);
             }
         });
-        for id in rest.into_iter().rev() {
-            if !v.contains(&id) {
-                v.push(id);
+        // Keep the direct scan for small lists. Large lists keep their ordering in `v` while
+        // membership checks use a set instead of scanning all earlier mesh candidates.
+        if v.len() + rest.len() <= 32 {
+            for id in rest.into_iter().rev() {
+                if !v.contains(&id) {
+                    v.push(id);
+                }
             }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(v.len() + rest.len());
+            seen.extend(v.iter().copied());
+            v.extend(rest.into_iter().rev().filter(|id| seen.insert(*id)));
         }
         let editable = cx.editable_in_isolation();
         v.retain(|id| editable(*id));
@@ -468,16 +480,12 @@ impl Tool for MeshTool {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
                     }
-                    // A gradient mesh's point is picked for the next fill color, and an outline's
-                    // anchor for Delete, so the mesh or envelope is what gets selected (with Shift,
-                    // added to the selection).
+                    // A point is picked for Delete, and a gradient mesh's for the next fill color too,
+                    // so the mesh or envelope is what gets selected (with Shift, added to the
+                    // selection).
                     let mut out = vec![];
-                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || envelope_outline(n).is_some()) {
-                        if ev.mods.shift && !cx.selection.contains(g.id) {
-                            out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
-                        } else if !ev.mods.shift && cx.selection.objects != [g.id] {
-                            out.push(Action::Exec("select.set".into(), json!({"ids": [g.id.0]})));
-                        }
+                    if ev.mods.shift && !cx.selection.contains(g.id) {
+                        out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
                     }
                     if ev.mods.shift {
                         self.slide = SlidePress::new(cx, g, p);
@@ -485,7 +493,18 @@ impl Tool for MeshTool {
                             return out;
                         }
                     }
-                    out.extend(self.edit.press(cx, &meshes, g, p, ev.mods.shift));
+                    let press = self.edit.press(cx, &meshes, g, p, ev.mods.shift);
+                    if !ev.mods.shift {
+                        let mut dragged = self.edit.dragged_meshes();
+                        if dragged.is_empty() {
+                            dragged.push(g.id);
+                        }
+                        if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
+                            out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
+                        }
+                    }
+                    out.extend(press);
                     return out;
                 }
                 self.edit.unfocus();
@@ -526,8 +545,13 @@ impl Tool for MeshTool {
                         return self.edit.cancel().unwrap_or_default();
                     }
                     if !slide.started {
+                        let id = slide.grab.id;
+                        let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
                         out.extend(self.edit.release(cx).unwrap_or_default());
+                        if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
+                            out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+                        }
                         return out;
                     }
                 }
@@ -1344,5 +1368,31 @@ mod tests {
             acts,
             vec![Action::Exec("object.mesh.create".into(), json!({"ids": [a.0], "at": [150.0, 160.0], "tolerance": c.hit_options().tol}))]
         );
+    }
+
+    #[test]
+    fn mesh_candidates_keep_selected_first_and_topmost_order() {
+        for count in [4, 40] {
+            let mut d = Document::new(500.0, 500.0);
+            let layer = d.layers[0].id;
+            let grid = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+                vectorcraft_color::Color::WHITE
+            });
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                let id = d.alloc_id();
+                d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Mesh(grid.clone()))).unwrap();
+                ids.push(id);
+            }
+            let selected = [ids[1], ids[0]];
+            let locked = ids[2];
+            d.node_mut(locked).unwrap().locked = true;
+            let mut s = Selection::default();
+            s.set(selected);
+            let p = paint();
+            let c = cx(&d, &s, &p);
+            let expected: Vec<_> = selected.into_iter().chain(ids.into_iter().rev().filter(|id| !selected.contains(id) && *id != locked)).collect();
+            assert_eq!(MeshTool::meshes(&c), expected);
+        }
     }
 }

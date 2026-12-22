@@ -1,5 +1,5 @@
 //! How the host's generated dialogs show a plug-in's parameters: the optional `label`, `unit`,
-//! `group`, `help`, `helpUrl`, `visibleWhen` and `widget` keys of each one
+//! `group`, `tab`, `besideNext`, `help`, `helpUrl`, `visibleWhen` and `widget` keys of each one
 //! (docs/plugins.md › Parameters).
 //!
 //! These keys are presentation only. A host from before them ignores them, so a plug-in that
@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use crate::manifest::{Manifest, Param, ParamSpec};
 use crate::{Error, Result};
 
-/// Longest `label` or `group`, in characters.
+/// Longest `label`, `group` or `tab`, in characters.
 pub const MAX_LABEL: usize = 64;
 /// Longest `unit`, in characters.
 pub const MAX_UNIT: usize = 16;
@@ -37,6 +37,9 @@ pub const MAX_CONDITION_VALUES: usize = 64;
 /// group) and its parameters, in declaration order.
 pub type Section<'a> = (Option<&'a str>, Vec<&'a (String, Param)>);
 
+/// The sections of one tab, or the shared sections (`None`).
+pub type TabSections<'a> = (Option<&'a str>, Vec<Section<'a>>);
+
 /// How dialogs show one parameter (every key optional).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +53,12 @@ pub struct ParamUi {
     /// The section of the dialog the parameter is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The tab containing the parameter; absent means shared above the tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    /// Pair with the next field of the same rendered section.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub beside_next: bool,
     /// What the parameter does, shown when the pointer rests on its label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
@@ -62,6 +71,10 @@ pub struct ParamUi {
     /// The control that shows a number: [`Widget::Slider`] adds a slider beside its field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget: Option<Widget>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The control a `number` or `int` parameter's row shows besides its number field (`widget`).
@@ -116,6 +129,15 @@ impl ParamUi {
         let text = |v: &Option<String>, max: usize, lines: bool| v.as_deref().is_none_or(|s| printable(s, max, lines));
         if !text(&self.label, MAX_LABEL, false) || !text(&self.group, MAX_LABEL, false) {
             return bad(&format!("`label` and `group` must be 1-{MAX_LABEL} printable characters"));
+        }
+        if !text(&self.tab, MAX_LABEL, false) {
+            return bad(&format!("`tab` must be 1-{MAX_LABEL} printable characters"));
+        }
+        if self.beside_next {
+            let partner = m.params.iter().skip(index + 1).find(|(_, p)| p.ui.tab == self.tab && p.ui.group == self.group);
+            if partner.is_none_or(|(_, p)| p.ui.beside_next) {
+                return bad("`besideNext` needs a following unpaired field in the same tab and group");
+            }
         }
         if !text(&self.unit, MAX_UNIT, false) {
             return bad(&format!("`unit` must be 1-{MAX_UNIT} printable characters"));
@@ -199,17 +221,36 @@ impl Manifest {
     /// The dialog's sections in order: the parameters outside any group (`None`), then each group
     /// in the order it first appears, each with its parameters in declaration order.
     pub fn sections(&self) -> Vec<Section<'_>> {
-        let mut out: Vec<Section> = Vec::new();
-        let ungrouped: Vec<_> = self.params.iter().filter(|(_, p)| p.ui.group.is_none()).collect();
-        if !ungrouped.is_empty() {
-            out.push((None, ungrouped));
+        self.sections_of(self.params.iter())
+    }
+
+    /// Shared rows first, then named tabs in first declaration order, each with its own sections.
+    pub fn tab_sections(&self) -> Vec<TabSections<'_>> {
+        let mut tabs = vec![None];
+        for (_, p) in &self.params {
+            let tab = p.ui.tab.as_deref();
+            if !tabs.contains(&tab) {
+                tabs.push(tab);
+            }
         }
-        for entry in &self.params {
-            let Some(group) = entry.1.ui.group.as_deref() else { continue };
+        tabs.into_iter().map(|tab| (tab, self.sections_of(self.params.iter().filter(|(_, p)| p.ui.tab.as_deref() == tab)))).collect()
+    }
+
+    fn sections_of<'a>(&self, entries: impl Iterator<Item = &'a (String, Param)>) -> Vec<Section<'a>> {
+        let mut out: Vec<Section> = Vec::new();
+        let mut ungrouped = Vec::new();
+        for entry in entries {
+            let Some(group) = entry.1.ui.group.as_deref() else {
+                ungrouped.push(entry);
+                continue;
+            };
             match out.iter_mut().find(|(g, _)| *g == Some(group)) {
                 Some((_, members)) => members.push(entry),
                 None => out.push((Some(group), vec![entry])),
             }
+        }
+        if !ungrouped.is_empty() {
+            out.insert(0, (None, ungrouped));
         }
         out
     }
@@ -329,6 +370,46 @@ mod tests {
     }
 
     #[test]
+    fn pairs_follow_rendered_sections_and_refuse_missing_partners_or_chains() {
+        let parse = |params: &str| Manifest::parse(format!(r#"{{"id":"a","name":"x","kind":"filter","params":{{{params}}}}}"#).as_bytes());
+        let first = r#""a":{"type":"bool","tab":"T","group":"G","besideNext":true}"#;
+        let other_tab = r#""b":{"type":"bool","tab":"Other","group":"G"}"#;
+        let other_group = r#""c":{"type":"bool","tab":"T","group":"Other"}"#;
+        let partner = r#""d":{"type":"bool","tab":"T","group":"G"}"#;
+        let valid = parse(&format!("{first},{other_tab},{other_group},{partner}")).unwrap();
+        let sections = valid.tab_sections();
+        assert_eq!(sections[1].1[0].1.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+        for bad in [
+            first.to_owned(),
+            format!("{first},{other_tab}"),
+            format!("{first},{other_group}"),
+            format!(r#"{first},"b":{{"type":"bool","tab":"T","group":"G","besideNext":true}},{partner}"#),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ungrouped_limit_counts_shared_rows_with_each_tab_and_keeps_the_total_cap() {
+        let parse = |shared: usize, first: usize, second: usize, grouped: usize| {
+            let mut params = Vec::new();
+            for (count, presentation) in
+                [(shared, ""), (first, r#","tab":"First""#), (second, r#","tab":"Second""#), (grouped, r#","tab":"First","group":"Group""#)]
+            {
+                for _ in 0..count {
+                    params.push(format!(r#""p{}":{{"type":"bool"{presentation}}}"#, params.len()));
+                }
+            }
+            Manifest::parse(format!(r#"{{"id":"a","name":"x","kind":"filter","params":{{{}}}}}"#, params.join(",")).as_bytes())
+        };
+        assert!(parse(4, 60, 60, 132).is_ok());
+        assert!(parse(4, 61, 60, 0).is_err(), "shared rows count against the first tab");
+        assert!(parse(4, 60, 61, 0).is_err(), "shared rows count against the second tab");
+        assert!(parse(65, 0, 0, 0).is_err(), "the shared section alone is bounded");
+        assert!(parse(4, 60, 60, 133).is_err(), "groups and tabs cannot bypass the aggregate cap");
+    }
+
+    #[test]
     fn bad_keys_are_refused() {
         let with = |key: &str, value: &str| {
             format!(
@@ -343,6 +424,10 @@ mod tests {
             ("label", r#""a\u0007b""#),
             ("label", long.as_str()),
             ("group", r#""line\nbreak""#),
+            ("tab", r#""  ""#),
+            ("tab", r#""line\nbreak""#),
+            ("tab", long.as_str()),
+            ("besideNext", "true"),
             ("unit", r#""millimetres and more""#),
             ("help", r#""""#),
             ("helpUrl", r#""http://example.org""#),

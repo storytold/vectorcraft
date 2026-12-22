@@ -19,7 +19,9 @@ use craft::imaging::ui::filter_gallery::{
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, LeastWidth, Props as _, Sampler as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::dialog::{
+    Dialog, DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id,
+};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -110,6 +112,10 @@ struct PreviewOwner {
 }
 
 impl Open {
+    pub(crate) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.source.0)
+    }
+
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
         let Some(doc) = app.session.active().filter(|doc| doc.uid == self.source.0) else {
             return Err(tl!("Return to the original drawing to apply these effects").into());
@@ -364,6 +370,7 @@ pub(crate) struct EffectGalleryDialog {
     /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
     /// layer.
     canvas: Option<egui::Id>,
+    drawn_colors: Option<DrawnColors>,
 }
 
 impl EffectGalleryDialog {
@@ -385,6 +392,7 @@ impl EffectGalleryDialog {
             held: HeldAnswer::new(),
             asked: None,
             canvas: preview_canvas(app),
+            drawn_colors: None,
         }
     }
 
@@ -443,9 +451,13 @@ impl StackDialog for EffectGalleryDialog {
         Some(KEY)
     }
 
+    fn drawn_colors(&mut self, drawn: Option<DrawnColors>) {
+        self.drawn_colors = drawn;
+    }
+
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, .. } = self;
+        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, drawn_colors, .. } = self;
         let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -496,7 +508,12 @@ impl StackDialog for EffectGalleryDialog {
                         changes.push(EffectChange::set_filter(current, filter));
                     }
                     Stack::new().least_width(LeastWidth::SideMenu).show(ui, |ui, _| {
-                        let params = EffectParameters::new(current, layer, index).show(ui);
+                        let params = EffectParameters::new(current, layer, index);
+                        let params = match drawn_colors.as_ref() {
+                            Some(drawn) => params.drawn_colors(drawn),
+                            None => params,
+                        }
+                        .show(ui);
                         changes.extend(params.change);
                         if params.path.is_some() {
                             pressed = Some(layer.id);
@@ -1139,6 +1156,35 @@ mod tests {
         });
         assert_eq!(answers, [false, false], "a reopened gallery keeps its own textures");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_color_row_draws_the_printable_color_and_keeps_its_value() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use vectorcraft_color::Color;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 700.0));
+        let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+        {
+            let mut app = panel.app();
+            super::open(&mut app, &json!({})).unwrap();
+            let ctx = app.ui_ctx.as_ref().unwrap();
+            set(&app, ctx, "filter", json!("artistic.neonGlow"));
+            set(&app, ctx, "params", json!({"color": picked}));
+            set(&app, ctx, "preview", json!(false));
+        }
+        panel.frame();
+        panel.frame();
+        assert_shown_printable(&mut panel, Color::rgb8(3, 7, 250), 1);
+
+        let app = panel.app();
+        let fields = app.dialogs().unwrap().with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().session.effects[0].fields.clone());
+        assert_eq!(fields.color("color"), Some(picked));
     }
 
     fn ownership_stack(app: &VectorcraftApp, ctx: &egui::Context) {

@@ -6,6 +6,9 @@
 //! target, gamut check).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource};
 use craft::host::{PickRequest, Picked};
@@ -29,6 +32,7 @@ use craft::ui::runtime::env::Label;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Policy, ProfileKind};
+use vectorcraft_doc::Document;
 use vectorcraft_render::proof;
 
 use crate::VectorcraftApp;
@@ -128,6 +132,38 @@ fn chip(rgb: [f32; 3]) -> Color32 {
     Color32::from_rgb(q(rgb[0]), q(rgb[1]), q(rgb[2]))
 }
 
+/// The plate catalog and display colors depend on document content and color settings, while
+/// each eye's visibility is read from the current preview independently.
+struct PlateCatalog {
+    document: Weak<Document>,
+    revision: u64,
+    colors: u64,
+    plates: Rc<Vec<proof::Plate>>,
+}
+
+fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<Vec<proof::Plate>> {
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return Rc::new(proof::plates(doc));
+    }
+    thread_local! {
+        static CATALOG: RefCell<Option<PlateCatalog>> = const { RefCell::new(None) };
+    }
+    let colors = super::color_key();
+    CATALOG.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(doc)
+            && cached.revision == revision
+            && cached.colors == colors
+        {
+            return Rc::clone(&cached.plates);
+        }
+        let plates = Rc::new(proof::plates(doc));
+        *held = Some(PlateCatalog { document: Arc::downgrade(doc), revision, colors, plates: Rc::clone(&plates) });
+        plates
+    })
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let v = proof::view();
@@ -135,14 +171,14 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
     }
-    let Some((document, doc)) = app.session.active().map(|d| (d.uid, d.doc.clone())) else {
+    let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
     if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
         act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
     }
-    let plates = proof::plates(&doc);
+    let plates = panel_plates(app, &doc, revision);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {

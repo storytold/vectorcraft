@@ -97,3 +97,77 @@ fn shown_type_takes_the_face_of_its_exact_postscript_name() {
     let names: Vec<String> = faces_shown(&["FuzzshowInk", "CaseshowInk", "CASESHOWINK"]).into_iter().map(|f| f.0).collect();
     assert_eq!(names, ["FuzzshowInk", "CaseshowInk", "CASESHOWINK"]);
 }
+
+/// A PostScript name that differs from an installed face's in punctuation alone is another font
+/// unless the font record's version is that face's. Type keeps the name and uses the split family
+/// and style when they resolve exactly, or the normalized match when the file or installed name
+/// omits punctuation (#12937). A case change or subset prefix still identifies the face. With no
+/// installed fallback, no name is kept. A variable font's named instance is the face only under
+/// one of its own names.
+#[test]
+fn a_name_that_differs_in_punctuation_alone_is_kept_as_another_font() {
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, named_copy, variable_font};
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Keptname Sans", "Bold", "1.0", "KeptnameSansBold")).unwrap()), 1);
+    let font = |name: &str, version: Option<&str>| crate::import::text::document_font_kept(name, version, None);
+    let kept = |name: &str| ("Keptname Sans".to_string(), "Bold".to_string(), None, Some(name.to_string()));
+    let face = ("Keptname Sans".to_string(), "Bold".to_string(), None, None);
+    assert_eq!(font("KeptnameSans-Bold", None), kept("KeptnameSans-Bold"));
+    assert_eq!(font("ABCDEF+KeptnameSans-Bold", None), kept("KeptnameSans-Bold"));
+    assert_eq!(font("KeptnameSans-Bold", Some("9.9")), kept("KeptnameSans-Bold"));
+    assert_eq!(font("KeptnameSans-Bold", Some("1.0")), face);
+    assert_eq!(font("KeptnameSansBold", None), face);
+    assert_eq!(font("keptnamesansbold", None), face);
+    assert_eq!(font("KeptnameNowhere-Bold", None).3, None);
+
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Splitname Display", "Regular", "1.0", "SplitnameSansBold")).unwrap()), 1);
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Splitname Sans", "Bold", "1.0", "SplitnameSans-Heavy")).unwrap()), 1);
+    assert_eq!(font("SplitnameSans-Bold", None), ("Splitname Sans".into(), "Bold".into(), None, Some("SplitnameSans-Bold".into())));
+
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Splitlone Display", "Regular", "1.0", "SplitloneSansBold")).unwrap()), 1);
+    assert_eq!(font("SplitloneSans-Bold", None), ("Splitlone Display".into(), "Regular".into(), None, Some("SplitloneSans-Bold".into())));
+
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Revname Sans", "Bold", "1.0", "RevnameSans-Bold")).unwrap()), 1);
+    assert_eq!(font("RevnameSansBold", None), ("Revname Sans".into(), "Bold".into(), None, Some("RevnameSansBold".into())));
+
+    FontDb::global().add_font(variable_font().unwrap());
+    assert_eq!(font("VaritestSansBold", None), (VARIABLE_FAMILY.into(), "Bold".into(), None, Some("VaritestSansBold".into())));
+    assert_eq!(font("varitestsans-bold", None), (VARIABLE_FAMILY.into(), "Bold".into(), None, None));
+}
+
+#[test]
+fn a_retained_postscript_name_keeps_the_version_of_its_fallback() {
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let db = FontDb::global();
+    let family = "Kept Version Fixture";
+    assert_eq!(db.add_font(named_copy(true, (family, "Regular", "Version 1.000", "KeptVersionDefault")).unwrap()), 1);
+    assert_eq!(db.add_font(named_copy(false, (family, "Regular", "Version 2.000", "KeptVersionOddFace")).unwrap()), 1);
+    assert_eq!(db.face(family, "Regular").unwrap().version, "Version 1.000");
+    let name = "KeptVersion-OddFace";
+    assert_eq!(
+        crate::import::text::document_font_kept(name, None, None),
+        (family.into(), "Regular".into(), Some("Version 2.000".into()), Some(name.into()))
+    );
+    assert_eq!(faces_shown(&[name]), [("KeptVersionOddFace".into(), "Version 2.000".into())]);
+}
+
+/// Type a PostScript program shows in a font no installed face has, whose family and style are
+/// another installed font's, keeps the font's name and is named in a warning with the font it
+/// shows in (#12937).
+#[test]
+fn shown_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning() {
+    use vectorcraft_text::test_fonts::named_copy;
+    assert_eq!(FontDb::global().add_font(named_copy(false, ("Keptshow Sans", "Bold", "1.0", "KeptshowSansBold")).unwrap()), 1);
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+               /KeptshowSans-Bold findfont 12 scalefont setfont 10 20 moveto (Hi) show\nshowpage\n%%EOF\n";
+    let r = import(eps.as_bytes()).unwrap();
+    let mut kept = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            kept.push((t.runs[0].style.font_family.clone(), t.runs[0].style.font_postscript.clone()));
+        }
+    });
+    assert_eq!(kept, [("Keptshow Sans".to_string(), Some("KeptshowSans-Bold".to_string()))]);
+    let note = format!("{}: KeptshowSans-Bold (Keptshow Sans Bold)", vectorcraft_text::OTHER_FACES_NOTE);
+    assert!(r.warnings.contains(&note), "{:?}", r.warnings);
+}
