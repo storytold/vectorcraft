@@ -181,14 +181,16 @@ may still require current-build or platform validation.
 ### Current performance evidence (G15)
 
 - **Current candidate evidence (2026-12-22, 0.28.0 RC20):** the packaged `vectorcraft-cli perf`
-  run at 1,000 synthetic paths meets all ten listed budgets. At 50,000 paths, warm render
-  measurements are 104.13–104.28 ms for fit page (100 ms budget), 102.35–104.78 ms for
-  background pan refresh (100 ms), and 20.36–22.07 ms at 400% zoom (16 ms).
-  In-memory native-format loading takes 332.57–352.37 ms (300 ms). The paired 0.27.0 run
-  measures 99.89, 100.14, 22.26 and 337.33 ms respectively. Both releases exceed some large-document
-  budgets. A second reversed pair reports a busy-machine warning, so its timings are excluded.
-  The listed measurements describe synthetic CPU rendering and format loading. An idle repeat,
-  native input and display timing, and the cause of the large-document budget misses remain open.
+  run at 1,000 synthetic paths meets all ten listed budgets. Across three 50,000-path runs without
+  a busy-machine warning, warm render measurements are 103.69–104.28 ms for fit page (100 ms budget),
+  102.35–106.97 ms for background pan refresh (100 ms), and 20.36–22.36 ms at 400% zoom (16 ms).
+  In-memory native-format loading takes 332.57–361.70 ms (300 ms). Two paired 0.27.0 runs measure
+  99.89–100.60, 98.72–100.14, 21.52–22.26 and 337.33–345.39 ms respectively. The lower-load pair
+  reports about four busy cores out of sixteen for each release. Both releases exceed some
+  large-document budgets. A separate reversed pair reports a busy-machine warning, so its timings
+  are excluded. The listed measurements describe synthetic CPU rendering and format loading.
+  Native input and display timing, independent idle repeats and the cause of the budget misses
+  remain open.
 
 - **Canvas architecture (2026-12-22):** the native active canvas uses a newest-pending render
   worker and reprojects the latest completed image as the view changes. Lightweight frame updates
