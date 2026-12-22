@@ -10,7 +10,9 @@ use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sens
 use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
-use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce};
+use craft::ui::contract::{
+    Animate as _, Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce,
+};
 use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, StyleColor, StyleCx, TypeRole, UiTokens};
@@ -43,6 +45,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
+    let edit = app.session.active().map(|d| (d.uid, d.revision));
     ui.push_id("tool-lines", |ui| {
         KeptLines { common: Common::new(), lists }.show_at(ui, rect);
     });
@@ -52,7 +55,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     }
     for (i, list) in lists.into_iter().enumerate() {
         ui.push_id(("tool-marks", i), |ui| {
-            ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
+            ToolMarks { common: Common::new(), overlays: list, options, edit }.show_at(ui, rect);
         });
     }
     // Over the marks, which run through it.
@@ -182,50 +185,27 @@ fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
     Pos2::new(wanted.x.clamp(rect.min.x, rect.max.x), wanted.y.clamp(rect.min.y, rect.max.y))
 }
 
-/// How long the text caret stays on, and then off, while it blinks (seconds).
-pub(crate) const CARET_BLINK: f64 = 0.53;
-
-/// Whether the text caret shows `elapsed` seconds after it last moved: on for [`CARET_BLINK`],
-/// off as long, and so on (#6406). Without focus the window isn't being typed in, so the caret
-/// stays on.
-pub(crate) fn caret_shown(elapsed: f64, focused: bool) -> bool {
-    !focused || !elapsed.is_finite() || elapsed < 0.0 || ((elapsed / CARET_BLINK).floor() as u64).is_multiple_of(2)
+/// Where the text carets of an overlay list are. The blink starts over when any of it changes (#6406).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CaretPlace {
+    /// [`ToolMarks::edit`].
+    edit: Option<(u64, u64)>,
+    /// Each mark's offset in the text and its top. The other end is left out: the direction tick's depends on the zoom.
+    marks: Vec<(usize, craft_geom::Point)>,
 }
 
-/// `overlays` with the text caret blinking: `caret` (its ends' bits and when it got there) starts
-/// over when the caret moves, and the caret is left out while it is off. Returns the overlays and
-/// the seconds until the caret next turns on or off (None: nothing to blink).
-pub(crate) fn blink_caret(caret: &mut Option<([u64; 4], f64)>, now: f64, focused: bool, mut overlays: Vec<Overlay>) -> (Vec<Overlay>, Option<f64>) {
-    let shown = overlays.iter().find_map(|o| match o {
-        Overlay::TextCaret { a, b, .. } => Some([a.x, a.y, b.x, b.y].map(f64::to_bits)),
-        _ => None,
-    });
-    let Some(at) = shown else {
-        *caret = None;
-        return (overlays, None);
-    };
-    let since = match *caret {
-        Some((was, since)) if was == at => since,
-        _ => now,
-    };
-    *caret = Some((at, since));
-    let elapsed = (now - since).max(0.0);
-    if !caret_shown(elapsed, focused) {
-        overlays.retain(|o| !matches!(o, Overlay::TextCaret { .. }));
+impl CaretPlace {
+    fn of(overlays: &[Overlay], edit: Option<(u64, u64)>) -> Self {
+        let marks = overlays.iter().filter_map(|o| if let Overlay::TextCaret { a, at, .. } = o { Some((*at, *a)) } else { None }).collect();
+        Self { edit, marks }
     }
-    let next = focused.then(|| CARET_BLINK - elapsed % CARET_BLINK);
-    (overlays, next)
 }
 
-/// `overlays` with the text caret on or off as it blinks ([`blink_caret`]), asking for the frame where it next
-/// turns on or off.
-pub(super) fn blinking(caret: &mut Option<([u64; 4], f64)>, ui: &egui::Ui, overlays: Vec<Overlay>) -> Vec<Overlay> {
-    let (now, focused) = ui.input(|i| (i.time, i.focused));
-    let (overlays, toggle) = blink_caret(caret, now, focused, overlays);
-    if let Some(secs) = toggle {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(secs.max(0.01)));
-    }
-    overlays
+/// The place of the text carets in the last pass, and the pass time since which they have been there.
+#[derive(Clone, Default)]
+struct CaretBlink {
+    place: CaretPlace,
+    since: f64,
 }
 
 fn data(c: [u8; 3]) -> DataColor {
@@ -267,6 +247,9 @@ struct ToolMarks<'a> {
     common: Common,
     overlays: &'a [Overlay],
     options: PathOptionsSettings,
+    /// The active document's uid and revision: an edit that leaves the text caret in place, such as a forward
+    /// Delete, starts its blink over too.
+    edit: Option<(u64, u64)>,
 }
 
 impl Component for ToolMarks<'_> {
@@ -298,10 +281,24 @@ impl Component for ToolMarks<'_> {
         Vec2::ZERO
     }
 
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        let place = CaretPlace::of(self.overlays, self.edit);
+        let now = cx.now();
+        let blink = cx.memory::<CaretBlink>();
+        if blink.place != place {
+            *blink = CaretBlink { place, since: now };
+        }
+    }
+
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let _painter = ui.content_painter(cx);
-        paint(&ui.draw(), &space.view, self.overlays, &self.options, cx.style);
+        // The carets blink as the framework's text fields do, which asks for a pass only when they turn on or off. They
+        // stay on without window focus.
+        let is_caret = |o: &Overlay| matches!(o, Overlay::TextCaret { .. });
+        let blinks = self.overlays.iter().any(is_caret) && cx.ctx.input(|i| i.focused);
+        let carets = !blinks || cx.blink(cx.recall::<CaretBlink>().since);
+        paint(&ui.draw(), &space.view, self.overlays.iter().filter(|o| carets || !is_caret(o)), &self.options, cx.style);
         for o in self.overlays {
             if let Overlay::SelectionMarquee { enclosed, pointer, .. } = o {
                 let (current, other) = badge_rule(*enclosed);
@@ -318,7 +315,13 @@ impl Component for ToolMarks<'_> {
 /// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths, outlines and distances are controls
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
-fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
+fn paint<'a>(
+    draw: &Draw<'_>,
+    view: &CanvasView,
+    overlays: impl IntoIterator<Item = &'a Overlay>,
+    options: &PathOptionsSettings,
+    style: &ToolMarksStyle,
+) {
     let mut carets = Vec::new();
     for o in overlays {
         match o {
@@ -337,7 +340,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             Overlay::Line { a, b, color, dashed: false } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
             }
-            Overlay::TextCaret { a, b, dashed } => {
+            Overlay::TextCaret { a, b, dashed, .. } => {
                 if *dashed {
                     let pattern = draw.dashes();
                     let margin = pattern.dash + pattern.gap + draw.width(StrokeWidth::Thick);

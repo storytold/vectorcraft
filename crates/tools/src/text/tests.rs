@@ -689,7 +689,7 @@ fn the_caret_is_an_overlay_of_its_own() {
     let (top, bot) = vectorcraft_text::caret_position(&lay, tool.sel().0);
     let o = tool.overlays(&c);
     let carets: Vec<_> = o.iter().filter(|o| matches!(o, Overlay::TextCaret { .. })).collect();
-    assert_eq!(carets, [&Overlay::TextCaret { a: t.xf * top, b: t.xf * bot, dashed: false }], "{o:?}");
+    assert_eq!(carets, [&Overlay::TextCaret { a: t.xf * top, b: t.xf * bot, dashed: false, at: 0 }], "{o:?}");
     assert!(!o.iter().any(|o| matches!(o, Overlay::Line { color: [0, 0, 0], .. })), "no black line besides it: {o:?}");
     let (a, b) = (t.xf * top.midpoint(bot), {
         let (p, q) = vectorcraft_text::caret_position(&lay, 3);
