@@ -4253,6 +4253,33 @@ fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
 }
 
 #[test]
+fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::circle::ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("From Center") && panel.shows("Round Sizes") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Size:"));
+    panel.click("From Center");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["fromCenter"], json!(true));
+    assert!(panel.shows("Size:"));
+    panel.click("Size:");
+    panel.frame();
+    panel.click("Diameter");
+    assert_eq!(panel.app().session.tool_options()["centerSize"], json!("diameter"));
+    panel.click("Round Sizes");
+    assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+
+    panel.app().select_tool(vectorcraft_tools::addons::trim::ID);
+    panel.frame();
+    assert!(panel.shows("Join") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("From Center") && !panel.shows("Round Sizes"));
+    let join = panel.app().session.tool_options()["join"].as_bool().unwrap();
+    panel.click("Join");
+    assert_eq!(panel.app().session.tool_options()["join"], json!(!join));
+}
+
+#[test]
 fn tool_options_section_follows_the_active_tool_and_the_selection() {
     let mut app = new_app();
     app.select_tool("paintbrush");

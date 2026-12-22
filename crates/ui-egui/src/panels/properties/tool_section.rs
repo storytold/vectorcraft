@@ -110,7 +110,11 @@ fn panel_shows_options(app: &VectorcraftApp) -> bool {
 pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tool = app.session.tool_id();
     super::section(tl!("Tool Options")).show(ui, |ui, _| {
-        if let Some(kind) = LiquifyKind::parse(tool) {
+        if tool == vectorcraft_tools::circle::ID {
+            crate::toolbar::circle_options(app, ui);
+        } else if tool == vectorcraft_tools::addons::trim::ID {
+            crate::toolbar::trim_options(app, ui);
+        } else if let Some(kind) = LiquifyKind::parse(tool) {
             liquify_fields(app, ui, kind);
         } else if SYMBOLISM.contains(&tool) {
             symbolism_fields(app, ui, tool);
