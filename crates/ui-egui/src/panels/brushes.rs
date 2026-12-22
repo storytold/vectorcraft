@@ -629,15 +629,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(sel) => store_selection(app, sel.clone()),
         None => app.ui.brush_selection = None,
     }
-    let sel_brush = selected_brush(app);
-    let highlighted = sel_brush.clone().or_else(|| current.clone());
+    let highlighted = selected_brush(app).or_else(|| current.clone());
     let given = match &multi {
         Some(sel) => keys_of(sel, (uid, reverts)),
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
-    let targets = targets(app, &list, current.as_deref());
+    // The footer acts on the same selection the panel started this pass with.
+    let targets = match &multi {
+        Some(sel) => sel.items.as_slice(),
+        None => highlighted.as_slice(),
+    };
     let (remove, expand) = brush_actions(app);
     let on = FooterOn {
         libraries_open: library_panel::any_open::<BrushLibraries>(&app.ui),
@@ -734,7 +737,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, &targets);
+        run_footer(app, &out, targets);
     }
 }
 
