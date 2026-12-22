@@ -172,9 +172,15 @@ fn turned_on_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
 /// `inst`, with the overrides on them and their strokes at the weights in the art: clip groups and
 /// clip layers left without art to show ([`Node::is_clip_without_art`]) until an override paints
 /// their clipping path, and groups and layers whose own appearance an override paints, which then
-/// paints along their members. `reserve` sets work aside for each of them, as the art has it, before
-/// it is copied. `None` when `reserve` gives `None`: the work ran out.
-pub(crate) fn groups_shown_by_paint(art: &Node, inst: &Node, reserve: impl Fn(&Node) -> Option<()>) -> Option<Vec<Node>> {
+/// paints along their members. `is_empty_clip` tells whether the clip group or clip layer at a path in
+/// `art` is one without art to show. `reserve` sets work aside for each group, as the art has it,
+/// before it is copied. `None` when `reserve` gives `None`: the work ran out.
+pub(crate) fn groups_shown_by_paint(
+    art: &Node,
+    inst: &Node,
+    is_empty_clip: impl Fn(&[u32], &Node) -> bool,
+    reserve: impl Fn(&Node) -> Option<()>,
+) -> Option<Vec<Node>> {
     let mut groups: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
     for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
         if let Some(at) = turned_on_by(art, &o.path) {
@@ -184,10 +190,13 @@ pub(crate) fn groups_shown_by_paint(art: &Node, inst: &Node, reserve: impl Fn(&N
     let mut shown = Vec::new();
     for (at, overrides) in groups {
         let Some(source) = part(art, at) else { continue };
-        let paints = |n: &Node| if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
         // Overrides that only take paint away show nothing.
         let adds_paint = |o: &&SymbolOverride| [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
-        if !overrides.iter().any(adds_paint) || paints(source) {
+        if !overrides.iter().any(adds_paint) {
+            continue;
+        }
+        let paints_already = if source.clips() { !is_empty_clip(at, source) } else { source.appearance.paints_members() };
+        if paints_already {
             continue;
         }
         reserve(source)?;
@@ -197,7 +206,8 @@ pub(crate) fn groups_shown_by_paint(art: &Node, inst: &Node, reserve: impl Fn(&N
                 o.apply(changed, None);
             }
         }
-        if paints(&n) {
+        let paints = if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
+        if paints {
             // The group's own paint draws along the clipping frames in it.
             shown.push(crate::symbols::without_hidden_members(&n, true).unwrap_or(n));
         }

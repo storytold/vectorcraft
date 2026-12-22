@@ -171,6 +171,9 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::shown_art`] has measured, by symbol name and what the paint overrides of the
     /// instances change.
     shown_groups: RefCell<HashMap<(String, crate::symbol_overrides::PaintKey), Option<ArtBox>>>,
+    /// Whether the clip groups and clip layers [`Self::is_empty_clip`] has searched show no art, by
+    /// symbol name and their path in the symbol's art.
+    empty_clips: RefCell<HashMap<String, HashMap<Vec<u32>, bool>>>,
     /// The paint reaches [`Self::whole_art_reach`] has measured, by symbol name.
     whole_reaches: RefCell<HashMap<String, WholeReach>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
@@ -383,6 +386,7 @@ impl Document {
             frames: Cell::new(false),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
+            empty_clips: RefCell::default(),
             whole_reaches: RefCell::default(),
             shown_placements: RefCell::default(),
             reaches: RefCell::default(),
@@ -482,6 +486,8 @@ thread_local! {
     static ART_BOXES_MEASURED: Cell<usize> = const { Cell::new(0) };
     /// How many boxes [`SymbolBoxes::shown_art`] has measured on this thread.
     static SHOWN_ART_MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// How many clip groups [`SymbolBoxes::is_empty_clip`] has searched for art on this thread.
+    static CLIPS_SEARCHED: Cell<usize> = const { Cell::new(0) };
     /// How many symbols' art [`SymbolBoxes::outlines_a_layer`] has walked on this thread.
     static OUTLINED_LAYERS_SOUGHT: Cell<usize> = const { Cell::new(0) };
 }
@@ -813,7 +819,7 @@ impl<'a> SymbolBoxes<'a> {
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let axes = Affine::new([p, q, r, s, 0.0, 0.0]);
         let map = self.slice_map(name, linear);
-        let groups = crate::symbol_overrides::groups_shown_by_paint(self.symbol_art(name)?, inst, |n| self.charge_group(n))?;
+        let groups = self.groups_shown(self.symbol_art(name)?, inst, name)?;
         let mut placed = None;
         for n in &groups {
             placed = craft_geom::union_opt(placed, self.measure_rebuilt(n, map, linear, axes, strokes));
@@ -872,7 +878,7 @@ impl<'a> SymbolBoxes<'a> {
                     let art = Arc::new(Node::group(crate::NodeId(0), groups.into_iter().map(Arc::new).collect()));
                     self.in_art(|| self.with_frames(false, || art_box(&art, &art, self)))
                 };
-                let shown = match crate::symbol_overrides::groups_shown_by_paint(art, inst, |n| self.charge_group(n)) {
+                let shown = match self.groups_shown(art, inst, name) {
                     Some(groups) if groups.is_empty() => None,
                     Some(groups) => measure(groups).map(|b| ArtBox { frame: whole.frame, ..b }),
                     None => Some(self.shown_art_estimate(inst, name, art, whole)),
@@ -883,6 +889,28 @@ impl<'a> SymbolBoxes<'a> {
         };
         self.note(if shown.is_some_and(|b| b.sliced || b.estimated) { Reads::SharedWork } else { Reads::Symbols });
         shown
+    }
+
+    /// The groups in the art `art` of the symbol named `name` that draw only with the paint overrides
+    /// of instance `inst` ([`crate::symbol_overrides::groups_shown_by_paint`]), charged to the measuring
+    /// work. `None` when that runs out.
+    fn groups_shown(&self, art: &Node, inst: &Node, name: &str) -> Option<Vec<Node>> {
+        crate::symbol_overrides::groups_shown_by_paint(art, inst, |path, n| self.is_empty_clip(name, path, n), |n| self.charge_group(n))
+    }
+
+    /// Whether `n`, the clip group or clip layer at `path` in the art of the symbol named `name`,
+    /// shows no art ([`Node::is_clip_without_art`]). Each is searched once, whatever the instances
+    /// paint, so the searches cost no measuring work: the ones overrides show lie apart from each
+    /// other, and together they are searched at most as far as the art goes.
+    fn is_empty_clip(&self, name: &str, path: &[u32], n: &Node) -> bool {
+        if let Some(&empty) = self.empty_clips.borrow().get(name).and_then(|clips| clips.get(path)) {
+            return empty;
+        }
+        #[cfg(test)]
+        CLIPS_SEARCHED.with(|c| c.set(c.get() + 1));
+        let empty = n.is_clip_without_art();
+        self.empty_clips.borrow_mut().entry(name.to_string()).or_default().insert(path.to_vec(), empty);
+        empty
     }
 
     /// A box that holds the groups [`Self::shown_art`] measures without looking for them: the frame
@@ -3586,6 +3614,44 @@ mod tests {
         unpainted.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::None), ..Default::default() }];
         let b = unpainted.visual_bounds_with(&boxes).unwrap();
         assert!(near(b, Rect::new(0.0, 0.0, 10.0, 10.0)), "{b:?}");
+    }
+
+    #[test]
+    fn clip_groups_are_searched_for_art_once_whatever_the_overrides_paint() {
+        let mut d = Document::new(400.0, 200.0);
+        // An empty clip group, one that shows a square, and a hidden square past both.
+        masked_symbol(&mut d);
+        let far = Rect::new(200.0, 0.0, 210.0, 10.0);
+        let mask = Node::path(d.alloc_id(), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let content = rect(&mut d, far, 0.0);
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        let beyond = hidden(rect(&mut d, Rect::new(300.0, 0.0, 310.0, 10.0), 0.0));
+        let art = d.symbols[0].art.children().unwrap().iter().cloned().chain([Arc::new(clip), Arc::new(beyond)]).collect();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(0), art));
+        let mut painted = |path: Vec<u32>, distance| {
+            let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path, fill: Some(contour(distance)), ..Default::default() }];
+            n
+        };
+        let distances = [1.0, 2.0, 3.0, 4.0];
+        let empty = distances.map(|distance| painted(vec![1, 0], distance));
+        let shown = distances.map(|distance| painted(vec![2, 0], distance));
+        let searched = || CLIPS_SEARCHED.with(Cell::get);
+        for work in [Some(MAX_SYMBOL_NODES), None] {
+            let boxes = d.symbol_boxes();
+            boxes.geometric_work.set(work);
+            let before = searched();
+            for n in &empty {
+                n.geometric_bounds_with(&boxes);
+            }
+            assert_eq!(searched() - before, 1, "the empty clip group, with {work:?} work left");
+            for n in &shown {
+                // The clip group draws without the override, so nothing is estimated for it.
+                let b = n.geometric_bounds_with(&boxes).unwrap();
+                assert!(near(b, Rect::new(0.0, 0.0, 210.0, 10.0)), "{b:?} with {work:?} work left");
+            }
+            assert_eq!(searched() - before, 2, "and the one that shows a square, with {work:?} work left");
+        }
     }
 
     #[test]
