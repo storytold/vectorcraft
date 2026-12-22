@@ -5,5 +5,6 @@
 - A style whose brush is in neither the library nor the document is still added. The status bar and the result's `warning` name the missing brush.
 - A style whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush is refused by the save. A document loaded as a library leaves such a brush out.
 - The thumbnails in a library panel draw the library's brushes.
+- A stroke that a Shaper group's edit sets on a hidden edge counts as a use of its brush: `brush.unused` leaves the brush out, renaming or deleting the brush changes the stroke, and a library brush doesn't take the name of a missing brush it uses.
 - These rules are VectorCraft's own.
-- Tests: `tests::stylelib_brushes` in the engine, `a_library_thumbnail_draws_the_librarys_brush` in `crates/ui-egui/src/panels/graphic_styles.rs` and `adding_a_style_without_its_brush_names_the_brush_in_the_status_bar` in `crates/ui-egui/src/panels/tests_style_libraries.rs`.
+- Tests: `tests::stylelib_brushes`, `a_shaper_edit_of_a_hidden_edge_follows_its_brush` and `a_shaper_look_that_never_draws_does_not_use_its_brush` in the engine, `a_library_thumbnail_draws_the_librarys_brush` in `crates/ui-egui/src/panels/graphic_styles.rs` and `adding_a_style_without_its_brush_names_the_brush_in_the_status_bar` in `crates/ui-egui/src/panels/tests_style_libraries.rs`.

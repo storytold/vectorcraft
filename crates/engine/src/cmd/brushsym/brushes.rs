@@ -170,16 +170,19 @@ fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) 
     }
 }
 
-/// The appearance of an object and the separate appearance of its type path, if present.
+/// The appearance of an object, the separate appearance of its type path, and those its Shaper edits
+/// give edges, which a hidden edge takes again when it reappears. A face draws no stroke, so the
+/// strokes in a face's look don't count.
 fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
     };
-    std::iter::once(&*n.appearance).chain(type_path)
+    let edges = n.extras().shaper.iter().flat_map(|spec| spec.edge_looks());
+    std::iter::once(&*n.appearance).chain(type_path).chain(edges)
 }
 
-/// Whether a stroke in `n`, including its type paths and opacity masks, paints with brush `name`.
+/// Whether a stroke in `n`, including its type paths, Shaper edits and opacity masks, paints with brush `name`.
 fn paints_with(n: &Node, name: &str) -> bool {
     let mut hit = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
@@ -188,7 +191,7 @@ fn paints_with(n: &Node, name: &str) -> bool {
     hit
 }
 
-/// Applies [`set_stroke_brush`] to every stroke in `n`, including type paths and opacity masks.
+/// Applies [`set_stroke_brush`] to every stroke in `n`, including type paths, Shaper edits and opacity masks.
 /// Only the objects that hold such a stroke, and those that hold them, are copied.
 fn set_brush_in(n: &mut Node, from: &str, to: Option<&str>) {
     set_stroke_brush(&mut n.appearance.items, from, to);
@@ -196,6 +199,9 @@ fn set_brush_in(n: &mut Node, from: &str, to: Option<&str>) {
         && let Some(appearance) = &mut t.type_path_paint
     {
         set_stroke_brush(&mut appearance.items, from, to);
+    }
+    if let Some(spec) = n.extras_if_any().and_then(|e| e.shaper.as_deref_mut()) {
+        spec.looks_mut().for_each(|look| set_stroke_brush(&mut look.items, from, to));
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && paints_with(&mask.art, from)
@@ -223,8 +229,8 @@ fn brush_art_mut(b: &mut Brush) -> Vec<&mut Node> {
 }
 
 /// Sets brush `to` (`None`: no brush) on every stroke that paints with brush `from`: in the art
-/// (type paths and opacity masks included), symbols, graph designs, pattern tiles and the tiles that pattern
-/// editing's Cancel puts back, graphic styles and the art of the brushes in `lib`.
+/// (type paths, Shaper edits and opacity masks included), symbols, graph designs, pattern tiles and the
+/// tiles that pattern editing's Cancel puts back, graphic styles and the art of the brushes in `lib`.
 fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Option<&str>) {
     let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
@@ -406,7 +412,7 @@ fn stroke_brushes(items: &[AppearanceItem], out: &mut Vec<String>) {
     }
 }
 
-/// Adds the brush names used by strokes in `n`, including type paths and opacity masks, to `out`.
+/// Adds the brush names used by strokes in `n`, including type paths, Shaper edits and opacity masks, to `out`.
 fn art_brushes(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
         for appearance in art_appearances(m) {
@@ -415,9 +421,9 @@ fn art_brushes(n: &Node, out: &mut Vec<String>) {
     });
 }
 
-/// The brushes no stroke paints with. Strokes in the art (type paths and opacity masks included), symbols, graph
-/// designs, pattern tiles and the tiles that pattern editing's Cancel puts back, and graphic styles
-/// count, and so do the strokes in the art of every brush that a counted stroke paints with.
+/// The brushes no stroke paints with. Strokes in the art (type paths, Shaper edits and opacity masks
+/// included), symbols, graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
+/// and graphic styles count, and so do the strokes in the art of every brush that a counted stroke paints with.
 pub(super) fn brush_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let lib = brush::library(d);

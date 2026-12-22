@@ -45,10 +45,7 @@ fn standalone(b: &Brush) -> Option<Brush> {
 
 /// The looks a Shaper group's recipe gives its faces and strokes.
 fn recipe_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
-    n.extras()
-        .shaper
-        .iter()
-        .flat_map(|spec| spec.faces.iter().filter_map(|f| f.paint.as_ref()).chain(spec.edges.iter().filter_map(|e| e.paint.as_ref())))
+    n.extras().shaper.iter().flat_map(|spec| spec.looks())
 }
 
 /// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
@@ -58,8 +55,7 @@ fn unlink_recipe_paints(n: &mut Node) {
             unlink_recipe_paints(Arc::make_mut(&mut mask.art));
         }
         if let Some(spec) = e.shaper.as_deref_mut() {
-            let looks = spec.faces.iter_mut().filter_map(|f| f.paint.as_mut()).chain(spec.edges.iter_mut().filter_map(|e| e.paint.as_mut()));
-            looks.flat_map(|look| look.items.iter_mut()).for_each(|item| unlink_paint(item.paint_mut()));
+            spec.looks_mut().flat_map(|look| look.items.iter_mut()).for_each(|item| unlink_paint(item.paint_mut()));
         }
     }
     for c in n.children_mut().into_iter().flatten() {
@@ -153,7 +149,7 @@ pub(super) struct Brushes {
     /// The brush names the library's styles use.
     lib_used: HashSet<String>,
     /// Brush names referenced by document strokes, including in type paths, opacity masks,
-    /// symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
+    /// Shaper edits, symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
     doc_used: HashSet<String>,
 }
 

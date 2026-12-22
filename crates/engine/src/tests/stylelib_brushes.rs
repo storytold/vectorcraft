@@ -4,7 +4,8 @@
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, DOC_KEY};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeId, OpacityMask};
+use vectorcraft_doc::shaper::EdgeEdit;
+use vectorcraft_doc::{AppearanceItem, Document, NodeId, OpacityMask};
 
 use crate::*;
 
@@ -265,6 +266,41 @@ fn a_numbered_brush_skips_a_missing_name_used_by_text_on_a_path() {
     run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
     assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
     assert!(brush(&target, "Nib 2").is_none());
+}
+
+/// The missing brush a Shaper group's edit names for an edge that no visible piece shows keeps its
+/// name, so the edge isn't drawn with the brush that came in when it reappears.
+#[test]
+fn a_library_brush_does_not_take_a_name_a_hidden_shaper_edge_misses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let square = NodeId(run(&mut target, "shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut target, "shape.rectangle", json!({"x": 70, "y": 20, "width": 100, "height": 100}));
+    let mut look = (*doc(&target).node(square).unwrap().appearance).clone();
+    look.items.iter_mut().for_each(|it| {
+        if let AppearanceItem::Stroke(stroke) = it {
+            stroke.brush = Some("Nib".into());
+        }
+    });
+    assert!(look.stroke().is_some_and(|stroke| stroke.brush.is_some()));
+    let group = NodeId(run(&mut target, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap());
+    let n = std::sync::Arc::make_mut(&mut target.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    n.extras_mut().shaper.as_mut().unwrap().edges.push(EdgeEdit {
+        source: 0,
+        sides: [vec![], vec![]],
+        anchor: craft_geom::Point::new(0.5, 0.5),
+        erase: false,
+        paint: Some(look),
+    });
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib").is_none(), "the hidden edge's missing brush stays missing");
 }
 
 /// A brush the document already has is used as it is, whatever its name there, and a style that

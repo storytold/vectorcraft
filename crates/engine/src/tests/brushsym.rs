@@ -1244,6 +1244,84 @@ fn renaming_and_deleting_a_brush_updates_type_path_strokes() {
     assert_eq!(path_brush(&s), None);
 }
 
+/// The stroke a Shaper group's edit gives an edge that no visible piece shows counts as a use of its
+/// brush, and renaming or deleting the brush changes it there.
+#[test]
+fn a_shaper_edit_of_a_hidden_edge_follows_its_brush() {
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 100.0, 100.0);
+    rect(&mut s, 70.0, 20.0, 100.0, 100.0);
+    let mut look = (*node(&s, square).appearance).clone();
+    let points = json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]});
+    let group = NodeId(s.execute("shaper.scribble", &points).unwrap()["id"].as_u64().unwrap());
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    look.items.iter_mut().for_each(|it| {
+        if let vectorcraft_doc::AppearanceItem::Stroke(stroke) = it {
+            stroke.brush = Some("3 pt. Round".into());
+        }
+    });
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    n.extras_mut().shaper.as_mut().unwrap().edges.push(vectorcraft_doc::shaper::EdgeEdit {
+        source: 0,
+        sides: [vec![], vec![]],
+        anchor: craft_geom::Point::new(0.5, 0.5),
+        erase: false,
+        paint: Some(look),
+    });
+    let edge_brush = |s: &Session| {
+        let n = node(s, group);
+        let look = n.extras().shaper.as_ref().unwrap().edges.last().unwrap().paint.clone().unwrap();
+        look.stroke().unwrap().brush.clone()
+    };
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!(edge_brush(&s).as_deref(), Some("Round Nib"));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(edge_brush(&s), None);
+}
+
+/// The look an edge of a Shaper group had before another brush was applied to it or it was erased, and
+/// a stroke in the look of a face, which draws none, are not uses of their brushes.
+#[test]
+fn a_shaper_look_that_never_draws_does_not_use_its_brush() {
+    use vectorcraft_doc::shaper::{EdgeEdit, FaceEdit, FaceSelector, STROKE_PREFIX};
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 100.0, 100.0);
+    rect(&mut s, 70.0, 20.0, 100.0, 100.0);
+    let mut look = (*node(&s, square).appearance).clone();
+    let points = json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]});
+    let group = NodeId(s.execute("shaper.scribble", &points).unwrap()["id"].as_u64().unwrap());
+    let strokes = |s: &Session| -> Vec<u64> {
+        let n = node(s, group);
+        n.children().unwrap().iter().filter(|c| c.name.as_deref().is_some_and(|name| name.starts_with(STROKE_PREFIX))).map(|c| c.id.0).collect()
+    };
+    let is_unused = |s: &mut Session, brush: &str| unused(s).iter().any(|name| name == brush);
+    let ids = strokes(&s);
+    s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": ids})).unwrap();
+    assert!(!is_unused(&mut s, "3 pt. Round"));
+    let ids = strokes(&s);
+    s.execute("brush.apply", &json!({"name": "6 pt. Flat", "ids": ids})).unwrap();
+    assert!(!is_unused(&mut s, "6 pt. Flat"));
+    assert!(is_unused(&mut s, "3 pt. Round"), "the edge shows its later look");
+
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let anchor = craft_geom::Point::new(0.5, 0.5);
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    let spec = n.extras_if_any().unwrap().shaper.as_mut().unwrap();
+    spec.faces.push(FaceEdit {
+        selector: FaceSelector { sources: vec![], anchor },
+        erase: false,
+        erase_edges: false,
+        paint_source: None,
+        merge: None,
+        paint: Some(look.clone()),
+    });
+    let painted = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look) };
+    spec.edges.push(painted.clone());
+    spec.edges.push(EdgeEdit { erase: true, paint: None, ..painted });
+    assert!(is_unused(&mut s, "3 pt. Round"), "a face draws no stroke, and the edge was erased later");
+}
+
 /// A stroke in the tile that pattern editing's Cancel puts back counts as a use, as `brush.delete`
 /// clears it there.
 #[test]
