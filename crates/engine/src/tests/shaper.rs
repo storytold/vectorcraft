@@ -1,7 +1,7 @@
 use crate::*;
 use craft_geom::{Point, Shape as _};
 use serde_json::json;
-use vectorcraft_doc::shaper::{FILL_PREFIX, SOURCES, STROKE_PREFIX};
+use vectorcraft_doc::shaper::{FILL_PREFIX, FaceEdit, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -805,6 +805,123 @@ fn shaper_joined_outline_keeps_its_stroke_paint_after_source_edits() {
     for id in ids {
         assert_ne!(node(&s, id).appearance.stroke_paint().label(), "#00ff00");
     }
+}
+
+/// The shown face of Shaper Group `g` at a point.
+fn face(s: &Session, g: NodeId, x: f64, y: f64) -> NodeId {
+    node(s, g)
+        .children()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|n| {
+            n.name.as_deref().is_some_and(|n| n.starts_with(FILL_PREFIX))
+                && n.path_data().is_some_and(|p| p.to_bezpath().winding(Point::new(x, y)) != 0)
+        })
+        .unwrap()
+        .id
+}
+fn face_edits(s: &Session, g: NodeId) -> Vec<FaceEdit> {
+    node(s, g).extras().shaper.as_deref().unwrap().faces.clone()
+}
+fn move_source(s: &mut Session, id: NodeId, dx: f64) {
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+}
+
+/// Repainting a merged face after an original shape moved changes the edit each of its parts has, in
+/// one undo step: the parts keep the shape they take their opacity from, also when the file holds a
+/// second edit for each part that lacks it.
+#[test]
+fn shaper_repaint_after_a_source_move_keeps_one_edit_for_each_face() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    s.execute("object.setProps", &json!({"ids": [b.0], "opacity": 50})).unwrap();
+    // The merge starts in the right shape, so the face takes its opacity.
+    let g = scribble(&mut s, &[[125.0, 20.0], [75.0, 35.0], [25.0, 50.0], [75.0, 65.0]]);
+    assert_eq!(face_edits(&s, g).len(), 3);
+    move_source(&mut s, b, 10.0);
+    let before = face_edits(&s, g);
+    let undo = s.doc().unwrap().history.undo.len();
+
+    let merged = face(&s, g, 80.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [merged.0]})).unwrap();
+    let repainted = face_edits(&s, g);
+    assert_eq!(repainted.len(), 3, "{repainted:?}");
+    assert!(repainted.iter().all(|e| e.paint_source == Some(1) && e.merge == before[0].merge && !e.erase), "{repainted:?}");
+    assert_eq!(fill(&s, g, 80.0, 50.0).as_deref(), Some("#00ff00"));
+    assert_eq!(node(&s, face(&s, g, 80.0, 50.0)).opacity, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(face_edits(&s, g), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(face_edits(&s, g), repainted);
+
+    // A file with a second edit for each part, which lacks the paint source.
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+    let spec = n.extras_if_any().unwrap().shaper.as_mut().unwrap();
+    for mut second in repainted {
+        second.selector.anchor.x += 0.01;
+        second.paint_source = None;
+        spec.faces.push(second);
+    }
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(back.layers, s.doc().unwrap().doc.layers);
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(back);
+    assert_eq!(face_edits(&s, g).len(), 6);
+    let merged = face(&s, g, 80.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [merged.0]})).unwrap();
+    let repainted = face_edits(&s, g);
+    assert_eq!(repainted.len(), 6, "{repainted:?}");
+    assert!(repainted.iter().all(|e| e.paint_source == Some(1)), "{repainted:?}");
+    assert_eq!(fill(&s, g, 80.0, 50.0).as_deref(), Some("#ffff00"));
+    assert_eq!(node(&s, face(&s, g, 80.0, 50.0)).opacity, 0.5);
+}
+
+/// A Shaper Group of a wide red bar crossed by a tall one, whose fill is erased → (tall bar, group).
+fn crossed_bars(s: &mut Session) -> (NodeId, NodeId) {
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": []})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 100, "width": 280, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": []})).unwrap();
+    let tall = s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 100, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    (NodeId(tall), scribble(s, &[[120.0, 60.0], [180.0, 70.0], [130.0, 80.0], [170.0, 90.0]]))
+}
+
+/// A repaint keeps the edit of a hidden face that applies to the painted one only as the nearest: the
+/// hidden face shows its own paint again when it reappears.
+#[test]
+fn shaper_repaint_keeps_the_paint_of_a_hidden_face_with_the_same_sources() {
+    let mut s = session();
+    let (tall, g) = crossed_bars(&mut s);
+    let right = face(&s, g, 240.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [right.0]})).unwrap();
+    // The tall bar covers the right part, and the left part is the only face of the wide bar alone.
+    move_source(&mut s, tall, 90.0);
+    let left = face(&s, g, 50.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [left.0]})).unwrap();
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    move_source(&mut s, tall, -90.0);
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    assert_eq!(fill(&s, g, 240.0, 150.0).as_deref(), Some("#00ff00"));
+}
+
+/// Two faces that a source move joins keep their own edits through a repaint of the joined face: when
+/// they separate again, the erased one is still erased.
+#[test]
+fn shaper_repaint_of_joined_faces_keeps_an_erased_face_erased() {
+    let mut s = session();
+    let (tall, _) = crossed_bars(&mut s);
+    let g = scribble(&mut s, &[[20.0, 120.0], [80.0, 130.0], [30.0, 150.0], [70.0, 180.0]]);
+    let right = face(&s, g, 240.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [right.0]})).unwrap();
+    move_source(&mut s, tall, 200.0);
+    let joined = face(&s, g, 50.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [joined.0]})).unwrap();
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    move_source(&mut s, tall, -200.0);
+    assert_eq!(fill(&s, g, 50.0, 150.0), None);
+    assert_eq!(fill(&s, g, 240.0, 150.0).as_deref(), Some("#ffff00"));
 }
 
 fn source_ids(s: &Session, g: NodeId) -> Vec<NodeId> {
