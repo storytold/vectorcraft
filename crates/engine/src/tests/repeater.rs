@@ -1819,6 +1819,121 @@ fn a_zero_width_collapses_a_grid_repeater_boundary_instead_of_keeping_its_copies
 }
 
 #[test]
+fn widening_a_horizontal_line_group_resizes_only_the_hidden_repeater_boundary() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let (boundary, _) = shapes(&mut s);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": false})).unwrap());
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 20, "y1": 50, "x2": 40, "y2": 50})).unwrap());
+    let group = id_of(&s.execute("object.group", &json!({"ids": [repeater.0, line.0]})).unwrap());
+    s.execute("object.hide", &json!({"ids": [repeater.0]})).unwrap();
+    select(&mut s, &[group]);
+
+    let repeater_size = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(repeater).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("a Repeater") };
+        let width = doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        ((grid.extent_w, grid.extent_h), width)
+    };
+    let (cells, width) = repeater_size(&s);
+
+    s.execute("object.setBounds", &json!({"width": 40, "basis": "page", "repeaterExtent": true})).unwrap();
+
+    let (resized_cells, resized_width) = repeater_size(&s);
+    assert_eq!(resized_cells, cells);
+    assert!(resized_width > width);
+}
+
+#[test]
+fn zero_box_width_scales_a_turned_grid_repeater_whole() {
+    let resize = |angle, extent: Option<bool>, replay| {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": false})).unwrap();
+        s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+
+        let mut params = json!({"width": 0, "basis": "box"});
+        if let Some(extent) = extent {
+            params["repeaterExtent"] = json!(extent);
+        }
+        if replay {
+            s.replay("object.setBounds", &params).unwrap();
+        } else {
+            s.execute("object.setBounds", &params).unwrap();
+            if extent.is_none() {
+                assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
+            }
+        }
+
+        let st = s.doc().unwrap();
+        let Some(LastTransform::Matrix(_, options)) = &st.last_transform else { panic!("no transform to repeat") };
+        assert_ne!(options["repeaterExtent"], json!(true));
+        let bounds = st.doc.node(boundary).unwrap().geometric_bounds().unwrap();
+        let (cell_w, cell_h, _) = cells_and_copies(&mut s);
+        (bounds, cell_w, cell_h)
+    };
+
+    for angle in [15, 30, 75] {
+        let whole = resize(angle, Some(false), false);
+        assert_eq!(resize(angle, None, false), whole, "preference on at angle {angle}");
+        assert_eq!(resize(angle, Some(true), false), whole, "angle {angle}");
+        assert_eq!(resize(angle, Some(true), true), whole, "replay with the option at angle {angle}");
+        assert_eq!(resize(angle, None, true), whole, "replay without the option at angle {angle}");
+    }
+}
+
+#[test]
+fn zero_width_preview_commits_the_same_grid_repeater_as_scaling_it_whole() {
+    let preview_and_commit = |params: Value| {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": false})).unwrap();
+
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.setBounds", &params).unwrap();
+        s.commit_interaction().unwrap();
+
+        let bounds = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+        let (cell_w, cell_h, _) = cells_and_copies(&mut s);
+        (bounds, cell_w, cell_h)
+    };
+
+    let params = json!({"width": 0, "basis": "page"});
+    let with_preference = preview_and_commit(params.clone());
+    let mut whole = params;
+    whole["repeaterExtent"] = json!(false);
+    assert_eq!(with_preference, preview_and_commit(whole));
+}
+
+#[test]
+fn proportional_bounds_preview_keeps_repeater_cells_when_width_overrides_zero_height() {
+    let resize = |preview| {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": true})).unwrap();
+        let (w, h, _) = cells_and_copies(&mut s);
+        let params = json!({"width": 50, "height": 0, "proportional": true, "basis": "page", "repeaterExtent": true});
+
+        if preview {
+            s.begin_interaction("Transform").unwrap();
+            s.preview("object.setBounds", &params).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("object.setBounds", &params).unwrap();
+        }
+
+        let (cell_w, cell_h, _) = cells_and_copies(&mut s);
+        assert_eq!((cell_w, cell_h), (w, h));
+        s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap()
+    };
+
+    assert_eq!(resize(true), resize(false));
+}
+
+#[test]
 fn reflected_preview_bounds_keep_the_same_fit_with_repeater_extent_on_or_off() {
     let preview = |changes_count| {
         let mut s = session();

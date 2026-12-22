@@ -29,7 +29,8 @@ pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
             s.note_journal("repeaterExtent", json!(true));
         }
     }
-    apply_bounds_transform(s, fit.ids, fit.xf, p, fit.anchors, warns_on_snap(p))
+    let apply_params = bounds_apply_params(s, p, fit.sizing.as_ref());
+    apply_bounds_transform(s, fit.ids, fit.xf, &apply_params, fit.anchors, warns_on_snap(p))
 }
 
 /// What `object.setBounds` does with its values ([`bounds_transform`]).
@@ -42,6 +43,7 @@ struct Bounds {
 
 /// The sizes used by the fit, before pixel snapping.
 struct BoundsSize {
+    /// The measured box in the sizing basis used to resolve the request.
     frame: Rect,
     requested: [f64; 2],
     target: [f64; 2],
@@ -64,6 +66,8 @@ impl BoundsSize {
 /// applies that minimum only to nonnegative scales. `None` with anchors selected with
 /// Direct Selection. An invalid fit is an error, so the preview cannot retry with a smaller
 /// minimum. The rewrite keeps whether the preview should report pixel alignment.
+/// A request that collapses a measured side after resolving proportional sizing scales the whole
+/// Repeater even when the preview clamps the scale.
 pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<(String, Value, bool)>> {
     if cmd != "object.setBounds" {
         return Ok(None);
@@ -84,7 +88,10 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     if fit.anchors {
         return Ok(None);
     }
-    let mut p = params.as_object().cloned().unwrap_or_default();
+    let mut p = match bounds_apply_params(s, params, fit.sizing.as_ref()).into_owned() {
+        Value::Object(p) => p,
+        _ => Default::default(),
+    };
     for k in ["x", "y", "width", "height", "reference", "proportional", "basis", "origin", "clampPreview"] {
         p.remove(k);
     }
@@ -123,7 +130,8 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 /// and keep the reflection.
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
-    let Some(BoundsSize { frame, requested, target, grid_offset }) = first.sizing else { return Ok(first) };
+    let Some(sizing) = first.sizing.as_ref() else { return Ok(first) };
+    let BoundsSize { frame, requested, target, grid_offset } = *sizing;
     if !transforms_objects(p) {
         return Ok(first);
     }
@@ -138,11 +146,12 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let page = page_basis(p)?;
+    let snap_params = bounds_apply_params(s, p, Some(sizing));
     let snapped = |xf, required_partners| {
         if first.anchors {
-            snapped_anchor_box(s, p, xf, required_partners)
+            snapped_anchor_box(s, &snap_params, xf, required_partners)
         } else {
-            snapped_box(s, p, &first.ids, &paths, xf, page, required_partners)
+            snapped_box(s, &snap_params, &first.ids, &paths, xf, page, required_partners)
         }
     };
     let Some(b) = snapped(first.xf, (!aligned).then_some(&aligned_members)) else { return Ok(first) };
@@ -433,7 +442,7 @@ fn fitted_size(
     // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
     // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
     // each scale tried instead (below).
-    let options = Scaling { repeater_extent: repeater_extent(s, p), ..scaling_options(s, p) };
+    let options = Scaling { repeater_extent: !collapses_side(v, requested) && repeater_extent(s, p), ..scaling_options(s, p) };
     // An unclipped Grid Repeater that resizes only its boundary changes drawn size in whole-copy
     // steps. Both fits can keep a larger boundary that draws the same oversized box. Only a
     // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
@@ -1176,6 +1185,20 @@ fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
         }
     }
     [w, h]
+}
+
+/// Whether the requested size reduces a nonzero measured side to zero.
+fn collapses_side(frame: Rect, [width, height]: [f64; 2]) -> bool {
+    (width == 0.0 && frame.width() != 0.0) || (height == 0.0 && frame.height() != 0.0)
+}
+
+/// Use the requested size because rounding or preview clamping can make a collapse look like a stretch.
+fn bounds_apply_params<'a>(s: &Session, p: &'a Value, sizing: Option<&BoundsSize>) -> Cow<'a, Value> {
+    let mut params = Cow::Borrowed(p);
+    if sizing.is_some_and(|size| collapses_side(size.frame, size.requested)) && repeater_extent(s, p) {
+        params.to_mut()["repeaterExtent"] = json!(false);
+    }
+    params
 }
 
 /// Whether `object.setBounds` params `p` give a number for `key`. A missing key and null are omitted.
