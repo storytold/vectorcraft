@@ -15,7 +15,12 @@ pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<boo
 /// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     if super::labels::flips_label(id) {
-        return None;
+        return if app.session.prefs.menu_toggle_checkmarks {
+            // The Show Slices label describes visibility; the command's own toggle state describes hiding.
+            super::labels::flip_state(app, id).map(|state| if id == "view.slices.hide" { !state } else { state })
+        } else {
+            None
+        };
     }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");

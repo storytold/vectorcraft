@@ -1311,6 +1311,8 @@ fn options() -> Options {
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
             Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
         ];
+        // Keep room for the set actions and the three editable binding rows when the dialog first opens.
+        o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
         o.accept = Some(Box::new(accept));
         o.import_formats = vec![Format::new("kys", "Shortcut set", &["kys"]), Format::new("json", "VectorCraft shortcut set", &["json"])];
@@ -2763,10 +2765,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_dialog_opens_with_only_tools_and_menu_commands() {
-        use egui::accesskit::Role;
-
+    fn shortcut_dialog_frame(configure: impl FnOnce(&mut VectorcraftApp)) -> egui::FullOutput {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         let ctx = app.ui_ctx.clone().unwrap();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
@@ -2775,10 +2774,18 @@ mod tests {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
         open(&mut app);
+        configure(&mut app);
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        crate::testing::app_frame(&mut app, &ctx, raw())
+    }
+
+    #[test]
+    fn the_dialog_opens_with_only_tools_and_menu_commands() {
+        use egui::accesskit::Role;
+
+        let output = shortcut_dialog_frame(|_| {});
         let painted = crate::tests_labels::shapes_text(&output);
         assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
         assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
@@ -2790,6 +2797,60 @@ mod tests {
             .filter_map(|child| nodes.iter().find(|(id, n)| id == child && n.role() == Role::Tab).and_then(|(_, n)| n.label()))
             .collect();
         assert_eq!(labels, ["Tools", "Menu Commands"]);
+    }
+
+    #[test]
+    fn the_dialog_opens_at_a_compact_size() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|_| {}).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let bounds = nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Keyboard Shortcuts"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Keyboard Shortcuts dialog bounds");
+        assert!((880.0..=920.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+        assert!((680.0..=720.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+        let import = nodes.iter().find(|(_, n)| n.label() == Some("Import…")).and_then(|(_, n)| n.bounds()).expect("Import button");
+        assert!(import.x1 > import.x0 && import.y1 > import.y0, "{import:?}");
+        assert!(import.x0 >= bounds.x0 && import.y0 >= bounds.y0 && import.x1 <= bounds.x1 && import.y1 <= bounds.y1, "{import:?} in {bounds:?}");
+    }
+
+    #[test]
+    fn the_compact_dialog_keeps_all_binding_controls_in_view() {
+        use egui::accesskit::Role;
+
+        let nodes = shortcut_dialog_frame(|app| {
+            let mut overrides = Overrides::new();
+            let keys = ["Ctrl+Alt+Shift+PageUp", "Ctrl+Alt+Shift+PageDown", "Ctrl+Alt+Shift+End"].into_iter().map(str::to_owned).collect();
+            assert!(overrides.insert(stored_key("edit.duplicate"), keys));
+            app.ui.shortcut_sets.store(overrides, &BUILTINS, CUSTOM).unwrap();
+            use_active_set(app);
+            app.shortcuts_dialog.as_mut().unwrap().state.select(&command_of("edit.duplicate"));
+        })
+        .platform_output
+        .accesskit_update
+        .expect("dialog access tree")
+        .nodes;
+        let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).unwrap();
+        let controls: Vec<_> = nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let label = n.label()?;
+                (label.starts_with("Remove ") && label.ends_with(" from Duplicate")
+                    || label.starts_with("Replace ") && label.ends_with(" for Duplicate")
+                    || label.starts_with("New shortcut: ")
+                    || label == "Assign")
+                    .then(|| (label, n.bounds().unwrap()))
+            })
+            .collect();
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Replace ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.iter().filter(|(label, _)| label.starts_with("Remove ")).count(), 3, "{controls:?}");
+        assert_eq!(controls.len(), 8, "{controls:?}");
+        for (label, bounds) in controls {
+            assert!(bounds.x1 - bounds.x0 >= 16.0 && bounds.x0 >= dialog.x0 && bounds.x1 <= dialog.x1, "{label}: {bounds:?} in {dialog:?}");
+            assert!(bounds.y1 - bounds.y0 >= 16.0 && bounds.y0 >= dialog.y0 && bounds.y1 <= dialog.y1, "{label}: {bounds:?} in {dialog:?}");
+        }
     }
 
     /// The Tools tab lists the Tools panel's tools, each once, and none of the tools scoped to a workspace's dialog,
