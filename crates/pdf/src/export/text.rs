@@ -221,7 +221,8 @@ impl Exporter<'_> {
     }
 
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
-    /// `tb`: their bounds). Strokes take every stroke option, as on paths.
+    /// `tb`: their bounds). Strokes take every stroke option, as on paths, and one without a paint
+    /// draws nothing, not even its brush art.
     #[allow(clippy::too_many_arguments)]
     fn text_items(
         &mut self,
@@ -254,7 +255,7 @@ impl Exporter<'_> {
                         }
                     });
                 }
-                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 => {
+                AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
                     let overprint = PaintOverprint::Object(st.overprint);
                     self.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb, overprint, None);
                 }
