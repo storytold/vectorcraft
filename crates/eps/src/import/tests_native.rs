@@ -9976,8 +9976,9 @@ fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its
 }
 
 /// In the layers, type from the text document made a clipping mask (a clipping group with no
-/// clipping path, the type last) clips the group's art as the page draws it: the type comes in as
-/// the group's clipping path, editable, and the art doesn't paint past it.
+/// clipping path, the type last, or last in a group of its own) clips the group's art as the page
+/// draws it: the type comes in as the group's clipping path, editable, and the art doesn't paint
+/// past it.
 #[test]
 fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_bounds};
@@ -9997,18 +9998,24 @@ fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
         NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame: Box::default() },
     );
     let (_, page) = drawn_envelope(&flat);
-    let clipped = format!("q\n0 0 1 0 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf\n{}Q\n", text_object(0));
-    let art = native_with_text(&layer("Art", true, &clipped), &doc);
-    let r = import(&eps(&page, &art)).unwrap();
-    // The layers are used, none of their art replaced with the page's (the note on how the type
-    // differs from the page is about the edges of its glyphs).
-    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
-    assert!(!r.warnings.iter().any(|w| w.contains("came in as its art") || w.contains("weren't read")), "{:?}", r.warnings);
-    let children = r.document.layers[0].children().unwrap();
-    let [group] = children.as_slice() else { panic!("{children:#?}") };
-    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("not clipped: {group:#?}") };
-    let (NodeKind::Text(t), NodeKind::Path { .. }) = (&children[0].kind, &children[1].kind) else { panic!("{children:#?}") };
-    assert_eq!(t.plain_text(), "FLUX");
+    let text = text_object(0);
+    // The type directly in the clipping group, tagged, and in a group of its own that is tagged.
+    for (typed, tag) in [(format!("{text}/Kind (type) XT\n"), "type"), (format!("u\nH\n{text}U\n/Kind (group) XT\n"), "group")] {
+        let clipped = format!("q\n0 0 1 0 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf\n{typed}Q\n");
+        let art = native_with_text(&layer("Art", true, &clipped), &doc);
+        let r = import(&eps(&page, &art)).unwrap();
+        // The layers are used, none of their art replaced with the page's (the note on how the type
+        // differs from the page is about the edges of its glyphs).
+        assert_eq!(names(&r.document), ["Art"], "{typed}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("came in as its art") || w.contains("weren't read")), "{typed}: {:?}", r.warnings);
+        let children = r.document.layers[0].children().unwrap();
+        let [group] = children.as_slice() else { panic!("{typed}: {children:#?}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{typed}: not clipped: {group:#?}") };
+        let (NodeKind::Text(t), NodeKind::Path { .. }) = (&children[0].kind, &children[1].kind) else { panic!("{typed}: {children:#?}") };
+        assert_eq!(t.plain_text(), "FLUX", "{typed}");
+        let data = children[0].extras().attrs.as_ref().map(|a| a.data.clone());
+        assert_eq!(data, Some(vec![("Kind".to_string(), tag.to_string())]), "{typed}");
+    }
 }
 
 /// Type made a clipping mask in an envelope's contents (a clipping group with no clipping path, the

@@ -1,5 +1,5 @@
 use super::document::slot_of;
-use super::ops::{paints_apart, path_rule};
+use super::ops::{paints_apart, path_rule, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -154,12 +154,19 @@ impl<'a> Reader<'a> {
         // A clipping group (`q` … `Q`) with no clipping path whose last object is type: that type is
         // its clipping path, as Illustrator writes a clipping mask of type made from the text
         // document (`/AI11Text`), which has no `W`. The slot is filled later ([`clip_by_type`]).
-        let type_clip = match kids.last() {
-            Some(last) if matches!(kind, Kind::Clip) && clips.is_empty() && !super::is_look_slot(last.name.as_deref()) => {
-                slot_of(last.name.as_deref()).map(|_| last.id)
+        // Type alone in a group (`q … u /AI11Text … U Q`) takes that group's place, as a clipping
+        // path alone in one does.
+        let mut type_clip = None;
+        if matches!(kind, Kind::Clip)
+            && clips.is_empty()
+            && let Some(last) = kids.last_mut()
+        {
+            if let Some(slot) = self.ungrouped_type(last) {
+                *last = slot;
             }
-            _ => None,
-        };
+            type_clip = is_type_slot(last).then_some(last.id);
+        }
+        let type_alone = matches!(kind, Kind::Group) && matches!(kids.as_slice(), [n] if is_type_slot(n) || self.type_groups.contains(&n.id));
         // A compound path of clipping paths clips its clipping group.
         let clipping = matches!(kind, Kind::Compound) && !clips.is_empty();
         self.group_ended = !matches!(kind, Kind::Compound);
@@ -208,6 +215,9 @@ impl<'a> Reader<'a> {
         if let Some(slot) = type_clip {
             self.type_clips.insert(node.id, slot);
         }
+        if type_alone {
+            self.type_groups.insert(node.id);
+        }
         if compound_members {
             self.compound_groups.insert(node.id);
         }
@@ -224,6 +234,82 @@ impl<'a> Reader<'a> {
             self.add(p, opened_hidden || hidden)?;
         }
         Ok(())
+    }
+
+    /// The text slot that is alone in `group`, a group of [`Reader::type_groups`], or in groups nested
+    /// in it, with what was written for those groups: their visibility, lock, transparency, opacity
+    /// mask, text wrap and attributes, and a group's name where the type has none. `None` when
+    /// `group` isn't such a group, or when a group has an appearance or there is more than one
+    /// opacity mask, which the type alone can't have.
+    fn ungrouped_type(&mut self, group: &Node) -> Option<Node> {
+        let mut groups = vec![];
+        let mut slot = group;
+        while self.type_groups.contains(&slot.id) {
+            if !slot.appearance.items.is_empty() || !slot.appearance.effects.is_empty() {
+                return None;
+            }
+            groups.push(slot);
+            let [only] = slot.children()?.as_slice() else { return None };
+            slot = only;
+        }
+        if groups.is_empty() || !is_type_slot(slot) {
+            return None;
+        }
+        if groups.iter().chain([&slot]).filter(|n| n.extras().mask.is_some()).count() > 1 {
+            return None;
+        }
+        let mut slot = slot.clone();
+        // From the innermost group out.
+        for g in groups.into_iter().rev() {
+            slot.visible &= g.visible;
+            slot.locked |= g.locked;
+            slot.opacity *= g.opacity;
+            // Type has one blending mode: that of a group that blends or is isolated takes the place of
+            // its own.
+            if g.blend != BlendMode::Normal || g.isolate {
+                slot.blend = g.blend;
+            }
+            // Knockout Group is left: it is between a group's objects, and there is one.
+            slot.isolate |= g.isolate;
+            slot.knockout_shape |= g.knockout_shape;
+            let of = g.extras();
+            if let Some(mask) = &of.mask {
+                slot.extras_mut().mask = Some(mask.clone());
+            }
+            if let Some(wrap) = of.wrap {
+                slot.extras_mut().wrap = Some(wrap);
+            }
+            // The type's URL stays, and both objects' tags.
+            if of.attrs.is_some() {
+                let own = slot.clone();
+                slot.extras_mut().attrs = of.attrs.clone();
+                take_attributes(&mut slot, &own);
+            }
+            if let Some(name) = &g.name {
+                self.slot_names.entry(slot.id).or_insert_with(|| name.clone());
+            }
+            if self.hidden_ids.contains(&g.id) {
+                self.hidden_ids.insert(slot.id);
+            }
+            self.type_groups.remove(&g.id);
+            self.ungrouped.insert(g.id, slot.id);
+        }
+        Some(slot)
+    }
+
+    /// Make the XML ids and the asset members that name a group whose type took its place
+    /// ([`Self::ungrouped_type`]) name that type.
+    pub(super) fn name_ungrouped_type(&mut self) {
+        if self.ungrouped.is_empty() {
+            return;
+        }
+        let renamed = |id: &mut NodeId| {
+            if let Some(slot) = self.ungrouped.get(id) {
+                *id = *slot;
+            }
+        };
+        self.xml_ids.values_mut().flatten().for_each(renamed);
+        self.assets.members_mut().for_each(renamed);
     }
 
     /// Is the innermost open frame a compound path (`*u`), or a group in one with only groups between them?
@@ -1157,6 +1243,12 @@ impl Reader<'_> {
             self.warn(FRAME_TRANSPARENCY);
         }
     }
+}
+
+/// Is `n` the slot of type that the file's art holds (not of type that a look draws)?
+fn is_type_slot(n: &Node) -> bool {
+    let name = n.name.as_deref();
+    slot_of(name).is_some() && !super::is_look_slot(name)
 }
 
 /// Does `node` hold a text slot?
