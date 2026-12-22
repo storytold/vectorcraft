@@ -783,11 +783,12 @@ mod tests {
             Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: larger }),
             Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf }),
         ];
-        assert!(d.symbol_slice_map("Panel", xf).is_some());
-        assert!(d.symbol_slice_map("Panel", larger).is_some());
+        let sliced = |d: &Document, nodes: &[Node], m: Affine| {
+            [(&nodes[0], larger), (&nodes[1], xf)].map(|(n, xf)| d.symbol_slice_map(shows(n), m * xf).is_some())
+        };
+        assert_eq!(sliced(&d, &nodes, Affine::IDENTITY), [true, true], "before");
         fit(&mut d, &mut nodes, m);
-        assert!(d.symbol_slice_map(shows(&nodes[0]), m * larger).is_some());
-        assert!(d.symbol_slice_map(shows(&nodes[1]), m * xf).is_some());
+        assert_eq!(sliced(&d, &nodes, m), [true, true], "after");
     }
 
     /// Only copies beyond the first for a symbol count toward the additional art limit.
@@ -1061,7 +1062,7 @@ mod tests {
         let m = Affine::scale_non_uniform(2.0, 3.0);
         fit(&mut d, &mut nodes, m);
         assert_eq!(names(&d), ["Panel"]);
-        assert!(nodes.iter().all(|n| shows(n) == "Panel"));
+        assert_eq!(nodes.iter().filter(|n| shows(n) == "Panel").count(), MAX_ORIENTATIONS + 2);
         assert!(d.symbol_slice_map("Panel", m).is_none());
     }
 
@@ -1081,7 +1082,7 @@ mod tests {
         let mut all = names(&d);
         all.sort_unstable();
         assert_eq!(all, ["Outer", "Panel"]);
-        assert!(nodes.iter().all(|n| shows(n) == "Outer"));
+        assert_eq!(nodes.iter().filter(|n| shows(n) == "Outer").count(), MAX_ORIENTATIONS + 10);
         assert_eq!(shows(art(&d, "Outer")), "Panel");
     }
 
@@ -1098,7 +1099,8 @@ mod tests {
             .collect();
         let e = super::fit(&mut d, &mut nodes, Affine::scale_non_uniform(2.0, 3.0), "object.expand").unwrap_err();
         assert!(e.to_string().contains("9-slice"), "{e}");
-        assert!(names(&d) == ["Panel"] && nodes.iter().all(|n| shows(n) == "Panel"));
+        assert_eq!(names(&d), ["Panel"]);
+        assert_eq!(nodes.iter().filter(|n| shows(n) == "Panel").count(), MAX_ORIENTATIONS + 2);
         fit(&mut d, &mut nodes, Affine::scale(2.0));
         assert!(names(&d) == ["Panel"] && d.symbol_slice_map("Panel", Affine::scale(2.0)).is_none());
     }
