@@ -7,8 +7,8 @@
 //!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one runs along itself and back as a
 //!   closed one; a key that is a single point takes the other key's open or closed state. The
 //!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
-//!   and between two keys of one subpath each, width profiles and pen recordings follow the
-//!   anchors.
+//!   and width profiles and pen recordings follow the anchors between an open key and a closed
+//!   key with one subpath each.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
@@ -951,18 +951,23 @@ fn appearance_stacks_match(a: &Appearance, b: &Appearance) -> bool {
         })
 }
 
-fn prepare_appearance_profiles(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> Vec<Option<PreparedProfile>> {
+/// Prepare profiles by row for matching stacks and for the top stroke pair otherwise.
+fn prepare_appearance_profiles(
+    a: &Appearance,
+    b: &Appearance,
+    prepare: impl Fn(&StrokeLayer, &StrokeLayer) -> Option<PreparedProfile>,
+) -> Vec<Option<PreparedProfile>> {
     if appearance_stacks_match(a, b) {
         a.items
             .iter()
             .zip(&b.items)
             .map(|(x, y)| match (x, y) {
-                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => prepare_stroke_profile(x, y, closure),
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => prepare(x, y),
                 _ => None,
             })
             .collect()
     } else if let (Some(x), Some(y)) = (a.stroke(), b.stroke()) {
-        vec![prepare_stroke_profile(x, y, closure)]
+        vec![prepare(x, y)]
     } else {
         vec![]
     }
@@ -1842,11 +1847,15 @@ fn fit_fraction(p: f64, fractions: Option<FractionMap<'_>>) -> f64 {
 /// Move the width points between corresponding anchors and preserve a smooth seam.
 fn move_width_samples(s: &mut StrokeLayer, move_fraction: impl Fn(f64) -> f64) {
     if let Some(p) = &mut s.profile {
-        let smooth = p.smooth_seam();
-        p.points.iter_mut().for_each(|q| q.0 = move_fraction(q.0));
-        if smooth {
-            WidthProfile::snap_seam(&mut p.points);
-        }
+        move_profile_samples(p, move_fraction);
+    }
+}
+
+fn move_profile_samples(p: &mut WidthProfile, move_fraction: impl Fn(f64) -> f64) {
+    let smooth = p.smooth_seam();
+    p.points.iter_mut().for_each(|q| q.0 = move_fraction(q.0));
+    if smooth {
+        WidthProfile::snap_seam(&mut p.points);
     }
 }
 
@@ -1877,55 +1886,76 @@ fn pen_samples_at_anchors(points: &[(f64, f64)], anchors: &[f64], read: impl Fn(
     Some(out)
 }
 
-/// Sample the closed profile at the open profile's knots, in closed contour coordinates.
-fn sample_width_at_open_knots(closed: &mut WidthProfile, open: &WidthProfile, from: &[f64], to: &[f64]) {
-    let Some(budget) = MAX_BLEND_PROFILE_POINTS.checked_sub(closed.points.len()).filter(|&n| n > 0) else { return };
-    let mut added: Vec<(f64, f64, f64)> = Vec::new();
-    for &(p, _, _) in &open.points {
-        if !off_seam_places(p) {
-            continue;
-        }
-        let p = map_fraction(p, to, from);
-        let i = closed.points.partition_point(|q| q.0 < p - 1e-9);
-        if !off_seam_places(p) || closed.points.get(i).is_some_and(|q| q.0 <= p + 1e-9) || added.iter().any(|&(at, _, _)| (at - p).abs() <= 1e-9) {
-            continue;
-        }
-        if added.len() == budget {
-            return;
-        }
-        let (l, r) = closed.at(p);
-        added.push((p, l, r));
+/// Prepare a blended row in folded coordinates, reading the closed widths from its own contour.
+fn prepare_fold_profile(open: &StrokeLayer, closed: &StrokeLayer, closed_side: Side, (from, to): FractionMap<'_>) -> Option<PreparedProfile> {
+    if (open.profile.is_none() && closed.profile.is_none()) || painted_against_none(source_paint(open), source_paint(closed), 0.5).is_some() {
+        return None;
     }
-    if !added.is_empty() {
-        let smooth = closed.smooth_seam();
-        closed.points.extend(added);
-        closed.points.sort_by(|p, q| p.0.total_cmp(&q.0));
-        if smooth {
-            WidthProfile::snap_seam(&mut closed.points);
+    let source = closed.profile.as_ref().map(|p| p.shifted_by(closed.profile_start_norm()));
+    let moved = source.clone().map(|mut p| {
+        move_profile_samples(&mut p, |f| prepare_fraction(f, from, to));
+        p
+    });
+    let open = open.profile.as_ref();
+    let ordered = |open, closed| if closed_side == Side::B { (open, closed) } else { (closed, open) };
+    let (a, b) = ordered(open, moved.as_ref());
+    let mut profile = PreparedProfile::new(a, b, Some(MAX_BLEND_PROFILE_POINTS));
+    let read_closed = |f| source.as_ref().map_or((1.0, 1.0), |p| p.at(f));
+    if let Some(moved) = &moved {
+        for sample in &mut profile.samples {
+            let p = sample.p;
+            let i = moved.points.partition_point(|q| q.0 < p - 1e-12);
+            if moved.points.get(i).is_some_and(|q| q.0 <= p + 1e-12) {
+                continue;
+            }
+            let at = if off_seam_places(p) { map_fraction(undo_fraction_inset(p), to, from) } else { p };
+            match closed_side {
+                Side::A => sample.a = read_closed(at),
+                Side::B => sample.b = read_closed(at),
+            }
         }
     }
+    let read_open = |f| open.map_or((1.0, 1.0), |p| p.at(f));
+    add_fold_profile_anchors(&mut profile.samples, (from, to), |p, source_at| {
+        let (open, closed) = (read_open(p), read_closed(source_at));
+        let (a, b) = if closed_side == Side::B { (open, closed) } else { (closed, open) };
+        ProfileSample { p, a, b }
+    });
+    Some(profile)
 }
 
-/// Read the pen recordings at the source anchors and sample blended closed widths at paired open
-/// knots, then move samples into the folded contour.
-fn prepare_fold_samples(appearance: &mut Appearance, from: &[f64], to: &[f64], open: Option<&Appearance>) {
+/// Merge missing interior anchor readings without reordering samples at a step.
+fn add_fold_profile_anchors(samples: &mut Vec<ProfileSample>, (from, to): FractionMap<'_>, read: impl Fn(f64, f64) -> ProfileSample) {
+    let anchors = to.iter().copied().zip(from.iter().copied()).filter(|&(p, _)| p > 0.0 && p < 1.0);
+    if anchors.clone().take(MAX_BLEND_PROFILE_POINTS + 1).count() > MAX_BLEND_PROFILE_POINTS {
+        return;
+    }
+    let mut pending = std::mem::take(samples).into_iter().peekable();
+    for (p, source_at) in anchors.filter(|&(p, _)| off_seam_places(p)) {
+        let p = inset_fraction(p);
+        while let Some(sample) = pending.next_if(|s| s.p < p) {
+            samples.push(sample);
+        }
+        let near = |s: &ProfileSample| (s.p - p).abs() <= 1e-12;
+        if !samples.last().is_some_and(near) && !pending.peek().is_some_and(near) {
+            samples.push(read(p, source_at));
+        }
+    }
+    samples.extend(pending);
+}
+
+/// Move width knots and pen recordings into folded coordinates, adding pen readings at anchors.
+fn prepare_fold_samples(appearance: &mut Appearance, from: &[f64], to: &[f64], closed: bool) {
     let prepare = |p| prepare_fraction(p, from, to);
-    let matched = open.is_some_and(|open| appearance_stacks_match(appearance, open));
-    let top = appearance.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
-    for (i, item) in appearance.items.iter_mut().enumerate() {
+    for item in &mut appearance.items {
         let AppearanceItem::Stroke(s) = item else { continue };
-        let start = if open.is_some() { s.profile_start_norm() } else { 0.0 };
+        let start = if closed { s.profile_start_norm() } else { 0.0 };
         let turn = |s: &mut StrokeLayer, by: f64| {
             if let Some(p) = s.profile.as_mut().filter(|_| start > 0.0) {
                 *p = p.shifted_by(by);
             }
         };
         turn(s, start);
-        let paired = open.filter(|_| matched || top == Some(i)).and_then(|open| open.stroke_at(matched.then_some(i)));
-        let blended = paired.filter(|other| painted_against_none(source_paint(s), source_paint(other), 0.5).is_none());
-        if let (Some(closed), Some(open)) = (&mut s.profile, blended.and_then(|s| s.profile.as_ref())) {
-            sample_width_at_open_knots(closed, open, from, to);
-        }
         move_width_samples(s, prepare);
         turn(s, 1.0 - start);
 
@@ -3012,24 +3042,30 @@ impl PathPair {
     /// one contour each are prepared. Samples stay placed by length when a stroke stays as drawn
     /// ([`Self::keep_dashes`]), or when the closed key has samples and a segment takes up less than
     /// 0.01% of the folded contour and a smaller share than in the closed contour. This keeps
-    /// samples spread out where a side nearly collapses in the fold.
-    fn align_fold(&mut self, a: &mut Node, b: &mut Node) {
-        let ([Some(ends)], false) = (self.folds.as_slice(), self.dashes_kept) else { return };
+    /// samples spread out where a side nearly collapses in the fold. Blended width rows return
+    /// tables with the closed key's source readings.
+    fn align_fold(&mut self, a: &mut Node, b: &mut Node) -> Option<Vec<Option<PreparedProfile>>> {
+        let ([Some(ends)], false) = (self.folds.as_slice(), self.dashes_kept) else { return None };
         let placed = |n: &Node| n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if has_placed_samples(s)));
         if !placed(a) && !placed(b) {
-            return;
+            return None;
         }
         let (folded, closed, open_key, closed_key) = if ends.side == Side::A { (&self.a, &self.b, a, b) } else { (&self.b, &self.a, b, a) };
         let fractions = |sps: &[SubPath]| sps.first().and_then(anchor_fractions);
-        let (Some(to), Some(from)) = (fractions(folded), fractions(closed)) else { return };
+        let (Some(to), Some(from)) = (fractions(folded), fractions(closed)) else { return None };
         let closed_placed = placed(closed_key);
         let mut spans = from.windows(2).zip(to.windows(2)).map(|(from, to)| (from[1] - from[0], to[1] - to[0]));
-        if closed_placed && spans.any(|(from, to)| from > 1e-9 && to < from.min(1e-4)) {
-            return;
+        if closed_placed && spans.any(|(from, to)| from > 0.0 && to < from.min(1e-4)) {
+            return None;
         }
-        prepare_fold_samples(&mut closed_key.appearance, &from, &to, Some(&open_key.appearance));
-        prepare_fold_samples(&mut open_key.appearance, &to, &to, None);
+        prepare_fold_samples(&mut open_key.appearance, &to, &to, false);
+        let closed_side = if ends.side == Side::A { Side::B } else { Side::A };
+        let profiles = prepare_appearance_profiles(&open_key.appearance, &closed_key.appearance, |open, closed| {
+            prepare_fold_profile(open, closed, closed_side, (&from, &to))
+        });
+        prepare_fold_samples(&mut closed_key.appearance, &from, &to, true);
         self.fold_fractions = Some(to);
+        Some(profiles)
     }
 
     /// Fit the step's width profiles and limit miters at the ends of its folded contours.
@@ -4538,11 +4574,12 @@ impl Lerp {
             .flatten();
         let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         let mut heads_from = None;
+        let mut fold_profiles = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
             pair.keep_dashes(&a, &b);
             reorient_strokes(&mut a, pair.orient.0);
             reorient_strokes(&mut b, pair.orient.1);
-            pair.align_fold(&mut a, &mut b);
+            fold_profiles = pair.align_fold(&mut a, &mut b);
             // A key that is a single point has no area or contours of its own: the steps are plain
             // paths that show the other key's fills and strokes with its fill rule, and their
             // arrowheads go on that key's contours.
@@ -4572,7 +4609,8 @@ impl Lerp {
                 _ => None,
             };
         }
-        let profiles = prepare_appearance_profiles(&a.appearance, &b.appearance, closure);
+        let profiles =
+            fold_profiles.unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y| prepare_stroke_profile(x, y, closure)));
         Self { a, b, closure, shape, heads_from, profiles, boxes }
     }
 
@@ -8147,21 +8185,45 @@ mod tests {
         }
     }
 
-    /// A line's fold knot blends with the closed taper's width at the paired corner.
+    /// Two tapers blend the widths from the matching corners of both keys, including at the closed key.
     #[test]
-    fn a_fold_knot_reads_the_closed_taper_at_its_corner() {
+    fn folded_tapers_keep_the_closed_keys_corner_widths() {
         let line = stroked_key(&[(0.0, 0.0), (0.0, 0.04)], false, |s| s.profile = Some(WidthProfile::taper_end()));
         let triangle = stroked_key(&[(0.0, 0.0), (3.0, 0.0), (0.0, 4.0)], true, |s| s.profile = Some(WidthProfile::taper_start()));
-        let (_, key_at) = farthest_anchor(&triangle, |p| p.y);
-        let closed_width = triangle.appearance.stroke().unwrap().profile.as_ref().unwrap().at(key_at).0;
-        let closed_weight = 0.999;
-        for (a, b, t) in [(&line, &triangle, closed_weight), (&triangle, &line, 1.0 - closed_weight)] {
-            let step = Lerp::new(a, b, (Some(0), Some(0))).at(t);
-            let (_, at) = farthest_anchor(&step, |p| p.y);
-            let stroke = step.appearance.stroke().unwrap();
-            let width = stroke.profile.as_ref().unwrap().at(stroke.profile_t(at, true)).0;
-            // The line's tapered end has zero width at the fold.
-            assert!((width - closed_weight * closed_width).abs() < 1e-6, "width at {at}, t={t}: {width}");
+        check_fold_corner_widths(&line, &triangle, [1.0, 0.5, 0.0, 1.0]);
+    }
+
+    /// A uniform line still blends the closed profile's reading at a corner between its knots.
+    #[test]
+    fn a_uniform_line_keeps_the_closed_keys_corner_widths() {
+        let line = stroked_key(&[(0.0, 0.0), (0.0, 0.04)], false, |_| {});
+        let triangle = stroked_key(&[(0.0, 0.0), (3.0, 0.0), (0.0, 4.0)], true, |s| {
+            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (2.0 / 3.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        });
+        check_fold_corner_widths(&line, &triangle, [1.0; 4]);
+    }
+
+    /// Check every triangle corner and both sides of its seam, with the keys in either order.
+    fn check_fold_corner_widths(line: &Node, triangle: &Node, open_widths: [f64; 4]) {
+        let corners = |n: &Node| anchor_fractions(&n.path_data().unwrap().subpaths[0]).unwrap();
+        let key_corners = corners(triangle);
+        let closed = triangle.appearance.stroke().unwrap().profile.as_ref().unwrap();
+        for (a, b, line_first) in [(line, triangle, true), (triangle, line, false)] {
+            let blend = Lerp::new(a, b, (Some(0), Some(0)));
+            for closed_weight in [1.0, 0.999] {
+                let t = if line_first { closed_weight } else { 1.0 - closed_weight };
+                let step = blend.at(t);
+                let stroke = step.appearance.stroke().unwrap();
+                let profile = stroke.profile.as_ref().unwrap();
+                let step_corners = corners(&step);
+                assert_eq!(step_corners.len(), open_widths.len());
+                assert_eq!(stroke.profile_start, 0.0);
+                for ((&key_at, at), open_width) in key_corners.iter().zip(step_corners).zip(open_widths) {
+                    let want = lerp_f64(open_width, closed.at(key_at).0, closed_weight);
+                    let (left, right) = profile.at(at);
+                    assert!((left - want).abs() < 1e-6 && (right - want).abs() < 1e-6, "width at {at}, t={t}: {left}, {right}, expected {want}");
+                }
+            }
         }
     }
 
@@ -8312,7 +8374,7 @@ mod tests {
             s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (folded[1], 2.0, 2.0), (1.0, 1.0, 1.0)] });
         });
 
-        prepare_fold_samples(&mut key.appearance, &folded, &folded, None);
+        prepare_fold_samples(&mut key.appearance, &folded, &folded, false);
         let stroke = key.appearance.stroke_mut().unwrap();
         move_width_samples(stroke, |p| moved_fraction(p, &folded, &step));
 

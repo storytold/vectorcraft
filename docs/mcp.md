@@ -22569,9 +22569,10 @@ and a smaller share than in the closed contour. When pen recordings follow the a
 added only if the recording's sample count plus the interior anchor count is at most half the limit for thinning before
 simplification. Between anchors, the readings follow the corresponding portion of each key's contour. Both interpolated
 and copied pen samples are simplified and rounded after their positions move to the step, preserving whole turns in angle
-recordings. When both strokes have width profiles, each interior knot of the folded line reads the closed profile at the
-corresponding place on the closed contour before the knots move. This adds samples only if the closed profile stays
-within 512 points. Matching appearance stacks pair strokes by row. Different stacks pair the top strokes.
+recordings. When strokes blend and either has a width profile, readings between the closed key's moved knots come
+from its original contour. Missing interior anchor readings are added when there are at most 512 interior anchors.
+Copied width profiles keep their moved knots. Matching appearance stacks pair strokes by row. Different stacks pair
+the top strokes.
 In a mitered stroke, a corner that an open contour's end opens into is beveled when its miter is longer
 than the stroke's width plus the closed key's miter there times the step's distance from the open key (0 to 1). That miter
 contributes only when the corresponding closed-key stroke uses a miter join and its limit allows it. When the stacks
