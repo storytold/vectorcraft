@@ -2184,7 +2184,10 @@ fn a_members_fill_effect_reshapes_it_before_the_operation() {
     let [one] = out.as_slice() else { panic!("one shape: {out:?}") };
     let b = one.geometric_bounds().unwrap();
     assert!((b.x0 - 20.0).abs() < 0.01 && (b.x1 - 25.0).abs() < 0.01, "{b:?}");
-    assert!(one.appearance.items.iter().all(|i| i.effects().is_empty()), "the effect applies once");
+    assert!(!one.appearance.items.is_empty());
+    for i in one.appearance.items.iter() {
+        assert!(i.effects().is_empty(), "the effect applies once");
+    }
 }
 
 /// A fill and a stroke with the same geometry effects draw one shape, which takes part. When their
@@ -2223,7 +2226,10 @@ fn strokes_that_one_effect_shapes_differently_keep_it() {
     let out = pathfinder_children(None, &g, None).unwrap();
     let [one] = out.as_slice() else { panic!("one shape: {out:?}") };
     assert!((area(one) - 100.0).abs() < 0.01);
-    assert!(one.appearance.items.iter().all(|i| i.effects().len() == 1));
+    assert!(!one.appearance.items.is_empty());
+    for i in one.appearance.items.iter() {
+        assert_eq!(i.effects().len(), 1);
+    }
 }
 
 /// Outline Stroke on a fill needs the object's stroke when the fill's Transform requires separate art.
