@@ -1,12 +1,16 @@
+use vectorcraft_doc::Selection;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
+use super::apply::{
+    Plan, apply_with_repeat_placement, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
+};
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
     json, roots_of, shape_node, str_param, targets,
 };
-use crate::cmd::switch_or;
+use crate::cmd::patterncmds::RepeatExpansion;
+use crate::cmd::{named_ids, switch_or};
 
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
 /// contents; hidden and locked objects and clipping paths are left alone.
@@ -162,7 +166,7 @@ pub struct FlattenReport {
     pub rasterized: Vec<PathData>,
     /// Flat-colour regions made.
     pub vector: usize,
-    /// Warning when the plan used an outline that kept its inner lobes.
+    /// Warning when flattening uses an outline that kept its inner lobes.
     pub warning: Option<&'static str>,
 }
 
@@ -245,25 +249,46 @@ impl FlattenReport {
     }
 }
 
-/// What flattening `roots` of `doc` with `o` would do.
+/// What flattening `roots` of `doc` with `o` would do. Fails where flattening them would fail to
+/// outline art, also art without transparency that the outline options change.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
+    let mut placed = std::collections::HashSet::new();
+    let mut expansion = RepeatExpansion::new(&mut placed);
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
-        let mut placed = std::collections::HashSet::new();
-        let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(&mut placed);
         let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result = report_with_plan(&prepared, || plan_placed_sources(&prepared, &roots, o, false))?;
+        let mut result = report_with_plan(&prepared, o, &mut expansion, || plan_placed_sources(&prepared, &roots, o, false))?;
         result.prepared = Some(prepared);
         return Ok(result);
     }
-    report_with_plan(doc, || plan(doc, roots, o, false, None))
+    report_with_plan(doc, o, &mut expansion, || plan(doc, roots, o, false, None))
 }
 
-/// Build the preview plan, collecting any stroke outline fallback for the report.
-fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) -> Result<FlattenReport> {
-    let (plan, fallback) = with_lobe_fallback(make_plan);
-    let plan = plan?;
-    let mut r = FlattenReport { transparent: plan.transparent, ..Default::default() };
+/// Report the plan `make_plan` makes for `doc` with `o`, with a warning for any stroke outline
+/// fallback. When the plan outlines kept objects, it is applied to a copy of `doc` with what is
+/// left of `expansion`: only outlining them tells whether flattening refuses one.
+fn report_with_plan(
+    doc: &Document,
+    o: &FlattenOptions,
+    expansion: &mut RepeatExpansion<'_>,
+    make_plan: impl FnOnce() -> Result<Plan>,
+) -> Result<FlattenReport> {
+    let (r, fallback) = with_lobe_fallback(|| -> Result<FlattenReport> {
+        let plan = make_plan()?;
+        let r = report_plan(doc, &plan);
+        if (o.text_to_outlines || o.strokes_to_outlines) && plan.work.iter().any(|k| k.changes) {
+            apply_with_repeat_placement(&mut doc.clone(), &mut Selection::default(), plan, o, expansion)?;
+        }
+        Ok(r)
+    });
+    let mut r = r?;
+    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
+    Ok(r)
+}
+
+/// What `plan` does to `doc`.
+fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
+    let mut r = FlattenReport { transparent: plan.transparent.clone(), ..Default::default() };
     // Every object under `id` (but a compound path's own pieces), visible ones only.
     fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
         if !n.visible {
@@ -305,9 +330,8 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
         r.text.extend(&k.shown_text);
         r.strokes.extend(&k.shown_strokes);
     }
-    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
     r.affected.sort_by_key(|id| doc.index_path(*id));
-    Ok(r)
+    r
 }
 
 impl Session {
@@ -321,7 +345,7 @@ impl Session {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
-        let roots = if p.get("ids").is_some() {
+        let roots = if named_ids(p)?.is_some() {
             target_roots(self, p)?
         } else {
             let layers: Vec<u64> = self.doc()?.doc.layers.iter().map(|l| l.id.0).collect();
@@ -356,9 +380,10 @@ fn preview_reports_stroke_outline_fallbacks() {
     doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
     with_trim_inner_lobes(true, || {
         let preview = |strokes_to_outlines| {
-            report_with_plan(&doc, || {
+            let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
+            let mut placed = std::collections::HashSet::new();
+            report_with_plan(&doc, &options, &mut RepeatExpansion::new(&mut placed), || {
                 note_lobe_fallback();
-                let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
                 plan(&doc, &[id], &options, false, None)
             })
             .unwrap()
