@@ -2746,11 +2746,11 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         && !n.is_template()
         && n.children().and_then(|children| children.first()).is_some_and(|clip| {
             clip.visible
-                && clip
-                    .appearance
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, AppearanceItem::Fill(fill) if fill.visible && matches!(fill.paint, Paint::Pattern { .. })))
+                && clip.appearance.items.iter().any(|item| {
+                    item.visible()
+                        && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.width <= 0.0)
+                        && matches!(item.paint(), Paint::Pattern { .. })
+                })
         });
     let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
 
@@ -3337,8 +3337,8 @@ mod tests {
             let (x, y) = (10..20)
                 .flat_map(|x| (0..20).map(move |y| (x, y)))
                 .find(|&(x, y)| (1..255).contains(&before.pixel(x, y)[3]))
-                .expect("the exposed clipping fill paints a translucent pixel");
-            assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent fill survives flattening");
+                .expect("the exposed pattern paints a translucent pixel");
+            assert!(after.pixel(x, y)[3].abs_diff(before.pixel(x, y)[3]) <= 2, "the translucent pattern survives flattening");
             assert_eq!(before.pixel(3, 10)[3], 255, "the child paints inside the clip");
             assert_eq!(after.pixel(3, 10), before.pixel(3, 10), "the visible child paint survives flattening");
             assert_eq!(after.pixel(3, 22)[3], 0, "the clip still hides paint outside its outline");
@@ -3352,6 +3352,10 @@ mod tests {
         check_clip(&layer_only);
         layer_only.patterns[0].art = vec![layer_only.symbols[0].art.clone()];
         layer_only.symbols.clear();
+        check_clip(&layer_only);
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut layer_only.layers[0]).children_mut().unwrap()[0]);
+        clip.set_clipping_path(false);
+        clip.appearance = Appearance::basic(Paint::None, Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, 4.0).into();
         check_clip(&layer_only);
         let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
