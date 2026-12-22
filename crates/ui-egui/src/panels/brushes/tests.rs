@@ -554,8 +554,9 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     let mut t = Trial::new();
     let app = t.app();
     let st = app.session.active().unwrap();
+    let shown = document_brushes(st);
     let order: Vec<String> =
-        rows((st.uid, st.reverts), &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
+        rows((st.uid, st.reverts), &shown, &by_name(&shown), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
     drop(app);
     assert_eq!(order[..4], ["3 pt. Round", "6 pt. Flat", "10 pt. Oval", "Dots"]);
     let undo = |t: &Trial| undo_count(&t.app());
@@ -901,11 +902,13 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     // Rows of one name that reach the panel unnumbered still show the first, in one row.
     let st = app.session.active().unwrap();
     let raw: Vec<Shown> = twins.iter().map(|b| Shown::of(&st.doc, b)).collect();
-    let shown = by_name(&raw)["Twin"];
+    let first = by_name(&raw);
+    let shown = first["Twin"];
     assert_eq!(shown.ty, "art");
     assert_eq!(shown.def, got, "the first of two rows of one name is the one shown");
-    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
+    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &first, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
     assert_eq!(keys, [BrushKey::brush((st.uid, st.reverts), "Twin")], "one row, under the first one's type");
+    assert!(rows((st.uid, st.reverts), &raw, &first, &["art".into()]).is_empty(), "hiding the first type must not show its duplicate");
 }
 
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several

@@ -89,6 +89,8 @@ pub(super) struct Writer<'a> {
     pub(super) doc: Document,
     pub(super) payload: Payload,
     next_id: u32,
+    stored_image_bytes: usize,
+    offer_limit: usize,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
     /// outside an open document.
@@ -103,13 +105,15 @@ pub(super) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(clip: &'a Clipboard) -> Self {
+    pub(super) fn new(clip: &'a Clipboard, offer_limit: usize) -> Self {
         let generator = Generator { app: "VectorCraft".into(), version: env!("CARGO_PKG_VERSION").into() };
         let mut w = Self {
             clip,
             doc: clip.to_document(),
             payload: Payload::new(generator),
             next_id: 0,
+            stored_image_bytes: 0,
+            offer_limit,
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
@@ -129,7 +133,7 @@ impl<'a> Writer<'a> {
         cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
     }
 
-    pub(super) fn payload(mut self) -> Payload {
+    pub(super) fn payload(mut self) -> Option<Payload> {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
         // Document ids are only unique within a process.
@@ -147,10 +151,33 @@ impl<'a> Writer<'a> {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
+            if self.over_offer_limit() {
+                return None;
+            }
         }
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
-        self.payload
+        Some(self.payload)
+    }
+
+    fn over_offer_limit(&self) -> bool {
+        self.stored_image_bytes > self.offer_limit
+    }
+
+    /// PNG and JPEG members are stored verbatim in the bundle. Count their bytes only when
+    /// the asset table adds a new entry, since equal images are stored once.
+    fn store_image(&mut self, mime: String, bytes: Vec<u8>) -> Option<co::AssetId> {
+        let len = bytes.len();
+        if self.over_offer_limit() || len > self.offer_limit {
+            self.stored_image_bytes = usize::MAX;
+            return None;
+        }
+        let before = self.payload.assets.len();
+        let asset = self.payload.add_asset(mime, bytes);
+        if self.payload.assets.len() != before {
+            self.stored_image_bytes = self.stored_image_bytes.saturating_add(len);
+        }
+        (!self.over_offer_limit()).then_some(asset)
     }
 
     pub(super) fn id(&mut self) -> CoId {
@@ -162,6 +189,9 @@ impl<'a> Writer<'a> {
     /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
     /// in [`Mode::Core`] they go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
+        if self.over_offer_limit() {
+            return None;
+        }
         // Type in a clipping path is written, fallback included, without its perspective.
         let flat;
         let n = if self.clipping && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
@@ -210,9 +240,8 @@ impl<'a> Writer<'a> {
                     node.requires = own.into_iter().map(String::from).collect();
                 }
             }
-            // Type and symbol instances on a perspective plane show as they are drawn there. Type
-            // with inline graphics, which the outlines there leave out, keeps the text fallback.
-            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
+            // Type and symbol instances on a perspective plane show as they are drawn there.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) => {
                 node.fallback = self.on_plane_fallback(n, node.transform, &own);
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
@@ -352,13 +381,25 @@ impl<'a> Writer<'a> {
     /// image whose file can't be read as its preview. The image's size is the asset's.
     fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
-        let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => ("image/png".to_string(), proxy.to_vec()),
-            ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
-            _ => ("image/png".to_string(), repng(&blob)?),
+        let stored = match (blob.mime.as_str(), &blob.proxy) {
+            (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
+            (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
+            _ => None,
         };
-        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-        let asset = self.payload.add_asset(mime, bytes);
+        let dimensions = |bytes: &[u8]| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+        let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
+            let size = dimensions(bytes)?;
+            if bytes.len() > self.offer_limit {
+                self.stored_image_bytes = usize::MAX;
+                return None;
+            }
+            (mime.to_string(), bytes.to_vec(), size)
+        } else {
+            let bytes = repng(&blob)?;
+            let size = dimensions(&bytes)?;
+            ("image/png".to_string(), bytes, size)
+        };
+        let asset = self.store_image(mime, bytes)?;
         let mut image = co::Image::new(asset, w, h);
         image.link = img.link.as_ref().map(|l| ImageLink { uri: file_uri(&l.path) });
         Some(CoKind::Image(image))
@@ -580,6 +621,9 @@ impl<'a> Writer<'a> {
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
     /// `unit`: the points one unit of `n`'s space covers on the page.
     pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
+        if self.over_offer_limit() {
+            return None;
+        }
         let plain = unshown(n);
         if let Some(expanded) = self.expanded(&plain) {
             let mut lost = Vec::new();
@@ -610,9 +654,9 @@ impl<'a> Writer<'a> {
 
     /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
     /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
-    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`) and the core
-    /// carries every member as it is; otherwise a PNG of `n` as drawn, which Object › Expand would
-    /// outline off the plane, or the node's flat fallback when the PNG cannot be made.
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`), the projected
+    /// art is complete, and the core carries every member as it is. Otherwise use a PNG of `n`
+    /// as drawn, or the node's flat fallback when the PNG cannot be made.
     fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
         let to_local = match transform {
             Some(xf) if invertible(xf) => xf.inverse(),
@@ -620,7 +664,14 @@ impl<'a> Writer<'a> {
             None => Affine::IDENTITY,
         };
         let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
-        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten()
+        // A symbol instance left in the art (a missing symbol, or one that holds an instance of
+        // itself) was not drawn on the plane.
+        let unresolved = |art: &Node| {
+            let mut found = false;
+            art.walk(&mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            found
+        };
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten().filter(|d| !unresolved(d))
             && let Some((local, _)) = own_space(&drawn, transform)
         {
             let mut lost = Vec::new();
@@ -663,6 +714,9 @@ impl<'a> Writer<'a> {
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
     /// (`unit`: the points one unit of `n`'s space covers).
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
+        if self.over_offer_limit() {
+            return None;
+        }
         // The PNG covers all the node draws, its effects' reach included.
         let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
@@ -671,7 +725,7 @@ impl<'a> Writer<'a> {
             return None;
         }
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
-        let asset = self.payload.add_asset("image/png", png);
+        let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
     }
 }
@@ -692,23 +746,22 @@ pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f6
 }
 
 /// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
-/// exporters draw it there ([`vectorcraft_render::effects::reshape`]): its outlines or art
-/// projected onto the plane. The node keeps its effects (and lists them in its `requires`) as it
-/// does for flat type and instances. A group with `n`'s transparency and opacity mask; `None` when
-/// `n` is not on a plane, when `doc` lacks the symbol of an instance, and for type with inline
-/// graphics, which the outlines leave out.
+/// exporters draw it there ([`vectorcraft_render::effects::reshape_with_complete_inlines`]):
+/// its outlines, with its inline graphics, or its art projected onto the plane. The node keeps its
+/// effects (and lists them in its `requires`) as it does for flat type and instances. A group with `n`'s transparency and
+/// opacity mask. Returns `None` off a plane, for a missing symbol instance, or when a placement
+/// limit leaves inline artwork out.
 pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     n.projection()?;
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
             Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
         }
-        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => return None,
         _ => None,
     };
     let mut plain = n.clone();
     plain.appearance.effects.clear();
-    vectorcraft_render::effects::reshape(Some(doc), &plain, art.as_ref())
+    vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.
@@ -801,7 +854,7 @@ pub(super) fn file_uri(path: &str) -> String {
 /// An ICC profile's ID as 32 lowercase hex digits: the header's, or the MD5 the ICC
 /// specification defines when the header leaves it zero (over the profile with its flags,
 /// rendering intent and profile ID fields zeroed).
-fn icc_hash(bytes: &[u8]) -> String {
+pub(super) fn icc_hash(bytes: &[u8]) -> String {
     use md5::Digest;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     if let Some(id) = bytes.get(84..100).filter(|id| id.iter().any(|b| *b != 0)) {

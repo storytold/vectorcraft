@@ -3119,6 +3119,38 @@ fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {
     assert!((turn - 31.0).abs() < 1e-9, "{turn}");
 }
 
+/// #13044: with Smart Guides › Level Guides While Rotating on, a bounding-box rotation that comes
+/// within Snapping Tolerance of putting a side of the selected triangle level takes that turn and
+/// shows a line through the side, from either side of it; farther, with Shift's 45° steps, with
+/// Cmd/Ctrl, with the preference off or with Smart Guides off, the turn follows the pointer and no
+/// line shows.
+#[test]
+fn a_bounding_box_rotation_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_level_guides: true, ..cx(&d, &s, &p) };
+    let level = -(30f64.atan2(100.0).to_degrees());
+    let none = Mods::default();
+    for deg in [-16.0, -18.0] {
+        let (turn, lines, _) = box_turn(&on, deg, none);
+        assert!((turn - level).abs() < 1e-9, "{deg}: {turn}");
+        assert_eq!(lines, 1, "{deg}");
+    }
+    // 3.7° short of the level lies 5.5 pt away at 84.9 pt, beyond a 4 px Snapping Tolerance.
+    assert_eq!(box_turn(&on, -13.0, none).1, 0);
+    assert!((box_turn(&on, -13.0, none).0 + 13.0).abs() < 1e-9);
+    assert!(box_turn(&on, -16.0, Mods { shift: true, ..none }).0.abs() < 1e-9, "Shift steps by 45°");
+    assert!((box_turn(&on, -16.0, Mods { cmd: true, ..none }).0 + 16.0).abs() < 1e-9, "Cmd/Ctrl suspends the snap");
+    let guides_off = ToolContext { rotation_level_guides: true, smart_guides: false, ..cx(&d, &s, &p) };
+    for off in [cx(&d, &s, &p), guides_off] {
+        let (turn, lines, _) = box_turn(&off, -16.0, none);
+        assert!((turn + 16.0).abs() < 1e-9, "{turn}");
+        assert_eq!(lines, 0);
+    }
+}
+
 #[test]
 fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     use vectorcraft_doc::{Appearance, Node};
@@ -5123,4 +5155,88 @@ fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
     let c = ToolContext { isolation: Some(key), select_behind: true, behind_armed: true, ..cx(&d, &selected, &paint) };
     assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
     assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
+}
+
+#[test]
+fn preferred_snap_targets_fall_back_to_grid_after_a_fractional_miss() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { snap_to_grid: true, smart_guides: false, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    let start = Point::new(150.0, 150.0);
+    let delta = Vec2::new(13.1, 0.0);
+    let mut snap = MoveSnap::new(&c);
+    let (moved, _) = snap.snap(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+    let (moved, _) = snap.snap_along(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+}
+
+#[test]
+fn preferred_snap_targets_keep_exact_shift_alignment_with_guides_hidden() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(113.0, 300.0, 213.0, 400.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext {
+        snap_to_grid: true,
+        smart_guides: true,
+        alignment_guides: false,
+        prefer_snap_targets_over_grid: true,
+        ..cx(&doc, &selection, &paint)
+    };
+    let (moved, guides) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.0, 0.0), false);
+    assert_eq!(moved, Vec2::new(13.0, 0.0));
+    assert!(guides.is_empty(), "{guides:?}");
+}
+
+/// A Shift-move with an anchor and a ruler guide in reach goes to the ruler guide, with the grid on
+/// as with it off.
+#[test]
+fn preferred_snap_targets_order_an_anchor_and_a_ruler_guide_as_without_the_grid() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 166.0));
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(163.0, 151.0, 260.0, 300.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { smart_guides: true, snap_to_point: true, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..c };
+        let (moved, _) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.2, 0.0), false);
+        assert!(moved_by(moved, (16.0, 0.0)), "grid {snap_to_grid}: {moved:?}");
+    }
+}
+
+/// With Smart Guides off, Snap to Point holds a Shift-move whose grabbed point is exactly on a
+/// ruler guide there, instead of handing it to the grid.
+#[test]
+fn preferred_snap_targets_keep_a_shift_move_exactly_on_a_ruler_guide() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 163.0));
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext {
+        snap_to_grid: true,
+        smart_guides: false,
+        snap_to_point: true,
+        prefer_snap_targets_over_grid: true,
+        ..cx(&doc, &selection, &paint)
+    };
+    let start = Point::new(150.0, 150.0);
+    let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.0, 0.0), false);
+    assert!(moved_by(moved, (13.0, 0.0)), "exactly on the guide: {moved:?}");
+    let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.1, 0.0), false);
+    assert!(moved_by(moved, (13.0, 0.0)), "near the guide: {moved:?}");
 }
