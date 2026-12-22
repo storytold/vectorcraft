@@ -14038,35 +14038,18 @@ fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page
     let mut member = square(&mut doc, shape, Color::BLACK);
     let mask = rect_mask(doc.alloc_id().0, symbol_mask + origin, solid(Color::WHITE), true, false, false);
     member.extras_mut().mask = Some(Box::new(mask));
-    doc.symbols.push(Symbol { name: "Masked symbol".into(), art: Arc::new(member.clone()), dynamic: false });
+    doc.symbols.push(Symbol { name: "Masked symbol".into(), art: Arc::new(member), dynamic: false });
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked symbol".into(), xf: Affine::translate(origin) });
     put(&mut doc, instance);
 
     let (private, _) = private_data(&doc, &opts()).unwrap();
     let standalone = crate::ai_alone(&private.data).unwrap().0;
-    // Match the PDF page's rendered form: place the symbol while leaving its unlinked
-    // mask where it was, then move the entire page to its own origin for the comparison.
-    let mut page = doc.clone();
-    let layer = Arc::make_mut(&mut page.layers[0]);
-    let children = layer.children_mut().unwrap();
-    let placed = Arc::make_mut(&mut children[1]);
-    let mut member = member;
-    member.transform(Affine::translate(origin), false);
-    placed.kind = NodeKind::Group { children: vec![Arc::new(member)], clip: false };
-    let translate = Affine::translate(-origin);
-    layer.transform(translate, false);
-    fn move_mask(node: &mut Node, translate: Affine) {
-        if let Some(mask) = node.extras_mut().mask.as_mut() {
-            Arc::make_mut(&mut mask.art).transform(translate, false);
-        }
-        if let Some(children) = node.children_mut() {
-            for child in children {
-                move_mask(Arc::make_mut(child), translate);
-            }
-        }
+    // The PDF presents the two clipped black areas at the artboard's origin.
+    let mut page = Document::new(20_000.5, 100.0);
+    for bounds in [ordinary, symbol_mask] {
+        let painted = square(&mut page, bounds, Color::BLACK);
+        put(&mut page, painted);
     }
-    move_mask(layer, translate);
-    page.artboards[0].rect = translate.transform_rect_bbox(page.artboards[0].rect);
     let (reconciled, notes, layered) = crate::layered_ai(&private.data, page, vec![], false, false, 1.0).unwrap();
     assert!(layered, "{notes:?}");
 
