@@ -74,6 +74,10 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The fonts the file's type uses that aren't installed are loaded from the Fonts folder next to
+    /// the file (`loadDocumentFonts`; see [`crate::cmd::documentfonts`]). Only opening a file reads
+    /// it.
+    pub load_document_fonts: bool,
     /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
     /// found from its folder.
     pub path: Option<String>,
@@ -103,6 +107,7 @@ impl Default for LoadOptions {
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            load_document_fonts: false,
             path: None,
         }
     }
@@ -115,7 +120,7 @@ impl LoadOptions {
     /// is given), `layers` (true | false), `hiddenLayers` (true | false), `layerComp` (a layer comp's
     /// id, or its name), `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
-    /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
+    /// false), `loadDocumentFonts` (true | false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
         let pages = match p.get("pages").filter(|v| !v.is_null()).or_else(|| p.get("page").filter(|v| !v.is_null())) {
             None => None,
@@ -183,6 +188,10 @@ impl LoadOptions {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
+        let load_document_fonts = match p.get("loadDocumentFonts").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "loadDocumentFonts must be true or false"))?,
+        };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
         use vectorcraft_svg::ImportSizing;
         let svg_sizing = match text_param(p, "svgSizing", cmd)?.map(str::to_ascii_lowercase).as_deref() {
@@ -217,6 +226,7 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            load_document_fonts,
             path: None,
         })
     }

@@ -1,6 +1,7 @@
 //! The fonts an imported document's type names that aren't available, and the notes importers give
 //! on them.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
@@ -130,6 +131,65 @@ impl FontDb {
         });
         out
     }
+
+    /// Bring the notes on unavailable fonts ([`UnavailableFonts::notes`]) among `warnings`, given when
+    /// `d` was read, up to date after fonts were added. Recompute the lists from the document's
+    /// text, then append still-unavailable families from the original notes, including those
+    /// named by type imported as outlines, up to the same limit per list. The refreshed notes
+    /// replace the original notes at the position of the first one.
+    pub fn refresh_unavailable_notes(&self, warnings: &mut Vec<String>, d: &Document) {
+        let Some(at) = warnings.iter().position(|w| UnavailableFonts::is_note(w)) else { return };
+        let mut fonts = self.unavailable_fonts(d);
+        let mut comma_families = Vec::new();
+        for_each_text(d, |t| {
+            for run in &t.runs {
+                let family = run.style.font_family.as_str();
+                if !run.text.is_empty() && run.inline.is_none() && family.contains(", ") {
+                    comma_families.push(family);
+                }
+            }
+        });
+        comma_families.sort_unstable_by_key(|&family| (Reverse(family.len()), family));
+        comma_families.dedup();
+        let append = |note: &str, list: &mut Vec<String>| {
+            for names in warnings.iter().filter_map(|w| w.strip_prefix(note)?.strip_prefix(": ")) {
+                let mut parts = vec![(names, false)];
+                // Set aside whole family names before splitting the remaining parts of the list.
+                for &family in &comma_families {
+                    let mut i = 0;
+                    while i < parts.len() {
+                        let (part, whole) = parts[i];
+                        let mut starts = std::iter::once(("", part))
+                            .chain(part.match_indices(", ").map(|(end, separator)| (&part[..end], &part[end + separator.len()..])));
+                        if !whole
+                            && let Some((before, after)) = starts.find_map(|(before, rest)| {
+                                let after = rest.strip_prefix(family)?;
+                                let after = if after.is_empty() { after } else { after.strip_prefix(", ")? };
+                                Some((before, after))
+                            })
+                        {
+                            parts.splice(i..=i, [(before, false), (family, true), (after, false)]);
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                for family in parts.into_iter().flat_map(|(part, whole)| part.splitn(if whole { 1 } else { usize::MAX }, ", ")) {
+                    if list.len() >= MAX_NAMED {
+                        return;
+                    }
+                    if !family.is_empty() && !list.iter().any(|name| name == family) && !self.has_family(family) {
+                        list.push(family.to_string());
+                    }
+                }
+            }
+        };
+        append(CARRIED_FONTS_NOTE, &mut fonts.carried);
+        append(MISSING_FONTS_NOTE, &mut fonts.missing);
+        warnings.retain(|w| !UnavailableFonts::is_note(w));
+        warnings.splice(at..at, fonts.notes());
+    }
 }
 
 /// Calls `f` with each text object in the layers, symbols, graph designs and patterns of `d`, those
@@ -194,6 +254,46 @@ mod tests {
         assert_eq!(notes, [format!("{MISSING_FONTS_NOTE}: Unavtest Nowhere"), format!("{MISSING_STYLES_NOTE}: Unavtest Sans Condensed Black")]);
         assert!(notes.iter().all(|n| UnavailableFonts::is_note(n)));
         assert!(!UnavailableFonts::is_note("the file draws nothing"));
+    }
+
+    #[test]
+    fn notes_drop_the_fonts_that_became_available() {
+        let d = document(&[
+            ("Unavtest Sans", "Regular", "Body"),
+            ("Unavtest Never, Display", "Regular", "Else"),
+            ("Unavtest Never, Display, Tall", "Bold", "Note"),
+        ]);
+        let db = db();
+        // `Unavtest Outlined` is named by type that came in as outlines.
+        let read = |missing: &[&str]| UnavailableFonts { missing: missing.iter().map(|f| (*f).to_string()).collect(), ..Default::default() }.notes();
+        let mut warnings = vec!["one".to_string()];
+        warnings.extend(read(&["Unavtest Never, Display", "Unavtest Never, Display, Tall", "Unavtest Outlined"]));
+        warnings.push("two".into());
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Never, Display, Tall", "Regular", "1.0", "UnavtestLate-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        db.refresh_unavailable_notes(&mut warnings, &d);
+        let styles = format!("{MISSING_STYLES_NOTE}: Unavtest Never, Display, Tall Bold");
+        assert_eq!(warnings, ["one".to_string(), format!("{MISSING_FONTS_NOTE}: Unavtest Never, Display, Unavtest Outlined"), styles, "two".into()]);
+
+        let mut none = vec!["one".to_string()];
+        db.refresh_unavailable_notes(&mut none, &d);
+        assert_eq!(none, ["one"], "a file read without notes on fonts gets none");
+    }
+
+    #[test]
+    fn refreshed_notes_include_families_beyond_the_original_limit() {
+        let families: Vec<String> = (0..MAX_NAMED).map(|i| format!("Unavtest Missing {i}")).collect();
+        let mut type_in = vec![("Unavtest Late", "Regular", "x")];
+        type_in.extend(families.iter().map(|family| (family.as_str(), "Regular", "x")));
+        let d = document(&type_in);
+        let db = db();
+        let mut warnings = db.unavailable_fonts(&d).notes();
+        assert!(!warnings[0].contains(families.last().unwrap().as_str()));
+
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Late", "Regular", "1.0", "UnavtestLate-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        db.refresh_unavailable_notes(&mut warnings, &d);
+        assert_eq!(warnings, [format!("{MISSING_FONTS_NOTE}: {}", families.join(", "))]);
     }
 
     #[test]

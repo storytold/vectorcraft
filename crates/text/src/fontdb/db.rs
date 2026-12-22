@@ -69,6 +69,7 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
+            documents: RwLock::new(Vec::new()),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -215,7 +216,8 @@ impl FontDb {
         self.id
     }
 
-    /// Family names available (loaded plus installed system fonts), sorted and deduplicated.
+    /// Family names available (loaded, installed on the system or used from a document's own file),
+    /// sorted and deduplicated.
     pub fn families(&self) -> Vec<String> {
         self.family_list().to_vec()
     }
@@ -232,6 +234,7 @@ impl FontDb {
         }
         let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).collect();
         v.extend(installed.iter().cloned());
+        v.extend(self.document_faces().iter().map(|f| f.family.clone()));
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let list: Arc<[String]> = v.into();
@@ -288,7 +291,8 @@ impl FontDb {
         if self.installed_fonts_ready() {
             return self.menu_family_list();
         }
-        let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
+        let documents = self.document_faces();
+        let mut v: Vec<String> = self.read_faces().iter().chain(&documents).map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         self.composite_font_names().into_iter().chain(v).collect()
@@ -302,7 +306,8 @@ impl FontDb {
         if english {
             return family;
         }
-        if let Some(native) = self.read_faces().iter().find(|f| f.family.eq_ignore_ascii_case(&family)).and_then(|f| f.native_family.clone()) {
+        let native_of = |faces: &[Arc<FontFace>]| faces.iter().find(|f| f.family.eq_ignore_ascii_case(&family)).and_then(|f| f.native_family.clone());
+        if let Some(native) = native_of(&self.read_faces()) {
             return native;
         }
         // An installed family's, from its names in other languages, as a loaded face's is chosen
@@ -311,7 +316,7 @@ impl FontDb {
             let names: Vec<(Option<String>, String)> = f.localized_families.into_iter().map(|n| (n.language, n.name)).collect();
             pick_native_label(&f.family, &names)
         });
-        native.unwrap_or(family)
+        native.or_else(|| native_of(&self.document_faces())).unwrap_or(family)
     }
 
     /// Style names available for `family`: upright styles by weight, then italics.
@@ -328,6 +333,11 @@ impl FontDb {
         for f in self.catalog().styles(family) {
             if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&f.style)) {
                 v.push((f.italic, f.weight, f.style));
+            }
+        }
+        for f in self.document_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
+            if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&f.style)) {
+                v.push((f.italic, f.weight, f.style.clone()));
             }
         }
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -352,6 +362,9 @@ impl FontDb {
             consider(&mut best, f.weight, f.italic, &f.style);
         }
         for f in self.catalog().styles(family) {
+            consider(&mut best, f.weight, f.italic, &f.style);
+        }
+        for f in self.document_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
             consider(&mut best, f.weight, f.italic, &f.style);
         }
         best.map(|(_, style)| style)
@@ -549,24 +562,7 @@ impl FontDb {
         });
         if !dropped.is_empty() {
             log::debug!("dropped {} font faces whose files are no longer installed or were written again", dropped.len());
-            // The faces instanced from them at other axis settings go with them, and so do the faces
-            // instanced from those in turn. Instances of faces that stay are kept.
-            {
-                let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
-                    if instanced.is_empty() {
-                        break;
-                    }
-                    for id in instanced {
-                        inst.recipes.remove(&id);
-                        inst.live.remove(&id);
-                        dropped.insert(id);
-                    }
-                }
-                inst.ids.retain(|(base, _), _| !dropped.contains(base));
-            }
-            self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
+            self.forget_faces(dropped);
             // A face of a host's index that arrived while an installed file drew it may be gone.
             self.forget_host_faces_loaded();
         }
@@ -579,6 +575,28 @@ impl FontDb {
         }
         self.changed();
         n
+    }
+
+    /// Drop what was made from the faces with the ids `dropped`, which the database no longer holds:
+    /// the faces instanced from them at other axis settings, the faces instanced from those in turn,
+    /// and the outlines of all of them. Instances of faces that stay are kept.
+    pub(super) fn forget_faces(&self, mut dropped: std::collections::HashSet<u32>) {
+        {
+            let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let instanced: Vec<u32> = inst.recipes.iter().filter(|(_, (base, _))| dropped.contains(base)).map(|(id, _)| *id).collect();
+                if instanced.is_empty() {
+                    break;
+                }
+                for id in instanced {
+                    inst.recipes.remove(&id);
+                    inst.live.remove(&id);
+                    dropped.insert(id);
+                }
+            }
+            inst.ids.retain(|(base, _), _| !dropped.contains(base));
+        }
+        self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
     }
 
     /// Whether fonts were installed, removed or written again since the last scan (a font folder

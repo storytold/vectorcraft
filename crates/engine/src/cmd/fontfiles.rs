@@ -16,7 +16,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd
 use crate::DocState;
 
 /// The most fonts listed, or looked for at once.
-const MAX_FONTS: usize = 1_000;
+pub(crate) const MAX_FONTS: usize = 1_000;
 /// The longest family or style name listed or given (bytes).
 const MAX_NAME: usize = 256;
 /// The longest folder path given (bytes).
@@ -33,11 +33,10 @@ const MAX_ADD_BYTES: u64 = 1 << 30;
 #[cfg(not(target_arch = "wasm32"))]
 const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc", "woff", "woff2"];
 /// Why a file wasn't copied.
-const NOT_A_FILE: &str = "not a file";
+pub(crate) const NOT_A_FILE: &str = "not a file";
 #[cfg(not(target_arch = "wasm32"))]
 const NOT_A_FONT: &str = "not a font file";
-#[cfg(not(target_arch = "wasm32"))]
-const TOO_LARGE: &str = "larger than 256 MB";
+pub(crate) const TOO_LARGE: &str = "larger than 256 MB";
 #[cfg(not(target_arch = "wasm32"))]
 const TOO_MUCH: &str = "the files come to more than 1 GB: add fewer at a time";
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,17 +85,30 @@ pub struct MissingFont {
     pub resolved: Option<(String, String)>,
 }
 
+/// Whether a font a document names is one to list or look for: not a CSS generic family, a name
+/// longer than [`MAX_NAME`] or a blank one.
+pub(crate) fn is_listed(family: &str, style: &str) -> bool {
+    !family.trim().is_empty() && !vectorcraft_text::is_generic_family(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME
+}
+
+/// `path` as a caller is shown it: with automation read roots, a path outside them is given as its
+/// file name.
+pub(crate) fn shown(path: &Path) -> String {
+    let readable = crate::file_access::current().is_none() || path.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
+    let shown = if readable { Some(path.as_os_str()) } else { path.file_name() };
+    shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
 /// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out.
 pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
     let db = FontDb::global();
-    let generic = vectorcraft_text::is_generic_family;
     let mut used: Vec<(String, String)> = super::fonts::used_fonts(d).into_iter().map(|(family, style, _)| (family, style)).collect();
     // Sorted by family and style: the versions type names of one face are neighbors.
     used.dedup();
     used.into_iter()
-        .filter(|(family, style)| !family.trim().is_empty() && !generic(family) && family.len() <= MAX_NAME && style.len() <= MAX_NAME)
+        .filter(|(family, style)| is_listed(family, style))
         .filter_map(|(family, style)| {
             let resolved = db.resolve(&family, &style);
             let status = resolved.as_ref().map_or(FontMatch::Missing, |(_, m)| *m);
@@ -180,7 +192,7 @@ pub(crate) struct FontSearch {
 }
 
 /// The files a search for fonts reads: font files, by their names ([`WantedFonts`]).
-struct FontFiles(WantedFonts);
+pub(crate) struct FontFiles(pub(crate) WantedFonts);
 
 impl Visitor for FontFiles {
     fn wants(&self, name: &str) -> bool {
@@ -350,10 +362,6 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let report = copy_into(&files, dir);
     // The caller sees the Fonts folder and the copies in it only where its read roots reach.
     let readable = |p: &Path| crate::file_access::current().is_none() || p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
-    let shown = |p: &Path| -> String {
-        let shown = if readable(p) { Some(p.as_os_str()) } else { p.file_name() };
-        shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-    };
     let pairs = |v: &[(PathBuf, PathBuf)]| v.iter().map(|(from, to)| json!({ "from": from.to_string_lossy(), "to": shown(to) })).collect::<Vec<_>>();
     let mut out = json!({
         "folder": readable(dir).then(|| dir.to_string_lossy()), "copied": pairs(&report.copied), "kept": pairs(&report.kept),

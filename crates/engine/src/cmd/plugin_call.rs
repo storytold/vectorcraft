@@ -70,6 +70,9 @@ const DENIED_PREFIXES: &[&str] = &[
     "artboard.copy",
     "artboard.cut",
     "text.rescanFonts",
+    // The files that came with a document.
+    "text.useDocumentFonts",
+    "text.documentFonts",
     "text.fontList",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.

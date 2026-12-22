@@ -14,7 +14,7 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
-/// The `warnings` list of the reply `v` of a command whose list the status bar shows. `cut.export`
+/// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
 /// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
@@ -35,6 +35,9 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     ) || id.starts_with("edit.paste")
     {
         warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+    }
+    if id == "text.useDocumentFonts" {
+        warnings.extend(v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
     }
     (!warnings.is_empty()).then_some(warnings)
 }
@@ -58,7 +61,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
-                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles") => {
+                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts") => {
                         for note in reply_warnings(source_id, result).into_iter().flatten() {
                             if !warnings.contains(&note) {
                                 warnings.push(note);
@@ -143,23 +146,34 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
         {"command": "dataset.select"},
         {"command": "text.rescanFonts"},
         {"command": "text.addFontFiles"},
+        {"command": "text.useDocumentFonts"},
         {"command": "object.expand"}
     ]});
     let mut reply = json!({"results": [
         {"warning": "Data Set 1 was applied"},
         {"families": 1, "faces": 1, "warning": warning},
         {"copied": [], "warning": warning},
+        {"fonts": [], "notes": ["First font note", "Second font note"], "warning": "A font selection was lost"},
         {"warning": "Unrelated later warning"}
     ]});
-    let expected = vec!["Data Set 1 was applied", warning];
+    let expected = vec!["Data Set 1 was applied", warning, "A font selection was lost", "First font note", "Second font note"];
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
     let mut app = VectorcraftApp::new(Default::default(), Default::default());
     let before = app.ui.status_sets;
     app.report_command_reply_status("command.batch", &params, &reply, before, false);
     assert_eq!(app.ui.status, expected.join("; "));
 
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("text.useDocumentFonts", &Value::Null, &reply["results"][3], before, false);
+    assert_eq!(app.ui.status, "A font selection was lost; First font note; Second font note");
+    let before = app.ui.status_sets;
+    let notes_only = json!({"fonts": [], "notes": ["First font note"]});
+    app.report_command_reply_status("text.useDocumentFonts", &Value::Null, &notes_only, before, false);
+    assert_eq!(app.ui.status, "First font note");
+
     reply["warning"] = json!("Batch warning");
-    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Batch warning", warning], "command.batch")));
+    let expected = vec!["Batch warning", warning, "A font selection was lost", "First font note", "Second font note"];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected, "command.batch")));
 }
 
 #[cfg(test)]

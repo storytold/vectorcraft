@@ -774,6 +774,9 @@ impl Session {
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
         st.layers_open = old.layers_open.clone();
+        // The fonts from the files that came with the document stay in use.
+        st.document_fonts = old.document_fonts.clone();
+        st.looked_for_document_fonts.clone_from(&old.looked_for_document_fonts);
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
@@ -854,6 +857,8 @@ impl Session {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
         }
+        // Fonts from the document's own files that another open document is drawn in stay with that one.
+        cmd::documentfonts::hand_over(&mut self.docs, index);
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
@@ -298,6 +300,12 @@ pub struct DocState {
     /// document is current again and no drawing mode was picked meanwhile
     /// ([`crate::Session::resume_draw_inside`]). Not saved.
     pub(crate) draw_inside_left: Option<(NodeId, u64)>,
+    /// The document's use of fonts from the files that came with it ([`cmd::documentfonts`]); the
+    /// copies of an open document share it. Not saved.
+    pub(crate) document_fonts: Option<Arc<cmd::documentfonts::DocumentFonts>>,
+    /// The last Fonts folder whose search for missing fonts completed without a search limit
+    /// ([`cmd::documentfonts`]). Not saved.
+    pub looked_for_document_fonts: Option<PathBuf>,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -722,6 +730,8 @@ impl DocState {
             outside_live_paint: Default::default(),
             moved: None,
             draw_inside_left: None,
+            document_fonts: None,
+            looked_for_document_fonts: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected

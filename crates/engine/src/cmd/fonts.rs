@@ -1772,8 +1772,20 @@ pub(crate) fn generation() -> u64 {
 
 /// The fonts every document may draw in changed: every open document's type is measured again
 /// ([`Session::poll_fonts`]).
-fn fonts_changed() {
+pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Lay the type of every open document out again after [`fonts_changed`], keeping the selected text
+/// `before` ([`super::font_reflow_selection`], read before the fonts changed) → whether that
+/// selection was lost.
+pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
+    // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
+    if !s.measure_type_in_fonts_now(false).0 {
+        return false;
+    }
+    s.notify_text_tool("text.relayout");
+    super::restore_font_reflow_selection(s, before)
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1788,13 +1800,7 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // a step of `command.batch` after this one reading it so, and that of every state that comes
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
-    // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
-    let selection_lost = if s.measure_type_in_fonts_now(false).0 {
-        s.notify_text_tool("text.relayout");
-        super::restore_font_reflow_selection(s, before)
-    } else {
-        false
-    };
+    let selection_lost = measure_again(s, before);
     let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
     if selection_lost {
         report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);

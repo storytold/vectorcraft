@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::documentfonts::{Search, apply, looked_in_current_folder};
 use vectorcraft_text::{FontDb, test_fonts::named_copy};
 
 fn text(session: &mut Session, id: u64) -> String {
@@ -122,6 +123,38 @@ fn refreshing_fonts_clears_a_range_that_moved_into_locked_text() {
 #[test]
 fn refreshing_fonts_clears_a_range_that_split_across_frames() {
     check_uneditable_range("Refresh Selection Split Sans", false);
+}
+
+#[test]
+fn applying_fonts_for_a_background_document_reports_reflow_of_the_active_selection() {
+    let family = "Beside Reflow Selection Sans";
+    let (mut session, [_, b, c], _) = missing_font_story(family);
+    let dir = vectorcraft_testkit::TempDir::new("beside-reflow");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    let font = named_copy(true, (family, "Regular", "Version 1.000", "BesideReflowSelectionSans-Regular")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Beside.ttf"), font).unwrap();
+    let doc = session.doc().unwrap().doc.as_ref().clone();
+    let background = session.add_document(doc, Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned()));
+    let st = &session.documents()[background];
+    let uid = st.uid;
+    let found = Search::of(st, None).unwrap().read();
+
+    assert!(session.set_active(0));
+    let active = session.doc().unwrap().uid;
+    let middle = text(&mut session, b);
+    let last = middle.split_whitespace().last().unwrap();
+    let end = middle.find(last).unwrap() + last.len();
+    session.execute("select.set", &json!({"ids": [b]})).unwrap();
+    session.select_tool("type", Default::default()).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": end}));
+
+    let result = apply(&mut session, uid, found).unwrap();
+    assert_eq!(result["warning"], "The selected characters moved to another frame when the fonts changed. Select them again.");
+    assert_eq!(session.doc().unwrap().uid, active);
+    assert!(session.tool_options()["editing"].is_null());
+    assert!(text(&mut session, c).contains(last));
+    assert!(looked_in_current_folder(&session.documents()[background]));
+    assert!(!looked_in_current_folder(session.doc().unwrap()));
 }
 
 #[test]

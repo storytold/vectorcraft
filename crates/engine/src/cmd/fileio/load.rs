@@ -1,6 +1,7 @@
 //! `document.open`: every readable format into a new document.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
@@ -1294,6 +1295,13 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+    /// The document's use of the fonts loaded from the files that came with it
+    /// ([`LoadOptions::load_document_fonts`]): dropped with a file that never opens.
+    fonts: Option<std::sync::Arc<crate::cmd::documentfonts::DocumentFonts>>,
+    /// Notes from searching for fonts next to the document, reported in the open reply.
+    font_notes: Vec<String>,
+    /// The Fonts folder where the automatic search completed without being cut short by a search limit.
+    looked_for_document_fonts: Option<PathBuf>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1415,6 +1423,9 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
+        fonts: None,
+        font_notes: Vec::new(),
+        looked_for_document_fonts: None,
     };
     if ask && file.choice.is_none() && file.ask().is_some() {
         return Ok(file);
@@ -1502,6 +1513,17 @@ impl ReadFile {
         clear_resolved_link_warnings(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
+        }
+        // Before the type is laid out below.
+        if self.opts.load_document_fonts
+            && let Some((fonts, looked, notes)) = crate::cmd::documentfonts::load(&self.loaded.doc, self.path.as_deref())
+        {
+            if fonts.is_some() {
+                vectorcraft_text::FontDb::global().refresh_unavailable_notes(&mut self.loaded.warnings, &self.loaded.doc);
+            }
+            self.fonts = fonts;
+            self.looked_for_document_fonts = looked;
+            self.font_notes = notes;
         }
         for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
             if !self.loaded.warnings.contains(&note) {
@@ -1603,6 +1625,17 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
+    if let Some(warnings) = r["warnings"].as_array_mut() {
+        warnings.extend(file.font_notes.into_iter().map(Value::String));
+    }
+    if file.looked_for_document_fonts.is_some() || file.fonts.is_some() {
+        let st = s.doc_mut()?;
+        st.looked_for_document_fonts = file.looked_for_document_fonts;
+        st.document_fonts = file.fonts;
+        if st.document_fonts.is_some() {
+            r["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
+        }
+    }
     if let Some(a) = answered {
         r["profileChoice"] = a;
     }

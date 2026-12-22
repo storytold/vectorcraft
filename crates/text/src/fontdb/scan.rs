@@ -154,40 +154,57 @@ const OUTLINE_TABLES: [&[u8; 4]; 6] = [b"glyf", b"CFF ", b"CFF2", b"VARC", b"sbi
 /// are left out.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn file_face_names(path: &Path) -> Vec<FaceStyle> {
-    file_face_names_reading(path, MAX_FACES, u64::MAX, true)
+    file_face_names_reading(path, MAX_FACES, u64::MAX, true).0
 }
 
-/// [`file_face_names`], reading at most `max_faces` faces and `max_read` bytes of the file in all,
-/// and no `cmap` table: a face's [`FontTraits::thai`] is false. A suitcase font's resource fork is
-/// read whole when it is at most `max_read` bytes long, and the limits then apply to each of its
-/// fonts; a longer fork gives none.
-#[cfg(not(target_arch = "wasm32"))]
+/// The styles [`file_face_names_counted`] finds within the limits.
+#[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
+    file_face_names_counted(path, max_faces, max_read).0
+}
+
+/// Like [`file_face_names`], but reads at most `max_faces` faces and `max_read` bytes. Returns the
+/// styles and the number of bytes read. Skips the `cmap` table, so [`FontTraits::thai`] is false.
+/// For a suitcase font, reads the resource fork whole if it fits within `max_read` and applies the
+/// limits to each font in the fork. A longer fork gives no styles and sets the last value to true.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_face_names_counted(path: &Path, max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
     file_face_names_reading(path, max_faces, max_read, false)
 }
 
-/// [`file_face_names_within`], reading the `cmap` table of a face that may set Thai when
+/// [`file_face_names_counted`], reading the `cmap` table of a face that may set Thai when
 /// `read_cmap` is true.
 #[cfg(not(target_arch = "wasm32"))]
-fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap: bool) -> Vec<FaceStyle> {
+fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap: bool) -> (Vec<FaceStyle>, u64, bool) {
     if crate::suitcase::is_suitcase(path) {
-        if crate::suitcase::fork_len(path) > max_read {
-            return vec![];
+        let fork = crate::suitcase::fork_len(path);
+        if fork > max_read {
+            return (vec![], 0, true);
         }
-        return crate::suitcase::read_fonts(path)
+        let faces = crate::suitcase::read_fonts(path)
             .into_iter()
-            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap))
+            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap, &mut 0))
             .collect();
+        return (faces, fork, false);
     }
-    match std::fs::File::open(path) {
-        Ok(file) => reader_face_names_within(file, max_faces, max_read, read_cmap),
+    let mut read = 0;
+    let faces = match std::fs::File::open(path) {
+        Ok(file) => reader_face_names_within(file, max_faces, max_read, read_cmap, &mut read),
         Err(_) => vec![],
-    }
+    };
+    (faces, read, false)
 }
 
-/// [`file_face_names_reading`] for the font file `file` reads.
+/// The faces [`file_face_names_reading`] gives for the font file `file` reads. `read`, 0 at first,
+/// becomes the bytes read.
 #[cfg(not(target_arch = "wasm32"))]
-fn reader_face_names_within(mut file: impl std::io::Read + std::io::Seek, max_faces: u32, max_read: u64, read_cmap: bool) -> Vec<FaceStyle> {
+fn reader_face_names_within(
+    mut file: impl std::io::Read + std::io::Seek,
+    max_faces: u32,
+    max_read: u64,
+    read_cmap: bool,
+    read: &mut u64,
+) -> Vec<FaceStyle> {
     use std::io::SeekFrom;
     /// The largest table read from a (possibly damaged) file, other than `cmap`.
     const MAX_NAME_TABLE: u32 = 1 << 20;
@@ -195,9 +212,8 @@ fn reader_face_names_within(mut file: impl std::io::Read + std::io::Seek, max_fa
     const MAX_CMAP_TABLE: u32 = 16 << 20;
     /// The `post` table's header: version, italic angle, underline and fixed-pitch fields.
     const POST_HEADER: u32 = 32;
-    let mut read = 0u64;
     let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
-        read = read.checked_add(u64::try_from(len).ok()?).filter(|r| *r <= max_read)?;
+        *read = read.checked_add(u64::try_from(len).ok()?).filter(|r| *r <= max_read)?;
         let mut buf = vec![0; len];
         file.seek(SeekFrom::Start(offset)).ok()?;
         file.read_exact(&mut buf).ok()?;
