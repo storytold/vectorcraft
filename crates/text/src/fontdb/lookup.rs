@@ -23,9 +23,6 @@ fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
         || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
 }
 
-/// The most faces [`FontDb::postscript_faces`] gives, and the most families it loads.
-const MAX_POSTSCRIPT_FACES: usize = 16;
-
 /// Keeps `other`'s variable flag in `traits`, and its likeness when it is nearer an upright
 /// Regular.
 fn merge_traits(traits: &mut FontTraits, other: &FontTraits) {
@@ -59,6 +56,82 @@ fn loaded_traits(faces: &[Arc<FontFace>], only: Option<&str>) -> std::collection
         }
     }
     found
+}
+
+/// PostScript matches in lookup order, with the evidence needed before changing a font.
+pub struct PostscriptCandidates {
+    faces: Vec<Arc<FontFace>>,
+    incomplete: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: std::collections::HashMap<PathBuf, Vec<Arc<FontFace>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog: Arc<craft::font_catalog::Catalog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    key: String,
+}
+
+impl PostscriptCandidates {
+    /// The same faces as [`FontDb::postscript_faces`].
+    pub fn faces(&self) -> &[Arc<FontFace>] {
+        &self.faces
+    }
+
+    /// Whether a unique match can be trusted. Call only before changing the selected face.
+    pub fn is_complete(&self) -> bool {
+        if self.incomplete {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Default instances can answer to a generated <prefix>-<style> name.
+            // Discard unrelated families before a collection or the file cap can veto a match.
+            let prefix = |s: &str| {
+                let p = norm(s);
+                !p.is_empty() && self.key.starts_with(&p)
+            };
+            let relevant = |face: &&FaceInfo| {
+                face.variable
+                    && !face.family.starts_with('.')
+                    && (prefix(&face.family) || face.postscript_name.as_deref().is_some_and(|ps| prefix(ps.rsplit_once('-').map_or(ps, |(p, _)| p))))
+            };
+            let mut variable = std::collections::HashSet::new();
+            for face in self.catalog.faces().iter().filter(relevant) {
+                for file in self.catalog.versions(face).into_iter().filter(|f| f.variable) {
+                    let Some(path) = file.path else { continue };
+                    variable.insert(path);
+                    if file.index != 0 || variable.len() > FontDb::MAX_POSTSCRIPT_FACES {
+                        return false;
+                    }
+                }
+            }
+            // Share one budget between possible aliases and files deduplicated on admission.
+            // Count the paths first, then read at most 512 KiB of metadata per file.
+            let paths: std::collections::HashSet<_> = variable.iter().chain(self.pending.keys()).collect();
+            if paths.len() > FontDb::MAX_POSTSCRIPT_FACES {
+                return false;
+            }
+            for path in paths {
+                let Some((version, styles)) = super::scan::file_aliases_within(path, 512 << 10) else { return false };
+                if styles.is_empty() || (variable.contains(path) && !styles.iter().any(|s| s.traits.variable)) {
+                    return false;
+                }
+                // A sibling style need not answer to this PostScript name. Check it against
+                // the faces already admitted from the family, including their versions.
+                let same = |s: &super::traits::FaceStyle, f: &FontFace| {
+                    f.family.eq_ignore_ascii_case(&s.family) && f.style.eq_ignore_ascii_case(&s.style) && f.version == version
+                };
+                if let Some(known) = self.pending.get(path)
+                    && !styles.iter().all(|s| known.iter().any(|f| same(s, f)))
+                {
+                    return false;
+                }
+                if styles.iter().any(|s| s.keys.postscript.contains(&self.key) && !self.faces.iter().any(|f| same(s, f))) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 impl FontDb {
@@ -269,6 +342,9 @@ impl FontDb {
         loaded(self)
     }
 
+    /// The most faces [`Self::postscript_faces`] returns, and the most families it loads.
+    pub const MAX_POSTSCRIPT_FACES: usize = 16;
+
     /// Every installed face that [`find_postscript`](Self::find_postscript) could give for `name`
     /// (its PostScript name ignoring case and anything but letters and digits), its answer first,
     /// then the others in load order, at most 16 in all: copies of one font in
@@ -276,23 +352,59 @@ impl FontDb {
     /// only in case. Each family that has one is loaded from the system fonts whole, as
     /// [`versions`](Self::versions) loads one. Empty when no installed font has the name.
     pub fn postscript_faces(&self, name: &str) -> Vec<Arc<FontFace>> {
-        let Some(first) = self.find_postscript(name) else { return vec![] };
+        self.postscript_candidates(name).map_or_else(Vec::new, |c| c.faces)
+    }
+
+    /// The candidates for `name`, keeping the lookup limits and pending files from the same snapshot.
+    pub fn postscript_candidates(&self, name: &str) -> Option<PostscriptCandidates> {
+        let first = self.find_postscript(name)?;
         let key = norm(name);
         let mut families: Vec<String> = vec![first.family.clone()];
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
         for f in self.catalog().faces().iter().filter(named) {
-            if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
+            if families.len() < Self::MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
                 families.push(f.family.clone());
             }
         }
         for family in &families {
             self.load_family_files(family);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let expected: Vec<_> = families.iter().flat_map(|family| self.catalog().styles(family)).flat_map(|f| self.catalog().versions(&f)).collect();
         let mut out = vec![first.clone()];
         let faces = self.read_faces();
         let others = faces.iter().filter(|f| f.id != first.id && f.keys.postscript.contains(&key));
-        out.extend(others.take(MAX_POSTSCRIPT_FACES - 1).cloned());
-        out
+        out.extend(others.take(Self::MAX_POSTSCRIPT_FACES - 1).cloned());
+        let incomplete = families.len() == Self::MAX_POSTSCRIPT_FACES || out.len() == Self::MAX_POSTSCRIPT_FACES;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (incomplete, pending) = {
+            let mut pending = std::collections::HashMap::<_, Vec<_>>::new();
+            // A file may have been read but contributed no face because add_fonts already
+            // admitted its family, style and version. Verify the version only before switching.
+            let missing = expected.into_iter().any(|file| {
+                let Some(path) = file.path else { return false };
+                if faces.iter().any(|f| f.path.as_ref() == Some(&path)) {
+                    return false;
+                }
+                let known = pending.entry(path).or_default();
+                let before = known.len();
+                known.extend(
+                    faces.iter().filter(|f| f.family.eq_ignore_ascii_case(&file.family) && f.style.eq_ignore_ascii_case(&file.style)).cloned(),
+                );
+                file.index != 0 || before == known.len() || pending.len() > Self::MAX_POSTSCRIPT_FACES
+            });
+            (incomplete || missing, pending)
+        };
+        Some(PostscriptCandidates {
+            faces: out,
+            incomplete,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending,
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog: self.catalog().clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            key,
+        })
     }
 
     /// The (family, style) of the installed face whose PostScript name is `name` (ignoring ASCII

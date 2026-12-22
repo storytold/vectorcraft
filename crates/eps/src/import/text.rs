@@ -214,8 +214,10 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 /// match, then faces with any match ignoring ASCII case. If neither group exists, a name that
 /// differs in punctuation is another font (`Machine-Bold` isn't the face named `MachineBold`):
 /// admit only faces that match `version` or match nonempty page `widths` ([`sets_page_widths`],
-/// which compares up to 512 characters). In the selected group, take the first face in `version` if available, or the
-/// first matching `widths` when no version is supplied. Otherwise, take the first face in the group.
+/// which compares up to 512 characters). Among aliases of the requested version, use page widths
+/// to break a tie only for a unique match in a complete set of candidates. Otherwise take
+/// the first face in `version` if available, or the first matching `widths` when no version is
+/// supplied. Fall back to the first face in the selected group.
 /// Returns `None` if no face qualifies.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
@@ -224,7 +226,15 @@ pub(crate) fn postscript_face(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> Option<Arc<vectorcraft_text::FontFace>> {
-    let db = vectorcraft_text::FontDb::global();
+    postscript_face_in(vectorcraft_text::FontDb::global(), name, version, widths)
+}
+
+pub(super) fn postscript_face_in(
+    db: &vectorcraft_text::FontDb,
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
     let found = db.find_postscript(name)?;
     let page = widths.filter(|w| !w.is_empty());
     let widths = widths.filter(|_| version.is_none());
@@ -232,22 +242,37 @@ pub(crate) fn postscript_face(
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let faces = db.postscript_faces(name);
+    let candidates = db.postscript_candidates(name)?;
+    let faces = candidates.faces();
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
     let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
-    let pool = if !named.is_empty() {
+    let exact = !named.is_empty();
+    let pool = if exact {
         named
     } else if !in_case.is_empty() {
         in_case
     } else {
         let same_font = |f: &vectorcraft_text::FontFace| version.is_some_and(|v| v == f.version) || page.is_some_and(|w| sets_page_widths(f, w));
-        let confirmed: Vec<_> = faces.into_iter().filter(|f| same_font(f)).collect();
+        let confirmed: Vec<_> = faces.iter().filter(|f| same_font(f)).cloned().collect();
         if confirmed.is_empty() {
             return None;
         }
         confirmed
     };
     let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
+    if !exact
+        && let (Some(first), Some(w)) = (&in_version, page)
+        && pool.iter().filter(|f| f.version == first.version).nth(1).is_some()
+    {
+        let mut matched = pool.iter().filter(|f| f.version == first.version && sets_page_widths(f, w));
+        if let Some(only) = matched.next()
+            && first.id() != only.id()
+            && matched.next().is_none()
+            && candidates.is_complete()
+        {
+            return Some(only.clone());
+        }
+    }
     let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
     in_version.or_else(by_widths).or_else(|| pool.into_iter().next())
 }

@@ -64,6 +64,7 @@ pub(crate) use glyph_pen::FlipPen;
 pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
 pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
+pub use lookup::PostscriptCandidates;
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
 #[cfg(test)]

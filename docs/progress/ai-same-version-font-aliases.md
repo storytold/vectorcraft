@@ -1,0 +1,1 @@
+If a font record has no exact PostScript name match and several installed aliases share its version, opening the file takes the one that sets the characters at the widths the PDF part gives them. An exact name still takes priority. The previous choice stands if the widths do not identify a single face or a lookup limit, a missing file or a variable font can hide another match.
