@@ -9569,13 +9569,16 @@ fn drag_job(doc: &std::sync::Arc<vectorcraft_doc::Document>, key: &CacheKey, rev
     job
 }
 
-/// The whole frames and the layers of moved objects [`render_job`] renders for `job`, whether the
-/// frame counts as copied, and how far its pixels are from a fresh render of the job, at most.
+/// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
+/// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
+/// render of the job, at most: first those the moved objects leave clear or cover with opaque art,
+/// then those they cover with translucent art or an antialiased edge.
 fn drag_step(
     r: &mut vectorcraft_render::Renderer,
     kept: &mut Option<crate::canvas::KeptFrame>,
     job: &crate::render_worker::Job,
-) -> (usize, usize, bool, u8) {
+    ids: &[vectorcraft_doc::NodeId],
+) -> (usize, usize, bool, [u8; 2]) {
     let counts = || (super::raster::WHOLE_RENDERS.get(), super::raster::LAYER_RENDERS.get());
     let before = counts();
     let frame = render_job(r, kept, job);
@@ -9583,8 +9586,22 @@ fn drag_step(
     let whole = vectorcraft_render::Renderer::new().render(&job.doc, job.w, job.h, job.view, &job.opts);
     let pixels: &[u8] = bytemuck::cast_slice(&frame.img.pixels);
     assert_eq!(pixels.len(), whole.pixels.len(), "the frame's size");
-    let off = pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let others = job.doc.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.id).filter(|id| !ids.contains(id));
+    let alone = vectorcraft_render::RenderOptions { hidden: others.collect(), ..job.opts.clone() };
+    let moved = vectorcraft_render::Renderer::new().render(&job.doc, job.w, job.h, job.view, &alone);
+    let mut off = [0; 2];
+    for ((a, b), m) in pixels.as_chunks::<4>().0.iter().zip(whole.pixels.as_chunks::<4>().0).zip(moved.pixels.as_chunks::<4>().0) {
+        let most = &mut off[usize::from((1..255).contains(&m[3]))];
+        *most = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).fold(*most, u8::max);
+    }
     (after.0 - before.0, after.1 - before.1, frame.reused, off)
+}
+
+/// Checks `off`, from [`drag_step`]: the pixels match a fresh render, or are within two levels of it
+/// where the moved objects are translucent or have an antialiased edge.
+fn assert_matches_a_fresh_render(off: [u8; 2], frame: &str) {
+    assert_eq!(off[0], 0, "{frame}: levels from a fresh render where the moved art is clear or opaque");
+    assert!(off[1] <= 2, "{frame}: {} levels from a fresh render where the moved art is translucent", off[1]);
 }
 
 /// The layer of moved art holds the part of it within the frame and an eighth of the frame round
@@ -9603,8 +9620,9 @@ fn a_drag_layer_and_its_frame_together_stay_within_the_bytes_kept() {
 
 /// A drag that only moves flat art renders the canvas once, at its first frame on the render
 /// worker: the frame without the moved rectangle and the rectangle on its own. Each later frame
-/// draws that rectangle over that frame where it has moved to, within two levels of a fresh render
-/// (the rectangle is at half opacity, and its edges lie between device pixels), without rendering.
+/// draws that rectangle over that frame where it has moved to, without rendering: within two levels
+/// of a fresh render where the rectangle draws, which is at half opacity and has edges between device
+/// pixels, and the same as a fresh render elsewhere.
 /// A frame where it shows under the rectangle of the layer above renders whole, and the frames
 /// after it draw from the layers again. The frame after the drag renders whole, as a fresh
 /// renderer draws it.
@@ -9623,7 +9641,7 @@ fn a_drag_renders_once() {
     let mut steps = vec![];
     for (k, by) in [(1, (2.0, 3.0)), (2, (4.0, 6.0)), (3, (40.0, 0.0)), (4, (6.0, 9.0)), (5, (8.0, 12.0))] {
         let job = drag_job(&moved_in(&doc, &[blue], by), &key, key.revision + k, pan);
-        steps.push(drag_step(&mut r, &mut kept, &job));
+        steps.push(drag_step(&mut r, &mut kept, &job, &[blue]));
     }
     let shape: Vec<(usize, usize, bool)> = steps.iter().map(|&(w, l, reused, _)| (w, l, reused)).collect();
     assert_eq!(
@@ -9631,10 +9649,12 @@ fn a_drag_renders_once() {
         [(1, 1, true), (0, 0, true), (1, 0, false), (0, 0, true), (0, 0, true)],
         "the first frame renders the layers, a frame under the green rectangle renders whole, the others render nothing"
     );
-    let off: Vec<u8> = steps.iter().map(|s| s.3).collect();
-    assert!(off.iter().all(|&d| d <= 2) && off[2] == 0, "levels from a fresh render: {off:?}");
+    for (k, step) in steps.iter().enumerate() {
+        assert_matches_a_fresh_render(step.3, &format!("frame {}", k + 1));
+    }
+    assert_eq!(steps[2].3, [0, 0], "the frame that renders whole");
     let end = pan_job(&moved_in(&doc, &[blue], (8.0, 12.0)), &CacheKey { revision: key.revision + 6, ..key.clone() }, pan);
-    assert_eq!(drag_step(&mut r, &mut kept, &end), (1, 0, false, 0), "the frame after the drag renders whole");
+    assert_eq!(drag_step(&mut r, &mut kept, &end, &[blue]), (1, 0, false, [0, 0]), "the frame after the drag renders whole");
 }
 
 /// A drag renders new layers when the available fonts change.
@@ -9726,8 +9746,9 @@ fn a_drag_that_comes_to_fit() {
     let mut steps = vec![];
     for (k, y) in [(1, 2.0), (2, 4.0), (3, 80.0), (4, 78.0)] {
         let before = super::raster::DRAG_MEASURES.get();
-        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &drag_job(&moved_in(&doc, &[blue], (0.0, y)), &key, key.revision + k, pan));
-        assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+        let job = drag_job(&moved_in(&doc, &[blue], (0.0, y)), &key, key.revision + k, pan);
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job, &[blue]);
+        assert_matches_a_fresh_render(off, &format!("frame {k}"));
         steps.push((super::raster::DRAG_MEASURES.get() - before, whole, layers, reused));
     }
     super::raster::TEST_LAYER_BYTES.set(64 << 20);
@@ -9747,9 +9768,9 @@ fn a_drag_renders_new_layers_when_cut_art_comes_into_view() {
         render_job(&mut r, &mut kept, &pan_job(&moved_in(&doc, &[red], (-64.0, 0.0)), &key, pan));
         for (k, x, expected) in [(1, -62.0, (1, 1, true)), (2, -24.0, (1, 1, true)), (3, -22.0, (0, 0, true))] {
             let job = drag_job(&moved_in(&doc, &[red], (x, 0.0)), &key, key.revision + k, pan);
-            let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+            let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job, &[red]);
             assert_eq!((whole, layers, reused), expected, "frame {k}");
-            assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+            assert_matches_a_fresh_render(off, &format!("frame {k}"));
         }
     });
 }
@@ -9774,16 +9795,16 @@ fn a_drag_pauses() {
         let mut r = vectorcraft_render::Renderer::new();
         let mut kept = None;
         render_job(&mut r, &mut kept, &drag_job(&std::sync::Arc::new(doc.clone()), &key, key.revision, pan));
-        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job(1, (2.0, 3.0)));
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job(1, (2.0, 3.0)), &[blue]);
         assert_eq!((whole, layers, reused), (1, 1, true), "{name}: the first frame");
         let still = crate::render_worker::Job { may_copy: false, ..job(1, (2.0, 3.0)) };
-        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &still);
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &still, &[blue]);
         assert_eq!((whole, layers, reused), (1, 0, false), "{name}: the paused frame");
         assert_eq!(r.stats.view_sized > 0, view_sized, "{name}: drawn for the frame's size");
         assert!(kept.as_ref().is_some_and(|k| k.pixels.is_none()), "{name}: no copy of the frame is kept with the layers");
-        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job(2, (4.0, 6.0)));
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job(2, (4.0, 6.0)), &[blue]);
         assert_eq!((whole, layers, reused), (0, 0, true), "{name}: the frame after the pause");
-        assert!(off <= 2, "{name}: {off} levels from a fresh render");
+        assert_matches_a_fresh_render(off, name);
     }
 }
 
@@ -9811,7 +9832,7 @@ fn a_drag_of_blending_art() {
         render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
         for k in 1..=3 {
             let job = drag_job(&moved_in(&doc, &[blue], (2.0 * k as f64, 3.0 * k as f64)), &key, key.revision + k, (0.0, 0.0));
-            let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job);
+            let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job, &[blue]);
             assert_eq!((whole, layers, reused), (1, 0, false), "{name}, frame {k}");
         }
     }
@@ -9835,8 +9856,9 @@ fn a_drag_from_under() {
     let mut steps = vec![];
     for (k, x) in [(1, 45.0), (2, 40.0), (3, 35.0), (4, 5.0), (5, 2.0)] {
         let before = super::raster::DRAG_MEASURES.get();
-        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &drag_job(&moved_in(&doc, &[blue], (x, 0.0)), &key, key.revision + k, pan));
-        assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+        let job = drag_job(&moved_in(&doc, &[blue], (x, 0.0)), &key, key.revision + k, pan);
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job, &[blue]);
+        assert_matches_a_fresh_render(off, &format!("frame {k}"));
         steps.push((super::raster::DRAG_MEASURES.get() - before, whole, layers, reused));
     }
     assert_eq!(
@@ -9872,7 +9894,7 @@ fn a_drag_of_a_translucent_stack() {
         let mut job = drag_job(&moved_in(&doc, &ids, (2.0 * k as f64, 3.0 * k as f64)), &key, key.revision + k, (pan, 0.0));
         job.key.zoom *= zoom;
         job.view *= Affine::scale(zoom);
-        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job);
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job, &ids);
         assert_eq!((whole, layers, reused), (1, 0, false), "frame {k}");
         measured.push(super::raster::DRAG_MEASURES.get() - before);
     }
@@ -9916,19 +9938,19 @@ fn drag_layers_follow() {
     let mut kept = None;
     render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.5, 0.25)));
     for (name, job, expected) in steps {
-        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job, &[blue]);
         assert_eq!((whole, layers, reused), expected, "{name}");
-        assert!(off <= 2, "{name}: {off} levels from a fresh render");
+        assert_matches_a_fresh_render(off, name);
     }
     let mut r = vectorcraft_render::Renderer::new();
     let mut kept = None;
     render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.5, 0.25)));
     for (k, by) in [(1, (2.0, -3.0)), (2, (-4.0, -6.0))] {
         let job = drag_job(&moved_in(&doc, &[blue, green], by), &key, rev + k, (0.5, 0.25));
-        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job, &[blue, green]);
         let expected = if k == 1 { (1, 1, true) } else { (0, 0, true) };
         assert_eq!((whole, layers, reused), expected, "two layers, frame {k}");
-        assert!(off <= 2, "two layers, frame {k}: {off} levels from a fresh render");
+        assert_matches_a_fresh_render(off, &format!("two layers, frame {k}"));
     }
 }
 

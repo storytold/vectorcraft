@@ -1025,15 +1025,17 @@ fn a_rigid_move_drawn_over_the_document_without_it_is_the_document() {
         let alone = RenderOptions { hidden: moved.others(&new), ..opts.clone() };
         let layer = Renderer::new().render(&new, W, H, view(), &alone);
         let whole = Renderer::new().render(&new, W, H, view(), &opts);
-        let mut off = 0;
+        // The levels off where the objects leave the rest clear or cover it whole, then at their edges.
+        let mut off = [0; 2];
         for ((s, d), w) in layer.pixels.as_chunks::<4>().0.iter().zip(back.pixels.as_chunks::<4>().0).zip(whole.pixels.as_chunks::<4>().0) {
             let keep = 255 - u32::from(s[3]);
+            let most = &mut off[usize::from((1..255).contains(&keep))];
             for i in 0..4 {
                 let over = u32::from(s[i]) + (u32::from(d[i]) * keep + 127) / 255;
-                off = off.max(over.min(255).abs_diff(u32::from(w[i])));
+                *most = over.min(255).abs_diff(u32::from(w[i])).max(*most);
             }
         }
-        assert!(off <= 2, "{ids:?}: drawn over the rest, the objects differ from the whole by {off} levels");
+        assert!(off[0] == 0 && off[1] <= 2, "{ids:?}: drawn over the rest, the objects differ from the whole by {off:?} levels");
     }
 }
 
