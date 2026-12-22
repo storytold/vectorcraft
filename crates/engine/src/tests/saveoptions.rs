@@ -217,6 +217,31 @@ fn a_cmyk_profile_assigned_from_another_documents_file_stays_after_that_document
 }
 
 #[test]
+fn a_profile_an_open_document_carries_is_not_a_working_space() {
+    // GUARDS: Color Settings are saved by name for the next start, so they don't take a profile
+    // only an open document's file has; the settings chosen with it stay as they were.
+    if !super::in_own_process("tests::saveoptions::a_profile_an_open_document_carries_is_not_a_working_space") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&made_up_cmyk_profile("Not Working"))], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    let before = cms::working_settings();
+    // With another space chosen in the same call too.
+    for params in [json!({"cmyk": name}), json!({"rgb": cms::DISPLAY_P3, "cmyk": name})] {
+        let e = s.execute("edit.colorSettings", &params).unwrap_err().to_string();
+        assert!(e.contains(&name), "{e}");
+        assert_eq!(cms::working_settings(), before);
+    }
+}
+
+#[test]
 fn pdf_compatible_files_carry_a_pdf() {
     let mut s = three_boards();
     let file = bytes_of(&s.execute("file.saveCopy", &json!({"pdfCompatible": true})).unwrap()["dataBase64"]);

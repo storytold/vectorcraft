@@ -296,6 +296,11 @@ fn color_settings(s: &mut Session, p: &Value) -> Result<Value> {
     st.ask_mismatch_open = switch_or(p, "askMismatchOpen", st.ask_mismatch_open, C)?;
     st.ask_mismatch_paste = switch_or(p, "askMismatchPaste", st.ask_mismatch_paste, C)?;
     st.ask_missing_open = switch_or(p, "askMissingOpen", st.ask_missing_open, C)?;
+    // The settings outlive the document whose file carries the profile, and are saved by name.
+    let mut chosen = [(&st.rgb, &before.rgb), (&st.cmyk, &before.cmyk)].into_iter().filter(|(now, was)| now != was).map(|(now, _)| now);
+    if let Some(name) = chosen.find(|name| cms::profile_is_document_scoped(name)) {
+        return Err(bad(C, format!("`{name}` is carried by an open document: load its file with color.loadProfile to use it as a working space")));
+    }
     if st != before {
         cms::set_active(&st).map_err(|e| bad(C, e.to_string()))?;
         // Saved for the next start when the app attached a settings file (#6335).
