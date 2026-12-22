@@ -495,6 +495,38 @@ fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
     }
 }
 
+/// Make `d`'s first layer clip by its first member.
+fn clip_first_layer(d: &mut Document) {
+    let id = d.layers[0].id;
+    let Some(NodeKind::Layer { clip, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("a layer") };
+    *clip = true;
+}
+
+/// A layer's clipping path clips a rectangle that crosses the region. The rectangle is written, with
+/// the notes about the layer's blending mode and, without clips, about the clipping mask, when the
+/// clipping path is on the region. When the path is left of the region, neither the rectangle nor a
+/// note is written.
+#[test]
+fn what_a_layer_clips_off_the_region_is_left_out() {
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let clip = path(shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let member = path(shapes::rectangle(Rect::new(-60.0, 40.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+        let mut d = doc_with(200.0, 100.0, vec![clip, member]);
+        clip_first_layer(&mut d);
+        let layer = d.layers[0].id;
+        d.node_mut(layer).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("clip from {left}, clipping={clipping}");
+            assert_eq!(fills(&ops).len(), usize::from(on), "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), on && !clipping, "{case}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), on, "{case}: {warnings:?}");
+        }
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), on, "clip from {left}: {:?}", art.layers);
+    }
+}
+
 /// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
 /// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
 /// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
@@ -580,7 +612,7 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
 /// onto the region, is written as that brush art, with clips (EMF) and without: alone, in a group,
 /// as a compound path and as a symbol's art. Its blue fill, which is off the region, is left out. So
 /// is the whole path without its brush, and where the nib stops short of the region. As the clipping
-/// path of a clip group it is written the same way, without the art it clips, which shows inside it
+/// path of a clip group or layer it is written the same way, without the art it clips, which shows inside it
 /// alone, off the region. An image with that stroke, which paints no brush art on it, is left out.
 /// An object left out gives no note about its blending mode.
 #[test]
@@ -591,12 +623,14 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         ("compound path", -7.0, true, true),
         ("symbol", -7.0, true, true),
         ("clip group", -7.0, true, true),
+        ("clip layer", -7.0, true, true),
         ("unbrushed path", -7.0, false, false),
         ("short path", -15.0, true, false),
         ("short group", -15.0, true, false),
         ("short symbol", -15.0, true, false),
         ("short instance", -15.0, true, false),
         ("short clip group", -15.0, true, false),
+        ("short clip layer", -15.0, true, false),
         ("image", -7.0, true, false),
         ("distorted image", -7.0, true, false),
     ];
@@ -640,10 +674,17 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
                 i
             }
             // The path clips a green rectangle that crosses the region.
-            "clip group" | "short clip group" => {
+            "clip group" | "short clip group" | "clip layer" | "short clip layer" => {
                 let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
                 let member = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
-                Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                if what.ends_with("layer") {
+                    // The layer clips by the path, and the rectangle goes above it.
+                    add(&mut d, n);
+                    clip_first_layer(&mut d);
+                    member
+                } else {
+                    Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+                }
             }
             // An image with the path's fill and stroke, which paint nothing on it.
             "image" | "distorted image" => {

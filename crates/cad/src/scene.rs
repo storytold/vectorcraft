@@ -700,12 +700,14 @@ impl<'a> Scene<'a> {
             return;
         }
         // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        // A layer without a clipping path is not measured, as its members are tested one by one.
         let mut off = false;
-        if self.o.crop && !layer {
+        if self.o.crop && !matches!(n.kind, NodeKind::Layer { clip: false, .. }) {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.o.region) => {
                     off = true;
-                    if !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
+                    // A layer off the region is still a DXF layer.
+                    if !layer && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
                         return;
                     }
                 }
@@ -720,11 +722,8 @@ impl<'a> Scene<'a> {
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
-            NodeKind::Layer { children, printable, clip, .. } => {
-                let outer = (self.layer.clone(), self.flags);
-                self.flags =
-                    LayerFlags { off: self.flags.off || !n.visible, locked: self.flags.locked || n.locked, plot: self.flags.plot && *printable };
-                self.layer = self.add_layer(n);
+            NodeKind::Layer { children, clip, .. } => {
+                let outer = self.open_layer(n);
                 self.children(children, *clip, off);
                 (self.layer, self.flags) = outer;
             }
@@ -851,9 +850,9 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
-    /// paints its fills below the others and its strokes over them. If the group's visual box is
+    /// paints its fills below the others and its strokes over them. If the container's visual box is
     /// off the region (`off`), its fills and clipped art are written only if the clipping outline
-    /// reaches the region.
+    /// reaches the region. Otherwise its sublayers are written as empty DXF layers.
     fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
@@ -873,9 +872,20 @@ impl<'a> Scene<'a> {
             if !off || self.next > before {
                 self.warn(CLIPPING);
             }
+        } else {
+            self.empty_layers(rest);
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);
+        }
+    }
+
+    /// The layers among `nodes`, and their sublayers, as DXF layers without their art.
+    fn empty_layers(&mut self, nodes: &[std::sync::Arc<Node>]) {
+        for n in nodes.iter().filter(|n| n.is_layer() && !n.is_template()) {
+            let outer = self.open_layer(n);
+            self.empty_layers(n.children().map_or(&[][..], |c| &c[..]));
+            (self.layer, self.flags) = outer;
         }
     }
 
@@ -921,6 +931,16 @@ impl<'a> Scene<'a> {
         if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
+    }
+
+    /// Make the DXF layer of document layer `n` the current one. Returns the layer that was current,
+    /// with its flags.
+    fn open_layer(&mut self, n: &Node) -> (String, LayerFlags) {
+        let outer = self.flags;
+        let printable = matches!(n.kind, NodeKind::Layer { printable: true, .. });
+        self.flags = LayerFlags { off: outer.off || !n.visible, locked: outer.locked || n.locked, plot: outer.plot && printable };
+        let layer = self.add_layer(n);
+        (std::mem::replace(&mut self.layer, layer), outer)
     }
 
     /// A DXF layer for document layer `n`, with a name no other layer has.

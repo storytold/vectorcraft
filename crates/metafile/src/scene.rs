@@ -250,8 +250,9 @@ impl<'a> Scene<'a> {
             return;
         }
         // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        // A layer without a clipping path is not measured, as its members are tested one by one.
         let mut off = false;
-        if !n.is_layer() && !self.whole_tiles {
+        if !matches!(n.kind, NodeKind::Layer { clip: false, .. }) && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) => {
                     // Off the region, an object is still written when its type, or the brush art along
@@ -369,7 +370,7 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
-    /// below them, its stroke over them); without clipping they are written whole. If the group's
+    /// below them, its stroke over them); without clipping they are written whole. If the container's
     /// visual box is off the region (`off`), its fill and clipped art are written only if the
     /// clipping outline reaches the region.
     fn children(&mut self, children: &[Arc<Node>], clip: bool, off: bool) {
