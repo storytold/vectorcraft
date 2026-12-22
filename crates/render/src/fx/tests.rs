@@ -3694,8 +3694,8 @@ fn transparent_bitmap_ink_passes_both_charge_their_band_pixels() {
     }
 }
 
-/// The live and coverage draws of a Bitmap that follows a blur both charge the frame for the bands
-/// they draw.
+/// The live and coverage draws of a Bitmap that falls back to the frame's resolution both charge the
+/// frame for the bands they draw.
 #[test]
 fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
     use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
@@ -3711,7 +3711,7 @@ fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
     let child = rasterized_path(Rect::new(0.0, 0.0, 100.0, 100.0));
     let later = rasterized_path(Rect::new(125.0, 0.0, 225.0, 100.0));
     let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
-    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72});
+    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 288});
     group.appearance.effects.extend([
         Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true },
         Effect { id: "rasterize".into(), params, visible: true },
@@ -3720,8 +3720,9 @@ fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
     d.insert(layer, 1, later).unwrap();
 
     let opts = RenderOptions { rasterize_bands: true, coverage_opacity: true, background: None, artboards: false, ..Default::default() };
-    // Each draw of the child and the later image draw about 40,000 source pixels.
-    for (frame_budget, expected) in [(100_000, 1), (130_000, 0)] {
+    // The Bitmap's own image needs about 160,000 source pixels, more than either allowance, so it always falls back.
+    // Each draw of the child and the later image take about 40,000.
+    for (frame_budget, expected) in [(100_000, 2), (130_000, 1)] {
         let budget = RASTERIZE_BUDGET.replace(20_000.0);
         let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
         let band_fallbacks = crate::rasterize_band_fallbacks();
