@@ -766,14 +766,14 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
     // Type takes its paint from its characters, and a colorized object from its colorize paint.
-    let items: Vec<usize> = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).map(|(i, _)| i).collect();
-    if items.is_empty() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
+    let mut items = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() != stroke).peekable();
+    if items.peek().is_none() || matches!(n.kind, NodeKind::Text(_)) || (!stroke && n.extras().colorize.is_some()) {
         return proxy_color(s, levels, n, stroke, None, p);
     }
     // The visible fills (or strokes) from the top: where one leaves a gap, the next shows. Of a
     // path's strokes, only the ones that reach `p` count, when any does (a click within the hit
     // tolerance of a stroke may reach none).
-    let mut visible: Vec<usize> = items.into_iter().filter(|&i| n.appearance.items.get(i).is_some_and(|it| it.visible())).collect();
+    let mut visible: Vec<usize> = items.filter_map(|(i, it)| it.visible().then_some(i)).collect();
     // With at most one visible stroke, reach testing cannot change which paint is sampled.
     // Avoid rebuilding a long path just to keep that same stroke in the list.
     if stroke

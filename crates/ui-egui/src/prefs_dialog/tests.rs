@@ -3383,6 +3383,34 @@ fn automation_reports_both_kinds_of_options_confirmation_refusal() {
     assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
 }
 
+#[test]
+fn a_refused_preferences_batch_leaves_the_entire_draft_unchanged() {
+    let mut a = app();
+    open(&mut a, None);
+    set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+    let before = fields(&a).unwrap();
+    let reply = crate::testing::control_reply(
+        &mut a,
+        "ui.dialog.set",
+        json!({
+            "dialog": "preferences",
+            "fields": [
+                {"field": "__category", "value": "Smart Guides"},
+                {"field": "__search", "value": "grid"},
+                {"field": "keyboardIncrement", "value": 9},
+                {"field": "keyboardIncrement", "value": "invalid"},
+            ],
+            "action": "confirm"
+        }),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(fields(&a).unwrap(), before);
+    assert!(is_open(&a));
+    let reply = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({"dialog": "preferences"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"].as_f64(), Some(7.0));
+}
+
 /// `ui.inspect` lists the options dialog, `ui.dialog.set` with `"top"` or its id edits and answers it, and requests
 /// to `"preferences"` are refused while it is open, so the window's draft stays as it was.
 #[test]

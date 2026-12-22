@@ -130,20 +130,29 @@ impl PrefsWindow {
     /// preference holds. Choosing another General unit after Reset Preferences makes OK set the document's units
     /// again.
     fn put(&mut self, key: &str, value: &Value) -> Result<(), String> {
+        Self::validate_put(&self.draft, key, value)?;
+        self.put_validated(key, value);
+        Ok(())
+    }
+
+    fn validate_put(draft: &SettingsDraft, key: &str, value: &Value) -> Result<(), String> {
         if !is_known(key) {
             return Err(format!("unknown preference `{key}`"));
         }
-        if let Some(old) = self.draft.get::<Value>(key)
+        if let Some(old) = draft.get::<Value>(key)
             && std::mem::discriminant(&old) != std::mem::discriminant(value)
         {
             return Err(format!("`{key}` takes a value of another kind than {value}"));
         }
+        Ok(())
+    }
+
+    fn put_validated(&mut self, key: &str, value: &Value) {
         if key == "unitsGeneral" && self.reset_units.as_ref().is_some_and(|u| value.as_str() != Some(u)) {
             self.reset_units = None;
         }
         self.set_row(key, value);
         self.sync_strings();
-        Ok(())
     }
 
     /// Whether the row `key` was changed in the window since it was last read: it was set there
@@ -439,50 +448,54 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
     Some(fields)
 }
 
-/// Sets the requested fields together, restoring the window's edits if any field is refused.
-pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: Vec<(String, Value)>) -> Result<(), String> {
+/// Sets one field as the user editing it would.
+#[cfg(test)]
+pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
+    set_fields(app, &[(key.to_string(), value)])
+}
+
+/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
+/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
+pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
     }
     let w = app.prefs.as_ref().ok_or("no dialog open")?;
-    let before = (w.draft.clone(), w.touched.clone(), w.reset_units.clone(), w.render_threads_before_toggle, w.state.clone());
+    let mut draft = w.draft.clone();
+    let mut checked = Vec::with_capacity(fields.len());
     for (key, value) in fields {
-        if let Err(error) = set_field(app, &key, value) {
-            if let Some(w) = app.prefs.as_mut() {
-                (w.draft, w.touched, w.reset_units, w.render_threads_before_toggle, w.state) = before;
-                w.sync_strings();
+        let mut parsed = None;
+        let text = match key.as_str() {
+            "__category" => {
+                let name = value.as_str().ok_or("`__category` takes text")?;
+                Some(categories(app).find(|c| c.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?)
             }
-            return Err(error);
+            "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
+            _ => {
+                if key == "invertTextSelection" {
+                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
+                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                        return Err(tl!("This window cannot invert the colors under selected text.").to_string());
+                    }
+                    parsed = Some(on);
+                }
+                let value = parsed.as_ref().unwrap_or(value);
+                PrefsWindow::validate_put(&draft, key, value)?;
+                draft.set(key, value);
+                None
+            }
+        };
+        checked.push((text, parsed));
+    }
+    let w = app.prefs.as_mut().ok_or("no dialog open")?;
+    for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
+        match (key.as_str(), text) {
+            ("__category", Some(category)) => w.state.selected = category.to_string(),
+            ("__search", Some(search)) => w.state.search = search.to_string(),
+            _ => w.put_validated(key, parsed.as_ref().unwrap_or(value)),
         }
     }
     Ok(())
-}
-
-/// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
-/// key, a value of the wrong kind, or a request to enable inverted text selection in an unsupported window.
-pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
-    let category = (key == "__category").then(|| value.as_str().map(|name| (name, categories(app).find(|c| c.eq_ignore_ascii_case(name)))));
-    let w = app.prefs.as_mut().ok_or("no dialog open")?;
-    match key {
-        "__category" => {
-            let (name, category) = category.flatten().ok_or("`__category` takes text")?;
-            let category = category.ok_or_else(|| format!("no category `{name}`"))?;
-            w.state.selected = category.to_string();
-            Ok(())
-        }
-        "__search" => {
-            w.state.search = value.as_str().ok_or("`__search` takes text")?.to_string();
-            Ok(())
-        }
-        "invertTextSelection" => {
-            let value = vectorcraft_engine::cmd::prefscmds::validate(key, &value)?;
-            if value == Value::Bool(true) && app.services.invert_triangles.is_none() {
-                return Err(tl!("This window cannot invert the colors under selected text.").to_string());
-            }
-            w.put(key, &value)
-        }
-        _ => w.put(key, &value),
-    }
 }
 
 /// Asks whether to reset the preferences, as the Reset Preferences button does. OK puts every default in the
