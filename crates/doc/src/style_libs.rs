@@ -118,15 +118,16 @@ impl GraphicStyle {
     }
 }
 
-/// Call `f` with the name of the brush of each stroke in `n` and its subtree, type paths and
-/// opacity masks included, as [`GraphicStyle::brushes`] counts a style's strokes.
+/// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
+/// paths, opacity masks and retained Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
 pub fn art_brushes<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
     walk_with_masks(n, &mut |m| {
         let type_path = match &m.kind {
             NodeKind::Text(t) => t.type_path_paint.as_deref(),
             _ => None,
         };
-        for it in std::iter::once(&*m.appearance).chain(type_path).flat_map(|a| &a.items) {
+        let recipes = m.extras().shaper.iter().flat_map(|spec| spec.looks());
+        for it in std::iter::once(&*m.appearance).chain(type_path).chain(recipes).flat_map(|a| &a.items) {
             if let AppearanceItem::Stroke(s) = it
                 && s.brush_placement.is_none()
                 && let Some(b) = s.brush.as_deref()

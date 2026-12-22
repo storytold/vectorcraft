@@ -341,6 +341,11 @@ fn tile_brushes(art: &[Arc<Node>]) -> Vec<&str> {
     names
 }
 
+/// The first brush a tile references that the library does not include.
+pub(super) fn missing_tile_brush<'a>(art: &'a [Arc<Node>], held: &[&str]) -> Option<&'a str> {
+    tile_brushes(art).into_iter().find(|name| !held.contains(name))
+}
+
 /// Pattern tile `art` with its brush names blanked for artwork comparison.
 pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let renamed: HashMap<_, _> = tile_brushes(art).into_iter().map(|name| (name.to_string(), String::new())).collect();
@@ -355,7 +360,7 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     art
 }
 
-/// Rewrite brush names in the node's strokes, including type paths, mask art, and children.
+/// Rewrite brush names in the node's strokes, including type paths, Shaper looks, mask art and children.
 /// Return a copy only when the node or a descendant has a renamed stroke.
 fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>) -> Option<Arc<Node>> {
     let mut out = None;
@@ -403,6 +408,12 @@ fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>) -> Option<Ar
             && let Some(appearance) = &mut t.type_path_paint
         {
             rename(&mut appearance.items);
+        }
+    }
+    if recipe_looks(n).any(|look| renames(&look.items)) {
+        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
+        if let Some(spec) = copy.extras_mut().shaper.as_deref_mut() {
+            spec.looks_mut().for_each(|look| rename(&mut look.items));
         }
     }
     out

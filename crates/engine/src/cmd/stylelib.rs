@@ -170,8 +170,7 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 }
 
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    // A fresh document supplies the same IDs to identical sequences, including masks and their members.
-    copy_tile_art(&mut Document::new(1.0, 1.0), art)
+    copy_tile_art(&mut Document::new(1.0, 1.0), art).iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
@@ -409,6 +408,13 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
     // A tile stroke can use a brush the library holds.
     let held: Vec<&str> = lib.brushes.iter().filter_map(|b| b.get("name").and_then(Value::as_str)).collect();
     for tile in &lib.patterns {
+        let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) else { continue };
+        if let Some(brush) = brushes::missing_tile_brush(&tile.art, &held) {
+            return Err(bad(
+                cmd,
+                format!("graphic style `{}` uses pattern tile `{}` with missing brush `{brush}`. {recovery}", style.name, tile.name),
+            ));
+        }
         let mut unsupported = false;
         for node in &tile.art {
             vectorcraft_doc::swatches::walk_with_masks(node, &mut |part| {
@@ -421,11 +427,11 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
                     })
                     || part.appearance.items.iter().any(|item| {
                         matches!(item, AppearanceItem::Stroke(stroke)
-                            if stroke.brush.as_deref().is_some_and(|b| stroke.brush_placement.is_some() || !held.contains(&b)))
+                            if stroke.brush.is_some() && stroke.brush_placement.is_some())
                     });
             });
         }
-        if unsupported && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name)) {
+        if unsupported {
             return Err(bad(
                 cmd,
                 format!("graphic style `{}` uses pattern tile `{}` with artwork the library cannot keep. {recovery}", style.name, tile.name),

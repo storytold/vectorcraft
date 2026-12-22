@@ -634,6 +634,42 @@ fn a_pattern_tile_brush_whose_name_is_taken_gets_a_number_in_the_tile() {
     assert!(brush(&target, "Wide Nib 3").is_none() && doc(&target).pattern("Hatch 3").is_none());
 }
 
+#[test]
+fn a_pattern_tiles_retained_shaper_brush_is_renamed_on_collision() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+    source
+        .edit("Retained edge look", |d, _| {
+            let tile = Arc::make_mut(&mut d.pattern_mut("Hatch").unwrap().art[0]);
+            let appearance = std::mem::take(&mut tile.appearance);
+            let mut spec = vectorcraft_doc::shaper::ShaperSpec::default();
+            spec.edges.push(EdgeEdit {
+                source: 0,
+                sides: [vec![], vec![]],
+                anchor: craft_geom::Point::ZERO,
+                erase: false,
+                paint: Some((*appearance).clone()),
+            });
+            tile.extras_mut().shaper = Some(Box::new(spec));
+            Ok(())
+        })
+        .unwrap();
+    let data = saved(&mut source, &["Hatched"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let library = loaded(&mut target, &data);
+    assert_eq!(library_brushes(&target, &library), ["Nib"]);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    let tile = &doc(&target).pattern("Hatch").unwrap().art[0];
+    let spec = tile.extras().shaper.as_deref().unwrap();
+    let stroke = spec.edges[0].paint.as_ref().unwrap().stroke().unwrap();
+    let imported_name = stroke.brush.as_deref().unwrap();
+    assert_ne!(imported_name, "Nib");
+    assert_eq!(brush(&target, imported_name).map(|b| b.kind), brush(&source, "Nib").map(|b| b.kind));
+}
+
 /// A style whose tile brush is missing is added with the missing brush warning, and adding it from
 /// a library that holds the brush restores the brush under the tile's name in one step.
 #[test]
@@ -746,5 +782,5 @@ fn a_pattern_tile_brush_a_library_cannot_hold_stops_the_save() {
 
     tiled_style(&mut source, "Lettered", "Letters", "Absent Nib");
     let error = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Lettered"]})).unwrap_err().to_string();
-    assert!(error.contains("`Lettered` uses pattern tile `Letters`"), "{error}");
+    assert!(error.contains("`Lettered` uses pattern tile `Letters` with missing brush `Absent Nib`"), "{error}");
 }
