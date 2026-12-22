@@ -3500,6 +3500,71 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
 }
 
+/// A symbol instance in a pattern's tile is measured by its symbol's art: the pattern is written as
+/// a definition when that art is within the tile, and as its tiles when it reaches past it or when
+/// the instance adds a stroke that does.
+#[test]
+fn a_pattern_with_an_instance_is_defined_only_when_the_symbols_art_fits_the_tile() {
+    let fits = Rect::new(0.0, 0.0, 25.0, 25.0);
+    for (art, stroked, defined) in [(fits, false, true), (Rect::new(-10.0, -10.0, 40.0, 10.0), false, false), (fits, true, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let leaf = square(&mut doc, art, Color::rgb(1.0, 0.0, 0.0));
+        doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+        let mut placed = instance(&mut doc, "Leaf", Affine::translate((15.0, 15.0)));
+        if stroked {
+            let stroke = Some(solid(Color::rgb(0.0, 0.0, 1.0)));
+            placed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke, ..Default::default() }];
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), defined, "{art:?} {stroked}");
+    }
+}
+
+/// A brushed stroke in a pattern's tile, drawn there or in a symbol's art, is measured by its
+/// brush's art: the pattern is written as a definition when that art is within the tile, and as its
+/// tiles when it reaches past it, even when the brushed stroke is a hidden group member.
+#[test]
+fn a_pattern_with_a_brushed_stroke_is_defined_only_when_the_brushs_art_fits_the_tile() {
+    for (size, in_symbol, hidden) in [(10.0, false, false), (60.0, false, false), (10.0, true, false), (60.0, true, false), (60.0, false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = square(&mut doc, Rect::new(0.0, 0.0, size, size), LEAF);
+        let scatter = vectorcraft_brush::Scatter {
+            art,
+            size: (100.0, 100.0),
+            spacing: (50.0, 50.0),
+            scatter: (0.0, 0.0),
+            rotation: (0.0, 0.0),
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        };
+        let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let look = Appearance::basic(Paint::None, solid(Color::BLACK), 1.0);
+        let mut drawn = Node::path(doc.alloc_id(), shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), look);
+        drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+        if in_symbol {
+            doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(drawn), dynamic: false });
+            drawn = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        }
+        if hidden {
+            drawn.visible = false;
+            drawn = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), size == 10.0, "{size} {in_symbol} {hidden}");
+    }
+}
+
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
 /// canvas point of art space's origin, and the header marks them so the reader takes them that way.
 #[test]

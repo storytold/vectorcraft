@@ -73,9 +73,11 @@
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
-//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. An
-//!   image's matrix there, like a gradient's, is written about the canvas point of art space's
-//!   origin (the template box's), not in art space (`Reader::image_space`), in Illustrator's data
+//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. Art
+//!   that reaches past the tile comes in as one group clipped to the tile, which masks it, when
+//!   there is room within the depth and object limits. An image's matrix there, like a gradient's,
+//!   is written about the canvas point of art space's origin (the template box's), not in art
+//!   space (`Reader::image_space`), in Illustrator's data
 //!   and in VectorCraft's that says so (`%%VectorCraftPatternRasterSpace: CanvasOrigin`); others
 //!   are read in the tile's own space, where VectorCraft's earlier saves have it. In
 //!   the version 7 form (§3.4) a list

@@ -2,7 +2,9 @@
 //! carries (see `native`). The files here are small ones written by hand for the tests, with the
 //! operators seen in files their users own.
 
-use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, Unit};
+use std::sync::Arc;
+
+use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 
@@ -11543,16 +11545,27 @@ fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
 }
 
-/// A pattern's included EPS keeps its bytes without waiting for image variable binding.
+/// What the tile of `def` cuts: its art is one group clipped to the tile, and this is what the group
+/// holds besides its clipping path.
+pub(super) fn cut_art(def: &PatternDef) -> &[Arc<Node>] {
+    let [group] = def.art.as_slice() else { panic!("one group: {:#?}", def.art) };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("a clipping group: {group:#?}") };
+    let Some((clip, art)) = children.split_first() else { panic!("an empty group") };
+    assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:#?}");
+    assert_eq!(clip.geometric_bounds(), Some(def.tile));
+    art
+}
+
+/// A pattern's included EPS keeps its bytes without waiting for image variable binding. The file
+/// lies partly outside the tile, which cuts it.
 #[test]
 fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
     let place = placed_eps_with_preview(eps);
     let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{place}E\n%AI3_EndPattern\n");
     let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
-    let art = &d.pattern("Pic").unwrap().art;
-    assert_eq!(art.len(), 1, "{art:?} {notes:?}");
-    let NodeKind::PlacedDocument(p) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+    let [placed] = cut_art(d.pattern("Pic").unwrap()) else { panic!("{notes:?}") };
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{placed:?} {notes:?}") };
     assert_eq!(&*d.images[&p.key].bytes, eps.as_bytes());
     assert_eq!(d.images[&p.key].mime, "application/postscript");
     assert!(d.images[&p.key].proxy.is_none());
@@ -11562,8 +11575,8 @@ fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let broken = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n";
     let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{}E\n%AI3_EndPattern\n", placed_eps_with_preview(broken));
     let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
-    let art = &d.pattern("Pic").unwrap().art;
-    assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
+    let art = cut_art(d.pattern("Pic").unwrap());
+    assert!(matches!(art, [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
 }
 
@@ -11581,7 +11594,7 @@ fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
     let vectorcraft_color::Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
     assert_eq!(xf * craft_geom::Point::ZERO, craft_geom::Point::new(-30.0, 180.0 - 40.0));
     let tile = document.pattern(&pattern).expect("the style's tile comes along");
-    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let [node] = cut_art(tile) else { panic!("expected the placed EPS in the tile") };
     let NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*document.images[&p.key].bytes, placed.as_bytes());
 }
