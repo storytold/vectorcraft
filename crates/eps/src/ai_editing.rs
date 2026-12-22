@@ -98,7 +98,9 @@
 //!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
 //!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
 //!   samples the ink's tints (255 at 100 %, scaled by the paint's tint) and 3 for the `Xh` flag
-//!   and the number after the encoding, as in the files users sent whose samples are tints. A
+//!   and the number after the encoding, as in the files users sent whose samples are tints; when
+//!   its white pixels knock out, an `/ArtDictionary` after it holds `VectorCraftOpaqueInk` (`/Int`,
+//!   1, or 2 when they are clear on the canvas), an entry of the format's own that others leave out. A
 //!   black-and-white one (each pixel shows all of the color or none of it, clear pixels included)
 //!   colorized with another color is an image mask (§8.1): that color as the
 //!   fill and `0 O` or `1 O` before it, 1 bit a pixel (0 where the color paints, each row padded to
@@ -241,7 +243,7 @@ use crate::ps;
 
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
 

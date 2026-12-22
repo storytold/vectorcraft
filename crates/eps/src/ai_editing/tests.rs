@@ -4723,6 +4723,95 @@ fn a_colorized_cmyk_image_is_clear_where_it_has_no_ink() {
     assert!(pixels[0] == 255 && pixels[1] < 255, "{pixels:?}");
 }
 
+/// An opaque image colorized with a spot ink, gray or CMYK, reads back in the ink and opaque: its
+/// white pixels still hide the art under it, also when a clipping path cuts it.
+#[test]
+fn an_opaque_spot_colorized_image_stays_opaque() {
+    // GUARDS: the ink's tints read back see-through, so white pixels showed the art under them.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, vec![0, 0, 0, 0, 0, 0, 0, 255]).unwrap();
+    // Whether the image is CMYK, whether it is cut, and whether white is clear on the canvas.
+    for (cmyk, cut, clear) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let case = format!("CMYK {cmyk}, cut {cut}, clear {clear}");
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let layer = doc.layers[0].id;
+        let under = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::rgb(1.0, 1.0, 0.0));
+        doc.insert(Some(layer), usize::MAX, under).unwrap();
+        let mut im = colorized_image(&mut doc, &[(255, 255), (0, 255)], 2, linked("Red Ink", red, 1.0), clear);
+        if cmyk {
+            let place = Affine::translate((10.0, 10.0)) * Affine::scale(10.0);
+            let mut other = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), place, None);
+            other.extras_mut().colorize = im.extras().colorize.clone();
+            im = other;
+        }
+        im.extras_mut().colorize_opaque = true;
+        im.extras_mut().colorize_clear_on_screen = clear;
+        if cut {
+            let edge = clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 18.0)));
+            im = group(&mut doc, vec![edge, im], true);
+        }
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty(), "{case}");
+        let back = read_back(&doc);
+        let mut found = vec![];
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found.push((n.colorize_opaque(), n.colorize_clear_on_screen(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        let [(opaque, on_screen, Some(Paint::Solid { swatch: Some(ink), .. }))] = &found[..] else { panic!("{case}: {found:?}") };
+        assert_eq!((*opaque, *on_screen, ink.as_str()), (true, clear, "Red Ink"), "{case}");
+        // The CMYK image's black shows as its display color's darkness, rounded to a tint.
+        if !cmyk {
+            assert_eq!(pixels_apart(&doc, &back), 0, "{case}");
+        }
+    }
+}
+
+/// An image whose alpha channel reads back as an opacity mask, as a CMYK image's and an ink image's
+/// do, keeps it beside the opacity mask it was saved with: the one hides what the other shows.
+#[test]
+fn an_images_alpha_and_its_opacity_mask_both_read_back() {
+    // GUARDS: the mask in the dictionary replaced the alpha channel's, so its clear pixels showed.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let process = solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    // What colorizes the image, whether its opacity mask is off, and whether that mask's art holds an
+    // image with an alpha channel of its own.
+    for (paint, disabled, picture) in
+        [(process.clone(), false, false), (linked("Red Ink", red, 1.0), false, false), (process.clone(), true, false), (process, false, true)]
+    {
+        let case = format!("{paint:?}, disabled {disabled}, picture {picture}");
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let layer = doc.layers[0].id;
+        // Blocks of 4 black pixels: clear, half clear, opaque and opaque.
+        let pixels: Vec<_> = [0, 128, 255, 255].into_iter().flat_map(|a| [(0, a); 4]).collect();
+        let mut im = colorized_image(&mut doc, &pixels, 16, paint, false);
+        // The opacity mask shows the first three blocks.
+        let mut cover = square(&mut doc, Rect::new(0.0, 0.0, 130.0, 40.0), Color::WHITE);
+        if picture {
+            // Below the artboard, so that it covers nothing.
+            let mut art = colorized_image(&mut doc, &[(0, 255), (0, 128)], 2, solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+            let NodeKind::Image(place) = &mut art.kind else { panic!("{:?}", art.kind) };
+            place.xf = Affine::translate((10.0, 150.0));
+            cover = group(&mut doc, vec![cover, art], false);
+        }
+        im.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(cover, true) }));
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let back = read_back(&doc);
+        let again = read_back(&back);
+        for (step, d) in [("saved", &doc), ("read back", &back), ("read back twice", &again)] {
+            let art = vectorcraft_testkit::raster::render_artboard(d);
+            let [clear, half, full, masked] = [30, 70, 110, 150].map(|x| art.pixel(x, 15));
+            let paper = art.pixel(5, 5);
+            assert_eq!(clear, paper, "{case}, {step}: a clear pixel shows");
+            assert!(half != paper && half != full && full != paper, "{case}, {step}: {half:?} {full:?}");
+            assert_eq!(masked, if disabled { full } else { paper }, "{case}, {step}: the opacity mask");
+        }
+    }
+}
+
 /// A linked colorized image stays a placed file in its own gray, with a warning that says so.
 #[test]
 fn a_linked_colorized_image_is_written_gray_with_a_warning() {

@@ -379,6 +379,8 @@ private editing data. VectorCraft:
   names transparent and colorized), so it stays see-through and colorized (#13934). Clear pixels count
   as white. A colorized image with grays or partly transparent dark pixels is saved there as an image of the color with an alpha channel, no longer colorized or overprinting, with a warning. One
   whose white pixels are opaque is saved in opaque tints of the color, black-and-white ones too, with the same warning.
+  One colorized with a spot color stays in its ink, opaque or not: an entry of VectorCraft's own marks the opaque ones,
+  which other apps leave out. An image whose alpha channel becomes its opacity mask also keeps the opacity mask written after it.
 - Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible with an editing copy of the art (`editingData`, on by default), or legacy
   version 7 with layers and groups; not yet tested by users who hand files back).
   Closing the open-side issues: 10–20 h with users' files.

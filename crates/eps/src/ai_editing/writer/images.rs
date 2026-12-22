@@ -25,6 +25,10 @@ pub(in crate::ai_editing) const COLORIZED_LINKS: &str = "linked colorized images
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
 
+/// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
+/// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
+pub(crate) const OPAQUE_INK_KEY: &str = "VectorCraftOpaqueInk";
+
 /// The most pixels an image is written with: as many as the reader reads.
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// The longer side of a placed file's preview at most (a smaller image's preview is its own
@@ -340,7 +344,8 @@ impl Writer<'_> {
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
     /// Separation space, one colorized with another color as an image mask or in that color
-    /// ([`Self::colorized`]); an ink image and a mask keep the overprint of the color.
+    /// ([`Self::colorized`]); an ink image and a mask keep the overprint of the color. An opaque ink
+    /// image's dictionary says so ([`OPAQUE_INK_KEY`]).
     /// True when the image is written as an image.
     pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
         let doc = self.doc;
@@ -427,6 +432,11 @@ impl Writer<'_> {
                     }
                 }
             }
+        }
+        // Right after the image, inside the clipping group: a dictionary after `Q` is the group's.
+        if matches!(samples.form, Form::Ink(_)) && n.colorize_opaque() {
+            let kind = if n.colorize_clear_on_screen() { 2 } else { 1 };
+            let _ = writeln!(self.body, "%_/ArtDictionary :\n%_{kind} /Int ({OPAQUE_INK_KEY}) ,\n%_;\n%_");
         }
         if let Some(region) = &cut {
             self.line("0 XR");

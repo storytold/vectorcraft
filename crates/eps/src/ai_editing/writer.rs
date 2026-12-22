@@ -43,6 +43,7 @@ pub(super) use texts::wraps_held;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
+pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
