@@ -843,8 +843,8 @@ still returns `1`. `vc_progress`, `vc_cancelled` and `vc_log` need `progress`; t
 | `vc_log` | `(level, ptr, len) -> i32` | Writes the UTF-8 text at `ptr` as a log line of `level` (0 error, 1 warning, 2 information, 3 debug). Returns `0` when written, `1` when the run's log budget is spent and the line was dropped, `-1` when the text doesn't lie inside the module's memory, `-2` when it is not UTF-8, `-3` for another level. |
 
 - The host checks the imports when the module is installed: an import it doesn't offer, one with another signature,
-  and one the manifest doesn't allow (an `api` below the import's level, or without its permission) refuse the module,
-  and the error names the import, the level and the permission.
+  and one the manifest doesn't allow (an `api` below the import's level, or without its permission) refuse the module.
+  The error names the import, and for one the manifest doesn't allow also the level and the permission it needs.
 - A filter's or an exporter's progress is shown as a share: a heavy filter's progress window and the export's progress
   window draw a bar with a percentage, and Cancel there makes `vc_cancelled` return `1`. In the desktop app a light
   filter that lists `progress` runs in the background as a heavy one does, under its light budget, when it runs at once
@@ -985,10 +985,10 @@ answering, ends only once the system answers.
   `ui.dialog.set` takes only `[]`, which clears the row. Choose File… and, while a row that is shown has files, OK are refused for
   `ui.dialog.confirm`, MCP's `answer_dialog` and injected input (`ui.key`, `ui.click`), and the dialog stays open.
 - **What can't be chosen.** A folder, a link, a device, and VectorCraft's own data: its settings folder, its plug-in
-  store and the recovery copies in the folders it keeps them in now, also under another name of the same file. Copies
-  left in a recovery folder that Preferences no longer names are ordinary files. A file is refused when the system can't tell
-  which file was opened, and in a session with automation read roots when it is outside them. The row says why, and the
-  files chosen before stay.
+  store, and the recovery copies in its default recovery folder and in the one Preferences names, also under another
+  name of the same file. Copies left in a folder that Preferences named before are ordinary files. A file is refused
+  when the system can't tell which file was opened or can't look into those folders, and in a session with automation
+  read roots when it is outside them. The row says why, and the files chosen before stay.
 - The file is opened when it is chosen, for reading only. A file that takes its place on disk afterward is not read. A
   file that is changed in place is read as it is during the run, up to the size it had when it was chosen.
 - The web build has no chosen files: the row says so, and a run is given `[]`. Exporters, importers, generators, panels
