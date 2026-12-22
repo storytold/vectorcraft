@@ -859,28 +859,35 @@ fn reverse_spine(spec: &mut BlendSpec) {
 
 const REPLACE_SPINE_SELECTION: &str = "Replace Spine: select a blend and a path";
 
-/// The blend and separate selected path that Replace Spine will use.
-fn replace_spine_targets(s: &Session) -> Option<(NodeId, NodeId)> {
+const REPLACE_SPINE_NO_LENGTH: &str = "Replace Spine: the selected path has no length";
+
+/// The blend and separate path that Replace Spine will use, the first of each in the selection, or
+/// why it cannot run. That path is refused when it has no length for the keys to spread along, as
+/// one of a single anchor has none; a later selected path does not take its place.
+fn replace_spine_targets(s: &Session) -> std::result::Result<(NodeId, NodeId), &'static str> {
     let blends = selected_of(s, is_blend);
-    let &blend = blends.first()?;
-    let st = s.active()?;
-    let path = st.selection.objects.iter().copied().find(|id| {
-        !blends.contains(id)
-            && st.doc.node(*id).is_some_and(|n| n.path_data().is_some())
-            && !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b))
-    })?;
-    Some((blend, path))
+    let (Some(&blend), Some(st)) = (blends.first(), s.active()) else { return Err(REPLACE_SPINE_SELECTION) };
+    let (id, path) = st
+        .selection
+        .objects
+        .iter()
+        .filter(|id| !blends.contains(id))
+        .filter_map(|id| Some((*id, st.doc.node(*id)?.path_data()?)))
+        .find(|(id, _)| !blends.iter().any(|b| st.doc.ancestry(*id).unwrap_or_default().contains(b)))
+        .ok_or(REPLACE_SPINE_SELECTION)?;
+    if Spine::has_length(path) { Ok((blend, id)) } else { Err(REPLACE_SPINE_NO_LENGTH) }
 }
 
 pub(super) fn can_replace_spine(s: &Session) -> std::result::Result<(), String> {
     crate::cmd::has_selection(s)?;
     crate::cmd::edit::no_symbol_part(s)?;
-    replace_spine_targets(s).map(|_| ()).ok_or_else(|| REPLACE_SPINE_SELECTION.into())
+    replace_spine_targets(s)?;
+    Ok(())
 }
 
 pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
     s.doc()?;
-    let (b, path) = replace_spine_targets(s).ok_or_else(|| EngineError::Other(REPLACE_SPINE_SELECTION.into()))?;
+    let (b, path) = replace_spine_targets(s).map_err(|why| EngineError::Other(why.into()))?;
     s.edit("Replace Spine", |d, sel| {
         let spine = d.node(path).and_then(|n| n.path_data().cloned()).ok_or(EngineError::NoNode(path))?;
         d.remove(path)?;

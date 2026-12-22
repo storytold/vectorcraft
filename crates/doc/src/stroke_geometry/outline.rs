@@ -10,11 +10,11 @@
 
 use std::cell::{OnceCell, RefCell};
 
+use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
 use kurbo::{BezPath, Line, ParamCurve, PathEl, Rect, Shape};
-use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 use super::expand::expand_lobes;
 use super::{
@@ -713,8 +713,8 @@ fn rejected_trimmed_union_recovers_the_untrimmed_body() {
 #[test]
 fn arrowheads_alone_do_not_report_a_lobe_fallback() {
     use super::{loses_inner_lobe, with_lobe_fallback, with_trim_inner_lobes};
+    use crate::{ArrowAlign, Arrowhead};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
     let mut arc = BezPath::new();
     arc.move_to((30.0, 0.0));
@@ -745,8 +745,8 @@ fn arrowheads_alone_do_not_report_a_lobe_fallback() {
 #[test]
 fn rejected_trimmed_union_keeps_the_body_after_an_arrowhead_only_retry() {
     use super::{with_lobe_fallback, with_trim_inner_lobes};
+    use crate::{ArrowAlign, Arrowhead};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
     let mut arc = BezPath::new();
     arc.move_to((30.0, 0.0));
