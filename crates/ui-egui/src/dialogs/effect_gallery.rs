@@ -19,7 +19,9 @@ use craft::imaging::ui::filter_gallery::{
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, LeastWidth, Props as _, Sampler as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::dialog::{
+    Dialog, DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id,
+};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -110,6 +112,10 @@ struct PreviewOwner {
 }
 
 impl Open {
+    pub(crate) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.source.0)
+    }
+
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
         let Some(doc) = app.session.active().filter(|doc| doc.uid == self.source.0) else {
             return Err(tl!("Return to the original drawing to apply these effects").into());
@@ -164,10 +170,10 @@ impl Open {
     }
 }
 
-/// Opens the gallery on the current selection. OK is held: [`commit`] keeps the previewed stack, and a refusal
+/// Opens the gallery on the current Appearance subject. OK is held: [`commit`] keeps the previewed stack, and a refusal
 /// keeps the dialog open with its reason; Cancel takes the canvas preview away.
 pub fn open(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
-    let Some(doc) = app.session.active().filter(|doc| !doc.selection.is_empty()) else {
+    let Some(doc) = app.session.active().filter(|doc| !doc.selection.subjects().is_empty()) else {
         return Err(tl!("Select artwork to apply effects").into());
     };
     let source = (doc.uid, doc.reverts);
@@ -361,9 +367,10 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
     asked: Option<LayerId>,
-    /// The canvas the gallery previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the
-    /// wheel still moves its view.
+    /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
+    /// layer.
     canvas: Option<egui::Id>,
+    drawn_colors: Option<DrawnColors>,
 }
 
 impl EffectGalleryDialog {
@@ -385,6 +392,7 @@ impl EffectGalleryDialog {
             held: HeldAnswer::new(),
             asked: None,
             canvas: preview_canvas(app),
+            drawn_colors: None,
         }
     }
 
@@ -443,9 +451,13 @@ impl StackDialog for EffectGalleryDialog {
         Some(KEY)
     }
 
+    fn drawn_colors(&mut self, drawn: Option<DrawnColors>) {
+        self.drawn_colors = drawn;
+    }
+
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, .. } = self;
+        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, drawn_colors, .. } = self;
         let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -490,13 +502,18 @@ impl StackDialog for EffectGalleryDialog {
             // the end, as the Filter Gallery page lays them out.
             Stack::new().show(ui, |ui, _| {
                 Row::new().show(ui, |ui, _| {
-                    Picture::new(tl!("Preview"), key, &image).extent(PictureSize::DevicePixels).show(ui);
+                    Picture::new(tl!("Preview"), key, image).extent(PictureSize::DevicePixels).show(ui);
                     let tree = FilterTree::new(index, &layer.filter, &thumbs, &Thumbs).show(ui);
                     if let Some(filter) = tree.picked {
                         changes.push(EffectChange::set_filter(current, filter));
                     }
                     Stack::new().least_width(LeastWidth::SideMenu).show(ui, |ui, _| {
-                        let params = EffectParameters::new(current, layer, index).show(ui);
+                        let params = EffectParameters::new(current, layer, index);
+                        let params = match drawn_colors.as_ref() {
+                            Some(drawn) => params.drawn_colors(drawn),
+                            None => params,
+                        }
+                        .show(ui);
                         changes.extend(params.change);
                         if params.path.is_some() {
                             pressed = Some(layer.id);
@@ -868,6 +885,45 @@ mod tests {
         assert!(preview_heights.iter().all(|(_, height)| *height >= 64.0), "the preview is an artwork sample: {preview_heights:?}");
     }
 
+    #[test]
+    fn the_narrow_filter_gallery_elides_a_long_word_and_shows_it_on_hover() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::tooltip::DELAY;
+
+        const NAME: &str = "Underpainting";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        panel.room(egui::vec2(800.0, 600.0)).frame();
+        panel.app().run("ui.effectGalleryDialog", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+
+        let start = panel.painted("Cutout").into_iter().next().expect("the Artistic category opens with Cutout");
+        let caption = (0..8)
+            .find_map(|_| {
+                if let Some((rect, _, elided)) = panel.painted_runs(NAME).into_iter().find(|(rect, clip, _)| clip.contains(rect.center())) {
+                    assert!(elided, "the gallery cuts the word at the end of the line");
+                    return Some(rect);
+                }
+                panel.scroll_at(start.center(), -90.0);
+                None
+            })
+            .expect("Underpainting can scroll into view in the Artistic grid");
+
+        let whole = |panel: &Panel| panel.painted_runs(NAME).iter().filter(|(_, _, elided)| !elided).count();
+        let before = whole(&panel);
+        panel.frame_with(vec![egui::Event::PointerMoved(caption.center())]);
+        panel.advance(DELAY + 0.1);
+        panel.frame();
+        panel.frame();
+        assert!(whole(&panel) > before, "hovering the elided caption shows the full word");
+    }
+
     /// The bounds of the first accessibility node named `label` (and of `role`, when given), in `window` points, at
     /// `scale` pixels to a point.
     fn bounds(app: &mut VectorcraftApp, window: egui::Rect, scale: f32, label: &str, role: Option<egui::accesskit::Role>) -> Option<egui::Rect> {
@@ -971,6 +1027,49 @@ mod tests {
     }
 
     #[test]
+    fn gallery_previews_and_applies_to_a_targeted_layer_without_selected_art() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let layer = app.run("layer.new", json!({"name": "Gallery target"})).unwrap()["id"].as_u64().unwrap();
+        let art = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.lock", json!({"ids": [art]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        assert!(app.run("ui.effectGalleryDialog", json!({})).is_err());
+        app.run("layer.target", json!({"id": layer})).unwrap();
+        assert!(app.session.doc().unwrap().selection.objects.is_empty());
+
+        let stack = json!([{ "filter": "artistic.cutout", "visible": true, "params": { "levels": 3 } }]);
+        let steps = app.session.doc().unwrap().history.undo.len();
+        for confirm in [false, true] {
+            app.run("ui.effectGalleryDialog", json!({})).unwrap();
+            set(&app, &ctx, "effects", stack.clone());
+            frame(&mut app, &ctx);
+            assert!(app.session.in_interaction());
+            assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+            assert!(effects(&app, art).is_empty());
+
+            let dialogs = app.dialogs().unwrap();
+            if confirm {
+                assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+                assert!(dialogs.with(|host| host.confirm_by_id(&ctx, id())));
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+                assert_eq!(effects(&app, layer)[0].id, "artistic.cutout");
+                app.run("edit.undo", json!({})).unwrap();
+            } else {
+                assert!(dialogs.with(|host| host.cancel_by_id(&ctx, id())));
+                frame(&mut app, &ctx);
+            }
+            assert!(!app.session.in_interaction());
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
+            assert!(effects(&app, layer).is_empty());
+            assert!(effects(&app, art).is_empty());
+        }
+    }
+
+    #[test]
     fn stack_ok_is_one_undo_step() {
         let (mut app, ctx, node) = drawing();
         set(
@@ -1057,6 +1156,35 @@ mod tests {
         });
         assert_eq!(answers, [false, false], "a reopened gallery keeps its own textures");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_color_row_draws_the_printable_color_and_keeps_its_value() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use vectorcraft_color::Color;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 700.0));
+        let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+        {
+            let mut app = panel.app();
+            super::open(&mut app, &json!({})).unwrap();
+            let ctx = app.ui_ctx.as_ref().unwrap();
+            set(&app, ctx, "filter", json!("artistic.neonGlow"));
+            set(&app, ctx, "params", json!({"color": picked}));
+            set(&app, ctx, "preview", json!(false));
+        }
+        panel.frame();
+        panel.frame();
+        assert_shown_printable(&mut panel, Color::rgb8(3, 7, 250), 1);
+
+        let app = panel.app();
+        let fields = app.dialogs().unwrap().with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().session.effects[0].fields.clone());
+        assert_eq!(fields.color("color"), Some(picked));
     }
 
     fn ownership_stack(app: &VectorcraftApp, ctx: &egui::Context) {

@@ -7,14 +7,14 @@
 //! an end inside a stretch that could merge.
 
 use craft_geom::{BezPath, Point};
+use craft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{Follow, MergePlan, MergePreview, ends_at, merge_preview, stretches_at};
 
 use crate::builder::HIGHLIGHT_RED;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
-pub use vectorcraft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
+pub use craft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
 
 /// The tool's id.
 pub const ID: &str = "sharedEdge";
@@ -60,9 +60,10 @@ impl Default for SharedEdgeTool {
     }
 }
 
-/// The editable paths the brush touches, nearest first: (paint order, id).
+/// The editable paths (in isolation mode, those in the isolated object) the brush touches, nearest
+/// first: (paint order, id).
 fn paths_under(cx: &ToolContext, at: Point, radius: f64) -> Vec<(usize, NodeId)> {
-    let editable = cx.doc.editable();
+    let editable = cx.editable_in_isolation();
     let mut order = 0;
     let mut out: Vec<(f64, usize, NodeId)> = vec![];
     cx.doc.walk(|n| {
@@ -73,11 +74,14 @@ fn paths_under(cx: &ToolContext, at: Point, radius: f64) -> Vec<(usize, NodeId)>
         }
         let d = path.nearest(at).map_or(f64::INFINITY, |(.., q, _)| q.distance(at));
         if d <= radius && editable(n.id) {
-            out.push((d, order, n.id));
+            // Insert after equal distances so paint-order ties remain stable.
+            let at = out.partition_point(|x| x.0.total_cmp(&d).is_le());
+            if at < MAX_PATHS {
+                out.truncate(MAX_PATHS - 1);
+                out.insert(at, (d, order, n.id));
+            }
         }
     });
-    out.sort_by(|x, y| x.0.total_cmp(&y.0));
-    out.truncate(MAX_PATHS);
     out.into_iter().map(|(_, order, id)| (order, id)).collect()
 }
 
@@ -263,6 +267,25 @@ mod tests {
             [] => None,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn nearest_paths_are_limited_with_stable_distance_ties() {
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let mut ids = Vec::new();
+        for (i, offset) in [6.0, 2.0, 4.0, 2.0, 1.0, 2.0, 0.0, 3.0, 5.0, 2.0, 2.0].into_iter().enumerate() {
+            let id = d.alloc_id();
+            let path = craft_geom::shapes::line(Point::new(0.0, 100.0 + offset), Point::new(200.0, 100.0 + offset));
+            d.insert(Some(layer), i, Node::path(id, path, Appearance::default_art())).unwrap();
+            ids.push(id);
+        }
+        let (sel, p) = (Selection::default(), paint());
+        let found = paths_under(&cx(&d, &sel, &p), Point::new(100.0, 100.0), 10.0);
+        let chosen: Vec<_> = found.iter().map(|&(_, id)| id).collect();
+        assert_eq!(chosen, [ids[6], ids[4], ids[1], ids[3], ids[5], ids[9]]);
+        assert_eq!(found.len(), MAX_PATHS);
+        assert!(found[2..].windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]

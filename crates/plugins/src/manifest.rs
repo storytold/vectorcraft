@@ -256,6 +256,10 @@ pub enum PanelEvent {
     /// The selection changed: another document came to the front, or other objects were selected
     /// ([`crate::panel::Event::Selection`]).
     Selection,
+    /// The active document or its persistent content changed.
+    Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
@@ -942,7 +946,7 @@ impl Manifest {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if Event::parse(name).is_none() {
                 return Err(Error::Manifest(format!(
-                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved or layer.changed"
+                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed, document.changed, document.activated or document.closed"
                 )));
             }
             if self.events.get(..i).is_some_and(|before| before.contains(name)) {
@@ -1032,7 +1036,12 @@ impl Manifest {
             p.spec.validate(k)?;
             p.ui.validate(self, i, k)?;
         }
-        if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
+        let mut ungrouped = std::collections::HashMap::new();
+        for (_, p) in self.params.iter().filter(|(_, p)| p.ui.group.is_none()) {
+            *ungrouped.entry(p.ui.tab.as_deref()).or_insert(0usize) += 1;
+        }
+        let shared = ungrouped.remove(&None).unwrap_or_default();
+        if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
         }
         Ok(())
@@ -1929,7 +1938,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":5}"#, "`api` is 5; this host implements plug-in API levels 1 to 4"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":7}"#, "`api` is 7; this host implements plug-in API levels 1 to 6"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {

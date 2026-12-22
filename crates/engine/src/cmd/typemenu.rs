@@ -2,6 +2,7 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
@@ -9,10 +10,11 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
 
 use super::object::choice;
+use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
     named_ids, number_or, object_param, switch_or, targets, text_param,
 };
 
@@ -23,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?} → {ids}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selection,
             change_case
         ),
@@ -113,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
             has_selection,
             insert_char
         ),
@@ -198,18 +200,41 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// Rewrite every run of the given text objects with `f(run text, state)`. When no run changes, the
-/// document and its undo history stay as they are.
-fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn(&str, &mut S) -> String) -> Result<usize> {
+/// Rewrite every run of the given text objects with `f(run text, its byte offset in the text
+/// object, state)`. The state starts afresh for each object, except that a frame given right after
+/// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
+/// in thread order read as one text (#8521). `before`, the text read ahead of the first object, sets
+/// the state it starts with and is not rewritten. When no run changes, the document and its undo
+/// history stay as they are.
+fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &str, f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
+        let mut st = S::default();
+        f(before, 0, &mut st);
+        // Rewriting runs leaves the threads and the kinds of type as they are. The first object
+        // follows none, so only the stories of the others are looked up.
+        let links = match ids {
+            [_, rest @ ..] if !rest.is_empty() => super::threads::story_links(d, rest),
+            _ => Default::default(),
+        };
+        let mut last: Option<NodeId> = None;
         for id in ids {
+            let follows = last.is_none_or(|l| links.contains(&(l, *id)));
+            last = Some(*id);
+            if !follows {
+                st = S::default();
+            }
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            let mut st = S::default();
             let mut any = false;
-            // Inline graphics are art, not characters to rewrite.
-            for r in t.runs.iter_mut().filter(|r| r.inline.is_none()) {
-                let n = f(&r.text, &mut st);
+            let mut at = 0;
+            for r in t.runs.iter_mut() {
+                let start = at;
+                at += r.text.len();
+                // Inline graphics are art, not characters to rewrite.
+                if r.inline.is_some() {
+                    continue;
+                }
+                let n = f(&r.text, start, &mut st);
                 if n != r.text {
                     r.text = n;
                     any = true;
@@ -248,34 +273,76 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     if !["upper", "uppercase", "lower", "lowercase", "title", "sentence"].contains(&case.as_str()) {
         return Err(bad(C, "case must be upper|lower|title|sentence"));
     }
+    let (named, kept) = case_text(s, p, C)?;
+    let p = named.as_ref().unwrap_or(p);
     let ids = texts(s, p, C)?;
-    edit_runs::<CaseState>(s, "Change Case", &ids, |text, st| {
+    // With `start`/`end` (the characters the Type tool selects) only those characters change; title
+    // and sentence case still read the words and sentences around them, in the frames of its
+    // threaded story before this one too (#8521). With a range the result's `end` is where the
+    // changed characters end now: a case can be longer or shorter in bytes (`ſ` upper case is `S`),
+    // and only those characters count, not the text a threaded story flows into or out of the frame.
+    let mut before = String::new();
+    let range = match super::typecmd::TextRange::parse(p, C)? {
+        None => None,
+        Some(range) => {
+            let [id] = ids[..] else { return Err(bad(C, "`start` and `end` take one text object")) };
+            let doc = &s.doc()?.doc;
+            let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "no text objects selected")) };
+            for frame in doc.story_of(id).into_iter().take_while(|f| *f != id) {
+                if let Some(NodeKind::Text(f)) = doc.node(frame).map(|n| &n.kind) {
+                    f.runs.iter().filter(|r| r.inline.is_none()).for_each(|r| before.push_str(&r.text));
+                }
+            }
+            let (a, b) = range.bytes(t);
+            // An offset inside a character would change that character only in part.
+            let text: String = t.runs.iter().map(|r| r.text.as_str()).collect();
+            if !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+                return Err(bad(C, "`start` and `end` must not fall inside a character"));
+            }
+            Some((a, b))
+        }
+    };
+    // The first call reads `before`, which only sets the state.
+    let seeding = std::cell::Cell::new(true);
+    let grown = std::cell::Cell::new(0isize);
+    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+        let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
             st.sentence = true;
         }
         let mut out = String::with_capacity(text.len());
-        for c in text.chars() {
+        for (i, c) in text.char_indices() {
+            let changes = !seed && range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
+            let mut put = |cased: &mut dyn Iterator<Item = char>| {
+                if changes {
+                    let was = out.len();
+                    out.extend(cased);
+                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
+                } else {
+                    out.push(c);
+                }
+            };
             match case.as_str() {
-                "upper" | "uppercase" => out.extend(c.to_uppercase()),
-                "lower" | "lowercase" => out.extend(c.to_lowercase()),
+                "upper" | "uppercase" => put(&mut c.to_uppercase()),
+                "lower" | "lowercase" => put(&mut c.to_lowercase()),
                 "title" => {
                     if capitalizes(c) && st.prev.is_none_or(|p| p.is_whitespace() || matches!(p, '-' | '(' | '"' | '“' | '/')) {
-                        out.extend(c.to_uppercase())
+                        put(&mut c.to_uppercase())
                     } else {
-                        out.extend(c.to_lowercase())
+                        put(&mut c.to_lowercase())
                     }
                 }
                 _ => {
                     if c.is_alphabetic() && st.sentence {
                         if capitalizes(c) {
-                            out.extend(c.to_uppercase());
+                            put(&mut c.to_uppercase());
                         } else {
-                            out.extend(c.to_lowercase());
+                            put(&mut c.to_lowercase());
                         }
                         st.sentence = false;
                     } else {
-                        out.extend(c.to_lowercase());
+                        put(&mut c.to_lowercase());
                     }
                     if matches!(c, '.' | '!' | '?' | '\n') {
                         st.sentence = true;
@@ -286,7 +353,70 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         }
         out
     })?;
-    Ok(ids_json(&ids))
+    let mut out = ids_json(&ids);
+    if let Some((start, end)) = range {
+        let end = end.saturating_add_signed(grown.get());
+        out["end"] = json!(end);
+        if let Some(kept) = kept {
+            super::panelcmds::keep_changed_selection(s, kept.frame, kept.before + start, end.saturating_sub(start), kept.backward)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The Type tool's selection that Change Case changes and selects again.
+struct CaseSelection {
+    frame: NodeId,
+    /// The bytes of the story's text in the frames before `frame`.
+    before: usize,
+    /// The anchor is at the end of the selection.
+    backward: bool,
+}
+
+/// The type a Change Case call that names no `ids`, `id`, `start` or `end` changes, as the params that
+/// name it: `selectedText` (a replay of the journal), else the characters the Type tool has selected,
+/// or every frame of the story after Select All in threaded text. `None` leaves it to the call's own
+/// params, or to the selected objects. The journal records the Type tool's selection as `selectedText`,
+/// so a replay changes the same characters; an action leaves it out (`REPLAY_ONLY`). With selected
+/// characters, the selection to keep comes second.
+fn case_text(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<Value>, Option<CaseSelection>)> {
+    // A null `start` or `end` is the key left out.
+    let given = |k: &str| super::given(p, k);
+    if given("ids").or_else(|| given("id")).is_some() || ["start", "end"].iter().any(|k| given(k).is_some_and(|v| !v.is_null())) {
+        return Ok((None, None));
+    }
+    if let Some(recorded) = super::given(p, "selectedText") {
+        let shape = |keys: &[&str]| recorded.as_object().is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)));
+        let null_offset = ["start", "end"].iter().any(|k| recorded.get(*k).is_some_and(Value::is_null));
+        if (!shape(&["ids"]) && !shape(&["id", "start", "end"])) || null_offset || super::given_objects(s, recorded, cmd)?.is_none() {
+            return Err(bad(cmd, "`selectedText` must be {id, start, end} or {ids}"));
+        }
+        // A replay selects the frame the characters flow into, as the first run did.
+        let kept = named_id(recorded)?.map(|frame| CaseSelection { frame, before: story_bytes_before(s, frame), backward: false });
+        return Ok((Some(recorded.clone()), kept));
+    }
+    let Some((id, a, b)) = super::textedit::editing_range(s)? else { return Ok((None, None)) };
+    if s.doc()?.doc.node(id).is_none() {
+        return Ok((None, None));
+    }
+    let story = super::textedit::editing_story(s);
+    let (text, kept) = if !story.is_empty() {
+        (ids_json(&story), None)
+    } else if a == b {
+        return Ok((None, None));
+    } else {
+        let options = s.tool_options();
+        let backward = options["anchor"].as_u64() > options["caret"].as_u64();
+        let kept = CaseSelection { frame: id, before: story_bytes_before(s, id), backward };
+        (json!({"id": id.0, "start": a.min(b), "end": a.max(b)}), Some(kept))
+    };
+    s.note_journal("selectedText", text.clone());
+    Ok((Some(text), kept))
+}
+
+/// The bytes of the text in the frames before frame `id` of its story.
+fn story_bytes_before(s: &Session, id: NodeId) -> usize {
+    super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).map(|(_, n)| n).sum()
 }
 
 // ---------- Smart Punctuation ----------
@@ -1050,8 +1180,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
-    let start = match p.get("start") {
-        None | Some(Value::Null) => None,
+    let start = match crate::cmd::given(p, "start") {
+        None => None,
         Some(v) => Some(
             v.as_f64()
                 .filter(|x| x.is_finite())
@@ -1071,8 +1201,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => Some(vectorcraft_doc::PathAlign::parse(a).ok_or_else(|| bad(C, format!("unknown alignToPath `{a}`")))?),
         None => None,
     };
-    let spacing = match p.get("spacing") {
-        None | Some(Value::Null) => None,
+    let spacing = match crate::cmd::given(p, "spacing") {
+        None => None,
         Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
     };
     // Without a flip, when every object already has every value given, the document and its undo
@@ -1595,7 +1725,7 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     // source ahead of it is given.
     let ch = text_param(p, "char", C)?;
     let txt = text_param(p, "text", C)?;
-    let code = match p.get("code").filter(|v| !v.is_null()) {
+    let code = match crate::cmd::given(p, "code") {
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`code` must be a whole number"))?),
         None => None,
     };
@@ -1607,8 +1737,9 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, None, Some(u)) => unicode_char(u).ok_or_else(|| bad(C, format!("`{u}` is no Unicode character")))?.to_string(),
         (None, None, None, None) => return Err(bad(C, "give `char`, `text`, `code` or `unicode`")),
     };
+    let font = insert_font(s, p, C)?;
     if named_ids(p)?.is_none()
-        && let Some(r) = insert_at_type_caret(s, &text)?
+        && let Some(r) = insert_at_type_caret(s, &text, font.as_ref())?
     {
         return Ok(r);
     }
@@ -1623,30 +1754,71 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     if text.is_empty() && ids.iter().all(ends_with_text) {
         return Ok(ids_json(&ids));
     }
+    let mut fonts = BTreeSet::new();
     s.edit("Typing", |d, _| {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            match t.runs.last_mut() {
-                Some(r) if r.inline.is_none() => r.text.push_str(&text),
-                // After an inline graphic: a run of its own, in its style.
-                Some(r) => {
-                    let style = r.style.clone();
-                    t.runs.push(TextRun::new(text.clone(), style));
+            let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
+            if let Some(font) = &font {
+                let run = TextRun::new(text.clone(), in_font(font, own));
+                fonts.extend(super::fonts::run_fonts(&run));
+                t.runs.push(run);
+                vectorcraft_text::edit::normalize(&mut t.runs);
+            } else {
+                match t.runs.last_mut() {
+                    Some(r) if r.inline.is_none() => r.text.push_str(&text),
+                    // After an inline graphic: a run of its own, in its style.
+                    _ => t.runs.push(TextRun::new(text.clone(), own)),
                 }
-                None => t.runs.push(TextRun { text: text.clone(), style: CharStyle::default(), inline: None }),
             }
             refresh_bounds(t);
         }
         Ok(())
     })?;
-    Ok(ids_json(&ids))
+    Ok(inserted(&ids, fonts))
 }
 
-/// `type.insert` while the Type tool edits text: `text` replaces the tool's selection (inserts at
-/// its caret) as one undo step, and the caret goes after it. `None` when no text is being edited.
-fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
+/// The font change of `type.insert {font?, style?}`; `None` without either.
+fn insert_font(s: &Session, p: &Value, c: &str) -> Result<Option<CharChange>> {
+    let params = ["font", "style"].into_iter().filter_map(|key| p.get(key).map(|value| (key.to_owned(), value.clone()))).collect();
+    let change = CharChange::parse(&Value::Object(params), c, &s.doc()?.doc.setup)?;
+    Ok((!change.is_empty()).then_some(change))
+}
+
+/// `st` in the font of `change` ([`vectorcraft_text::edit::with_insert_font`]).
+fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
+    let mut fitted = st.clone();
+    change.apply(&mut fitted);
+    vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
+}
+
+/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// it set the text in, isn't available.
+fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
+    let mut out = ids_json(ids);
+    if let Some(w) = super::fonts::set_font_warning(fonts) {
+        out["warning"] = json!(w);
+    }
+    out
+}
+
+/// `type.insert` while the Type tool edits text: `text` (in `font`, when given) replaces the
+/// tool's selection (inserts at its caret) as one undo step, and the caret goes after it. `None`
+/// when no text is being edited.
+fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) -> Result<Option<Value>> {
     let tool = s.tool_options();
     let Some(id) = tool.get("editing").and_then(Value::as_u64).map(NodeId) else { return Ok(None) };
+    if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    // A typing session ends first: the insertion is a step of its own. Typing that Real-time
+    // Drawing off left unapplied is applied first, and the caret is read in the typed text.
+    let story_selected = tool.get("story").and_then(Value::as_array).is_some_and(|story| !story.is_empty());
+    let inserts = !text.is_empty() || tool.get("start") != tool.get("end") || story_selected;
+    if inserts && tool.get("typing").and_then(Value::as_bool) == Some(true) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::settle_interaction(s)?;
+    }
     let d = &s.doc()?.doc;
     let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return Ok(None) };
     let len = vectorcraft_text::edit::runs_len(&t.runs);
@@ -1665,19 +1837,19 @@ fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
     if text.is_empty() && a == b && clear.is_empty() {
         return Ok(Some(ids_json(&[id])));
     }
-    // A typing session ends first: the insertion is a step of its own.
-    if tool.get("typing").and_then(Value::as_bool) == Some(true) {
-        s.set_tool_option("commitTyping", &Value::Bool(true));
-        s.commit_interaction()?;
-    }
+    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, vectorcraft_text::edit::insertion_style(&t.runs, a, b))));
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
-    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear}))?;
+    let mut params = json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear});
+    if let Some(run) = &run {
+        params["runs"] = json!([run]);
+    }
+    let r = super::textedit::edit_range(s, &params)?;
     let caret = r.get("caret").and_then(Value::as_u64).map_or(a + text.len(), |c| c as usize);
     // Threaded text re-flows in the edit: the caret goes to the frame its place moved to.
     super::panelcmds::select_story_range(s, id, start + caret, start + caret)?;
-    Ok(Some(ids_json(&[id])))
+    Ok(Some(inserted(&[id], run.iter().flat_map(super::fonts::run_fonts).collect())))
 }
 
 // ---------- Find and Replace ----------
@@ -1811,7 +1983,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();
     let (hidden, locked) = (switch_or(p, "hiddenLayers", false, C)?, switch_or(p, "lockedLayers", false, C)?);
-    let ids = match p.get("ids").filter(|v| !v.is_null()) {
+    let ids = match crate::cmd::given(p, "ids") {
         Some(_) => text_ids(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => searched_texts(&s.doc()?.doc, hidden, locked),
     };

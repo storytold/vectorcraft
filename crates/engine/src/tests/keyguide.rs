@@ -78,6 +78,36 @@ fn one_object_aligns_to_a_horizontal_key_guide() {
 }
 
 #[test]
+fn an_angled_key_guide_is_refused_by_align_and_distribute() {
+    let mut s = session();
+    let ids = [rect(&mut s, 100.0, 100.0), rect(&mut s, 200.0, 250.0), rect(&mut s, 500.0, 120.0)];
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"guide": 0})).unwrap();
+    let before = ids.map(|id| bounds(&s, id));
+    for (cmd, p) in [
+        ("object.align", json!({"horizontal": "left"})),
+        ("object.distribute", json!({"horizontal": "left", "spacing": 10})),
+        ("object.distributeSpacing", json!({"spacing": 10})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("angled"), "{cmd}: {err}");
+    }
+    assert_eq!(ids.map(|id| bounds(&s, id)), before, "nothing moved");
+
+    s.execute("object.distribute", &json!({"horizontal": "left"})).unwrap();
+    assert_eq!(lefts(&s, &ids), [100.0, 300.0, 500.0]);
+    s.execute("object.distributeSpacing", &json!({"axis": "vertical", "to": "key"})).unwrap();
+    assert_eq!(ids.map(|id| bounds(&s, id).y0), [100.0, 250.0, 175.0]);
+
+    s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
+    assert!(bounds(&s, ids[0]).x0.abs() < 1e-6);
+}
+
+#[test]
 fn select_key_takes_only_a_selected_guide_with_objects() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 100.0, 100.0), rect(&mut s, 300.0, 100.0));
@@ -320,6 +350,54 @@ fn guides_selected_alone_align_to_artboard() {
     assert_eq!(&positions(&s)[..2], [800.0, 800.0]);
     s.execute("object.align", &json!({"vertical": "top", "to": "artboard", "artboard": 0})).unwrap();
     assert_eq!(positions(&s), [800.0, 800.0, 0.0, 0.0]);
+}
+
+#[test]
+fn vertical_and_horizontal_guides_selected_alone_align_on_their_own_axis() {
+    // The horizontal guides give no x and the vertical ones no y. Without a key, an omitted `to` is
+    // the selection.
+    for to in [Some("selection"), Some("auto"), None] {
+        for (axis, value, aligned) in [
+            ("horizontal", "left", [100.0, 100.0, 50.0, 300.0]),
+            ("horizontal", "center", [250.0, 250.0, 50.0, 300.0]),
+            ("horizontal", "right", [400.0, 400.0, 50.0, 300.0]),
+            ("vertical", "top", [100.0, 400.0, 50.0, 50.0]),
+            ("vertical", "center", [100.0, 400.0, 175.0, 175.0]),
+            ("vertical", "bottom", [100.0, 400.0, 300.0, 300.0]),
+        ] {
+            let mut s = guides_alone(&[100.0, 400.0], &[50.0, 300.0]);
+            let mut params = json!({});
+            params[axis] = json!(value);
+            if let Some(to) = to {
+                params["to"] = json!(to);
+            }
+            s.execute("object.align", &params).unwrap();
+            assert_eq!(positions(&s), aligned, "{params}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(positions(&s), [100.0, 400.0, 50.0, 300.0], "{params}: one undo step");
+        }
+    }
+    // Guides left of and above the origin: their right and bottom edges are theirs, not 0.
+    let mut s = guides_alone(&[-400.0, -100.0], &[-300.0, -50.0]);
+    s.execute("object.align", &json!({"horizontal": "right", "vertical": "bottom", "to": "selection"})).unwrap();
+    assert_eq!(positions(&s), [-100.0, -100.0, -50.0, -50.0]);
+}
+
+#[test]
+fn guides_selected_alone_go_to_the_artboard_under_their_center() {
+    // The vertical guides' center (900) and the horizontal one (50) are on the second artboard.
+    let mut s = guides_alone(&[880.0, 920.0], &[50.0]);
+    s.execute("artboard.new", &json!({"x": 820, "y": 0, "width": 200, "height": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0, 1, 2]})).unwrap();
+    for (command, params, placed) in [
+        ("object.align", json!({"horizontal": "left", "to": "artboard"}), [820.0, 820.0, 50.0]),
+        ("object.distribute", json!({"horizontal": "center", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+        ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard"}), [820.0, 1020.0, 50.0]),
+    ] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(positions(&s), placed, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 #[test]

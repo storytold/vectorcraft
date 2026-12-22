@@ -289,6 +289,33 @@ fn built_in_formats_and_open_only_importers_keep_their_files() {
     assert_eq!(r["format"], "plugin.test.place.openonly");
 }
 
+#[test]
+fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&placing("test.place.shared", r#"["fh11"]"#), ART));
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.fhopen", r#"["ft11"]"#, "{}"), ART));
+    let data = b"other drawing";
+    assert_eq!(fileio::document_prefix_limit("other.fh11", data, Some(Mode::Place)).unwrap(), Some(MAX_INPUT_BYTES));
+    assert_eq!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Import)).unwrap(), data);
+    assert!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Place)).is_err());
+    assert!(fileio::read_document_stream_for("bad.fh11", &b"AGD6....."[..], 8, Some(Mode::Import)).is_err());
+    let open = |s: &mut Session, name: &str, bytes: &[u8]| {
+        s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}))
+    };
+    assert_eq!(open(&mut s, "other.FH11", data).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(place(&mut s, "other.fh11", data, json!({})).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(open(&mut s, "other.ft11", data).unwrap()["format"], "plugin.test.place.fhopen");
+    assert!(place(&mut s, "other.ft11", data, json!({})).is_err());
+
+    let drawing = vectorcraft_freehand::synth::demo_at(11);
+    assert_eq!(open(&mut s, "art.fh11", &drawing).unwrap()["format"], "freehand");
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({})).unwrap()["format"], "freehand");
+    assert!(open(&mut s, "bad.fh11", b"AGD6....").is_err());
+    assert!(place(&mut s, "bad.fh11", b"AGD6....", json!({})).is_err());
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({"importer":"plugin.test.place.shared"})).unwrap()["format"], "plugin.test.place.shared");
+}
+
 /// File › Place's dialog lists a placing importer's extensions, under its name and in "All placeable
 /// files", and not an open-only importer's; relinking an image keeps the built-in filters. A file only
 /// a placing importer reads is dropped onto the canvas to be placed rather than opened.
@@ -401,4 +428,54 @@ fn a_named_importer_refuses_a_large_file_before_reading_it() {
     #[cfg(windows)]
     drop(_held);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_importer_placement_keeps_visible_sublayers_as_ordered_groups() {
+    let mut s = with_document();
+    let manifest = r#"{"id":"test.place.nested","name":"Nested placement","version":"1","kind":"importer","api":4,"extensions":["tpn"],"place":true,"outputKinds":["layer"]}"#;
+    let art: Value = serde_json::from_str(ART).unwrap();
+    let mut objects = vec![art["objects"][0].clone(); 6];
+    for (i, object) in objects.iter_mut().enumerate() {
+        object["name"] = json!(format!("Art {i}"));
+    }
+    let output = json!({"objects": objects, "layers": [
+        {"name":"Outer", "children":[2,
+            {"name":"Inside", "locked":true, "children":[1,
+                {"name":"Hidden child", "visible":false, "objects":[3]},
+                {"name":"Deep", "objects":[4]}]},
+            0]},
+        {"name":"Hidden parent", "visible":false, "children":[{"name":"Visible child", "objects":[5]}]}
+    ]});
+    let entry = install(&mut s, &tpl::returning(manifest, &output.to_string()));
+    assert_eq!(entry["permissions"], json!(["import.read"]));
+    let before = state(&mut s);
+    let r = place(&mut s, "Nested.tpn", b"?", json!({"at": [300, 400]})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    let check = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let root = d.node(NodeId(id)).unwrap();
+        let NodeKind::Group { children, .. } = &root.kind else { panic!("not a placed group") };
+        let [first, inside, last] = children.as_slice() else { panic!("wrong visible outer members") };
+        assert_eq!((first.name.as_deref(), last.name.as_deref()), (Some("Art 2"), Some("Art 0")));
+        assert!(matches!(first.kind, NodeKind::Path { .. }) && matches!(last.kind, NodeKind::Path { .. }));
+        assert_eq!(inside.name.as_deref(), Some("Inside"));
+        assert!(inside.locked);
+        let NodeKind::Group { children, .. } = &inside.kind else { panic!("sublayer is not a group") };
+        let [middle, deep] = children.as_slice() else { panic!("wrong visible inner members") };
+        assert_eq!(middle.name.as_deref(), Some("Art 1"));
+        assert!(matches!(middle.kind, NodeKind::Path { .. }));
+        assert_eq!(deep.name.as_deref(), Some("Deep"));
+        let NodeKind::Group { children, .. } = &deep.kind else { panic!("deep sublayer is not a group") };
+        let [path] = children.as_slice() else { panic!("wrong deep members") };
+        assert_eq!(path.name.as_deref(), Some("Art 4"));
+        assert!(matches!(path.kind, NodeKind::Path { .. }));
+    };
+    check(&s);
+    assert_eq!(state(&mut s).0, before.0 + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&mut s).3["layers"], before.3["layers"]);
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none());
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s);
 }

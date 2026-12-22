@@ -19,7 +19,7 @@
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
-//!   artboard. A point assigned whose x or y is more than `MAX_COORD` from the origin throws a
+//!   artboard. A point assigned whose x or y is past the document's coordinate limit throws a
 //!   range error when it is assigned.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
@@ -74,6 +74,7 @@ use super::{
     coordinate, edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, item_of, later, method, named, num, number, on_doc, pair,
     point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
+use crate::cmd::appearance_owner;
 use crate::{DocState, NodeId, NodeKind};
 
 /// The error of a point whose index is past the end of its path, or that was read before the run
@@ -123,13 +124,10 @@ fn protected(h: &super::Host, st: &DocState, id: NodeId) -> Option<HostError> {
     }
 }
 
-/// `p`, a point the script assigned, whose x and y must each be within [`crate::MAX_COORD`] of the origin.
-fn in_canvas(p: Point, what: &str) -> std::result::Result<Point, HostError> {
-    if p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD {
-        Ok(p)
-    } else {
-        Err(HostError::Range(format!("{what} is outside the canvas")))
-    }
+/// `p`, a point the script assigned, whose x and y must each be within `limit`, the coordinate
+/// limit of its document ([`vectorcraft_doc::Document::coord_limit`]), of the origin.
+fn in_canvas(p: Point, what: &str, limit: f64) -> std::result::Result<Point, HostError> {
+    if p.x.abs() <= limit && p.y.abs() <= limit { Ok(p) } else { Err(HostError::Range(format!("{what} is outside the canvas"))) }
 }
 
 /// The path `d` names, which must still be in its document.
@@ -376,29 +374,13 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
     super::atomically(h, |h| {
         // The anchors and segments the new points no longer have leave the selection before the
-        // points are written. The undo step of the edit keeps the selection from before that, so
-        // undoing it selects them again.
+        // points are written, as `path.setAnchors` takes them out when the journal plays again, so
+        // the command leaves the selection as it is here. The undo step of the edit keeps the
+        // selection from before that, so undoing it selects them again.
         let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
             kept = Some(st.selection.clone());
-            let selection = &mut st.selection;
-            if let Some(anchors) = selection.anchors.get_mut(&item.id) {
-                anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
-            }
-            if let Some(segments) = selection.segments.get_mut(&item.id) {
-                segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
-                if segments.is_empty() {
-                    selection.segments.remove(&item.id);
-                }
-            }
-            if selection.key_anchor.is_some_and(|(id, (s, i))| id == item.id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
-                selection.key_anchor = None;
-            }
-            if (selection.contains(item.id) || selection.anchors.contains_key(&item.id) || selection.segments.contains_key(&item.id))
-                && (selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || subs.iter().all(|sp| sp.anchors.is_empty()))
-            {
-                selection.remove(item.id);
-            }
+            crate::cmd::forget_lost_points(&mut st.selection, item.id, &subs);
             if kept.as_ref().is_some_and(|before| *before == st.selection) {
                 kept = None;
             }
@@ -464,22 +446,10 @@ fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result
     Ok(r)
 }
 
-/// The object whose paint the path `n` with id `id` shows: the outermost compound shape it is
-/// inside, at any depth, or else its compound path when it is a member of one. The paint setters
-/// paint that owner ([`edit_paint`]).
-pub(super) fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
-    let ancestors = d.ancestry(id).unwrap_or_default();
-    let above = ancestors.split_last().map_or(&[][..], |(_, rest)| rest);
-    if let Some(shape) = above.iter().filter_map(|i| d.node(*i)).find(|p| p.is_compound_shape()) {
-        return shape;
-    }
-    d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. })).unwrap_or(n)
-}
-
 /// Runs the paint command `id` with `params` on the object whose paint the path shows
-/// ([`paint_owner`]).
+/// ([`appearance_owner`]).
 fn edit_paint(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
-    let owner = read_path(h, item, |st, n, _| paint_owner(&st.doc, item.id, n).id)?;
+    let owner = read_path(h, item, |st, n, _| appearance_owner(&st.doc, n).id)?;
     if let Some(o) = params.as_object_mut() {
         o.insert("ids".into(), json!([owner.0]));
     }
@@ -795,6 +765,8 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                 }
             }
         }
+        // The document's type is set in its own composite fonts, also when it is not in front.
+        let _lent = (!in_mask.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         let mut geometry = std::collections::HashSet::new();
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
@@ -889,7 +861,7 @@ fn encloses(outline: &kurbo::BezPath) -> bool {
         let counts = |area: f64| area > 0.0 && area > floor;
         counts(kurbo::Shape::area(&sub).abs())
             || (!collinear(&sub)
-                && vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
+                && craft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
     })
 }
 
@@ -920,7 +892,7 @@ fn fills(outline: &kurbo::BezPath, rule: craft_geom::FillRule) -> bool {
     if !encloses(outline) {
         return false;
     }
-    match vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
+    match craft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
         Ok(area) => area > 0.0,
         Err(_) => true,
     }
@@ -1262,7 +1234,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "guides")?;
     let item = this_path(h, a)?;
     let (now, clipping) = read_path(h, item, |_, n, _| match &n.kind {
-        NodeKind::Path { guide, clipping, .. } => (*guide, *clipping),
+        NodeKind::Path { guide, .. } => (*guide, n.is_clipping_path()),
         _ => (false, false),
     })?;
     if now == on {
@@ -1302,7 +1274,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
 
 fn path_clipping(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_path(h, item, |_, n, _| Data::Bool(matches!(n.kind, NodeKind::Path { clipping: true, .. })))
+    read_path(h, item, |_, n, _| Data::Bool(n.is_clipping_path()))
 }
 
 /// `setEntirePath([[x, y], ...])`: corner points with no handles in place of every point, in one
@@ -1314,11 +1286,11 @@ fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("setEntirePath takes at most {MAX_POINTS} points")));
     }
     let script: Vec<[f64; 2]> = list.iter().map(|d| point(d, "each point")).collect::<std::result::Result<_, _>>()?;
-    let f = with_doc(h, item.doc, |_, st| frame(st))?;
+    let (f, limit) = with_doc(h, item.doc, |_, st| frame(st).map(|f| (f, st.doc.coord_limit())))?;
     let closed = is_closed(h, item)?;
     let c = h.dom.coords.get();
     let anchors: Vec<Anchor> =
-        script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point").map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
+        script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point", limit).map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
     let subs = if anchors.is_empty() && !closed { Vec::new() } else { vec![SubPath::new(anchors, closed)] };
     write_path(h, item, subs)?;
     cut_points(h, item);
@@ -1346,7 +1318,7 @@ struct Look {
 /// since the paint commands paint that owner in its place.
 fn look(h: &super::Host, item: Item) -> std::result::Result<Look, HostError> {
     read_path(h, item, |st, n, _| {
-        let ap = &paint_owner(&st.doc, item.id, n).appearance;
+        let ap = &appearance_owner(&st.doc, n).appearance;
         let fill = ap.fill();
         let stroke = ap.stroke();
         Look {
@@ -1414,7 +1386,7 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
         Paint::Gradient(g) => {
             let mut g = g.clone();
             if g.geom.is_some() || g.freeform.is_some() {
-                match read_path(h, item, |st, n, _| paint_owner(&st.doc, item.id, n).geometric_bounds())? {
+                match read_path(h, item, |st, n, _| appearance_owner(&st.doc, n).geometric_bounds())? {
                     Some(b) => {
                         ap.rebase_gradients(GraphicStyle::UNIT_BOX, b);
                         if let Paint::Gradient(placed) = top(&ap) {
@@ -1650,7 +1622,7 @@ fn set_overprint(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     if now != on {
         // The top fill or stroke of the object `look` reads, as `item` names it to the command.
         let top = read_path(h, item, |st, n, _| {
-            let owner = paint_owner(&st.doc, item.id, n);
+            let owner = appearance_owner(&st.doc, n);
             owner.appearance.items.iter().rposition(|i| i.is_fill() == fill).map(|index| (owner.id, index))
         })?;
         let (Some((owner, index)), false) = (top, paint.is_none()) else {
@@ -1708,7 +1680,7 @@ pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
 /// Whether the path `item` is a member of a compound path or compound shape, whose stroke the
 /// compound holds.
 pub(super) fn paint_held_by_compound(h: &super::Host, item: Item) -> bool {
-    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| paint_owner(&st.doc, item.id, n).id != item.id))
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| appearance_owner(&st.doc, n).id != item.id))
 }
 
 /// Sets the stroke weight of the path `item` to `weight` points, on the object whose paint the
@@ -2063,8 +2035,8 @@ fn edit_point(h: &super::Host, a: &[Data], f: impl FnOnce(&mut Anchor)) -> Answe
 fn assigned_point(h: &super::Host, a: &[Data], what: &str) -> std::result::Result<Point, HostError> {
     let p = point(arg(a, 1), what)?;
     let (item, _) = this_point(h, a)?;
-    let fr = with_doc(h, item.doc, |_, st| frame(st))?;
-    in_canvas(fr.to_document(h.dom.coords.get(), p), what)
+    let (fr, limit) = with_doc(h, item.doc, |_, st| frame(st).map(|f| (f, st.doc.coord_limit())))?;
+    in_canvas(fr.to_document(h.dom.coords.get(), p), what, limit)
 }
 
 fn pt_anchor(h: &super::Host, a: &[Data]) -> Answer {

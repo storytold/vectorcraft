@@ -83,6 +83,21 @@ fn add_list_apply_delete_reset() {
     assert!(s.execute("stroke.widthProfile.reset", &json!({})).is_err(), "nothing left to reset");
 }
 
+/// A profile name that is not a string is refused: Delete does not fall back to the selected stroke's
+/// profile, and Add does not save one under a default name.
+#[test]
+fn a_name_that_is_not_a_string_changes_no_saved_profile() {
+    let (mut s, id) = session_with_line();
+    set_profile(&mut s, id, custom());
+    let e = s.execute("stroke.widthProfile.add", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert!(s.prefs.width_profiles.is_empty());
+    s.execute("stroke.widthProfile.add", &json!({"name": "Mine"})).unwrap();
+    let e = s.execute("stroke.widthProfile.delete", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert_eq!(s.prefs.width_profiles.len(), 1);
+}
+
 #[test]
 fn built_ins_cant_be_deleted_and_names_stay_unique() {
     let (mut s, id) = session_with_line();

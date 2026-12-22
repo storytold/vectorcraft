@@ -9,8 +9,9 @@
 //! group into a plain group of what it draws ([`expand_intertwines`]), which Ungroup takes apart.
 //!
 //! An overlap area is a face of the planar arrangement of what the members paint (their fills and
-//! strokes, type outlined; other objects by their bounds): the part where two or more of them
-//! overlap, split wherever a member's edge crosses it. The area a member is raised in is that
+//! strokes, type outlined, with geometry effects and perspective applied; other objects by their
+//! bounds): the part where two or more of them overlap, split wherever a member's edge crosses it.
+//! The area a member is raised in is that
 //! face grown a little ([`SEAM`]) into the parts where only that member paints ([`raised_area`]),
 //! so its edge does not lie on the edge of the member it passes over: there, both edges would be
 //! anti-aliased and the member below would show through as a hairline (#5337).
@@ -23,9 +24,9 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_pathops as po;
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,
 };
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arrange Intertwine Area",
             [],
             None,
-            "{id?: Intertwine group (default: the selected one), at?: [x,y] (the overlap area under this point, as a click picks it) | area?: [[x,y]…] (a closed polygon drawn around overlap areas: every area whose inside it encloses), order?: toggle|front|forward|backward|back (toggle: the object drawn right below the top comes to the front, so two objects swap; forward and backward move an object one place up or down among the objects in that area; the others keep their order there), member?: id (front, forward, backward and back: the object to move; default: front and forward move the object right below the top, back and backward the top one)} → {count: areas changed (an area already in that order is not changed, and with none changed there is no undo step), top: [id of the object now on top in each changed area]}",
+            "{id?: Intertwine group (default: the selected one), at?: [x,y] (the overlap area under this point, as a click picks it) | area?: [[x,y]…] (a closed polygon drawn around overlap areas: every area whose inside it encloses), order?: toggle|front|forward|backward|back (toggle: the object drawn right below the top comes to the front, so two objects swap; forward and backward move an object one place up or down among the objects in that area; the others keep their order there), member?: id (front, forward, backward and back: the object to move; default: front and forward move the object right below the top, back and backward the top one), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} → {count: areas changed (an area already in that order is not changed, and with none changed there is no undo step), top: [id of the object now on top in each changed area], warning?: a stroke outline was too complex to trim}",
             has_doc,
             arrange
         ),
@@ -446,6 +447,11 @@ fn moved(drawn: &[usize], x: usize, order: Order) -> Vec<usize> {
 }
 
 fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
+    super::pathops::with_trim_param(s, p, "object.intertwine.arrange", |s| arrange_overlap(s, p))
+}
+
+/// Store the new paint order and the paths of the overlap areas.
+fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.intertwine.arrange";
     let group = match p.get("id") {
         Some(v) => {
@@ -495,7 +501,7 @@ fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => Some(children.iter().position(|c| c.id == m).ok_or_else(|| bad(C, format!("object {} is not in this Intertwine group", m.0)))?),
         None => None,
     };
-    let painted = painted_areas(&children);
+    let painted = painted_areas(&s.doc()?.doc, &children);
     let all = faces_of(&painted);
     let found = match (at, &lasso) {
         (Some(p), _) => face_at(&all, p).into_iter().collect(),

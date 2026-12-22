@@ -108,7 +108,7 @@ pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
 }
 
 /// The journal entry the recording in progress records from.
-pub(super) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
+pub(crate) fn recording_start(app: &VectorcraftApp) -> Option<usize> {
     let (_, _, start) = app.ui.recording.as_ref()?;
     // A canceled undo group numbers the steps down when it drops entries made before them.
     Some(app.session.journal.held().unwrap_or(*start))
@@ -131,17 +131,21 @@ pub(super) fn recording_target(app: &VectorcraftApp) -> Option<(String, Option<u
 
 /// Before the engine command `id` runs with `params`: Err when the recording in progress would keep
 /// it as a step that does not fit in its action ([`recording_room`]). A command is kept as a step
-/// when it is journaled, a batch (`command.batch`, which journals itself) too, and Find Objects
-/// when it selects what it finds. Undo and Redo are steps too, and are refused when they do not
-/// fit.
+/// when it is journaled, when it is `command.batch`, when Find Objects selects what it finds,
+/// or when a font export writes a file. Font file exports keep their own step during previews.
+/// Undo and Redo are steps too, and are refused when they do not fit.
 pub(crate) fn before_recorded_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<(), String> {
+    if app.ui.recording.is_none() {
+        return Ok(());
+    }
     let journaled = vectorcraft_engine::find_command(id).is_some_and(|c| c.journal)
         || id == "command.batch"
         || (id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true));
-    if app.ui.recording.is_none() || !journaled || app.session.active().is_some_and(|d| d.interaction.is_some()) {
-        return Ok(());
+    if vectorcraft_engine::journaled_file_query(id, params) || (journaled && app.session.active().is_none_or(|d| d.interaction.is_none())) {
+        recording_room(app, id, params)
+    } else {
+        Ok(())
     }
-    recording_room(app, id, params)
 }
 
 /// After an engine command has run with result `r`: when the steps it journaled, the values a
@@ -154,6 +158,178 @@ pub(crate) fn after_recorded_command(app: &mut VectorcraftApp, r: Result<Value, 
         after_journaled_edit(app);
     }
     r
+}
+
+/// The recording and journal when the artwork or bytes for an export were prepared.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteSnapshot {
+    /// The recording in progress when the export was prepared, if any.
+    recording: Option<u64>,
+    /// The journal's rewrite count and length when the export was prepared.
+    journal: (u64, usize),
+}
+
+impl WriteSnapshot {
+    /// Captures the current recording and journal before a destination picker or confirmation can open.
+    pub(crate) fn capture(app: &VectorcraftApp) -> Self {
+        Self { recording: recording_id(app), journal: (app.session.journal.rewrites(), app.session.journal.len()) }
+    }
+
+    /// Whether the recording that prepared the export is still in progress.
+    pub(crate) fn is_recording(self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some() && self.recording == recording_id(app)
+    }
+
+    /// Whether entries have been added to or rewritten in the journal since the export was prepared.
+    fn changed(self, app: &VectorcraftApp) -> bool {
+        self.journal != (app.session.journal.rewrites(), app.session.journal.len())
+    }
+}
+
+/// The identity of the recording in progress, if any.
+pub(crate) fn recording_id(app: &VectorcraftApp) -> Option<u64> {
+    app.ui.recording.as_ref().map(|_| app.ui.recording_id)
+}
+
+/// The step of a file the app writes itself for an engine command (Save, Save As, Save a Copy,
+/// Save as Template, Export As, Save as PDF, Export Selection and the other exports that write
+/// through a save panel or an options dialog), made once its path and options are known and
+/// journaled once the file is written ([`WrittenStep::journal`]).
+pub(crate) struct WrittenStep {
+    id: String,
+    params: Value,
+    /// The recording in progress when the step was prepared, if any.
+    recording: Option<u64>,
+    /// The snapshot of the journal when the export was prepared.
+    made_at: Option<WriteSnapshot>,
+    /// Whether the write was given a PDF password, which an action does not keep.
+    has_password: bool,
+}
+
+/// The status when a save or export given a PDF password is written but not recorded.
+pub(super) const PASSWORD_NOT_RECORDED: &str = "The file was written but is not a step of the action: an action does not keep PDF passwords";
+
+/// The status when an export prepared before its save panel or replace question opened is written
+/// after the document changed.
+pub(super) const CHANGED_NOT_RECORDED: &str =
+    "The file was written but is not a step of the action: the document changed while the export waited for an answer";
+
+/// The PDF passwords a save or an export may be given, in its `security` settings.
+const PDF_PASSWORDS: [&str; 2] = ["openPassword", "permissionsPassword"];
+
+/// Takes the PDF passwords out of `v` and the objects in it → whether one that is not empty was there.
+fn remove_pdf_passwords(v: &mut Value) -> bool {
+    let mut found = false;
+    match v {
+        Value::Object(m) => {
+            for key in PDF_PASSWORDS {
+                found |= m.remove(key).is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty()));
+            }
+            for v in m.values_mut() {
+                found |= remove_pdf_passwords(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                found |= remove_pdf_passwords(v);
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+impl WrittenStep {
+    /// The step for engine command `id` with `params`, the file's `path` among them, before the
+    /// file is written. `acknowledgeLoss` is left out, so a played step that would write over a file
+    /// whose reading left things out is refused. PDF passwords are left out too. `made_at` holds
+    /// the recording and journal from when the exported bytes or artwork were prepared.
+    /// Err, and the file is not to be written, when the recording in progress would keep a step
+    /// that does not fit in its action ([`recording_room`]).
+    pub(crate) fn new(app: &mut VectorcraftApp, id: &str, params: Value, made_at: WriteSnapshot) -> Result<Self, String> {
+        Self::prepare(app, id, params, Some(made_at), false)
+    }
+
+    /// Prepares a group of file writes, checking the recording's combined step and byte limits.
+    pub(crate) fn together<const N: usize>(
+        app: &mut VectorcraftApp,
+        commands: [(&str, Value); N],
+        made_at: WriteSnapshot,
+    ) -> Result<Vec<Self>, String> {
+        let steps = commands.into_iter().map(|(id, params)| Self::new(app, id, params, made_at)).collect::<Result<Vec<_>, _>>()?;
+        let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
+        if !proposed.is_empty() {
+            super::model::recording_room_for(app, &proposed)?;
+        }
+        Ok(steps)
+    }
+
+    fn will_record(&self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some()
+            && self.recording == recording_id(app)
+            && !self.has_password
+            && !self.made_at.is_some_and(|snapshot| snapshot.changed(app))
+    }
+
+    /// Journals a validated group without treating its own preceding steps as intervening edits.
+    pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
+        let unchanged: Vec<_> = steps.iter().map(|step| !step.made_at.is_some_and(|snapshot| snapshot.changed(app))).collect();
+        for (mut step, unchanged) in steps.into_iter().zip(unchanged) {
+            if unchanged && step.made_at.is_some() {
+                step.made_at = Some(WriteSnapshot::capture(app));
+            }
+            step.journal(app);
+        }
+    }
+
+    /// Prepares a save step from its effective options. An in-place save plays as a plain Save.
+    pub(crate) fn save(app: &mut VectorcraftApp, id: &str, params: Value, in_place: bool) -> Result<Self, String> {
+        Self::prepare(app, id, params, None, in_place)
+    }
+
+    /// Removes passwords before preparing the params for playback and checking the action's space.
+    fn prepare(app: &mut VectorcraftApp, id: &str, mut params: Value, made_at: Option<WriteSnapshot>, in_place: bool) -> Result<Self, String> {
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(o) = params.as_object_mut() {
+            o.remove("acknowledgeLoss");
+        }
+        let has_password = remove_pdf_passwords(&mut params);
+        if in_place {
+            params = json!({});
+        }
+        let recording = made_at.map_or_else(|| recording_id(app), |snapshot| snapshot.recording);
+        let changed = made_at.is_some_and(|snapshot| snapshot.changed(app));
+        if recording.is_some() && recording == recording_id(app) && !has_password && !changed {
+            recording_room(app, id, &params)?;
+        }
+        Ok(Self { id: id.to_string(), params, recording, made_at, has_password })
+    }
+
+    /// Once the file is written: journals the step, so an action recording it writes the file again
+    /// when it plays and Batch can point it at its destination folder
+    /// ([`vectorcraft_engine::Session::journal_written`]). A save or an export that was canceled,
+    /// refused or failed writes nothing and is not journaled. A write that a recording did not see
+    /// start, or that started in another recording, is not journaled either. A write given a PDF
+    /// password, or of bytes made before the journal changed (`made_at` in [`WrittenStep::new`]), is not
+    /// journaled, and while an action records the status bar says why. The recording's limits are
+    /// checked as for a dialog's commit ([`after_journaled_edit`]).
+    pub(crate) fn journal(self, app: &mut VectorcraftApp) {
+        if recording_id(app) != self.recording {
+            return;
+        }
+        let changed = self.made_at.is_some_and(|snapshot| snapshot.changed(app));
+        if self.has_password || changed {
+            if self.recording.is_some() {
+                app.status(if self.has_password { PASSWORD_NOT_RECORDED } else { CHANGED_NOT_RECORDED });
+            }
+            return;
+        }
+        if app.session.journal_written(&self.id, &self.params) {
+            after_journaled_edit(app);
+        }
+    }
 }
 
 /// After an edit that journals without [`before_recorded_command`]'s check (a script run's
@@ -214,6 +390,7 @@ pub(super) fn start_recording(app: &mut VectorcraftApp, set: usize, name: String
     let start = app.session.journal.len();
     // Keep every step from here on until recording stops, however long it runs.
     app.session.journal.hold(Some(start));
+    app.ui.recording_id = app.ui.recording_id.wrapping_add(1);
     app.ui.recording = Some((set, name, start));
     app.ui.recording_into = into;
     app.ui.recording_at = None;
@@ -262,6 +439,7 @@ fn put_recorded_in(list: &mut ActionList, flat: usize, steps: Vec<ActionStep>, a
 /// Stop Playing/Recording: ends the recording and keeps its steps (see [`start_recording`]). An
 /// action New Action made that was deleted while it recorded keeps nothing. Steps past the limits
 /// of an action set file ([`steps_that_fit`]) are left out, and the status bar names the limit.
+/// Repeat Options opened by a recorded make then keeps the repeat on Cancel ([`crate::dialogs::command::recording_kept`]).
 pub(super) fn stop_recording(app: &mut VectorcraftApp) {
     let Some(start) = recording_start(app) else { return };
     let mut steps = app.session.journal_for_action(start);
@@ -290,8 +468,9 @@ pub(super) fn stop_recording(app: &mut VectorcraftApp) {
             app.ui.actions.push(Action { set: Some(set_name), ..Action::new(name, steps) }).map(drop)
         }
     };
-    if let Err(e) = kept {
-        app.status(e.to_string());
+    match kept {
+        Ok(()) => crate::dialogs::command::recording_kept(app),
+        Err(e) => app.status(e.to_string()),
     }
 }
 

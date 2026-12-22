@@ -61,7 +61,7 @@ enum Action {
 }
 
 /// The presets as list rows, keyed by position.
-struct Labels<'a>(&'a [String]);
+struct Labels<'a>(&'a [Preset]);
 
 impl DisplayOrder<usize> for Labels<'_> {
     fn len(&self) -> usize {
@@ -73,7 +73,7 @@ impl DisplayOrder<usize> for Labels<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|name| Cow::Borrowed(name.as_str()))
+        self.0.get(at).map(list_label)
     }
 }
 
@@ -122,7 +122,7 @@ impl StackDialog for Manager {
         let at = shown(&list.presets, &self.selected);
         let Some(preset) = list.presets.get(at) else { return Some(DialogResult::Cancel) };
         let (builtin, any_saved) = (preset.3, list.presets.iter().any(|p| !p.3));
-        let labels: Vec<String> = list.presets.iter().map(list_label).collect();
+        let labels = Labels(&list.presets);
         let (data, action) = (&self.data, &mut self.action);
         let dialog = Dialog::new(tl!("Tracing Presets")).buttons([FooterButton::new(tl!("Close"), DialogRole::Cancel)]);
         let shown = dialog.show(ui, |ui, _| {
@@ -134,7 +134,7 @@ impl StackDialog for Manager {
                         .select(SelectMode::Single)
                         .max_rows(LIST_ROWS)
                         .selection(Bind::given(Selection::single(at)))
-                        .show_items(ui, &Labels(&labels), &mut |&k, _| ListRow::new(labels[k].clone()));
+                        .show_items(ui, &labels, &mut |&k, _| ListRow::new(list_label(&list.presets[k]).into_owned()));
                     for event in out.events {
                         if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                             && let Some(p) = keys.last().and_then(|&k| list.presets.get(k))
@@ -158,7 +158,7 @@ impl StackDialog for Manager {
                     });
                 });
                 Stack::new().id_salt("presets-details").show(ui, |ui, _| {
-                    Text::new(list_label(preset)).role(TypeRole::BodyStrong).show(ui);
+                    Text::new(list_label(preset).into_owned()).role(TypeRole::BodyStrong).show(ui);
                     // The selected preset's settings, as the editor shows them, to read only: edits land in a copy.
                     let mut params = preset.1.clone();
                     // PLAN: the rows components take no `enabled` prop; the scope's `Ui` is disabled for them.
@@ -218,16 +218,16 @@ fn shown(all: &[Preset], selected: &str) -> usize {
 
 /// A preset's name as the list shows it: a built-in one translated and in brackets, a saved one as
 /// the user named it.
-fn list_label(p: &Preset) -> String {
-    if p.3 { format!("[{}]", image_trace::preset_label(&p.0)) } else { p.0.clone() }
+fn list_label(p: &Preset) -> Cow<'_, str> {
+    if p.3 { Cow::Owned(format!("[{}]", image_trace::preset_label(&p.0))) } else { Cow::Borrowed(&p.0) }
 }
 
 /// Once per frame: does what a manager button asked for, keeps the manager's list current, and
 /// acts on the answer of the Replace question.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     answer_replace(app);
-    let Some((action, current)) = with_manager(app, |m| (m.action.take(), m.current())) else { return };
-    if let Some(action) = action {
+    let Some(work) = with_manager(app, |m| m.action.take().map(|action| (action, m.current()))) else { return };
+    if let Some((action, current)) = work {
         if let Err(e) = run(app, action, &current) {
             app.status(e);
         }
@@ -317,9 +317,11 @@ fn import_file(app: &mut VectorcraftApp, file: &Value) -> Result<(Value, Vec<Val
 }
 
 /// What the Replace question carries back: the file it was asked about, so Replace acts on the
-/// contents the first import checked, and the preset to select afterwards.
+/// contents the first import checked, the names it lists, so Replace imports only those, and the
+/// preset to select afterwards.
 struct ReplaceFile {
     file: Value,
+    names: Vec<Value>,
     first: Option<String>,
     source: ImportSource,
 }
@@ -341,7 +343,7 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|host| {
             let over_manager = host.get::<Manager>().is_some_and(|manager| source.matches(manager));
-            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, first, source }));
+            let prompt = ReplacePresets(prompt.tag(ReplaceFile { file, names: skipped.to_vec(), first, source }));
             if over_manager {
                 host.open_child(prompt, dialog_id(KIND));
             } else {
@@ -351,8 +353,9 @@ fn ask_replace(app: &VectorcraftApp, skipped: &[Value], file: Value, source: Imp
     }
 }
 
-/// Replace: the file imports again, replacing the saved presets of its names, and the manager
-/// selects the first of them.
+/// Replace: the presets the question listed import again from the file, replacing the saved
+/// presets of their names, and the manager selects the first of them. The file's other presets
+/// stay as the first import left them, so one changed or deleted since then is not touched.
 fn answer_replace(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     // The host lock is released before any command runs.
@@ -360,8 +363,9 @@ fn answer_replace(app: &mut VectorcraftApp) {
     if answer.choice != PromptChoice::Proceed {
         return;
     }
-    let Some(ReplaceFile { mut file, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
+    let Some(ReplaceFile { mut file, names, first, source }) = answer.take_tag::<ReplaceFile>() else { return };
     file["replace"] = json!(true);
+    file["names"] = Value::Array(names);
     match app.run("imageTrace.presets.import", file) {
         Ok(_) => {
             if let Some(first) = first {

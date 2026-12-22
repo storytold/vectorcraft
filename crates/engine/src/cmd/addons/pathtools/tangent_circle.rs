@@ -1,13 +1,13 @@
 //! Tangent Circle: draw the circles that touch two paths or compound paths at a given radius, or
 //! that touch three of them. The geometry is the pathops crate's
-//! ([`tangent_circles`](vectorcraft_pathops::addons::pathtools::tangent_circles)).
+//! ([`tangent_circles`](craft_pathops::addons::pathtools::tangent_circles)).
 
 use std::collections::HashSet;
 
 use craft_geom::{Affine, FillRule, PathData};
+use craft_pathops::addons::pathtools::{self as pt, TangentCircleError};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{self as pt, TangentCircleError};
 
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, checked_ids_param, cmd, has_selection, index_opt, number_or};
 use crate::{Result, Session};
@@ -116,7 +116,7 @@ fn tangent_circle(s: &mut Session, p: &Value) -> Result<Value> {
         let mut ids = vec![];
         for c in &chosen {
             let (r, at) = (c.radius, c.center);
-            let live = LiveShape::Ellipse { w: 2.0 * r, h: 2.0 * r, pie: (0.0, 360.0), xf: Affine::translate((at.x - r, at.y - r)) };
+            let live = LiveShape::Ellipse { w: 2.0 * r, h: 2.0 * r, pie: (0.0, 360.0), xf: Affine::translate((at.x - r, at.y - r)), anchors: 4 };
             let kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
             let mut n = Node::new(d.alloc_id(), kind);
             look.apply(d, &mut n);

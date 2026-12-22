@@ -15,7 +15,8 @@
 //! P2 lies there when the file sets no scaling points. SP0 draws nothing. A page advance with no
 //! art since the last one starts no page, and pages past the 1,000th go on the last artboard.
 //! Labels, symbol mode's symbols and raster images (HP RTL) aren't drawn, the input window doesn't
-//! clip, and hatched fills are filled solid; each comes back as a warning. Printer escape
+//! clip, declared plot sizes don't change the default limits, and hatched fills are filled solid;
+//! each comes back as a warning. Printer escape
 //! sequences and PJL lines around the instructions are skipped.
 //!
 //! [`export`] writes the visible art over a region as an HP-GL or HP-GL/2 plot, and
@@ -55,15 +56,15 @@ const MAX_PAGES: usize = 1000;
 const IGNORED: &[[u8; 2]] = &[
     *b"AC", *b"AD", *b"AF", *b"AH", *b"AP", *b"AS", *b"CA", *b"CF", *b"CM", *b"CP", *b"CS", *b"CT", *b"CV", *b"DC", *b"DI", *b"DL", *b"DP", *b"DR",
     *b"DS", *b"DV", *b"EC", *b"ES", *b"FI", *b"FN", *b"FS", *b"GM", *b"IM", *b"IV", *b"KY", *b"LM", *b"LO", *b"MC", *b"MG", *b"MT", *b"NR", *b"OA",
-    *b"OC", *b"OD", *b"OE", *b"OF", *b"OG", *b"OH", *b"OI", *b"OL", *b"OP", *b"OS", *b"OT", *b"OW", *b"PB", *b"PP", *b"PS", *b"PT", *b"QL", *b"RF",
-    *b"RP", *b"SA", *b"SB", *b"SD", *b"SG", *b"SI", *b"SL", *b"SR", *b"SS", *b"ST", *b"SV", *b"TD", *b"TL", *b"TR", *b"UC", *b"VA", *b"VN", *b"VS",
+    *b"OC", *b"OD", *b"OE", *b"OF", *b"OG", *b"OH", *b"OI", *b"OL", *b"OP", *b"OS", *b"OT", *b"OW", *b"PB", *b"PP", *b"PT", *b"QL", *b"RF", *b"RP",
+    *b"SA", *b"SB", *b"SD", *b"SG", *b"SI", *b"SL", *b"SR", *b"SS", *b"ST", *b"SV", *b"TD", *b"TL", *b"TR", *b"UC", *b"VA", *b"VN", *b"VS",
 ];
 
 /// Instructions the reader plays.
 const PLAYED: &[[u8; 2]] = &[
     *b"AA", *b"AR", *b"AT", *b"BL", *b"BP", *b"BR", *b"BZ", *b"CI", *b"CO", *b"CR", *b"DF", *b"DT", *b"EA", *b"EP", *b"ER", *b"EW", *b"FP", *b"FR",
-    *b"FT", *b"IN", *b"IP", *b"IR", *b"IW", *b"LA", *b"LB", *b"LT", *b"NP", *b"PA", *b"PC", *b"PD", *b"PE", *b"PG", *b"PM", *b"PR", *b"PU", *b"PW",
-    *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU", *b"XT", *b"YT",
+    *b"FT", *b"IN", *b"IP", *b"IR", *b"IW", *b"LA", *b"LB", *b"LT", *b"NP", *b"PA", *b"PC", *b"PD", *b"PE", *b"PG", *b"PM", *b"PR", *b"PS", *b"PU",
+    *b"PW", *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU", *b"XT", *b"YT",
 ];
 
 /// Instructions a plot file starts with.
@@ -153,7 +154,12 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 /// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
 /// into a rectangle), no page is left out for passing the canvas's edge.
 pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
-    read(bytes, placed.map_or(Keep::All, Keep::Placed), false)
+    import_to_place_with_limit(bytes, placed, MAX_COORD)
+}
+
+/// Read a plot for placement within the destination document's coordinate limit.
+pub fn import_to_place_with_limit(bytes: &[u8], placed: Option<Affine>, limit: f64) -> Result<Imported, String> {
+    read(bytes, placed.map_or(Keep::All, |m| Keep::Placed(m, limit)), false)
 }
 
 /// Which pages of a plot [`build`] keeps for the canvas's edge.
@@ -163,7 +169,7 @@ enum Keep {
     Canvas,
     /// The pages whose art, with the art of the pages before them, stays on the canvas when its
     /// center is moved to the origin and the transform is applied.
-    Placed(Affine),
+    Placed(Affine, f64),
     /// Every page.
     All,
 }
@@ -194,7 +200,7 @@ fn rgb(c: [u8; 3]) -> Paint {
 /// next row starts [`ARTBOARD_GAP`] below it. The first page that `keep` doesn't keep is left out,
 /// with the pages after it and a warning: with [`Keep::Canvas`] the first page that would still
 /// pass [`MAX_COORD`], with [`Keep::Placed`] the first page whose art, with the art before it,
-/// placed by the transform from its center, would pass [`MAX_COORD`] on either side.
+/// placed by the transform from its center, would pass the destination limit on either side.
 /// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
 /// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
 /// it are left out.
@@ -224,11 +230,11 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         let (x, y) = if x > 0.0 && x + w > MAX_COORD { (0.0, row_bottom + ARTBOARD_GAP) } else { (x, y) };
         let fits = match keep {
             Keep::Canvas => x + w <= MAX_COORD && y + h <= MAX_COORD,
-            Keep::Placed(m) => {
+            Keep::Placed(m, limit) => {
                 let own = Rect::new(x, y, x + frame.width(), y + frame.height());
                 let all = art.map_or(own, |a| a.union(own));
                 let r = m.transform_rect_bbox(all - all.center().to_vec2());
-                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
             }
             Keep::All => true,
         };

@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::artboard_options::ArtboardOptionsDialog;
 use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
+use crate::i18n::LangExt;
 
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
@@ -55,6 +56,35 @@ fn enabled_state(app: &VectorcraftApp, id: &'static str) -> bool {
     let mut states = CommandStates::new();
     menu_states(app, &mut states);
     states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled)
+}
+
+#[test]
+fn cached_artboard_rows_show_the_guide_label_and_refresh_its_name() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        artboard_rows(&st.doc, st.revision)
+    };
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(rows(&app)[0].color_label.is_none(), "an artboard with No Label has no marker");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "Light Blue"})).unwrap();
+    let english = rows(&app);
+    assert_eq!(english[0].color_label.as_ref().unwrap().name, "Light Blue");
+    assert_eq!(english[0].color_label.as_ref().unwrap().rgb, vectorcraft_doc::LAYER_COLORS[0].1);
+    assert!(Rc::ptr_eq(&english, &rows(&app)), "ordinary passes keep the cached rows");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("ja").unwrap());
+    let japanese = rows(&app);
+    assert_eq!(japanese[0].color_label.as_ref().unwrap().name, "ライトブルー");
+    assert!(!Rc::ptr_eq(&english, &japanese), "changing language refreshes accessible labels");
+    crate::i18n::set_current(previous);
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": "#123456"})).unwrap();
+    let custom = rows(&app);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().rgb, [0x12, 0x34, 0x56]);
+    assert_eq!(custom[0].color_label.as_ref().unwrap().name, "#123456");
+    app.run("artboard.setProps", json!({"index": 0, "guideLabel": null})).unwrap();
+    assert!(rows(&app)[0].color_label.is_none());
 }
 
 /// Every event the list reports and every row of the panel menu reaches the artboard commands: the
@@ -229,6 +259,19 @@ fn a_batchs_fit_to_artwork_bounds_step_fits_each_selected_artboard() {
     app.run("command.batch", json!({"commands": [{"command": "artboard.fitToArt", "params": {}}]})).unwrap();
     let rect = craft_geom::Rect::new;
     assert_eq!(boards(&app), [rect(10.0, 10.0, 30.0, 40.0), was[1], rect(250.0, 10.0, 270.0, 50.0)]);
+}
+
+/// The window does not give a batch with `discard: true` the active artboard, which that batch refuses,
+/// so the commands a canceled panel preview dropped replay in the window as they do headless.
+#[test]
+fn a_discarding_batch_runs_in_the_window() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 2})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let batch = json!({"discard": true, "preview": {"command": "object.move", "params": {"dx": 5}}, "commands": [{"command": "edit.copy"}]});
+    app.run("command.batch", batch).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, doc, "the preview is canceled");
 }
 
 /// With the Artboard tool, a range of rows (Shift-click) selects those artboards and makes the last one

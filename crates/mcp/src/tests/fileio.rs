@@ -204,7 +204,9 @@ fn save_file_takes_the_native_save_options() {
     assert_eq!(v3["version"], 3);
     let shown = saved_with(&mut h, &dir, "preview.vectorcraft", json!({"preview": true}));
     assert!(vectorcraft_format::preview(&shown).is_some(), "a preview");
-    assert!(vectorcraft_format::preview(&plain).is_none(), "off by default");
+    assert!(vectorcraft_format::preview(&plain).is_some(), "on by default");
+    let without = saved_with(&mut h, &dir, "no-preview.vectorcraft", json!({"preview": false}));
+    assert!(vectorcraft_format::preview(&without).is_none(), "false leaves it out");
     // `precision` rounds the path coordinates of that save only.
     let mut p = Headless::new();
     p.call("engine.execute", json!({"command": "file.new", "params": {"width": 100, "height": 100}})).unwrap();
