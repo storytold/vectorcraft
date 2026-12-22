@@ -287,11 +287,18 @@ impl Renderer {
             self.twice_drawn += 1;
             self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw)
         });
-        let marks: Vec<u8> =
-            dark.data().iter().zip(light.data()).map(|(d, l)| d.r.abs_diff(l.r).max(d.g.abs_diff(l.g)).max(d.b.abs_diff(l.b))).collect();
-        drop(dark);
+        // The first drawing's pixels hold both coverages (marks in red, content in green) until the
+        // other drawing is dropped, so no buffer is alive besides the two pixmaps charged.
+        let mut coverage = dark;
+        let mut any = false;
+        for (d, l) in coverage.data_mut().iter_mut().zip(light.data()) {
+            let mark = d.r.abs_diff(l.r).max(d.g.abs_diff(l.g)).max(d.b.abs_diff(l.b));
+            any |= mark > 0;
+            (d.r, d.g) = (mark, l.a);
+        }
+        drop(light);
         self.offscreen_live = self.offscreen_live.saturating_sub(cost);
-        marks.iter().any(|&m| m > 0).then(|| (marks, light.data().iter().map(|p| p.a).collect()))
+        any.then(|| (coverage.data().iter().map(|p| p.r).collect(), coverage.data().iter().map(|p| p.g).collect()))
     }
 
     fn group_offscreen(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
