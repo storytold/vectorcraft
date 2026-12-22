@@ -806,7 +806,7 @@ fn pick_row(ui: &mut Ui, label: &'static str, salt: &'static str, entries: &[Ent
 }
 
 /// How long the kashidas are that justify Arabic lines, with the Middle Eastern (Indic) options.
-fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui, para: &ParaStyle) {
+fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kinds = [
         (tl!("None"), Kashida::None, "none"),
         (tl!("Short"), Kashida::Short, "short"),
@@ -815,7 +815,7 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui, para: &ParaStyle) {
         (tl!("Stylistic"), Kashida::Stylistic, "stylistic"),
     ];
     let entries: Vec<Entry<u32>> = kinds.iter().enumerate().map(|(i, k)| Entry::new(i as u32, k.0)).collect();
-    let current = kinds.iter().position(|k| k.1 == para.kashida).map(|i| i as u32);
+    let current = shared_para(app, |p| p.kashida).and_then(|kashida| kinds.iter().position(|k| k.1 == kashida)).map(|i| i as u32);
     if let Some(i) = pick_row(ui, tl!("Insert Kashidas"), "pa-kashida", &entries, current)
         && let Some((_, _, key)) = kinds.get(i as usize)
     {
@@ -925,10 +925,10 @@ pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((_, para)) = text_style(app) else {
+    if text_style(app).is_none() {
         super::empty_state(ui, "pilcrow", tl!("No text selected"), tl!("Select a text object to edit its paragraph attributes."));
         return;
-    };
+    }
     let hidden = app.ui.paragraph_hide_options;
     let shown = values(app);
     // Paragraph direction, with the Middle Eastern (Indic) options.
@@ -951,7 +951,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if app.session.prefs.show_indic_options {
-        kashida_row(app, ui, &para);
+        kashida_row(app, ui);
     }
     if app.session.prefs.show_east_asian_options {
         mojikumi_row(app, ui);

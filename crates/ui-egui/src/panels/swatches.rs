@@ -1,6 +1,6 @@
 //! Swatches panel: a row of the proxy, the find field and the view buttons, Recent Colors (hidden by
-//! the panel menu's Show Recent Colors), thumbnail grid or list, colour groups as folders,
-//! None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
+//! the panel menu's Show Recent Colors), thumbnail grid or list, color groups inline (each folder row followed by
+//! its swatches; as folders to open with Open Swatch Color Groups as Folders), None/Registration first, footer and panel menu. The browser, its selection rules and its keyboard are the framework's
 //! [`SwatchesPanel`]; this file feeds it the document's swatches and runs what it reports.
 //!
 //! Swatches drag to reorder, into and out of colour groups (`swatch.move`) and onto art (the active
@@ -196,6 +196,14 @@ impl Model {
         app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
     }
 
+    fn same_art(app: &VectorcraftApp, last: &Option<SelectedArt>) -> bool {
+        match (app.session.active(), last) {
+            (Some(st), Some((uid, ids))) => st.uid == *uid && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied()),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// The selected names, in click order, whether they are groups or swatches.
     pub(crate) fn names(&self) -> Vec<String> {
         self.state.selection.items.iter().map(|k| name_of(k).to_string()).collect()
@@ -210,8 +218,7 @@ impl Model {
     /// Whether the selection is still the one the panel showed last: neither another document nor other art has been
     /// selected since, which [`Model::focus`] clears it for on the next pass.
     fn selection_is_current(&self, app: &VectorcraftApp) -> bool {
-        let art = Self::art(app);
-        self.seen.as_ref().is_none_or(|(last, _)| *last == art)
+        self.seen.as_ref().is_none_or(|(last, _)| Self::same_art(app, last))
     }
 
     /// The swatch highlighted for the active paint (`active`): with art selected, its swatch; once the art is
@@ -238,13 +245,14 @@ impl Model {
     /// The swatch the browser scrolls to this pass, once: the active paint's swatch when it changed, or when other art
     /// was selected. Selecting other art also clears the panel's own selection, so its swatch is the one highlighted.
     fn focus(&mut self, app: &VectorcraftApp, active: Option<&str>) -> Option<String> {
-        let art = Self::art(app);
-        let reselected = self.seen.as_ref().is_some_and(|(last, _)| *last != art);
+        let reselected = !self.selection_is_current(app);
         if reselected {
             self.state.selection = Selection::default();
         }
         let changed = reselected || self.seen.as_ref().is_none_or(|(_, swatch)| swatch.as_deref() != active);
-        self.seen = Some((art, active.map(str::to_string)));
+        if changed {
+            self.seen = Some((Self::art(app), active.map(str::to_string)));
+        }
         active.filter(|_| changed).map(str::to_string)
     }
 
@@ -311,6 +319,8 @@ pub(crate) struct BodyInputs {
     #[memo_props(hash = "the Show Swatch Kinds filter")]
     kind: Kind,
     show_find: bool,
+    /// Whether color groups open as folders (Preferences › User Interface › Open Swatch Color Groups as Folders).
+    folders: bool,
     open_group: Option<String>,
     focus: (bool, Option<egui::Id>),
 }
@@ -333,6 +343,7 @@ impl BodyInputs {
             rename: state.rename.clone(),
             kind: model.kind,
             show_find: model.show_find,
+            folders: app.session.prefs.swatch_group_folders,
             open_group: model.navigation.open.as_ref().map(|folder| folder.name.clone()),
             focus: (model.navigation.open.as_ref().is_some_and(|folder| folder.take_focus), model.navigation.root_focus),
         }
@@ -547,14 +558,22 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         app.ui.swatches_panel = model;
         return;
     };
-    if model
-        .navigation
-        .open
-        .as_ref()
-        .is_some_and(|folder| app.session.active().is_none_or(|st| folder.document != (st.uid, st.reverts) || !index.is_group(&st.doc, &folder.name)))
-    {
+    // A folder whose document or group went away closes, and so does one left open when the preference was turned
+    // off, since every color group then shows inline. Neither restores the focus the folder came from: a deleted
+    // group has no row, and the inline group row is not the folder tile that focus was saved on.
+    let folders = app.session.prefs.swatch_group_folders;
+    if model.navigation.open.as_ref().is_some_and(|folder| {
+        !folders || app.session.active().is_none_or(|st| folder.document != (st.uid, st.reverts) || !index.is_group(&st.doc, &folder.name))
+    }) {
         model.navigation.close(&mut model.state.browser.filter);
         model.navigation.root_focus = None;
+    }
+    // The settings parked while a popover shows (the panel's, or the popover's while the panel shows) close too, so
+    // turning the preference on again does not bring back a folder from before.
+    if !folders {
+        let parked = &mut app.ui.popup_views.swatches;
+        parked.navigation.close(&mut parked.browser.filter);
+        parked.navigation.root_focus = None;
     }
     let view = app.ui.swatches_view;
     if model.view != Some(view) {
@@ -618,13 +637,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .host_version(host)
                 .select(SelectMode::Multi)
                 .select_groups(true)
-                .folder_navigation(folder)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
                 .tools(|ui| paired = Some(super::draw_proxy(shown_app, ui)))
                 .tools_at_start(true)
                 .footer(None);
+            // By default each color group shows its folder row followed by its swatches, every group at once.
+            let browser = if folders { browser.folder_navigation(folder) } else { browser };
             // The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover. The
             // row has the toolbar's padding at its ends, so it starts under the proxy and over the swatches.
             let per_row = (columns > 0).then_some(usize::from(columns));
@@ -655,7 +675,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             browser.document(("swatch-rows", document, reverts, folder)).show(ui)
         })
         .inner;
-    let shown = navigation_keys(&data, folder);
+    let shown = if out.as_ref().is_some_and(|out| !out.events.is_empty()) {
+        if folders { navigation_keys(&data, folder) } else { shown_keys(&data) }
+    } else {
+        Vec::new()
+    };
     if took_focus && let Some(folder) = &mut model.navigation.open {
         folder.take_focus = false;
     }
@@ -691,7 +715,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         }
         for event in out.events {
             match event {
-                PresetEvent::Select { key: SwatchKey::Group(name), .. } | PresetEvent::Activate { key: SwatchKey::Group(name), .. } => {
+                PresetEvent::Select { key: SwatchKey::Group(name), .. } | PresetEvent::Activate { key: SwatchKey::Group(name), .. } if folders => {
                     open_group(app, ui, name);
                 }
                 PresetEvent::Reorder(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
@@ -713,8 +737,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     }
 }
 
+/// Opens color group `name` as a folder, with Open Swatch Color Groups as Folders on and no folder open yet.
 fn open_group(app: &mut VectorcraftApp, ui: &Ui, name: String) {
     if let Some(st) = app.session.active()
+        && app.session.prefs.swatch_group_folders
         && app.ui.swatches_panel.navigation.open.is_none()
     {
         let model = &mut app.ui.swatches_panel;
@@ -729,7 +755,11 @@ fn open_group(app: &mut VectorcraftApp, ui: &Ui, name: String) {
     }
 }
 
+/// The color group open as a folder in the active document; none while color groups show inline.
 fn open_group_name(app: &VectorcraftApp) -> Option<&str> {
+    if !app.session.prefs.swatch_group_folders {
+        return None;
+    }
     let st = app.session.active()?;
     let folder = app.ui.swatches_panel.navigation.open.as_ref()?;
     (folder.document == (st.uid, st.reverts) && index_of(app).is_group(&st.doc, &folder.name)).then_some(folder.name.as_str())

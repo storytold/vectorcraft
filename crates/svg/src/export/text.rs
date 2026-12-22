@@ -106,16 +106,26 @@ impl Writer<'_> {
         if contour_text && !self.opts.outline_text {
             self.warn("type with contour gradient character paint is exported as outlines and images");
         }
+        let db = FontDb::global();
+        let lay = vectorcraft_text::layout(db, t);
+        let has_overrides = !self.opts.outline_text
+            && t.file_fonts.is_some()
+            && lay.glyphs.iter().any(|g| {
+                db.is_file_font(g.font_id) && t.runs.get(g.run).is_some_and(|r| vectorcraft_text::OtFeatures::has_file_ligature_override(&r.style))
+            });
+        let retained_boundaries = has_overrides && uses_retained_boundaries(db, t, &lay);
+        if retained_boundaries {
+            self.warn("type with retained PDF glyph boundaries is exported as outlines");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
             || contour_text
-            || unwritable;
+            || unwritable
+            || retained_boundaries;
         // Every writer below draws this one layout of the type.
-        let db = vectorcraft_text::FontDb::global();
-        let lay = vectorcraft_text::layout(db, t);
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
@@ -708,6 +718,17 @@ impl Writer<'_> {
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }
+}
+
+fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft_text::TextLayout) -> bool {
+    use vectorcraft_text::{FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE};
+    let mut svg_text = text.clone();
+    for run in &mut svg_text.runs {
+        run.style.features.retain(|tag| !matches!(tag.as_str(), FILE_LIGATURE | FILE_NO_LIGATURE | FILE_DISCRETIONARY_LIGATURE));
+    }
+    let svg = vectorcraft_text::layout(db, &svg_text);
+    let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
+    !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
 }
 
 /// Does a character style stroke inside or outside its glyphs (not centred)?
