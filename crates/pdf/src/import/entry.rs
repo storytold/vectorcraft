@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::depth::with_deep_stack;
+use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
 use super::state::Builder;
@@ -269,6 +269,18 @@ pub fn is_outlines_note(note: &str) -> bool {
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
+/// Warning: a color that mixes several inks can't link to one swatch, so it was imported as RGB.
+pub const MIXED_INKS_NOTE: &str = "colours mixing several inks (DeviceN) were imported as RGB";
+
+/// Warning: a gradient's inks change between its stops in a way that no stop holds.
+pub const STOP_INKS_NOTE: &str = "gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only";
+
+/// Is `note` one of the warnings that colors mixing several inks lost some of them
+/// ([`MIXED_INKS_NOTE`], [`STOP_INKS_NOTE`])?
+pub fn is_inks_note(note: &str) -> bool {
+    note == MIXED_INKS_NOTE || note == STOP_INKS_NOTE
+}
+
 /// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`)?
 pub fn is_glyph_outlines(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_OUTLINES)
@@ -350,10 +362,10 @@ pub fn form_content_of(bytes: &[u8]) -> usize {
 /// The notes on colors that mix several inks, in solid paint or at or between gradient stops.
 fn warn_mixed_inks(b: &mut Builder) {
     if b.colors.mixed {
-        b.warn("colours mixing several inks (DeviceN) were imported as RGB");
+        b.warn(MIXED_INKS_NOTE);
     }
     if b.colors.lost_tints {
-        b.warn("gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only");
+        b.warn(STOP_INKS_NOTE);
     }
 }
 
@@ -886,6 +898,30 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+    }
+
+    /// Type is measured on the import's own thread in the composite fonts lent where the import
+    /// starts, not in the front document's.
+    #[test]
+    fn an_import_reads_type_in_the_composite_fonts_lent_to_it() {
+        const NAME: &str = "PDF Import Front Composite";
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let db = vectorcraft_text::FontDb::global();
+        db.set_composite_font(&vectorcraft_doc::CompositeFont::new(NAME, "Inter", "Regular"));
+        let seen = Mutex::new(Vec::new());
+        let import = || {
+            import_on_deep_stack(|| {
+                seen.lock().unwrap().push(db.composite_font(NAME).is_some());
+                read(&bytes, &ImportOptions::default())
+            })
+            .unwrap();
+        };
+        import();
+        let lent = db.lend_document_composite_fonts(&[]);
+        import();
+        drop(lent);
+        db.remove_composite_font(NAME);
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
     }
 
     #[test]
