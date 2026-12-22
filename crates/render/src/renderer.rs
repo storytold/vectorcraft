@@ -172,6 +172,7 @@ impl Renderer {
             band_extra_stack_work: 0,
             banded_pixels: 0,
             twice_drawn: 0,
+            knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
@@ -580,6 +581,7 @@ impl Renderer {
             self.band_extra_symbol_nodes = BAND_EXTRA_SYMBOL_START.get();
         }
         self.twice_drawn = 0;
+        self.knockout_passes = 0;
         self.placed_frame = None;
         self.stack_work = 0;
     }

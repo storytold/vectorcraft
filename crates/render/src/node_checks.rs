@@ -48,6 +48,26 @@ pub(crate) fn opaque_knockout_fill(n: &Node) -> bool {
             .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, vectorcraft_color::Paint::Solid { .. })))
 }
 
+/// A path, compound path, image or mesh that draws no other art: no opacity mask, effects,
+/// pattern or brush.
+pub(crate) fn plain_leaf(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_))
+        && n.extras().mask.is_none()
+        && !crate::fx::has_fx(n)
+        && !crate::fx::has_object_fx(n)
+        && n.appearance
+            .items
+            .iter()
+            .all(|i| !matches!(i.paint(), vectorcraft_color::Paint::Pattern { .. }) && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+}
+
+/// A plain leaf or a group that draws only plain leaves, checking just its immediate children.
+pub(crate) fn draws_only_leaves(n: &Node) -> bool {
+    plain_leaf(n)
+        || matches!(&n.kind, NodeKind::Group { children, .. }
+            if n.extras().mask.is_none() && !crate::fx::has_fx(n) && !crate::fx::has_object_fx(n) && children.iter().all(|c| plain_leaf(c)))
+}
+
 /// Number of visible painted fill/stroke items (opacity folding is exact only for one). A dashed
 /// stroke is one paint: its dashes are outlined into one path and filled once, so overlapping
 /// dashes don't darken where they overlap. A dashed brush stroke draws its pieces one by one, so

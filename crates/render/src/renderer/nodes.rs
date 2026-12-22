@@ -744,7 +744,7 @@ impl Renderer {
 
     /// The coverage of opacity mask `m` per output pixel (row-major): its art rendered offscreen,
     /// as luminance ([`mask_value`]).
-    pub(super) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
+    pub(crate) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
         if f.reject_patch() {
             return None;
         }
@@ -1573,7 +1573,9 @@ impl Renderer {
     /// object opacity without its opacity mask, or as drawn when its opacity and mask define the
     /// knockout shape), then adds itself: it composites against the group's backdrop instead of
     /// over the elements below it (the art below the group when the group is non-isolated and
-    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]).
+    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]). An element that may
+    /// draw nested knockout groups is drawn once after [`group::MAX_KNOCKOUT_PASSES`] enclosing
+    /// elements drawn in passes ([`Self::knockout_once`]).
     pub(crate) fn draw_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
         if f.reject_patch() {
             return;
@@ -1600,11 +1602,20 @@ impl Renderer {
                 self.draw_arc(ctx, f, c);
                 return;
             }
+            // Each pass draws the element, and so every knockout group in it, again. Elements
+            // drawing only plain leaves cannot multiply the work of nested groups, and a piece
+            // of a mesh-warped image is erased by its outline.
+            let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
+            if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
+                return self.knockout_once(ctx, f, c, backdrop.as_ref());
+            }
+            self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             match &backdrop {
                 Some(b) => self.knockout_over(ctx, f, c, b),
                 None => self.knockout_pass(ctx, f, c, Compose::Plus),
             }
+            self.knockout_passes -= u32::from(nests);
         });
         self.backdrop = backdrop;
     }
