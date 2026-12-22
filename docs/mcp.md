@@ -11035,7 +11035,8 @@ cell takes the size of a copy at 100 percent `content`, measured without strokes
 their artwork, also where a Repeat among the shapes draws them. Shapes without a size, or too complex to measure, are
 refused. With one of `extentW` and `extentH`
 given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
-and circles pack at their diameter plus the gap. A shape longer than a regular hexagon along its corners keeps a step of
+and circles pack at their diameter plus the gap. Another `content` scales the copies in cells that keep their spacing,
+so a lower one widens the gaps that show and a higher one narrows or overlaps them. A shape longer than a regular hexagon along its corners keeps a step of
 three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by
 column, is refused, and so is `hexGrid` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
 `fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different

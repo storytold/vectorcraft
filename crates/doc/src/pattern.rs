@@ -1653,6 +1653,10 @@ fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &Nested
 /// symbol art the walk carries. With `drawn_repeats`, as for a hex grid, so are the copies a nested
 /// Repeat draws ([`RepeatSpec::drawn_layout`]). Other live art, and nested Repeats without it, use
 /// [`measured_node_bounds`].
+///
+/// Limitation: both place the measured box of a Repeat's source at each copy, and turn the box of the
+/// Repeat to `m`, as every layout of nested Repeats does. The box of turned copies can be larger than
+/// their art, and flipped copies of a Grid can draw past it ([`turned_grid_excess`]).
 fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
     match &n.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } | NodeKind::Intertwine { .. } => n
