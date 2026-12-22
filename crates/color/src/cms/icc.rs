@@ -28,36 +28,22 @@ fn intent_index(i: Intent) -> usize {
 
 type Xf = Option<Arc<Transform>>;
 
-/// How a transform evaluates profiles that convert through tables of their own.
-#[derive(Clone, Copy, PartialEq)]
-enum Lookup {
-    /// Exactly. Needed next to a linear-light connection space, where a lookup table over the
-    /// whole transform gives neighbouring shadows the same result.
-    Exact,
-    /// Through a lookup table over the whole transform, for many pixels: about three times as
-    /// fast. From a CMYK press to sRGB it is off by a third of an 8-bit step on average, and by up
-    /// to seven where one channel is at the edge of sRGB.
-    Table,
-}
-
 /// The transform from `src` to `dst` without black-point compensation, which this module applies
-/// itself. Matrix profiles convert through their sampled curves, which lose nothing visible.
-/// `None` when either profile has no table for `intent`, where craft-cms would use the
+/// itself. Matrix profiles convert through their sampled curves, which lose nothing visible. Tables
+/// are evaluated exactly: a lookup table over the whole transform gives neighbouring shadows the
+/// same result next to a linear-light connection space, and is off by several 8-bit steps where a
+/// channel is near 0. `None` when either profile has no table for `intent`, where craft-cms would use the
 /// perceptual one.
-fn transform(src: &Profile, dst: &Profile, intent: Intent, lookup: Lookup) -> Xf {
+fn transform(src: &Profile, dst: &Profile, intent: Intent) -> Xf {
     let intent = cms_intent(intent);
     if !src.supports_intent(intent, true) || !dst.supports_intent(intent, false) {
         return None;
     }
     let options = TransformOptions { intent, bpc: false, precise_float: false };
     let matrix = |p: &Profile| p.is_matrix_shaper() && p.b2a.iter().all(Option::is_none);
-    if lookup == Lookup::Table || (matrix(src) && matrix(dst)) {
-        Transform::with_options(src, dst, options)
-    } else {
-        Transform::exact_with_options(src, dst, options)
-    }
-    .ok()
-    .map(Arc::new)
+    if matrix(src) && matrix(dst) { Transform::with_options(src, dst, options) } else { Transform::exact_with_options(src, dst, options) }
+        .ok()
+        .map(Arc::new)
 }
 
 /// A direct transform's cache key: destination [`IccProfile::id`], [`profiles_generation`] it was
@@ -104,8 +90,6 @@ pub struct IccProfile {
     catalog_lifetime: CatalogLifetime,
     profile: Profile,
     to_srgb: [OnceLock<Xf>; 4],
-    /// As `to_srgb`, for [`Self::to_srgb_pixels`].
-    to_srgb_pixels: [OnceLock<Xf>; 4],
     from_srgb: [OnceLock<Xf>; 4],
     /// sRGB → this profile through the linear connection with black-point compensation, by intent.
     /// Cached here rather than on the shared sRGB profile so transforms for a transient destination
@@ -148,11 +132,42 @@ fn unit(x: f32) -> f32 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
 }
 
+/// `xf` of the color `v`, whose values are limited to 0..1 first.
+fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
+    let mut input = [0.0f32; 4];
+    let input = input.get_mut(..v.len())?;
+    input.iter_mut().zip(v).for_each(|(to, from)| *to = unit(*from));
+    xf.eval_fast(input, out).ok()
+}
+
+/// The SHA-256 of the RGB and gray files that versions up to 0.25 wrote for the built-in spaces,
+/// whose primaries they rounded otherwise.
+const EARLIER_FILES: [(&str, &str); 5] = [
+    (super::SRGB, "b4bbf9c90f5a08f889a91bda159d1c01b0745cc6f13fff741f059c2f810ae26d"),
+    (super::DISPLAY_P3, "b7100c7bea0f970d4386d6741671465db37514ccc3e3747c6a698ca21b4e026e"),
+    (super::PROPHOTO_RGB, "89a933fef549685db89f091f20f2d6ef1829bd1ce4a99ca5eeac3d71dd7d1077"),
+    (super::WIDE_GAMUT_RGB, "b739a490d0682377c025555899c705f345fbf4db907928082af940ed0318d2ca"),
+    (super::GRAY, "747a189cd1fe4d83294c77926219cc2eed3ac8a6b9f000d065652e128b5d6420"),
+];
+
+/// The present file of the built-in space that ICC `bytes`, written by an earlier version, are of.
+/// Read as that, an image tagged with one keeps its numbers in the same space.
+fn present_file(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    // They take under 700 bytes: a larger file is not digested.
+    if bytes.len() >= 1024 {
+        return None;
+    }
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let (name, _) = EARLIER_FILES.iter().find(|(_, earlier)| *earlier == digest)?;
+    super::builtin_icc_bytes(name).ok()
+}
+
 /// Most bytes an ICC file may take.
 const MAX_PROFILE: usize = 10 << 20;
-/// Most values the lookup tables of a profile may hold together. A press profile has under a
-/// million; each transform built from the profile copies the tables it uses.
-const MAX_TABLE_VALUES: usize = 10_000_000;
+/// Most values the lookup tables of a profile may hold together, one that several intents share
+/// counted for each. Measured press profiles have about two million; each transform built from the
+/// profile copies the tables it uses.
+const MAX_TABLE_VALUES: usize = 16 << 20;
 
 /// Refuse a file whose header says it is something this module can't convert with: craft-cms reads
 /// an unknown connection space as XYZ, and keeps unknown classes and versions.
@@ -174,12 +189,18 @@ fn check_header(bytes: &[u8]) -> Result<(), CmsError> {
     Ok(())
 }
 
-/// The data of tag `sig` in ICC `bytes`.
+/// The data of tag `sig` in ICC `bytes`, within the size the file declares, as the parser reads it.
 fn tag_data<'a>(bytes: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
-    let entries = bytes.get(132..)?.chunks_exact(12).take(be32(bytes, 128)?);
-    let entry = entries.into_iter().find(|e| e.starts_with(sig))?;
+    let declared = be32(bytes, 0).filter(|size| *size >= 132);
+    let bytes = declared.and_then(|size| bytes.get(..size)).unwrap_or(bytes);
+    let (entries, _) = bytes.get(132..)?.as_chunks::<12>();
+    let entry = entries.iter().take(be32(bytes, 128)?).find(|e| e.starts_with(sig))?;
     let offset = be32(entry, 4)?;
     bytes.get(offset..offset.checked_add(be32(entry, 8)?)?)
+}
+
+fn digest(file: &[u8]) -> String {
+    format!("icc:{:x}", Sha256::digest(file))
 }
 
 fn be32(b: &[u8], at: usize) -> Option<usize> {
@@ -194,18 +215,19 @@ fn unicode_description(bytes: &[u8]) -> Option<String> {
     let at = be32(tag, 8)?.checked_add(12)?;
     let start = at.checked_add(8)?;
     let text = tag.get(start..start.checked_add(be32(tag, at.checked_add(4)?)?.checked_mul(2)?)?)?;
-    let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
     Some(String::from_utf16_lossy(&units))
 }
 
 /// The tone curve the `cicp` tag of an input or display RGB profile names, which takes the place of
-/// the file's own curves. `None` for PQ and HLG, which no ICC curve stands for: such a file
-/// converts with the curves it carries.
+/// the file's own curves. `None` for a transfer craft-cms has no curve for, which leaves the file's
+/// own in place. PQ and HLG are among them: their light goes past white, and a file that names one
+/// carries curves that bring it within range.
 fn cicp_curves(bytes: &[u8], p: &Profile) -> Option<[Curve; 3]> {
     if p.color_space != ColorSpace::Rgb || !matches!(p.class, ProfileClass::Input | ProfileClass::Display) {
         return None;
     }
-    let tag = tag_data(bytes, b"cicp").filter(|t| t.starts_with(b"cicp"))?;
+    let tag = tag_data(bytes, b"cicp").filter(|t| t.starts_with(b"cicp") && t.len() >= 12)?;
     craft_cms::builtin::cicp_rgb(1, u16::from(*tag.get(9)?), false)?.trc
 }
 
@@ -243,7 +265,7 @@ impl IccProfile {
         };
         // A display's white is the connection space's. ICC v4 has its media white say so, but some
         // files, such as those earlier versions wrote, name D65 there.
-        if profile.class == ProfileClass::Display {
+        if profile.class == ProfileClass::Display && profile.white_point.iter().all(|v| *v > 0.0) {
             profile.white_point = Builtin::Srgb.profile().white_point;
         }
         let name = name.or_else(|| description(&profile).map(str::to_string)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
@@ -259,7 +281,6 @@ impl IccProfile {
             catalog_lifetime: CatalogLifetime(false),
             profile,
             to_srgb: Default::default(),
-            to_srgb_pixels: Default::default(),
             from_srgb: Default::default(),
             from_srgb_bpc: Default::default(),
             direct: Mutex::new(Vec::new()),
@@ -268,6 +289,9 @@ impl IccProfile {
     }
 
     pub fn from_bytes(name: Option<String>, bytes: &[u8]) -> Result<Self, CmsError> {
+        if let Some(present) = present_file(bytes) {
+            return Ok(Self { source: Some(Arc::new(bytes.to_vec())), identity: digest(&present).into(), ..Self::from_bytes(name, &present)? });
+        }
         check_header(bytes)?;
         if !localized_text_fits(bytes) {
             return Err(CmsError::BadProfile(format!("its localized names take more than {} KB", MAX_LOCALIZED_TEXT >> 10)));
@@ -308,10 +332,7 @@ impl IccProfile {
     }
 
     pub(super) fn identity(&self) -> &str {
-        self.identity.get_or_init(|| {
-            let digest = self.source.as_ref().map_or_else(|| Sha256::digest(encode(&self.profile)), |file| Sha256::digest(file.as_slice()));
-            format!("icc:{digest:x}")
-        })
+        self.identity.get_or_init(|| self.source.as_ref().map_or_else(|| digest(&encode(&self.profile)), |file| digest(file)))
     }
 
     /// The built-in CMYK space whose generated profile this is: the one it is named after, when it
@@ -340,11 +361,11 @@ impl IccProfile {
     }
 
     fn to_xf(&self, intent: Intent) -> Xf {
-        self.to_srgb[intent_index(intent)].get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent, Lookup::Exact)).clone()
+        self.to_srgb[intent_index(intent)].get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent)).clone()
     }
 
     fn inverse_xf(&self, intent: Intent) -> Xf {
-        self.from_srgb[intent_index(intent)].get_or_init(|| transform(Builtin::Srgb.profile(), &self.profile, intent, Lookup::Exact)).clone()
+        self.from_srgb[intent_index(intent)].get_or_init(|| transform(Builtin::Srgb.profile(), &self.profile, intent)).clone()
     }
 
     /// Device values (RGB / CMYK / Gray, 0..1) → sRGB.
@@ -362,7 +383,7 @@ impl IccProfile {
         }
         let xf = self.to_xf(intent)?;
         let mut dst = [0.0f32; 3];
-        xf.eval_fast(v, &mut dst).ok()?;
+        eval(&xf, v, &mut dst)?;
         Some(dst.map(unit))
     }
 
@@ -375,9 +396,15 @@ impl IccProfile {
         if !v.len().is_multiple_of(n) || dst.len() != v.len() / n * 3 {
             return None;
         }
-        let xf = self.to_srgb_pixels[intent_index(intent)]
-            .get_or_init(|| transform(&self.profile, Builtin::Srgb.profile(), intent, Lookup::Table))
-            .clone()?;
+        let xf = self.to_xf(intent)?;
+        let within = |v: &f32| (0.0..=1.0).contains(v);
+        let limited: Vec<f32>;
+        let v = if v.iter().all(within) {
+            v
+        } else {
+            limited = v.iter().map(|v| unit(*v)).collect();
+            &limited
+        };
         xf.convert_f32(v, n, dst, 3, false).ok()?;
         dst.iter_mut().for_each(|x| *x = unit(*x));
         Some(())
@@ -387,7 +414,7 @@ impl IccProfile {
     pub fn from_srgb(&self, rgb: [f32; 3], intent: Intent) -> Option<Vec<f32>> {
         let xf = self.inverse_xf(intent)?;
         let mut dst = vec![0.0f32; self.channels()];
-        xf.eval_fast(&rgb, &mut dst).ok()?;
+        eval(&xf, &rgb, &mut dst)?;
         Some(dst.into_iter().map(unit).collect())
     }
 
@@ -405,11 +432,11 @@ impl IccProfile {
             })
             .clone()?;
         let mut linear = [0.0f32; 3];
-        transform.into.eval_fast(&rgb, &mut linear).ok()?;
+        eval(&transform.into, &rgb, &mut linear)?;
         let [from, to] = transform.black.unwrap_or_default();
         let linear = remap_black(linear, from, to).map(unit);
         let mut out = vec![0.0f32; self.channels()];
-        transform.out_of.eval_fast(&linear, &mut out).ok()?;
+        eval(&transform.out_of, &linear, &mut out)?;
         Some(out.into_iter().map(unit).collect())
     }
 
@@ -423,14 +450,14 @@ impl IccProfile {
         let mut src = v.to_vec();
         src.resize(self.channels(), 0.0);
         let mut lin = [0.0f32; 3];
-        t.to_linear.eval_fast(&src, &mut lin).ok()?;
+        eval(&t.to_linear, &src, &mut lin)?;
         let Some(to_dest) = &t.to_dest else { return Some(lin.map(unit)) };
         if t.black > 0.0 {
             lin = lin.map(|x| (x - t.black) / (1.0 - t.black));
         }
         let lin = lin.map(unit);
         let mut out = [0.0f32; 3];
-        to_dest.eval_fast(&lin, &mut out).ok()?;
+        eval(to_dest, &lin, &mut out)?;
         Some(out.map(unit))
     }
 
@@ -443,7 +470,7 @@ impl IccProfile {
         // Normalize the source before the press separator maps zero to printable black.
         let xf = self.direct_xf(&prophoto, intent, false)?;
         let mut linear = [0.0f32; 3];
-        xf.to_linear.eval_fast(v, &mut linear).ok()?;
+        eval(&xf.to_linear, v, &mut linear)?;
         if !linear.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -480,10 +507,10 @@ impl IccProfile {
     fn build_direct(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<Direct> {
         let d = &dest.profile;
         let Some(linear) = linear_rgb(d) else {
-            return Some(Direct { to_linear: transform(&self.profile, d, intent, Lookup::Exact)?, to_dest: None, black: 0.0 });
+            return Some(Direct { to_linear: transform(&self.profile, d, intent)?, to_dest: None, black: 0.0 });
         };
-        let to_linear = transform(&self.profile, &linear, intent, Lookup::Exact)?;
-        let to_dest = transform(&linear, d, Intent::RelativeColorimetric, Lookup::Exact)?;
+        let to_linear = transform(&self.profile, &linear, intent)?;
+        let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
         // The source black: the darkest colour the profile reproduces, found as lcms does for an
         // output profile (black sent into the profile and read back), made neutral.
         let black = if bpc && self.kind == ProfileKind::Cmyk {
@@ -541,18 +568,18 @@ impl IccProfile {
             }
         }?;
         let mut lin = [0.0f32; 3];
-        t.into.eval_fast(v, &mut lin).ok()?;
+        eval(&t.into, v, &mut lin)?;
         let [from, to] = t.black.unwrap_or_default();
         let lin = remap_black(lin, from, to).map(unit);
         let mut out = vec![0.0f32; dest.channels()];
-        t.out_of.eval_fast(&lin, &mut out).ok()?;
+        eval(&t.out_of, &lin, &mut out)?;
         Some((out.into_iter().map(unit).collect(), t.black.is_none()))
     }
 
     fn build_model_transform(&self, dest: &IccProfile, intent: Intent, bpc: bool) -> Option<SameModel> {
         let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?)?;
-        let into = transform(&self.profile, &linear, intent, Lookup::Exact)?;
-        let out_of = transform(&linear, &dest.profile, intent, Lookup::Exact)?;
+        let into = transform(&self.profile, &linear, intent)?;
+        let out_of = transform(&linear, &dest.profile, intent)?;
         let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
         Some(SameModel { into, out_of, black })
     }
@@ -568,7 +595,7 @@ impl IccProfile {
             return Some([source_black, 0.0]);
         }
         let dest_black = dest.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
-        let back = transform(&dest.profile, linear, intent, Lookup::Exact)?;
+        let back = transform(&dest.profile, linear, intent)?;
         Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
     }
 
@@ -604,7 +631,7 @@ impl IccProfile {
 
 fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
     let mut lin = [0.0f32; 3];
-    xf.eval_fast(values, &mut lin).ok()?;
+    eval(xf, values, &mut lin)?;
     let [_, [r, g, b], _] = linear.matrix?.map(|row| row.map(|v| v as f32));
     let lum = lin[0] * r + lin[1] * g + lin[2] * b;
     lum.is_finite().then(|| lum.clamp(0.0, 0.5))

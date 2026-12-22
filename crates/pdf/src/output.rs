@@ -608,7 +608,7 @@ impl ColorOut {
     /// available transforms and failures. A matching destination profile needs no transform.
     fn profile_cmyk_pixels(&self, d: &Dest, icc: &[u8]) -> Result<Option<Arc<CmykPixels>>, &'static str> {
         let dest_icc = d.cms.cmyk_icc_bytes().map_err(|_| CMYK_PROFILE_UNUSED)?;
-        if cms::same_cmyk_profile(icc, &dest_icc) {
+        if &*dest_icc == icc {
             return Ok(None);
         }
         let key: [u8; 32] = Sha256::digest(icc).into();
@@ -618,6 +618,10 @@ impl ColorOut {
             let p = entry.1.clone();
             own.push(entry);
             return p.map(Some).ok_or(CMYK_PROFILE_UNUSED);
+        }
+        // The same press under other bytes. Checked after the cache, as it reads both profiles.
+        if cms::same_cmyk_profile(icc, &dest_icc) {
+            return Ok(None);
         }
         let p = self.build_profile_cmyk_pixels(icc, &dest_icc);
         // Each table uses about 1.3 MiB. A full cache discards its least recently used entry.
