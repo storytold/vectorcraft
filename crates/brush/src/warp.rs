@@ -657,6 +657,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
         return widen_strokes(node, fallback);
     }
     let mut out = node.clone();
+    let outline_mask = |out: &mut Node| map_mask(out, |art| Some(outline_profile_art(art, fallback, cache)));
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut out.kind {
         let clipped = *clip;
         for child in children.iter_mut() {
@@ -665,6 +666,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
             }
         }
         out.appearance.scale_strokes(fallback(node));
+        outline_mask(&mut out);
         return out;
     }
 
@@ -735,6 +737,7 @@ fn outline_profile_art(node: &Node, fallback: &dyn Fn(&Node) -> f64, cache: &Pro
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = NodeKind::Group { children, clip: false };
+    outline_mask(&mut out);
     out
 }
 
@@ -2156,6 +2159,24 @@ mod tests {
             let mask = out.extras().mask.as_ref().expect("the mask is kept");
             assert_eq!(mask.art.kind, out.kind, "{name} run, widened: the mask's art bends with the art");
             assert_eq!(mask.art.appearance, out.appearance, "{name} run, widened: the mask's strokes narrow with the art's");
+
+            let group = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(masked(true))], clip: false });
+            for art in [masked(true), group] {
+                let outlines = ProfileOutlines::default();
+                let width = WidthVariation {
+                    sides: &|s| (s / 100.0, s / 100.0),
+                    outlines: Some(&outlines),
+                    marks: &[],
+                    seam_marks: [None; 4],
+                    profile: true,
+                    constant: false,
+                    extensions: [None; 2],
+                };
+                let out = bend_widened(t, &art, b, along, 2.0, &width).expect("the art is drawn");
+                let drawn = if out.extras().mask.is_some() { &out } else { &*out.children().expect("the group is kept")[0] };
+                let mask = drawn.extras().mask.as_ref().expect("the mask is kept");
+                assert_eq!(mask.art.kind, drawn.kind, "{name} run, profiled: the mask's strokes taper with the art's");
+            }
         }
         assert_eq!(anchors_of(&masked(true)), 8, "the anchor budget counts the mask's art");
     }
