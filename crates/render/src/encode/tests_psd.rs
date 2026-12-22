@@ -754,6 +754,31 @@ fn blending_art_keeps_its_layer_whole() {
     }
 }
 
+/// The pixel layer of a layer whose Pathfinder effect reads a template sublayer holds all that the
+/// document given draws, as the merged image does.
+#[test]
+fn a_pixel_layer_holds_what_a_pathfinder_effect_makes_of_a_template_sublayer() {
+    let rect = |template: bool| {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let art = b.layer("Art");
+        b.rect(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb8(255, 0, 0), |_| {});
+        let square = b.rect_node(Rect::new(70.0, 30.0, 90.0, 50.0), Color::rgb8(0, 0, 255));
+        let mut notes = Node::layer(b.alloc(), "Notes", LayerColor::Preset(2));
+        if let vectorcraft_doc::NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(Arc::new(square));
+        }
+        b.doc.insert(Some(art), usize::MAX, notes).unwrap();
+        let united = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
+        b.doc.node_mut(art).unwrap().appearance.effects.push(united);
+        let file = export(&b.build(), &opts(PsdOptions::default()));
+        parse(&file).records.iter().find(|r| r.name == "Art").expect("the layer").rect
+    };
+    let [top, left, bottom, right] = rect(true);
+    assert!(top <= 10 && left <= 10 && bottom >= 50 && right >= 90, "both squares: {:?}", [top, left, bottom, right]);
+    assert_eq!(rect(true), rect(false));
+}
+
 #[test]
 fn long_unicode_name_is_cut_on_a_character_boundary() {
     let mut b = DocBuilder::new(100.0, 60.0);

@@ -130,8 +130,9 @@ impl Document {
     /// The document for output that leaves template layers out: each template layer inside a layer or
     /// group with a visible fill, stroke or effect of its own, at any depth, is hidden and emptied,
     /// and has no appearance and opacity mask. A container's own fills, strokes and effects read the
-    /// art of its sublayers, so this comes before they are evaluated. The emptied layers stay in
-    /// their places. Borrowed when there are none; other template layers stay as they are.
+    /// art of its sublayers, so this comes before they are evaluated. The art of an opacity mask
+    /// counts as a tree of its own. The emptied layers stay in their places. Borrowed when there are
+    /// none; other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
         self.with_templates_emptied(false)
     }
@@ -327,13 +328,19 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
 }
 
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
-/// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
-/// or effect, or every template layer is to be emptied. The clipping path of a clipping layer or
-/// group stays as it is.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
-    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
+/// `None` when nothing changes. `all`: every template layer is to be emptied. The clipping path of a
+/// clipping layer or group keeps its geometry; only the art of opacity masks in it changes.
+fn with_template_sublayers_emptied(n: &Arc<Node>, all: bool) -> Option<Arc<Node>> {
+    with_read_templates_emptied(n, Some(all), all)
+}
+
+/// [`with_template_sublayers_emptied`] of `n` in its tree. `read`: whether an object that holds `n`
+/// has a visible fill, stroke or effect, or `all` is on; `None` in a clipping path, whose own art
+/// stays.
+fn with_read_templates_emptied(n: &Arc<Node>, read: Option<bool>, all: bool) -> Option<Arc<Node>> {
+    let children = n.children().map(Vec::as_slice).unwrap_or_default();
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
-    if n.is_template() && read {
+    if n.is_template() && read == Some(true) {
         if !n.visible && children.is_empty() {
             return None;
         }
@@ -343,19 +350,32 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node
         }
         return Some(Arc::new(empty));
     }
-    let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    // Mask art is drawn on its own: the appearances around the masked object don't read it.
+    let mask = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, all));
+    let appears = n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    let read = read.map(|read| read || appears);
+    let clip = matches!(n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. });
     let mut changed: Option<Vec<Arc<Node>>> = None;
-    for (i, c) in children.iter().enumerate().skip(usize::from(*clip)) {
-        if let Some(new) = with_template_sublayers_emptied(c, read)
-            && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
+    for (i, c) in children.iter().enumerate() {
+        if let Some(new) = with_read_templates_emptied(c, read.filter(|_| i > 0 || !clip), all)
+            && let Some(slot) = changed.get_or_insert_with(|| children.to_vec()).get_mut(i)
         {
             *slot = new;
         }
     }
-    let changed = changed?;
+    if mask.is_none() && changed.is_none() {
+        return None;
+    }
     let mut new = Node::clone(n);
-    if let Some(held) = new.children_mut() {
+    if let Some(changed) = changed
+        && let Some(held) = new.children_mut()
+    {
         *held = changed;
+    }
+    if let Some(art) = mask
+        && let Some(m) = new.extras_if_any().and_then(|e| e.mask.as_deref_mut())
+    {
+        m.art = art;
     }
     Some(Arc::new(new))
 }

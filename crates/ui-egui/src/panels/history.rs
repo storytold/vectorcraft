@@ -287,10 +287,10 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     thread_local! {
         static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
     }
-    let region = picture_region(doc);
+    let doc = doc.without_template_sublayers();
+    let region = picture_region(&doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
     let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
-    let doc = doc.without_template_sublayers();
     RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
@@ -1700,6 +1700,20 @@ mod tests {
         let blank = render_state(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
         assert_eq!(ink(true), blank);
         assert!(ink(false) > blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The picture of a state without artboards is as large as the art it draws, without the template
+    /// sublayers it leaves out.
+    #[test]
+    fn a_bookmarks_picture_without_artboards_is_not_measured_by_template_sublayers() {
+        let size = |mut doc: Document| {
+            doc.artboards.clear();
+            let picture = render_state(&doc, 64);
+            (picture.width, picture.height)
+        };
+        let blank = size(Document::new(100.0, 100.0));
+        assert_eq!(size(crate::testing::filled_layer_with_sublayer(true)), blank);
+        assert_ne!(size(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is measured");
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

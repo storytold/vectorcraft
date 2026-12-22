@@ -136,16 +136,16 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let doc_uid = st.uid;
     let mut out = report.to_json(&st.doc, set.highlight);
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
-    let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
-    if let Some(b) = st.doc.art_bounds() {
-        fit = fit.union(b);
-    }
-    let fit = fit.inflate(fit.width() * 0.03 + 4.0, fit.height() * 0.03 + 4.0);
-    // The picture and the highlighted art are what prints: without template sublayers.
+    // The picture, its extent and the highlighted art are what prints: without template sublayers.
     let doc = match st.doc.without_template_sublayers() {
         std::borrow::Cow::Borrowed(_) => st.doc.clone(),
         std::borrow::Cow::Owned(d) => Arc::new(d),
     };
+    let mut fit = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
+    if let Some(b) = doc.art_bounds() {
+        fit = fit.union(b);
+    }
+    let fit = fit.inflate(fit.width() * 0.03 + 4.0, fit.height() * 0.03 + 4.0);
     let revision = st.revision;
     let m = &mut app.flattener_preview;
     m.generation += 1;
@@ -555,6 +555,28 @@ mod tests {
         assert_eq!(template.len(), 2500);
         assert!(template.iter().all(|p| *p == egui::Color32::WHITE), "the template draws nothing");
         assert!(picture(false).iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
+    }
+
+    /// The preview is fitted to the artboards and the art it draws, without the template sublayers it
+    /// leaves out.
+    #[test]
+    fn the_preview_is_fitted_without_template_sublayers() {
+        let fit = |template| {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.session
+                .edit("Art", |d, _| {
+                    *d = crate::testing::filled_layer_with_sublayer(template);
+                    // The square lies past the artboard.
+                    d.artboards[0].rect = DRect::new(0.0, 0.0, 10.0, 10.0);
+                    Ok(())
+                })
+                .unwrap();
+            refresh(&mut app).unwrap();
+            app.flattener_preview.shot.as_ref().unwrap().fit
+        };
+        assert!(fit(true).x1 < 20.0, "the template square is not measured: {:?}", fit(true));
+        assert!(fit(false).x1 > 80.0, "an ordinary sublayer's square is: {:?}", fit(false));
     }
 
     #[test]

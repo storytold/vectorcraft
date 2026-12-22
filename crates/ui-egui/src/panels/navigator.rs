@@ -186,9 +186,9 @@ impl ThumbSource<NavKey> for NavThumbs {
 }
 
 /// The region (artboards, and the art unless `artboard_only`, with a margin) to show `doc` (`uid`
-/// at `revision`) in; the art bounds walk the whole document, so the last one is kept in `cache`
-/// per revision. While `busy` (a drag) the last one of the document stays: the picture held for
-/// the drag was made for it.
+/// at `revision`) in, measured without the template sublayers that the picture leaves out; the art
+/// bounds walk the whole document, so the last one is kept in `cache` per revision. While `busy` (a
+/// drag) the last one of the document stays: the picture held for the drag was made for it.
 fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_only: bool, busy: bool, cache: &mut CanvasCache) -> DRect {
     let key = (uid, revision, artboard_only);
     if let Some((k, r)) = cache.nav_region
@@ -197,7 +197,7 @@ fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_onl
         return r;
     }
     let mut region = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
-    if !artboard_only && let Some(b) = doc.art_bounds() {
+    if !artboard_only && let Some(b) = doc.without_template_sublayers().art_bounds() {
         region = region.union(b);
     }
     let region = region.inflate(region.width() * 0.04 + 4.0, region.height() * 0.04 + 4.0);
@@ -313,6 +313,21 @@ mod tests {
         let blank = picture(vectorcraft_doc::Document::new(100.0, 100.0));
         assert_eq!(picture(crate::testing::filled_layer_with_sublayer(true)), blank);
         assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The navigator's frame takes in art past the artboards, without the template sublayers that the
+    /// picture leaves out.
+    #[test]
+    fn the_navigator_frame_leaves_out_template_sublayers() {
+        let right = |template| {
+            let mut doc = crate::testing::filled_layer_with_sublayer(template);
+            // The square lies past the artboard.
+            doc.artboards[0].rect = DRect::new(0.0, 0.0, 10.0, 10.0);
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            region(&doc, 1, 1, false, false, &mut app.canvas).x1
+        };
+        assert!(right(true) < 20.0, "the template square is not measured: {}", right(true));
+        assert!(right(false) > 80.0, "an ordinary sublayer's square is: {}", right(false));
     }
 
     /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
