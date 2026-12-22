@@ -572,6 +572,9 @@ struct Reader<'a> {
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`) came since: its name and opacity mask still follow.
     image_tail: bool,
+    /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
+    /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
+    mask_tail: bool,
     nodes: usize,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
@@ -908,6 +911,7 @@ impl<'a> Reader<'a> {
             foreign_data: None,
             after_object: false,
             image_tail: false,
+            mask_tail: false,
             nodes: 0,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),

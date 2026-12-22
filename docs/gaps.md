@@ -1022,6 +1022,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads, panels and
   tools ([plugins.md](plugins.md)) and MCP; missing are a drawing surface a panel paints itself, a plug-in directory
   and any third-party plug-ins (#710).
+- **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
   what the panel shows (headings, text, buttons, text, number and file fields, checkboxes, dropdowns, rows and groups
