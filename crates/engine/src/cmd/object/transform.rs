@@ -137,11 +137,28 @@ pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
 
 /// Holds the document and targets for checking the transformed layout after refresh.
 #[derive(Default)]
-pub(crate) struct RepeaterExtentCheck(std::cell::Cell<Option<(Document, Vec<NodeId>)>>);
+pub(crate) struct RepeaterExtentCheck(std::cell::Cell<Option<(Document, ExtentTargets)>>);
+
+struct ExtentTargets {
+    objects: Vec<NodeId>,
+    compound_masks: Vec<NodeId>,
+}
 
 impl RepeaterExtentCheck {
     pub(crate) fn record(&self, before: Document, ids: Vec<NodeId>) {
-        self.0.set(Some((before, ids)));
+        // Snapping a compound after transforming one of its paths can resize the compound's own mask.
+        let mut compound_masks: Vec<_> = ids
+            .iter()
+            .filter_map(|id| before.parent_of(*id))
+            .filter(|id| {
+                before
+                    .node(*id)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned && linked_mask_art(n).is_some())
+            })
+            .collect();
+        compound_masks.sort_unstable();
+        compound_masks.dedup();
+        self.0.set(Some((before, ExtentTargets { objects: ids, compound_masks })));
     }
 
     pub(crate) fn validate(&self, stage: crate::session::EditValidation<'_>, label: &str) -> Result<()> {
@@ -157,7 +174,7 @@ impl RepeaterExtentCheck {
 /// Reject a newly invalid layout in a Repeater that resizes by its boundary alone.
 /// Check the targets, their descendants, and linked opacity masks. The earlier document includes
 /// any copies made before the transform. Repeaters in the source art of another Repeat scale whole.
-fn check_repeater_extent(after: &Document, before: &Document, ids: &[NodeId], label: &str) -> Result<()> {
+fn check_repeater_extent(after: &Document, before: &Document, ids: &ExtentTargets, label: &str) -> Result<()> {
     // Each Repeater is matched with the one at the same place in the walk of `before`: a transform
     // keeps the tree, and ids inside mask art can repeat across copies.
     let mut earlier = None;
@@ -173,11 +190,16 @@ fn check_repeater_extent(after: &Document, before: &Document, ids: &[NodeId], la
     Ok(())
 }
 
-/// The Repeaters among `ids`, inside them and in their linked opacity masks that a stretch with
-/// `repeaterExtent` resizes by their boundary alone, with their ids, in the order of a walk that
-/// does not enter the source art of a Repeat.
-fn extent_repeaters<'a>(doc: &'a Document, ids: &[NodeId]) -> impl Iterator<Item = (NodeId, &'a vectorcraft_doc::RepeatSpec)> {
-    walk_extent_repeaters(ids.iter().filter_map(|id| doc.node(*id)).collect())
+/// Walk the Grid Repeaters in the targets and their linked masks, including the masks of
+/// pixel-aligned compounds that hold a target. Skip the source art of each Repeat.
+fn extent_repeaters<'a>(doc: &'a Document, targets: &ExtentTargets) -> impl Iterator<Item = (NodeId, &'a vectorcraft_doc::RepeatSpec)> {
+    let objects = targets.objects.iter().filter_map(|id| doc.node(*id));
+    let masks = targets.compound_masks.iter().filter_map(|id| linked_mask_art(doc.node(*id)?));
+    walk_extent_repeaters(objects.chain(masks).collect())
+}
+
+fn linked_mask_art(node: &Node) -> Option<&Node> {
+    node.extras().mask.as_deref().filter(|mask| mask.linked).map(|mask| mask.art.as_ref())
 }
 
 /// Walk the Repeaters that resize by their boundary alone in a single root and its linked masks.
@@ -212,8 +234,8 @@ pub(super) fn rebuild_extent_outlines(root: &mut Node) {
 fn walk_extent_repeaters(mut pending: Vec<&Node>) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
     std::iter::from_fn(move || {
         while let Some(node) = pending.pop() {
-            if let Some(mask) = node.extras().mask.as_deref().filter(|mask| mask.linked) {
-                pending.push(mask.art.as_ref());
+            if let Some(art) = linked_mask_art(node) {
+                pending.push(art);
             }
             match &node.kind {
                 NodeKind::Repeat(spec) if spec.is_extent_grid() => return Some((node.id, spec)),
@@ -546,13 +568,13 @@ fn apply_transform_moving_guides(
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
+        if sc.repeater_extent || p.get("repeaterExtent").is_some() {
+            options["repeaterExtent"] = json!(sc.repeater_extent);
+        }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
             options["guideLines"] = json!(guide_lines);
-            if sc.repeater_extent {
-                options["repeaterExtent"] = json!(true);
-            }
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);

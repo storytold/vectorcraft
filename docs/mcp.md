@@ -10898,8 +10898,8 @@ With `repeaterResizeChangesCount` on (General › Repeat › Resize Repeater Gri
 stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
-and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch that would take such a
-Repeater past the layout work limit, or leave its boundary no usable area, is refused and changes nothing. Turns,
+and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
+nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Turns,
 skews and reflections transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
 `artboard.setProps {scaleArt}` and the arrange commands that resize art. With `objects: false` no boundary resizes,
 so `repeaterExtent` does not apply. The journal and Transform Again keep

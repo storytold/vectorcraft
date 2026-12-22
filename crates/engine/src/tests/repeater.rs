@@ -1173,6 +1173,24 @@ fn resizing_a_grid_repeater_past_the_layout_work_limit_is_refused() {
 }
 
 #[test]
+fn canceling_a_refused_repeater_copy_preview_restores_the_interaction_snapshot() {
+    let mut s = session();
+    thin_strip_repeater(&mut s);
+    let st = s.doc().unwrap();
+    let (doc, selection, undo) = (st.doc.clone(), st.selection.clone(), undo_steps(&s));
+
+    s.begin_interaction("Transform").unwrap();
+    let error = s.preview("object.transform", &json!({"matrix": [1, 0, 0, 600, 0, 0], "copy": true, "repeaterExtent": true})).unwrap_err();
+    assert!(error.to_string().contains("boundary has no usable area or its layout exceeds the work limit"), "{error}");
+    s.cancel_interaction().unwrap();
+
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc, doc);
+    assert_eq!(st.selection, selection);
+    assert_eq!(undo_steps(&s), undo);
+}
+
+#[test]
 fn transform_each_checks_only_grid_repeaters_that_resize_their_boundaries() {
     let transform = |enabled| {
         let mut s = session();
@@ -1344,6 +1362,45 @@ fn snapping_a_live_rectangle_preserves_its_linked_mask_repeater_cells() {
 }
 
 #[test]
+fn set_bounds_measures_a_turned_repeater_with_its_stored_boundary_effect() {
+    for preview in [false, true] {
+        let mut s = session();
+        let first = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        let (boundary, _) = shapes(&mut s);
+        s.execute("effect.apply", &json!({"ids": [boundary.0], "effect": "distort.transform", "params": {"scaleH": 200}, "item": null})).unwrap();
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": true})).unwrap());
+        select(&mut s, &[first, repeater]);
+        let blend = id_of(&s.execute("object.blend.make", &json!({"orientation": "path"})).unwrap());
+        let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 100"})).unwrap());
+        select(&mut s, &[blend, spine]);
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        select(&mut s, &[repeater]);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let bounds = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            let drawn = vectorcraft_doc::hit::drawn_document(doc, [repeater]);
+            vectorcraft_render::effects::preview::bounds_of(&drawn, &[repeater], true).unwrap()
+        };
+        let before = bounds(&s);
+        assert!((before.width() - 100.0).abs() < 1e-6 && (before.height() - 200.0).abs() < 1e-6, "The original bounds were {before:?}.");
+        let params = json!({"width": 150, "height": 200, "basis": "page", "drawn": true, "strokes": false, "repeaterExtent": true});
+
+        if preview {
+            s.begin_interaction("Transform").unwrap();
+            s.preview("object.setBounds", &params).unwrap();
+        } else {
+            s.execute("object.setBounds", &params).unwrap();
+        }
+
+        let after = bounds(&s);
+        assert!(
+            (after.width() - 150.0).abs() < 1e-6 && (after.height() - 200.0).abs() < 1e-6,
+            "The final bounds were {after:?} with preview set to {preview}."
+        );
+    }
+}
+
+#[test]
 fn stretching_a_turned_blend_key_only_translates_its_repeater_source_pattern() {
     let mut s = session();
     let tile = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
@@ -1366,15 +1423,54 @@ fn stretching_a_turned_blend_key_only_translates_its_repeater_source_pattern() {
         items.iter().find_map(|item| if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint() { Some(*xf) } else { None }).unwrap()
     };
     let before = placement(&s);
+    let drawn_center = |s: &Session, id| {
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_doc::hit::drawn_transform(doc, id) * doc.node(id).unwrap().geometric_bounds().unwrap().center()
+    };
+    let source_before = drawn_center(&s, square);
+    let pivot_x = drawn_center(&s, boundary).x;
 
+    // Stretch horizontally about the boundary center and move the key along the final spine segment.
     s.execute(
         "object.transform",
-        &json!({"ids": [repeater.0], "matrix": [2, 0, 0, 1, 0, 0], "drawn": true, "patterns": true, "repeaterExtent": true}),
+        &json!({"ids": [repeater.0], "matrix": [2, 0, 0, 1, -pivot_x, 20], "drawn": true, "patterns": true, "repeaterExtent": true}),
     )
     .unwrap();
 
     let after = placement(&s);
     assert!(after.as_coeffs()[..4].iter().zip(&before.as_coeffs()[..4]).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} changed to {after:?}");
+    let source_move = drawn_center(&s, square) - source_before;
+    let pattern_move = after.translation() - before.translation();
+    assert!((source_move - craft_geom::Vec2::new(0.0, 20.0)).hypot() < 1e-9, "The source moved by {source_move:?}.");
+    assert!((pattern_move - source_move).hypot() < 1e-9, "The pattern moved by {pattern_move:?} and the source moved by {source_move:?}.");
+}
+
+#[test]
+fn transform_again_after_a_pattern_only_preview_matches_the_direct_command() {
+    let repeat = |preview| {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+        select(&mut s, &[tile]);
+        s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 20, "height": 20})).unwrap();
+        s.execute("object.pattern.done", &json!({})).unwrap();
+        let (boundary, square) = shapes(&mut s);
+        s.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [square.0]})).unwrap();
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap());
+        let before = cells_and_copies(&mut s);
+        let params = json!({"matrix": [2, 0, 0, 1, 0, 0], "objects": false, "patterns": true, "repeaterExtent": true});
+        if preview {
+            s.begin_interaction("Transform").unwrap();
+            s.preview("object.transform", &params).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("object.transform", &params).unwrap();
+        }
+        assert_eq!(cells_and_copies(&mut s), before);
+        s.execute("object.transformAgain", &json!({"objects": true})).unwrap();
+        assert_eq!(cells_and_copies(&mut s), (2.0 * before.0, before.1, before.2));
+        s.doc().unwrap().doc.node(repeater).unwrap().clone()
+    };
+    assert_eq!(repeat(true), repeat(false));
 }
 
 #[test]
@@ -1553,41 +1649,46 @@ fn set_bounds_keeps_one_repeater_column_after_pixel_snapping() {
 
 #[test]
 fn set_bounds_keeps_the_prior_fit_when_the_larger_layout_exceeds_its_work_limit() {
-    let mut s = session();
-    let d = "M3.4375 -500 L3.5625 -500 L4.5625 500 L4.4375 500 Z M-3.5625 -500 L-3.4375 -500 L-4.4375 500 L-4.5625 500 Z";
-    let boundary = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
-    let tile = rect(&mut s, -0.5, -0.5, 1.0, 1.0);
-    select(&mut s, &[boundary, tile]);
-    let hidden = id_of(
-        &s.execute(
-            "object.repeater.make",
-            &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 3.5, "spaceY": 0.5}),
-        )
-        .unwrap(),
-    );
+    for (height, fits) in [(40, true), (4000, false)] {
+        let mut s = session();
+        let d = "M3.4375 -500 L3.5625 -500 L4.5625 500 L4.4375 500 Z M-3.5625 -500 L-3.4375 -500 L-4.4375 500 L-4.5625 500 Z";
+        let boundary = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        let tile = rect(&mut s, -0.5, -0.5, 1.0, 1.0);
+        select(&mut s, &[boundary, tile]);
+        let hidden = id_of(
+            &s.execute(
+                "object.repeater.make",
+                &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 3.5, "spaceY": 0.5}),
+            )
+            .unwrap(),
+        );
 
-    let frame = rect(&mut s, -4.0, -0.5, 8.0, 1.0);
-    let tile = rect(&mut s, -5.0, -0.5, 10.0, 1.0);
-    select(&mut s, &[frame, tile]);
-    let visible = id_of(&s.execute("object.repeater.make", &json!({"boundary": frame.0, "clipped": false, "spaceY": 4000})).unwrap());
-    let tall = rect(&mut s, -1.0, -0.5, 2.0, 1.0);
-    select(&mut s, &[hidden, visible, tall]);
-    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
-    select(&mut s, &[hidden]);
-    s.execute("object.hide", &json!({})).unwrap();
-    select(&mut s, &[group]);
-    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
-    let hidden_width = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
-    let before = hidden_width(&s);
+        let frame = rect(&mut s, -4.0, -0.5, 8.0, 1.0);
+        let tile = rect(&mut s, -5.0, -0.5, 10.0, 1.0);
+        select(&mut s, &[frame, tile]);
+        let visible = id_of(&s.execute("object.repeater.make", &json!({"boundary": frame.0, "clipped": false, "spaceY": 4000})).unwrap());
+        let tall = rect(&mut s, -1.0, -0.5, 2.0, 1.0);
+        select(&mut s, &[hidden, visible, tall]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        select(&mut s, &[hidden]);
+        s.execute("object.hide", &json!({})).unwrap();
+        select(&mut s, &[group]);
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+        let hidden_width = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        let before = hidden_width(&s);
 
-    // The visible copy is ten points wide at each scale. At quarter and half width, neither
-    // hidden strip contains a column center. At full width, the strips reach the columns at
-    // plus and minus four and scan over a million empty rows before reaching the first copy.
-    // The full-width candidate exceeds the layout work limit, so the command keeps the quarter-width fit.
-    s.execute("object.setBounds", &json!({"basis": "page", "width": 2.5, "height": 4000, "repeaterExtent": true})).unwrap();
+        // The visible copy is ten points wide at each scale. Only the full-width candidate reaches
+        // the hidden columns at plus and minus four. At the greater height the hidden strips scan
+        // over a million empty rows before reaching the first copy.
+        s.execute("object.setBounds", &json!({"basis": "page", "width": 2.5, "height": height, "repeaterExtent": true})).unwrap();
 
-    let after = hidden_width(&s);
-    assert!(after <= before / 2.0, "The boundary changed from {before} to {after}.");
+        let after = hidden_width(&s);
+        if fits {
+            assert!((after - before).abs() < 1e-6, "The boundary changed from {before} to {after}.");
+        } else {
+            assert!(after <= before / 2.0, "The boundary changed from {before} to {after}.");
+        }
+    }
 }
 
 #[test]

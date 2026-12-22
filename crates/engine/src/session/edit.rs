@@ -2137,6 +2137,11 @@ impl Session {
                     o.remove("ids");
                     o.remove("drawBehind");
                 }
+                if options.get("repeaterExtent").is_some() {
+                    options["repeaterExtent"] = serde_json::json!(
+                        cmd::can_resize_repeater_extent(m) && cmd::transforms_objects(&options) && options["repeaterExtent"].as_bool() == Some(true)
+                    );
+                }
                 LastTransform::Matrix(m, options)
             })
         } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {

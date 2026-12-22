@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::SymbolBoxes;
-use vectorcraft_doc::hit::placed_within;
+use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -392,7 +392,8 @@ fn fitted_size(
     size: Option<[f64; 2]>,
     anchors: Option<Rect>,
 ) -> Result<(Affine, BoundsSize)> {
-    let shown = measured_doc(s.doc()?, p, ids);
+    let st = s.doc()?;
+    let shown = measured_doc(st, p, ids);
     let d = &*shown;
     let how = s.bounds_measure();
     let refi = reference_index(p)?;
@@ -438,6 +439,11 @@ fn fitted_size(
     // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
     let whole_copies = options.repeater_extent && roots().any(|n| holds_extent_grid(n, true));
     let extent_grids = whole_copies || options.repeater_extent && roots().any(|n| holds_extent_grid(n, false));
+    let placements: HashMap<_, _> = if options.repeater_extent && matches!(shown, Cow::Owned(_)) {
+        drawn_transforms(&st.doc, ids.iter().copied()).into_iter().collect()
+    } else {
+        HashMap::new()
+    };
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -508,6 +514,20 @@ fn fitted_size(
         Some((xf, Scaling { repeater_extent: options.repeater_extent && can_resize_repeater_extent(xf), ..sc }))
     };
     let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
+        // Evaluate direction-dependent boundary effects in the stored frame.
+        // When the resize reflows area text, measure the reflowed text because a Repeater
+        // in its linked mask does not affect the measured box.
+        if sc.repeater_extent
+            && let Some(&placement) = placements.get(&root.id)
+            && extent_repeaters_in(root).next().is_some()
+            && !(resize_areas && area_text(root).is_some())
+        {
+            let mut n = st.doc.node(root.id)?.clone();
+            let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
+            rebuild_extent_outlines(&mut n);
+            return Some((n, placement));
+        }
         let mut n = root.clone();
         if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
             if origin.is_some() && resize_areas && area_text(root).is_some() {
@@ -518,7 +538,7 @@ fn fitted_size(
         if sc.repeater_extent {
             rebuild_extent_outlines(&mut n);
         }
-        Some(n)
+        Some((n, Affine::IDENTITY))
     };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
@@ -531,7 +551,10 @@ fn fitted_size(
         let (xf, sc) = trial_transform(sx, sy)?;
         let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
-            let n = transform_root(root, xf, sc)?;
+            let (mut n, placement) = transform_root(root, xf, sc)?;
+            if placement != Affine::IDENTITY {
+                n.transform(placement, false);
+            }
             bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(symbols, &n, to_local, how));
             if symbols.bounds_work_limit_hit() {
                 return None;
@@ -546,7 +569,7 @@ fn fitted_size(
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
         !sc.repeater_extent
             || roots().all(|root| {
-                transform_root(root, xf, sc).is_some_and(|n| extent_repeaters_in(&n).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
+                transform_root(root, xf, sc).is_some_and(|(n, _)| extent_repeaters_in(&n).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
             })
     };
     let proportional = bool_or(p, "proportional", false);
@@ -1464,14 +1487,17 @@ mod tests {
     #[test]
     fn refit_uniform_limits_measurements_on_an_oversized_plateau() {
         let calls = std::cell::Cell::new(0);
+        let sampled_half = std::cell::Cell::new(false);
         let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let measure = |_| {
+        let measure = |scale| {
             calls.set(calls.get() + 1);
+            sampled_half.set(sampled_half.get() || scale == 0.5);
             Some(copy)
         };
         let start = 1.0;
         let (scale, _) = refit_uniform(measure, 0, 5.0, start, true).unwrap();
         assert_eq!(scale, start);
+        assert!(sampled_half.get(), "The fit did not measure at half scale.");
         assert!(calls.get() <= 3, "the fit measured {} times", calls.get());
     }
 
