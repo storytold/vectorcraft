@@ -231,6 +231,7 @@ mod tests {
                 let middle = tile(middle.unwrap());
                 let mut gaps: Vec<f64> = copies.iter().map(|m| separation(&middle, &tile(m))).collect();
                 gaps.sort_by(f64::total_cmp);
+                assert!(gaps.len() > 7, "{} tiles", gaps.len());
                 // The first is the tile against itself.
                 assert!(gaps[1..7].iter().all(|g| (g - gap).abs() < 1e-9), "flat top {flat_top}, gap {gap}: {:?}", &gaps[..8]);
             }
