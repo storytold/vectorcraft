@@ -776,17 +776,25 @@ pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor
-/// Artwork row changed since the picker opened (OK would then answer nothing). The picker stays open.
+/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose OK answers nothing
+/// ([`answer_problem`]). The picker stays open.
 pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
     let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
-    if let (Target::Answer { parent, key }, Some(row)) = (&open.target, &open.row)
-        && super::recolor::row_identity_in(host, *parent, key).as_ref() != Some(row)
-    {
-        return Err(rows_changed());
+    match &open.target {
+        Target::Answer { parent, key } => answer_problem(host, *parent, key, open.row.as_ref()).map_or(Ok(()), Err),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Why the dialog `parent` no longer takes a picked color for `key`: its Recolor Artwork row is not `row` any more, or
+/// the Effect Gallery layer that asked was deleted or took another filter. `None` while it takes the color.
+fn answer_problem(host: &craft::ui::dialog::DialogHost, parent: DialogId, key: &str, row: Option<&Value>) -> Option<String> {
+    if row.is_some() && super::recolor::row_identity_in(host, parent, key).as_ref() != row {
+        return Some(rows_changed());
+    }
+    let gallery = host.get_by_id::<super::effect_gallery::EffectGalleryDialog>(parent)?;
+    (!gallery.takes_color()).then(|| tl!("The effect layer changed while the Color Picker was open").to_string())
 }
 
 /// Why a picker's OK answers nothing over Recolor Artwork.
@@ -799,7 +807,12 @@ fn draws_printable_colors(h: &craft::ui::dialog::DialogHost, dialog: &craft::ui:
     export_cmyk(h, dialog.id).unwrap_or_else(|| cmyk_document && !screen_dialog(dialog_kind(h, dialog)))
 }
 
+/// Whether the export dialog `id` writes CMYK colors with its current options: the one format of a format's own options
+/// dialog, or the format whose Format Settings show in Export for Screens. `None` for any other dialog.
 fn export_cmyk(h: &craft::ui::dialog::DialogHost, id: DialogId) -> Option<bool> {
+    if let Some(screens) = h.get_by_id::<super::export_for_screens::ExportForScreensDialog>(id) {
+        return Some(screens.settings_write_cmyk());
+    }
     let dialog = h.get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(id)?;
     ["jpgOptions", "tiffOptions", "psdOptions", "bmpOptions", "tgaOptions"]
         .into_iter()
@@ -1138,9 +1151,9 @@ fn finish(
     }
     match (result, &open.target) {
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
-            // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
-            if open.row.is_some() && super::recolor::row_identity(dialogs, *parent, key) != open.row {
-                app.status(rows_changed());
+            // A row or effect layer that changed under the picker (`ui.dialog.set`) takes no answer.
+            if let Some(reason) = dialogs.with(|h| answer_problem(h, *parent, key, open.row.as_ref())) {
+                app.status(reason);
                 return;
             }
             // Native edits can have identical clipped display colors. RGB Reset has no native values

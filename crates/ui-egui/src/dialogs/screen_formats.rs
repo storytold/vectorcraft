@@ -15,9 +15,11 @@ use std::sync::LazyLock;
 use craft::behavior::{ColumnWidth, IconId};
 use craft::egui::{Response, Ui};
 use craft::host::PickRequest;
+use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::DrawnColors;
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::{RowAlign, empty_cell};
@@ -27,6 +29,7 @@ use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::FocusRequest;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
@@ -530,13 +533,24 @@ pub(crate) fn settings_format(rows: &[Value]) -> &'static str {
         .unwrap_or("png")
 }
 
+/// The format Format Settings shows: the one `__settings` names, else PNG.
+fn shown_format(fields: &Map<String, Value>) -> &'static str {
+    let wanted = text(fields, "__settings");
+    SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png")
+}
+
 /// Format Settings: the format `__settings` names (a format list switches it), the options of that
 /// format that apply to every row of it, then Done (which sets `__settings` to ""). `presets` are
 /// the PDF preset names the PDF Preset list offers. Only an edit writes `settings`, so an untouched
-/// format keeps no keys.
-pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[String]) -> Response {
-    let wanted = text(fields, "__settings");
-    let id = SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png");
+/// format keeps no keys. `drawn` gives the color a color row's swatch draws in place of its own. Returns the color
+/// picker a swatch press asks for with the format it is for; [`answer_color`] takes the picked color.
+pub(crate) fn settings(
+    ui: &mut Ui,
+    fields: &mut Map<String, Value>,
+    presets: &[String],
+    drawn: Option<&DrawnColors>,
+) -> Option<(&'static str, ColorRequest)> {
+    let id = shown_format(fields);
     let mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
     let params = match id {
@@ -550,7 +564,8 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     let mut switch = None;
     let mut changed: Option<Map<String, Value>> = None;
     let mut done = false;
-    let shown = Stack::new().show(ui, |ui, _| {
+    let mut picking = None;
+    Stack::new().show(ui, |ui, _| {
         Text::new(tl!("Format Settings")).show(ui);
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Format:")).shade(Shade::Muted).show(ui);
@@ -571,12 +586,18 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
                 }
             });
         } else {
-            let shown = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine))).show(ui);
+            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine)));
+            let shown = match drawn {
+                Some(drawn) => rows.drawn_colors(drawn),
+                None => rows,
+            }
+            .show(ui);
             if shown.changed
                 && let Some(values) = shown.values
             {
                 changed = Some(form::json_of(&params, &values));
             }
+            picking = shown.pick_color.map(|request| (id, request));
         }
         done |= Button::new(tl!("Done")).show(ui).clicked();
     });
@@ -591,7 +612,45 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     if done {
         fields.insert("__settings".into(), json!(""));
     }
-    shown.output
+    picking
+}
+
+/// Writes the color picked for option `key` of `format` ([`settings`]) as the `"#rrggbb"` text the export reads. A
+/// format without settings gets them, as an edit of its rows gives it.
+pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &str, color: Srgba) {
+    /// The map in `value`, an empty one in place of anything else (a preset can hold `null`).
+    fn map_in(value: &mut Value) -> Option<&mut Map<String, Value>> {
+        if !value.is_object() {
+            *value = json!({});
+        }
+        value.as_object_mut()
+    }
+    let options = map_in(fields.entry("settings").or_insert(Value::Null)).and_then(|all| map_in(all.entry(format).or_insert(Value::Null)));
+    if let Some(options) = options {
+        options.insert(key.into(), json!(Srgba { a: 1.0, ..color }.to_hex()));
+    }
+}
+
+/// Whether the format whose Format Settings show writes CMYK colors, which JPEG and TIFF can: every format row of it
+/// does, with the row's own color model over the shared one, or the shared one is CMYK when no row has the format.
+pub(crate) fn settings_write_cmyk(fields: &Map<String, Value>) -> bool {
+    let id = shown_format(fields);
+    if !matches!(id, "jpg" | "tiff") {
+        return false;
+    }
+    // A model that is there and is not text, such as null, stands over the shared one and exports as RGB.
+    let is_cmyk = |options: &Value| {
+        let model = options.get("colorModel")?;
+        Some(model.as_str().is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+    };
+    let shared = fields.get("settings").and_then(|all| all.get(id)).and_then(is_cmyk).unwrap_or(false);
+    let rows = fields.get("formats").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut models = rows
+        .iter()
+        .filter(|row| row["format"].as_str().and_then(fileio::format).is_some_and(|format| format.id == id))
+        .map(|row| is_cmyk(row).unwrap_or(shared))
+        .peekable();
+    if models.peek().is_some() { models.all(|cmyk| cmyk) } else { shared }
 }
 
 #[cfg(test)]
@@ -618,6 +677,104 @@ mod tests {
 
     fn set(panel: &Panel, key: &str, value: Value) {
         super::super::tests_export::set(&mut panel.app(), key, value);
+    }
+
+    /// Shows the Format Settings of `format` with `options` set in them.
+    fn show_settings(panel: &mut Panel, format: &str, options: &[(&str, &str)]) {
+        let mut all = fields(panel)["settings"].clone();
+        for (key, value) in options {
+            all[format][*key] = json!(value);
+        }
+        set(panel, "settings", all);
+        set(panel, "__settings", json!(format));
+        // The pump hands the dialog its drawn colors after the pass that shows the format.
+        panel.frame();
+        panel.frame();
+    }
+
+    /// A press of the Background Color swatch in Format Settings opens the color picker, and its OK writes the color
+    /// into the format that asked, though another format shows by then. The other formats keep their background.
+    #[test]
+    fn format_settings_color_swatch_opens_the_color_picker_and_takes_its_color() {
+        use craft::ui::dialog::dialog_id;
+
+        let mut panel = export_panel();
+        let ctx = panel.ctx().clone();
+        show_settings(&mut panel, "png", &[("background", "#804020")]);
+        let screens = dialog_id(super::super::export_for_screens::KIND);
+        panel.click_role("Background Color:", Role::COLOR_WELL);
+        panel.frame();
+        let open = crate::tests::picks::open_dialogs(&panel.app());
+        let picker = open.iter().find(|dialog| dialog.parent == Some(screens)).expect("the swatch opens a color picker over the dialog").id;
+
+        let dialogs = panel.app().dialogs().unwrap();
+        let jpg = fields_of_screens(&panel)["settings"]["jpg"].clone();
+        dialogs.with(|host| host.set_json_field(&ctx, screens, "__settings", json!("jpg"))).unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
+        panel.frame();
+        let settings = fields_of_screens(&panel)["settings"].clone();
+        assert_eq!(settings["png"]["background"], "#204060");
+        assert_eq!(settings["jpg"], jpg, "the format that shows now keeps its settings");
+    }
+
+    /// The fields of Export for Screens, under a color picker too.
+    fn fields_of_screens(panel: &Panel) -> Value {
+        let open = crate::tests::picks::open_dialogs(&panel.app());
+        let screens = open.into_iter().find(|dialog| dialog.key.as_deref() == Some(super::super::export_for_screens::KIND));
+        screens.and_then(|dialog| dialog.fields).expect("Export for Screens is open")
+    }
+
+    /// Over a CMYK document, Format Settings draws a background outside the CMYK gamut as picked for a format that
+    /// writes RGB, and as it prints for one that writes CMYK. The stored background stays as picked.
+    #[test]
+    fn format_settings_draw_the_printed_background_of_a_cmyk_format_only() {
+        use crate::tests::panel_harness::previews_of;
+        use vectorcraft_color::Color;
+
+        const VIVID: &str = "#0307fa";
+        let vivid = Color::from_hex(VIVID).unwrap();
+        let mut panel = export_panel();
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        show_settings(&mut panel, "png", &[("background", VIVID)]);
+        assert_eq!(previews_of(&mut panel, vivid), 1, "PNG writes the picked color");
+        show_settings(&mut panel, "jpg", &[("background", VIVID), ("colorModel", "cmyk")]);
+        assert_eq!(previews_of(&mut panel, vivid), 0, "a CMYK JPEG cannot hold the picked color");
+        show_settings(&mut panel, "jpg", &[("colorModel", "rgb")]);
+        assert_eq!(previews_of(&mut panel, vivid), 1, "an RGB JPEG writes the picked color");
+        assert_eq!(fields(&panel)["settings"]["jpg"]["background"], VIVID);
+    }
+
+    /// A format row's own color model wins over the shared one, and a format some rows write in RGB is not CMYK.
+    #[test]
+    fn settings_write_cmyk_when_every_row_of_the_format_does() {
+        let check = |shared: Value, rows: Value| {
+            let fields = json!({"__settings": "jpg", "settings": {"jpg": shared}, "formats": rows});
+            settings_write_cmyk(fields.as_object().unwrap())
+        };
+        let (cmyk, rgb) = (json!({"colorModel": "CMYK"}), json!({"colorModel": "rgb"}));
+        let row = |model: &str| json!({"format": "jpeg", "colorModel": model});
+        assert!(check(cmyk.clone(), json!([{"format": "png", "colorModel": "rgb"}])), "no row of the format: the shared model");
+        assert!(check(cmyk.clone(), json!([{"format": "jpeg"}])));
+        assert!(check(rgb.clone(), json!([row("cmyk")])));
+        assert!(!check(cmyk.clone(), json!([row("rgb")])));
+        assert!(!check(cmyk, json!([{"format": "jpeg", "colorModel": null}])), "a null model exports as RGB");
+        let png = json!({"__settings": "png", "formats": [{"format": "png", "colorModel": "cmyk"}]});
+        assert!(!settings_write_cmyk(png.as_object().unwrap()), "PNG writes RGB");
+        assert!(!check(rgb, json!([row("cmyk"), {"format": "jpg"}])), "the rows differ");
+        assert!(!check(json!({}), json!([])), "RGB without a color model");
+    }
+
+    /// A color picked for a format that has no settings yet starts them.
+    #[test]
+    fn a_picked_color_starts_the_settings_of_a_format_without_any() {
+        let color = Srgba::rgb(1.0, 0.0, 0.0);
+        for before in [json!({}), json!({"settings": {"png": null}}), json!({"settings": {"jpg": {"quality": 50}}})] {
+            let mut fields = before.as_object().unwrap().clone();
+            answer_color(&mut fields, "png", "background", color);
+            assert_eq!(fields["settings"]["png"], json!({"background": "#ff0000"}));
+            assert_eq!(fields["settings"].get("jpg"), before["settings"].get("jpg"), "another format keeps its settings");
+        }
     }
 
     /// "Formats:" stands on the line of the platform buttons after it.

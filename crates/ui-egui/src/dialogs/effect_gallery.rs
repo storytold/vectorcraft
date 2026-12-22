@@ -16,6 +16,7 @@ use craft::imaging::ui::filter_gallery::{
     EffectChange, EffectLayer, EffectParameters, EffectStack, FilterCatalog, FilterCategory, FilterGallerySession, FilterIndex, FilterTree,
     GalleryFilter, GalleryThumb, LayerId, SessionField,
 };
+use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, LeastWidth, Props as _, Sampler as _, Show as _, ShowContainer as _};
@@ -25,10 +26,11 @@ use craft::ui::dialog::{
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, set_color_field};
 use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft_geom::{Affine, Point};
@@ -351,6 +353,9 @@ fn entries_of(layers: &[EffectLayer], index: &FilterIndex, visible_only: bool) -
         .collect()
 }
 
+/// The layer and filter that asked for a color.
+type ColorTarget = (LayerId, String);
+
 /// The Effect Gallery on the dialog host: the framework's filter tree, settings and effect-layer stack over one
 /// [`FilterGallerySession`], with a preview of the visible layers and OK held for [`commit`].
 pub(crate) struct EffectGalleryDialog {
@@ -367,6 +372,10 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
     asked: Option<LayerId>,
+    /// A color swatch press waiting for the app's color picker, with the layer and filter that asked.
+    color_request: Option<(ColorTarget, ColorRequest)>,
+    /// The layer the open color picker answers, and the filter whose color it picks.
+    coloring: Option<ColorTarget>,
     /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
     /// layer.
     canvas: Option<egui::Id>,
@@ -391,6 +400,8 @@ impl EffectGalleryDialog {
             preview_on: true,
             held: HeldAnswer::new(),
             asked: None,
+            color_request: None,
+            coloring: None,
             canvas: preview_canvas(app),
             drawn_colors: None,
         }
@@ -411,9 +422,32 @@ impl EffectGalleryDialog {
         self.apply(EffectChange::with_fields(at, values));
     }
 
-    /// Applies `change` to the stack.
+    /// Applies `change` to the stack. A changed stack clears the refusal of the one before it.
     fn apply(&mut self, change: EffectChange) {
-        self.session.apply(change, &self.catalog, &mut self.selected);
+        if self.session.apply(change, &self.catalog, &mut self.selected) {
+            self.held.clear_refusal();
+        }
+        // A filter picked again later starts from its defaults, so a layer that lost its filter stops waiting.
+        if self.coloring_at().is_none() {
+            self.coloring = None;
+        }
+    }
+
+    /// The index of the layer while it still has the filter that asked for a color.
+    fn color_target_at(&self, (layer, filter): &ColorTarget) -> Option<usize> {
+        let at = self.session.position(*layer)?;
+        self.session.effects.get(at).is_some_and(|effect| effect.filter == *filter).then_some(at)
+    }
+
+    /// The index of the layer the open color picker answers, while its filter still matches.
+    fn coloring_at(&self) -> Option<usize> {
+        self.color_target_at(self.coloring.as_ref()?)
+    }
+
+    /// Whether the gallery still takes the color of the picker it opened last: not once the layer that asked was
+    /// deleted or took another filter.
+    pub(crate) fn takes_color(&self) -> bool {
+        self.coloring_at().is_some()
     }
 }
 
@@ -457,7 +491,7 @@ impl StackDialog for EffectGalleryDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, canvas, drawn_colors, .. } = self;
+        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
         let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -477,6 +511,7 @@ impl StackDialog for EffectGalleryDialog {
         let mut changes: Vec<EffectChange> = Vec::new();
         let mut picked_layer = None;
         let mut pressed = None;
+        let mut picking = None;
         let effects = &session.effects;
         let mut on = *preview_on;
         let buttons = [
@@ -490,6 +525,7 @@ impl StackDialog for EffectGalleryDialog {
             changes.clear();
             picked_layer = None;
             pressed = None;
+            picking = None;
             if finish {
                 cx.request_close_as(CloseReason::Activated);
             }
@@ -518,6 +554,7 @@ impl StackDialog for EffectGalleryDialog {
                         if params.path.is_some() {
                             pressed = Some(layer.id);
                         }
+                        picking = params.pick_color.map(|request| ((layer.id, layer.filter.clone()), request));
                         let stack = EffectStack::new(effects, current, index).show(ui);
                         picked_layer = stack.selected;
                         changes.extend(stack.change);
@@ -539,6 +576,10 @@ impl StackDialog for EffectGalleryDialog {
         }
         if asked.is_none() {
             *asked = pressed;
+        }
+        // A second pass of the frame has no press: only a request replaces what the first pass asked for.
+        if picking.is_some() {
+            *color_request = picking;
         }
         if changed {
             held.clear_refusal();
@@ -568,6 +609,26 @@ impl StackDialog for EffectGalleryDialog {
         self.held.state()
     }
 
+    /// Takes the swatch press if the layer that asked is still in the stack with the same filter.
+    fn take_color_request(&mut self) -> Option<ColorRequest> {
+        let (target, request) = self.color_request.take()?;
+        self.color_target_at(&target)?;
+        self.coloring = Some(target);
+        Some(request)
+    }
+
+    /// Writes the picked color into the layer that asked, wherever it is now. The app asks
+    /// [`takes_color`](EffectGalleryDialog::takes_color) first.
+    fn answer_color(&mut self, key: &str, color: Srgba) {
+        let Some(at) = self.coloring_at() else { return };
+        self.coloring = None;
+        let Some(effect) = self.session.effects.get(at) else { return };
+        let Some(filter) = self.index.filter(&effect.filter) else { return };
+        let mut values = effect.fields.clone();
+        set_color_field(&filter.params, &mut values, key, color);
+        self.apply(EffectChange::with_fields(at, values));
+    }
+
     /// `effects`, `select` (the session's) and `preview`.
     fn json_fields(&self) -> Option<Value> {
         let mut fields = self.session.json_fields(self.selected);
@@ -588,6 +649,26 @@ impl StackDialog for EffectGalleryDialog {
             }
             Some(SessionField::Select(at)) => self.selected = at.min(self.session.effects.len().saturating_sub(1)),
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn set_json_fields(&mut self, ctx: &Context, fields: &[(String, Value)]) -> Result<(), String> {
+        // Restore the session directly so open pickers keep their layer IDs.
+        let session = self.session.clone();
+        let selected = self.selected;
+        let preview_on = self.preview_on;
+        let coloring = self.coloring.clone();
+        let held = self.held.clone();
+        for (field, value) in fields {
+            if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
+                self.session = session;
+                self.selected = selected;
+                self.preview_on = preview_on;
+                self.coloring = coloring;
+                self.held = held;
+                return Err(refusal);
+            }
         }
         Ok(())
     }
@@ -1185,6 +1266,161 @@ mod tests {
         let app = panel.app();
         let fields = app.dialogs().unwrap().with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().session.effects[0].fields.clone());
         assert_eq!(fields.color("color"), Some(picked));
+    }
+
+    /// The gallery over a window, with two Neon Glow layers in their default color and the lower one selected. Returns
+    /// the square's id too.
+    fn two_neon_glows() -> (crate::tests::panel_harness::Panel, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 700.0));
+        super::open(&mut panel.app(), &json!({})).unwrap();
+        set_in(&mut panel, "filter", json!("artistic.neonGlow"));
+        set_in(&mut panel, "add", json!(true));
+        set_in(&mut panel, "select", json!(0));
+        panel.frame();
+        (panel, node)
+    }
+
+    /// [`set`] on the gallery of `panel`, then a frame.
+    fn set_in(panel: &mut crate::tests::panel_harness::Panel, field: &str, value: Value) {
+        let ctx = panel.ctx().clone();
+        set(&panel.app(), &ctx, field, value);
+        panel.frame();
+    }
+
+    /// Presses the settings' color swatch and returns the color picker it opens over the gallery.
+    fn press_swatch(panel: &mut crate::tests::panel_harness::Panel) -> DialogId {
+        panel.click_role("Color", craft::ui::contract::Role::COLOR_WELL);
+        panel.frame();
+        let open = crate::tests::picks::open_dialogs(&panel.app());
+        open.iter().find(|dialog| dialog.parent == Some(id())).expect("the swatch opens a color picker over the gallery").id
+    }
+
+    /// Picks `hex` in the open `picker` and presses its OK.
+    fn pick(panel: &mut crate::tests::panel_harness::Panel, picker: DialogId, hex: &str) {
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
+        panel.frame();
+    }
+
+    /// The color of each layer, bottom first, as hex; `None` for a layer that holds no color.
+    fn layer_colors(panel: &crate::tests::panel_harness::Panel) -> Vec<Option<String>> {
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            let color = |effect: &super::EffectLayer| effect.fields.color("color").map(|rgb| super::Srgba::from_rgb_array(rgb).to_hex());
+            dialog.session.effects.iter().map(color).collect()
+        })
+    }
+
+    /// A press of a color swatch in the settings opens the color picker, and its OK colors the selected layer only: the
+    /// canvas previews the color, a refusal of the earlier stack is cleared, and the gallery's OK applies it in one
+    /// undo step. The picker's Cancel changes nothing.
+    #[test]
+    fn settings_color_swatch_opens_the_color_picker_and_takes_its_color() {
+        let (mut panel, node) = two_neon_glows();
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        let before = layer_colors(&panel);
+        assert_eq!(before[0], before[1], "both layers start in the filter's color");
+
+        let picker = press_swatch(&mut panel);
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
+        assert!(dialogs.with(|host| host.cancel_by_id(&ctx, picker)));
+        panel.frame();
+        assert_eq!(layer_colors(&panel), before, "Cancel keeps the layer's color");
+
+        dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().held.refuse("Refused".into(), Value::Null));
+        let picker = press_swatch(&mut panel);
+        pick(&mut panel, picker, "#204060");
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
+        assert!(dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().held.refusal().is_none()), "the stack changed");
+        panel.frame();
+        assert_eq!(effects(&panel.app(), node)[0].params["color"], "#204060", "the canvas previews the picked color");
+
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        hold_ok(&panel.app(), &ctx);
+        panel.frame();
+        panel.frame();
+        assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty(), "OK closes the gallery");
+        assert_eq!(effects(&panel.app(), node)[0].params["color"], "#204060");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+
+    #[test]
+    fn a_failed_field_batch_keeps_the_color_picker_target() {
+        let (mut panel, _) = two_neon_glows();
+        let before = layer_colors(&panel);
+        let picker = press_swatch(&mut panel);
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        let fields = [("filter".to_owned(), json!("artistic.roughPastels")), ("unknown".to_owned(), json!(true))];
+
+        let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
+        assert_eq!(refusal, "unknown field `unknown`");
+
+        pick(&mut panel, picker, "#204060");
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
+    }
+
+    #[test]
+    fn pending_color_request_requires_the_filter_that_asked() {
+        let (app, ctx, _) = drawing();
+        app.dialogs().unwrap().with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            let target = (layer.id, layer.filter.clone());
+            let request = super::ColorRequest::new("color", None);
+
+            dialog.color_request = Some((target.clone(), request.clone()));
+            assert_eq!(dialog.take_color_request(), Some(request.clone()));
+
+            dialog.color_request = Some((target, request));
+            dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
+            assert!(dialog.take_color_request().is_none());
+        });
+    }
+
+    /// The picked color follows the layer that asked when it moves while the picker is open. When the layer was deleted
+    /// or had another filter meanwhile, `ui.dialog.confirm` refuses the picker, and its OK colors nothing and says why.
+    #[test]
+    fn a_picked_color_follows_the_layer_that_asked() {
+        let picked = Some("#204060".to_owned());
+        // The layers' colors, the filter's own color and whether the pick was refused, after `edits` under the picker.
+        let answer = |edits: &[(&str, Value)]| {
+            let (mut panel, _) = two_neon_glows();
+            let default = layer_colors(&panel)[1].clone();
+            let picker = press_swatch(&mut panel);
+            for (field, value) in edits {
+                set_in(&mut panel, field, value.clone());
+            }
+            let params = json!({"dialog": picker.value().to_string()});
+            let refused = {
+                let app = panel.app();
+                app.dialogs().unwrap().with(|host| crate::dialogs::color_picker::check_confirm(&app, host, &params))
+            };
+            pick(&mut panel, picker, "#204060");
+            let changed = "effect layer changed";
+            assert_eq!(panel.app().ui.status.contains(changed), refused.is_err(), "{}", panel.app().ui.status);
+            assert!(refused.as_ref().err().is_none_or(|reason| reason.contains(changed)), "{refused:?}");
+            (layer_colors(&panel), default, refused.is_err())
+        };
+        let filter = |key: &str| ("filter", json!(key));
+
+        let (colors, default, refused) = answer(&[("move", json!({"from": 0, "to": 1}))]);
+        assert_eq!((colors, refused), (vec![default, picked], false), "the layer that asked moved");
+        let (colors, default, refused) = answer(&[("delete", json!(true))]);
+        assert_eq!((colors, refused), (vec![default], true), "the layer that asked was deleted");
+        let (colors, default, refused) = answer(&[filter("artistic.roughPastels")]);
+        assert_eq!((colors, refused), (vec![None, default], true), "the layer that asked has another filter");
+        let (colors, default, refused) = answer(&[filter("artistic.roughPastels"), filter("artistic.neonGlow")]);
+        assert_eq!((colors, refused), (vec![default.clone(), default], true), "the layer that asked was reset");
     }
 
     fn ownership_stack(app: &VectorcraftApp, ctx: &egui::Context) {
