@@ -1027,7 +1027,9 @@ impl Placing {
     /// How far across and down a placed reach of `x` across and `y` down goes.
     fn reach(&self, x: f64, y: f64) -> (f64, f64) {
         let [a, b, c, d] = self.most;
-        (a * x + c * y, b * x + d * y)
+        // An axis that adds nothing adds nothing of an infinite reach either.
+        let times = |k: f64, reach: f64| if k == 0.0 { 0.0 } else { k * reach };
+        (times(a, x) + times(c, y), times(b, x) + times(d, y))
     }
 
     /// The most a placement moves a point one unit from another, across or down.
@@ -1176,44 +1178,57 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
             }
             _ => (0.0, 0.0),
         };
+        // A product of zero and a reach that overflows is not a number, and `max` would drop it.
+        let [x, y] = [x, y].map(|reach| if reach.is_nan() { f64::INFINITY } else { reach });
         count.turned_excess.borrow_mut().insert(key, (x, y));
         (across, down) = (across.max(x), down.max(y));
     }
     (across, down)
 }
 
-/// [`turned_grid_excess`], or none when it overflows.
-fn finite_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> (f64, f64) {
-    let (x, y) = turned_grid_excess(nodes, placing, count);
-    if x.is_finite() && y.is_finite() { (x, y) } else { (0.0, 0.0) }
-}
-
 /// How far the copy of `nodes` at each of `transforms` can draw past its placed box, across and down
-/// ([`turned_grid_excess`], measured with `count`). Copies that turn or flip the source are
-/// bounded apart from those that only move and scale it.
+/// ([`turned_grid_excess`], measured with `count`), infinitely far when that overflows. Copies that
+/// turn or flip the source are bounded apart from those that only move and scale it.
 fn excess_of_copies(nodes: &[Arc<Node>], transforms: &[Affine], count: &NestedCount) -> impl Fn(Affine) -> (f64, f64) + use<> {
     let excess = |keeps: bool| {
         let placing = transforms.iter().map(|m| Placing::of(*m)).filter(|p| p.keeps_layout() == keeps).reduce(Placing::or);
-        placing.map_or((0.0, 0.0), |placing| finite_excess(nodes, placing, count))
+        placing.map_or((0.0, 0.0), |placing| turned_grid_excess(nodes, placing, count))
     };
     let (kept, turned) = (excess(true), excess(false));
     move |m| if Placing::of(m).keeps_layout() { kept } else { turned }
 }
 
-/// The estimate for copies around `boundary` whose possible reach overflows. The copies can still
-/// draw at finite coordinates, so it holds every finite coordinate within just under half the largest
-/// number of the boundary's center in the frame, about the most that leaves a finite size. `None`
-/// when the boundary itself overflows in the frame.
-fn overflowed_estimate(to_frame: Affine, boundary: Rect) -> Option<Rect> {
+/// The box in `to_frame` of `placed` grown by `x` across and `y` down. A reach that overflows along
+/// one axis leaves the sides that it does not move finite.
+fn grown_in_frame(to_frame: Affine, placed: Rect, x: f64, y: f64) -> Rect {
+    let (x, y) = Placing::of(to_frame).reach(x, y);
+    to_frame.transform_rect_bbox(placed).inflate(x, y)
+}
+
+/// `estimate`, which is `placed` grown by how far the copies can draw past it, with finite
+/// coordinates. The copies can still draw at finite coordinates when that reach overflows, so a side
+/// that overflows goes to the largest finite number. When that overflows the size along an axis that
+/// `placed` has a finite size along, the axis holds `placed` and every finite coordinate within just
+/// under half the largest number of its center instead, about the most that leaves a finite size.
+/// `None` when both rectangles overflow.
+fn finite_estimate(estimate: Rect, placed: Rect) -> Option<Rect> {
     // Less than half by a few units in the last place, so rounding cannot overflow the size.
     const REACH: f64 = (0.5 - f64::EPSILON) * f64::MAX;
-    let boundary = to_frame.transform_rect_bbox(boundary);
-    let around = |from: f64, to: f64| {
+    if estimate.is_finite() {
+        return Some(estimate);
+    }
+    let axis = |lo: f64, hi: f64, from: f64, to: f64| {
+        let lo = if lo.is_finite() { lo } else { -f64::MAX };
+        let hi = if hi.is_finite() { hi } else { f64::MAX };
+        if (hi - lo).is_finite() || !(to - from).is_finite() {
+            return (lo, hi);
+        }
         let center = 0.5 * from + 0.5 * to;
-        ((center - REACH).max(-f64::MAX), (center + REACH).min(f64::MAX))
+        ((center - REACH).max(-f64::MAX).min(from), (center + REACH).min(f64::MAX).max(to))
     };
-    let ((x0, x1), (y0, y1)) = (around(boundary.x0, boundary.x1), around(boundary.y0, boundary.y1));
-    boundary.is_finite().then(|| boundary.union(Rect::new(x0, y0, x1, y1)))
+    let (x0, x1) = axis(estimate.x0, estimate.x1, placed.x0, placed.x1);
+    let (y0, y1) = axis(estimate.y0, estimate.y1, placed.y0, placed.y1);
+    placed.is_finite().then(|| Rect::new(x0, y0, x1, y1))
 }
 
 /// Whether a Repeater's copy rotation or its backdrop can turn its copies.
@@ -2376,10 +2391,9 @@ impl RepeatSpec {
                 });
                 (x + pad, y + pad)
             };
-            // Coordinates that overflow with the nested layouts' reach keep the estimate without it.
-            fitted_boxes(&sources, &instances, to_frame, grown)
-                .filter(Rect::is_finite)
-                .or_else(|| fitted_boxes(&sources, &instances, to_frame, |_| (pad, pad)))
+            // The nested layouts' reach can overflow while the copies draw at finite coordinates.
+            let placed = fitted_boxes(&sources, &instances, to_frame, |_| (pad, pad))?;
+            fitted_boxes(&sources, &instances, to_frame, grown).and_then(|estimate| finite_estimate(estimate, placed)).or(Some(placed))
         };
         if symbols.geometric_work_limit_hit() {
             return estimate();
@@ -2492,18 +2506,18 @@ impl RepeatSpec {
         bounds
     }
 
-    /// The bounds of unclipped `copies`, each a placement and the box of the art it places, for an
-    /// estimate: a copy that turns or flips the source lays its nested Grids out again, and so do
-    /// the flips and turns inside the source, so each box grows by how far they can reach
-    /// ([`excess_of_copies`]).
-    fn estimated_boxes(&self, copies: &[(Affine, Rect)], count: &NestedCount) -> Option<Rect> {
+    /// The bounds in `to_frame` of unclipped `copies`, each a placement and the box of the art it
+    /// places, for an estimate: a copy that turns or flips the source lays its nested Grids out
+    /// again, and so do the flips and turns inside the source, so each box grows by `reach` and by
+    /// how far they can reach ([`excess_of_copies`]).
+    fn estimated_boxes(&self, copies: &[(Affine, Rect)], to_frame: Affine, reach: f64, count: &NestedCount) -> Option<Rect> {
         let transforms: Vec<Affine> = copies.iter().map(|(m, _)| *m).collect();
         let excess = excess_of_copies(self.repeated(), &transforms, count);
         copies
             .iter()
             .map(|(m, source)| {
                 let (x, y) = excess(*m);
-                m.transform_rect_bbox(*source).inflate(x, y)
+                grown_in_frame(to_frame, m.transform_rect_bbox(*source), x + reach, y + reach)
             })
             .reduce(|a, b| a.union(b))
     }
@@ -2542,15 +2556,15 @@ impl RepeatSpec {
             // or turned copies lay them out again ([`Self::estimated_boxes`]).
             let (least, most) = scale_range(&transforms);
             let reach = if clipped { 0.0 } else { clamped_grid_reach(self.repeated(), least, most, &count, &mut ReachMemo::default()) };
-            let in_frame = |b: Rect| to_frame.transform_rect_bbox(b.inflate(reach, reach)).inflate(pad, pad);
+            let in_frame = |b: Rect| to_frame.transform_rect_bbox(b).inflate(pad, pad);
             if clipped {
                 return self.placed_boxes(Rect::ZERO, &transforms).map(in_frame);
             }
-            // Coordinates that overflow with the nested Grids' reach keep the estimate without it.
-            self.estimated_boxes(&copies, count.geometry())
-                .map(in_frame)
-                .filter(Rect::is_finite)
-                .or_else(|| copies.iter().map(|(m, source)| m.transform_rect_bbox(*source)).reduce(|a, b| a.union(b)).map(in_frame))
+            // The nested Grids' reach can overflow while the copies draw at finite coordinates.
+            let placed = copies.iter().map(|(m, source)| m.transform_rect_bbox(*source)).reduce(|a, b| a.union(b)).map(in_frame)?;
+            self.estimated_boxes(&copies, to_frame, reach, count.geometry())
+                .and_then(|estimate| finite_estimate(estimate.inflate(pad, pad), placed))
+                .or(Some(placed))
         };
         let kept = self.kept(&count, count.nodes(self.repeated()));
         let Some(RepeatPlacements { kept: mut instances, grid_source, .. }) = self.placed_in(source, interrupted, count.geometry(), kept) else {
@@ -2644,7 +2658,7 @@ impl RepeatSpec {
         let art = self.drawn_art();
         let (x, y) = self.turned_copy_excess(grid, &art, count.geometry());
         let pad = radius + clamped_grid_reach(&art, 0.0, 1.0, count, &mut ReachMemo::default()) + outset();
-        Some(to_frame.transform_rect_bbox(bounds.inflate(x + pad, y + pad))).filter(Rect::is_finite).or_else(|| overflowed_estimate(to_frame, bounds))
+        finite_estimate(grown_in_frame(to_frame, bounds, x + pad, y + pad), to_frame.transform_rect_bbox(bounds))
     }
 
     /// How far the copies of an unclipped Repeater, which draw `art`, can draw past their placed
@@ -3864,6 +3878,21 @@ mod tests {
         let estimate = mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
         assert!(estimate.is_finite() && estimate.x0 <= -1e308 && estimate.x1 >= 1e308, "{estimate:?}");
 
+        // A mirrored row lays its tiles out to the right again, past the mirrored box of the row.
+        // The estimate holds them and leaves the row's height alone.
+        let mut row = row_of(sq(0.0, 0.0, 1.0), 3, false);
+        let RepeatKind::Grid { h_spacing, .. } = &mut row.kind else { panic!("expected a grid") };
+        *h_spacing = 8e307;
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(5e306, 0.0) }, source: vec![row] };
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let drawn = mirror.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(drawn.is_finite() && drawn.x1 > 1.65e308, "{drawn:?}");
+        let limited = doc.symbol_boxes().with_exact_geometry();
+        assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+        let estimate = mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+        assert!(estimate.is_finite() && estimate.x1 >= drawn.x1 && estimate.height() < 1e300, "{estimate:?} {drawn:?}");
+
         // The estimate made before a Repeater's copies are laid out.
         let boundary = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), Appearance::default_art());
         let mut repeat = RepeatSpec::repeater(vec![wide], Arc::new(boundary));
@@ -3946,6 +3975,25 @@ mod tests {
         grid.copy_rotation = 90.0;
         assert_eq!(template.instances(Some(&doc)), 1);
         assert_estimates_hold_the_copies(&doc, &template, "a copy turn");
+        // So do those in a frame where the row's possible reach overflows on one side only.
+        let to_frame = Affine::translate((-1.5e308, 0.0)) * Affine::scale(3e306);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let copies = template.expand(Some(&doc));
+        let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(has_finite_size(&drawn), "{drawn:?}");
+        let mut left = 0;
+        loop {
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - left).unwrap();
+            let estimate = template.bounds_in_frame(&limited, to_frame, false).unwrap();
+            // Coordinates this large round to about 1e292.
+            assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{left} left: {estimate:?} {drawn:?}");
+            if !limited.geometric_work_limit_hit() {
+                break;
+            }
+            left += 1;
+        }
+        assert!(left > 1, "the allowance ran out at more than one stage");
         // A nested layout in a source that no area names adds no reach.
         let mut unnamed = template_of(&sq(0.0, 0.0, 10.0), 10.0, 10.0);
         let RepeatKind::Repeater(grid) = &mut unnamed.kind else { panic!("expected a Repeater") };
