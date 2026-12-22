@@ -520,6 +520,11 @@ impl DocInputs {
     pub(crate) fn same_art(&self, other: &DocInputs) -> bool {
         (self.patterns, self.symbols) == (other.patterns, other.symbols)
     }
+
+    /// Whether `self` and `other` were made from the same patterns: their names, tilings and art.
+    pub(crate) fn same_patterns(&self, other: &DocInputs) -> bool {
+        self.patterns == other.patterns
+    }
 }
 
 /// The pattern and symbol art, the image pixels and the color settings, held weakly.

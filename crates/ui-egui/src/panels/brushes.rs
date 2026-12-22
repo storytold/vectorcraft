@@ -323,8 +323,9 @@ fn click_key(app: &VectorcraftApp, current: Option<&str>) -> Option<ClickKey> {
 /// left, and once another document, other objects or another current brush is active than the click was made with;
 /// `Some` of an empty selection after Cmd/Ctrl-clicks deselected every brush or Select All Unused found none.
 fn picked(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str>) -> Option<Selection<String>> {
-    let (key, sel) = app.ui.brush_selection.as_ref()?;
-    if click_key(app, current).as_ref() != Some(key) {
+    let ((uid, objects, brush), sel) = app.ui.brush_selection.as_ref()?;
+    let st = app.session.active()?;
+    if st.uid != *uid || !st.selection.objects.iter().map(|id| id.0).eq(objects.iter().copied()) || current != brush.as_deref() {
         return None;
     }
     if sel.items.is_empty() {
