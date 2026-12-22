@@ -4,8 +4,8 @@ use super::blobs::{
 };
 use super::clock::now;
 use super::frame::{
-    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,
-    Slices, StrokeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PlacedSlice, PtrMap,
+    SliceEntry, Slices, StrokeEntry,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
@@ -30,7 +30,7 @@ mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{coverage_item, min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]
@@ -160,6 +160,8 @@ impl Renderer {
             nested: 0,
             backdrop: None,
             blends: PtrMap::default(),
+            #[cfg(test)]
+            blends_swept: 0,
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
@@ -173,6 +175,7 @@ impl Renderer {
             band_extra_stack_work: 0,
             banded_pixels: 0,
             twice_drawn: 0,
+            knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
@@ -596,8 +599,11 @@ impl Renderer {
             self.band_extra_symbol_nodes = BAND_EXTRA_SYMBOL_START.get();
         }
         self.twice_drawn = 0;
+        self.knockout_passes = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
+        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        self.sweep_blends();
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -635,8 +641,7 @@ impl Renderer {
         }
         self.stamp += 1;
         self.sweep_node_geometry();
-        let g = self.stamp;
-        self.blends.retain(|_, e| g - e.2 <= 3);
+        self.sweep_blends();
         self.let_go_of_measured();
     }
 

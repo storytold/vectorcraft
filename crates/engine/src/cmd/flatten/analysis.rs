@@ -906,16 +906,31 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
     }
     let failed = std::cell::Cell::new(None);
     let seeded = |d: &mut Document, n: &Node| {
-        if (on_plane && matches!(n.kind, NodeKind::Text(_))) || !crate::cmd::expand::has_seeded(n) {
+        if !crate::cmd::expand::has_seeded(n) {
             return None;
         }
         let mut painted = n.clone();
-        clear_nonpainting_row_effects(&mut painted);
-        if !crate::cmd::expand::has_seeded(&painted) {
-            return None;
+        let masks = match bake_seeded_masks(d, &mut painted) {
+            Ok(changed) => changed,
+            Err(error) => {
+                failed.set(Some(error));
+                return None;
+            }
+        };
+        // Projected text is still laid out and reshaped through the plane-specific path.
+        if on_plane && matches!(n.kind, NodeKind::Text(_)) {
+            return masks.then_some(painted);
         }
-        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &painted))) {
-            Ok(Ok(baked)) => baked,
+        if !crate::cmd::expand::has_seeded(&painted) {
+            return masks.then_some(painted);
+        }
+        let mut for_bake = painted.clone();
+        clear_nonpainting_row_effects(&mut for_bake);
+        if !crate::cmd::expand::has_seeded(&for_bake) {
+            return masks.then_some(painted);
+        }
+        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &for_bake))) {
+            Ok(Ok(baked)) => baked.or_else(|| masks.then_some(painted)),
             _ => {
                 failed.set(Some(effects::IncompleteEffect));
                 None
@@ -934,6 +949,34 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
     failed.into_inner().map_or(Ok(outlines), Err)
 }
 
+/// Bake the seed-sensitive art of enabled masks before separating paint gives it new IDs.
+/// Disabled masks stay live, including those nested in art that needs evaluation.
+fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::IncompleteEffect> {
+    fn visit(d: &mut Document, n: &mut Node, masking: bool) -> Result<bool, effects::IncompleteEffect> {
+        use crate::cmd::expand::seeded;
+
+        let mut changed = false;
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+            changed |= visit(d, Arc::make_mut(&mut mask.art), true)?;
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            changed |= visit(d, Arc::make_mut(child), masking)?;
+        }
+        let seeded_here = n.appearance.effects.iter().any(seeded)
+            || n.appearance.items.iter().any(|row| row.visible() && !row.paint().is_none() && row.effects().iter().any(seeded));
+        if !masking || !seeded_here {
+            return Ok(changed);
+        }
+        clear_nonpainting_row_effects(n);
+        let evaluated =
+            effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, n))).map_err(|_| effects::IncompleteEffect)??;
+        *n = evaluated.ok_or(effects::IncompleteEffect)?;
+        Ok(true)
+    }
+
+    visit(d, n, false)
+}
+
 /// Clear effects on rows that cannot draw while preserving appearance order and row identities.
 fn clear_nonpainting_row_effects(n: &mut Node) {
     let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
@@ -944,7 +987,7 @@ fn clear_nonpainting_row_effects(n: &mut Node) {
         clear_nonpainting_row_effects(Arc::make_mut(child));
     }
     if n.extras().mask.is_some()
-        && let Some(mask) = n.extras_mut().mask.as_mut()
+        && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
     {
         clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
     }
