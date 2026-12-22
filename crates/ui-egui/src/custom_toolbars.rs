@@ -1064,10 +1064,9 @@ pub(crate) fn command_query_id(id: u32) -> egui::Id {
 /// buttons by their full names, which a click takes out, and the Add Command submenu: a search field
 /// over the Command Palette's results other than tools and the menu bar's items, whose first
 /// [`COMMAND_RESULTS`] matches a click adds at the end (dimmed: on the toolbar already), and the Add
-/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). The menu opens under the + button;
-/// with User Interface › Add Tool… Menu Beside the Toolbar on (`addToolMenuBeside`), it opens beside `placed`, level
-/// with the + button, after the toolbar in reading order, or before it when it does not fit after it and there is more room before, or
-/// under or over the + button's row when it fits on neither side. `columns`: the
+/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). The menu opens beside `placed`,
+/// level with the + button, after the toolbar in reading order, or before it when it does not fit after it and there is
+/// more room before, or under or over the + button's row when it fits on neither side. `columns`: the
 /// rail's columns; `measured`: the rail measures its footer, which draws the buttons alone; `placed`: where the dock
 /// shows the toolbar, none while it measures.
 /// With `addToolSubmenus` on, the menu shows its available removal commands first, followed by the Add Tool,
@@ -1089,7 +1088,7 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
     let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
     let submenus = app.session.prefs.add_tool_submenus;
     let mut menu = Menu::new(tl!("Add Tool…")).opened_by(&plus, Trigger::Click);
-    if let Some(bar) = placed.filter(|_| app.session.prefs.add_tool_menu_beside) {
+    if let Some(bar) = placed {
         // The anchor spans the toolbar's width, so the menu clears every column of it, not only the + button's. A menu
         // that fits on neither side opens below or above the anchor instead, as every side-placed menu does.
         let beside = egui::Rect::from_x_y_ranges(bar.x_range(), plus.rect.y_range());

@@ -405,11 +405,6 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
-    /// User Interface › Add Tool… Menu Beside the Toolbar: the Add Tool… menu of a toolbar made with New Toolbar opens
-    /// beside the toolbar, level with its + button, after it in reading order, or before it when it does not fit after it
-    /// and there is more room before; a menu that fits on neither side opens under or over the + button's row. Off by default,
-    /// the menu opens under the + button.
-    pub add_tool_menu_beside: bool,
     /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
     /// The menu lists the tools directly by default.
     pub add_tool_submenus: bool,
@@ -979,7 +974,6 @@ impl Default for Prefs {
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
-            add_tool_menu_beside: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,

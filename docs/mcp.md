@@ -7549,6 +7549,10 @@ and `order` for each toolbar.
 Dragging the toolbar's title bar also docks and floats it. Placement is kept with the
 workspace. These are VectorCraft's own layout rules.
 
+The toolbar's + button (Add Tool…) opens its menu beside the toolbar, level with the + button: after the toolbar in
+reading order, or before it when the menu does not fit after it and there is more room before. A menu that fits on
+neither side opens under or over the + button's row. This placement is VectorCraft's own.
+
 ```json
 {"name":"invoke_menu","arguments":{"command":"window.toolbar.dock","params":{"name":"Toolbar 1","side":"left","order":0}}}
 ```
@@ -14634,12 +14638,9 @@ default: the Swatches panel and the Fill and Stroke Swatches popovers list every
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
-on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
-(off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
-button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
-on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
-menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
-and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolSubmenus`
+(off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
+and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
 For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
@@ -15411,7 +15412,8 @@ set. The reply also has `warnings?: [string]` when the file sets `regularWidthTa
 the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
-value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
+value and the choices `Startup` and `None` are read. A preference an earlier version had
+(`addToolMenuBeside`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
