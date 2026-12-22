@@ -87,6 +87,8 @@ pub(super) struct Area {
     pub(super) whole: bool,
     /// The clipped paths where a gradient or mesh shows in this raster.
     pub(super) gradients: Vec<PathData>,
+    /// The bounds of the art whose gaps the clip can cover ([`Builder::silhouette`]).
+    loose: Vec<PathData>,
     /// The part of this raster's outline on the first region noted for decode failures that counts
     /// one. Without such regions, a decode failure marks the whole outline.
     undecoded: Vec<PathData>,
@@ -929,7 +931,7 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
     };
     // An arrangement that failed (degenerate or too complex geometry) leaves only rasterizing. An
     // opaque image is then clipped to the art's outlines, and art without an area paints nothing.
-    let silhouette = (regions.is_empty() && o.clips_opaque_images()).then(|| b.silhouette(&elems));
+    let (silhouette, loose) = (regions.is_empty() && o.clips_opaque_images()).then(|| b.silhouette(&elems)).unzip();
     if silhouette.as_ref().is_some_and(PathData::is_empty) {
         return Some((vec![], None));
     }
@@ -1007,7 +1009,16 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         let of_regions = || PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect());
         let clip = silhouette.or_else(|| o.clip_complex_regions.then(of_regions));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
-        Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all, gradients, undecoded: vec![], undecoded_anywhere: false }
+        Area {
+            rect,
+            ppi,
+            clip: clip.filter(|c| !c.is_empty()),
+            whole: all,
+            gradients,
+            loose: loose.unwrap_or_default(),
+            undecoded: vec![],
+            undecoded_anywhere: false,
+        }
     });
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
     Some((vector, area))
@@ -1850,6 +1861,8 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 pub(crate) struct OutputNotes {
     /// A gradient or mesh went into an image.
     pub(crate) gradients: bool,
+    /// The outline of an opaque image can cover gaps in its art.
+    pub(crate) covers_gaps: bool,
     /// An image in the art couldn't be decoded and is missing from an image.
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
@@ -2743,8 +2756,8 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
     })
 }
 
-/// The flattening of `doc`, with outline failures and the gradient note limited to `regions` and
-/// the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
+/// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
+/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -2772,6 +2785,7 @@ fn flatten_expanded_with(
     let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
+    notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
