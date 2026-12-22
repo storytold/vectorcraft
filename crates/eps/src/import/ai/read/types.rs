@@ -372,7 +372,7 @@ pub struct TypeLeftPlain {
     pub slot: NodeId,
     /// The text slots its look showed beside a single copy: with one of them filled, that copy was
     /// the characters themselves, not the style's drawing. Empty when the look had several copies,
-    /// which are noted whatever is beside them.
+    /// which are noted whatever is beside them, and past the reader's budget for these lists.
     pub beside: Vec<NodeId>,
 }
 

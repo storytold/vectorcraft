@@ -712,6 +712,8 @@ struct Reader<'a> {
     text_looks: HashMap<NodeId, NodeId>,
     /// [`Structure::type_left_plain`].
     type_left_plain: Vec<TypeLeftPlain>,
+    /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
+    type_beside: usize,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
@@ -983,6 +985,7 @@ impl<'a> Reader<'a> {
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
             type_left_plain: Vec::new(),
+            type_beside: types::MAX_NODES,
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,

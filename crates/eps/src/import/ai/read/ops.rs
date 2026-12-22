@@ -994,10 +994,16 @@ impl<'a> Reader<'a> {
             // comes in is known once the slots are filled: an object around this one may still go
             // or stay, and a slot's story may be missing.
             let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
-            if lost && self.type_left_plain.len() < MAX_NODES {
+            if lost {
                 let mut beside = vec![];
                 if type_copies == 1 {
                     shown_type(look, &mut beside);
+                }
+                // Looks inside looks list the same slots again. Past the budget the type is kept
+                // without its list, and so is noted whatever is beside it.
+                match self.type_beside.checked_sub(beside.len()) {
+                    Some(left) => self.type_beside = left,
+                    None => beside = vec![],
                 }
                 self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
