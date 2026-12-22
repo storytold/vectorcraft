@@ -32,6 +32,8 @@ use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
+pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
+
 const C: &str = "object.expand";
 /// Expand Gradient To → Specify … Objects: the default and the most.
 pub const DEFAULT_STEPS: u32 = 255;
@@ -1507,11 +1509,6 @@ fn moves_only(a: Affine) -> bool {
     let [m0, m1, m2, m3, _, _] = a.as_coeffs();
     let eps = 1e-9;
     (m0 - 1.0).abs() <= eps && m1.abs() <= eps && m2.abs() <= eps && (m3 - 1.0).abs() <= eps
-}
-
-/// Is `e` a visible Transform effect with Random on (which takes its seed from the object's id)?
-pub(crate) fn seeded(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && e.id == "distort.transform" && vectorcraft_render::effects::flag(&e.params, "random", false)
 }
 
 /// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?

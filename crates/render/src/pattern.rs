@@ -26,6 +26,7 @@ use vectorcraft_doc::{ColorMode, Document, Node};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
+use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
@@ -51,11 +52,9 @@ type TileKey = (
     Option<(u8, bool)>,
 );
 
-/// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
-/// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
-/// an image was left out, whether Low-quality 3D can change the tile, whether it holds editor marks, and whether it
-/// fell back from the round lobe inside tight curves.
-type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize, u64, bool), bool, bool, bool, bool);
+/// A tile hit includes the pixmap, its scales, warning counts, and whether Rasterize used the frame's band work.
+/// Its other flags track missing images, draft sensitivity, editor marks, and stroke lobe fallbacks.
+type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize, u64, bool, u64), bool, bool, bool, bool);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -115,6 +114,7 @@ struct TileEntry {
     /// ([`crate::paint::decode_failures`]): each frame that draws from the tile counts them
     /// again ([`crate::paint::add_decode_failures`]).
     failed: u64,
+    uncut_strokes: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
@@ -584,7 +584,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback),
+                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, e.uncut_strokes),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -607,12 +607,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         }
     };
     let mut kept =
-        |(pm, sx, sy, (failed, fallbacks, band_fallbacks, band_work_fallback), image_left_out, _, editor_marks, lobe_fallback): TileHit| {
+        |(pm, sx, sy, (failed, fallbacks, band_fallbacks, band_work_fallback, uncut), image_left_out, _, editor_marks, lobe_fallback): TileHit| {
             #[cfg(test)]
             HITS.set(HITS.get() + 1);
             *contour_fallbacks += fallbacks;
             keep_marks(editor_marks);
             crate::paint::add_decode_failures(failed);
+            add_uncut_strokes(uncut);
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -632,6 +633,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let before = crate::paint::decode_failures();
+            let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
@@ -690,6 +692,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     sy,
                     pixmap: pm.clone(),
                     failed,
+                    uncut_strokes: uncut_strokes().wrapping_sub(uncut_before),
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,

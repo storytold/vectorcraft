@@ -1,6 +1,7 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
+use vectorcraft_doc::{AppearanceItem, Node};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -64,6 +65,142 @@ fn halftone_options() {
         red_rect(&mut s);
         assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
     }
+}
+
+/// The hex colors of the strokes in `n`, bottom to top.
+fn stroke_colors(n: &Node) -> Vec<String> {
+    let own = n.appearance.items.iter().filter_map(|i| match i {
+        AppearanceItem::Stroke(s) => s.paint.color().map(|c| c.to_hex()),
+        AppearanceItem::Fill(_) => None,
+    });
+    own.chain(n.children().into_iter().flatten().flat_map(|c| stroke_colors(c))).collect()
+}
+
+fn ids_in(n: &Node, ids: &mut Vec<u64>) {
+    ids.push(n.id.0);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
+}
+
+#[test]
+fn halftone_keeps_a_white_stroke_as_a_stroke() {
+    let mut s = session();
+    let a = red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    // A second rectangle covers a part of the stroke, which leaves the rest in a clip group.
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 2, "the dots and the stroke above them");
+    assert!(stroke_colors(&ch[0]).is_empty());
+    assert_eq!(stroke_colors(&ch[1]), ["#ffffff"]);
+    let mut ids = vec![];
+    ids_in(&g, &mut ids);
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every object has an id of its own");
+
+    // Nothing but a white stroke, or one around a white fill: the stroke, and no dots.
+    for fill in [json!({"none": true}), json!({"color": "#ffffff"})] {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+        assert_eq!(r["dots"], 0, "{fill}");
+        assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff"], "{fill}");
+    }
+
+    // A black stroke is halftoned: no stroke is left.
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
+}
+
+#[test]
+fn a_live_halftones_white_stroke_is_exported_and_expanded() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_lowercase();
+    assert!(svg.contains("stroke=\"#fff"), "{svg}");
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let art = s.doc().unwrap().doc.layers.iter().flat_map(|l| stroke_colors(l)).collect::<Vec<_>>();
+    assert_eq!(art, ["#ffffff"]);
+}
+
+#[test]
+fn expanding_halftoned_symbol_instances_gives_each_stroke_its_own_id() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let first = s.execute("symbol.new", &json!({"name": "Outlined square"})).unwrap()["id"].as_u64().unwrap();
+    let second = s.execute("symbol.place", &json!({"name": "Outlined square", "x": 140, "y": 100})).unwrap()["id"].as_u64().unwrap();
+    let groups = [first, second].map(|id| {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": groups})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    for id in groups {
+        let group = doc.node(NodeId(id)).unwrap();
+        assert!(group.appearance.effects.is_empty());
+        assert_eq!(stroke_colors(group), ["#ffffff"]);
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut unique = |n: &Node| assert!(ids.insert(n.id), "duplicate ID {}", n.id.0);
+    doc.walk(&mut unique);
+    for symbol in &doc.symbols {
+        symbol.art.walk(&mut unique);
+    }
+}
+
+fn halftone_over_the_stroke_cut_limit() -> Session {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{FillLayer, StrokeLayer};
+
+    let mut s = session();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let items = &mut doc.node_mut(NodeId(id)).unwrap().appearance.items;
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0));
+    *items = vec![fill.clone(), stroke];
+    items.extend(std::iter::repeat_n(fill, 4097));
+
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18, "clip": false}})).unwrap();
+    s
+}
+
+#[test]
+fn expanding_a_halftone_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let result = s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert_eq!(result["warning"], json!(UNCUT_STROKES_WARNING));
+    assert_eq!(result["warningDetails"], json!([UNCUT_STROKES_WARNING]));
+}
+
+#[test]
+fn exporting_a_halftone_to_svg_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let result = halftone_over_the_stroke_cut_limit().execute("document.export", &json!({"format": "svg"})).unwrap();
+    assert!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)));
 }
 
 /// The dot path Vector Halftone makes from a gray square with `params`.
@@ -443,7 +580,12 @@ fn halftone_cmyk_inks_take_their_own_angles_and_can_be_hidden() {
     red_rect(&mut s);
     let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
     assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
+    // A white stroke that would be left alone does not hide that.
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
     // Art with no ink on any screen is too light, whichever inks are hidden.
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
     let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false})).unwrap_err();
     assert!(err.to_string().contains("too light for any dots"), "{err}");

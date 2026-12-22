@@ -679,6 +679,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
     let flat = super::rasterfx::flatten_raster_effects(warning_art);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
@@ -728,6 +729,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
+        warnings.extend(super::rasterfx::uncut_strokes_warning(uncut_before).filter(|_| !printed_areas.is_empty()).map(str::to_owned));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
@@ -802,6 +804,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
+    warnings.extend(super::rasterfx::uncut_strokes_warning(uncut_before).filter(|_| !areas.is_empty()).map(str::to_owned));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {

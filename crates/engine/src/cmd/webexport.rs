@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
@@ -1290,15 +1291,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
-/// Collect warnings for images left out, Rasterize images made at the drawing's resolution and
-/// strokes that kept their lobes during rendering.
+/// Collect warnings for missing images, Rasterize resolution, halftone strokes, and stroke lobes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let (result, fallback) = with_lobe_fallback(render);
     let warnings = super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
         .chain(fallback.then_some(STROKE_OUTLINE_LOBES))
         .collect();
     Ok((result?, warnings))

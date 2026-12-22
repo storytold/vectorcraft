@@ -329,12 +329,14 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
     let planning_warnings = || {
-        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)]
+        rasterfx::undecoded_warning(failed)
             .into_iter()
-            .flatten()
+            .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+            .chain(rasterfx::uncut_strokes_warning(uncut_before))
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };

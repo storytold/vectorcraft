@@ -11453,6 +11453,8 @@ the raster limit message if only that limit applies. A legacy `.ai` save also wa
 of the raster limit.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
+Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart
+from the objects over them.
 Whenever the result includes `warning`, `warningDetails` lists the same warnings as separate strings.
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
@@ -21646,10 +21648,12 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Euclidean, Elliptical, and Merging dots of one color join into one outline where they share a cell side. The outline omits the shared side, and separate color paths stay separate. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. An image in the
+tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Euclidean, Elliptical, and Merging dots of one color join into one outline where they share a cell side. The outline omits the shared side, and separate color paths stay separate. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening`, `minDot`, `spread` and `seed` work as in the live effect, and an unknown screening, a `minDot` outside 1 to 20, a `spread` outside 0 to 100 or a `seed` that is not a whole number from 0 to 999999 is refused. In the result, `dots` counts `scattered` dots that have run together as one. White strokes stay strokes, below or above the dots, as in the live effect; art with nothing but white strokes to draw gives those strokes and 0 dots. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
-`warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
-applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
+`warning` that Flatten Transparency gives. If the white strokes cannot be cut apart from the objects over them, the result
+includes the warning “The white strokes were halftoned with the art: they could not be cut apart from the objects over them”.
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings. Object › Vector Halftone's dialog
+opens with the values of its last OK that applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
 included, until the app quits; Cancel and a failed OK keep the earlier values:
 
 ```json
@@ -24177,19 +24181,42 @@ dots from light to dark; the strips are not settings and change no parameter.
 | `color` | `#rrggbb` (`#000000`) | The mono dot colour |
 | `fromArt` | bool (false) | Mono: each dot takes the art's colour under it (one path per colour) |
 | `invert` | bool (false) | Dots for light tones |
-| `clip` | bool (true) | The dots clipped to the art's outline |
+| `clip` | bool (true) | The dots clipped to the art's outline. The paper around the art then does not lighten the dots on its edge, so solid art has no light dots along it; art that is itself see-through keeps its lighter tone |
 | `screening` | `am`, `hybrid`, `scattered` (`am`) | `am` sizes every cell's dot by its tone. `hybrid` does the same between `minDot` and 100 − `minDot` percent. In lighter tones each dot keeps the `minDot` size and fewer cells get one; in darker tones each light hole on a cell corner keeps that size and fewer corners get one. A fixed threshold per grid point picks the cells and corners, so the same art gives the same dots and the coverage over an area follows the tone. It applies to `circle`, `ellipse`, `diamond`, `euclidean`, `elliptical` and `merging`; `square` and `line` screen as `am`. Each CMYK screen picks its own cells. `scattered` places round dots of varied size at irregular positions, about one per cell area and none nearer than 0.76 of a cell to another, with no grid or angle. Dots that come close run together with rounded necks as the tone rises, into blobs with small light holes and then solid ink, and the coverage over an area follows the tone. Where two dots would meet in a point, a small dot joins them with a round neck, and a hole among three dots narrower than the smallest dot's radius is filled. It does not use `shape`, `style` or `angle`, and the dialog hides them. Each CMYK screen has its own positions, and with `fromArt` joined dots of different colors are cut halfway between them. Names match in any letter case, and `effect.apply` and `effect.setParams` refuse an unknown screening |
 | `minDot` | percent of the cell 1…20 (10) | The smallest dot or hole `hybrid` screening draws; `effect.apply` and `effect.setParams` refuse a value outside the range |
 | `spread` | percent 0…100 (50) | How readily `scattered` dots run together: at 0 neighbors join only where they touch, at 50 they join in the middle tones, and at 100 they make heavy blobs of several dots; `effect.apply` and `effect.setParams` refuse a value outside the range |
 | `seed` | whole number 0…999999 (0) | Picks the positions of `scattered` dots. The same art in the same place, settings and seed give the same dots; `effect.apply` and `effect.setParams` refuse any other value |
 
 The object is sampled as it draws with its other effects (its own transparency and opacity mask apply to the dots).
+With `am` screening, light holes smaller than 1% of a cell are closed.
+
+White strokes are not halftoned. A visible stroke whose paint is a solid white in its own color mode (RGB 1, 1, 1, no
+ink in CMYK or gray, or white in Lab), at 100% opacity in Normal mode, stays a stroke with its width, dashes, arrowheads,
+width profile, alignment and brush, and the dots are made from the rest of the art. A white stroke with no art under it
+is drawn whole below the dots and shows between the dots of the art above it, unless `invert` is on and the dots are unclipped.
+Art counts as under a stroke when its bounds reach the stroke. Other strokes are drawn above the dots and clipped where
+art covers them. A blend mode other than Normal anywhere in the art sends every stroke through this second rule.
+A stroke partly under see-through art is also sampled with the art, so dots beside it can be lighter. The part under
+the see-through art is drawn below the dots. When the dots are clipped, an object's Drop Shadow or Outer Glow is cast
+without its white strokes only when it is the only drawn leaf object in the sampled art and its fills are solid.
+A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
+effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:
+
+- strokes in another color, a gradient or a pattern, and strokes with a brush that keeps its own colors;
+- strokes that are see-through, blended or set to overprint, or are inside an object that is see-through, blended or masked.
+  The opacity, blend mode, and mask of the object with the live effect apply to its dots and strokes together, so they do
+  not count here. `object.vectorHalftone` samples them, so they count there;
+- strokes with an effect that repaints them, such as a blur, on them or on an object they are in (geometry effects, Drop
+  Shadow and Outer Glow keep them);
+- strokes in placed documents and in type with inline graphics;
+- every white stroke when the strokes cannot be cut apart from the art over them, including when more than 4096 cuts are needed.
+
 Each screen takes at most 100000 cells: past that, or for art without area, the object draws as it is; so does art more
 than 10¹² cells from the document's origin with `scattered` screening, which `object.vectorHalftone` refuses. The dots are kept
 while the object and what it reads from the document (symbols, patterns, fonts, colour settings) stay the same, so
 redrawing, measuring or exporting unchanged art doesn't sample it again. Effect › Expand Appearance turns the object
-into the dots, a group of one path per ink (per colour with `fromArt`), and the SVG, PDF, EPS and AI exporters write
-those paths.
+into the dots, a group of one path per ink (per colour with `fromArt`) and the white strokes, and the SVG, PDF, EPS and
+AI exporters write those paths and strokes.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"addon.color.halftone","params":{"frequency":24,"shape":"diamond","angle":30}}}}

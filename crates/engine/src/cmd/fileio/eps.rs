@@ -373,17 +373,20 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
-        && !out.warnings.iter().any(|note| note == w)
-    {
-        out.warnings.push(w.into());
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
+        if !out.warnings.iter().any(|note| note == w) {
+            out.warnings.push(w.into());
+        }
     }
     Ok(out)
 }
