@@ -166,12 +166,18 @@ struct OutlineRegistration {
     template: bool,
 }
 
+/// Registration on the canvas follows the instance's projection as well as its flat transform.
+fn drawn_registration_point(doc: &Document, node: &vectorcraft_doc::Node, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Point> {
+    let flat = doc.instance_registration_point(node, symbols)?;
+    Some(node.projection().and_then(|projection| projection.apply(flat)).unwrap_or(flat))
+}
+
 /// Collect registration points from ordinary layer and group contents, respecting each layer's Preview option.
 fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistration> {
     fn walk(
         doc: &Document,
         symbols: &vectorcraft_doc::SymbolBoxes<'_>,
-        node: &Node,
+        node: &vectorcraft_doc::Node,
         outline: bool,
         template: bool,
         out: &mut Vec<OutlineRegistration>,
@@ -194,7 +200,7 @@ fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistrati
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } if outline && symbols.symbol(symbol).is_some() => {
-                if let Some(at) = doc.instance_registration_point(node, symbols) {
+                if let Some(at) = drawn_registration_point(doc, node, symbols) {
                     out.push(OutlineRegistration { at, template });
                 }
             }
@@ -227,6 +233,7 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
         || st.doc.pattern_edit.is_some()
         || st.doc.symbol_edit.is_some()
         || st.doc.mask_edit.is_some()
+        || app.ui.screen_mode == 3
         || app.ui.view.trim_view
         || hidden(app)
     {
@@ -736,7 +743,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
             && symbols.symbol(symbol).is_some()
-            && let Some(at) = st.doc.instance_registration_point(&node, &symbols)
+            && let Some(at) = drawn_registration_point(&st.doc, &node, &symbols)
         {
             out.registrations.push((at, Color32::BLACK));
         }
@@ -768,6 +775,7 @@ struct SelectionDots<'a> {
     #[common]
     common: Common,
     dots: &'a Dots,
+    registrations_visible: bool,
 }
 
 impl Component for SelectionDots<'_> {
@@ -801,9 +809,11 @@ impl Component for SelectionDots<'_> {
             painter.painter.add(Shape::circle_filled(view.to_screen(at), ORIGIN_RADIUS, color));
         }
         // Symbol registration marks are upright, eight screen points across.
-        for &(at, color) in &dots.registrations {
-            for shape in registration_shapes(view.to_screen(at), 4.0, color) {
-                painter.painter.add(shape);
+        if self.registrations_visible {
+            for &(at, color) in &dots.registrations {
+                for shape in registration_shapes(view.to_screen(at), 4.0, color) {
+                    painter.painter.add(shape);
+                }
             }
         }
         // The key anchor: a filled square bigger than the other anchors, in a frame as thick as a key object's outline.
@@ -1532,8 +1542,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     paint_anchor_marks(ui, rect, &marks);
     let dots = &marks.dots;
-    if !(dots.centers.is_empty() && dots.origins.is_empty() && dots.registrations.is_empty() && dots.key_anchor.is_none()) {
-        SelectionDots { common: Common::new(), dots }.label("Selection dots").show_at(ui, rect);
+    let registrations_visible = app.ui.screen_mode != 3;
+    if !(dots.centers.is_empty() && dots.origins.is_empty() && (!registrations_visible || dots.registrations.is_empty()) && dots.key_anchor.is_none())
+    {
+        SelectionDots { common: Common::new(), dots, registrations_visible }.label("Selection dots").show_at(ui, rect);
     }
     app.canvas.selection_marks = Some(marks);
 }
