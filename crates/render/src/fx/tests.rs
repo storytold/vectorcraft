@@ -2545,6 +2545,67 @@ fn kept_rasters_name_the_images_there_was_no_room_to_decode() {
     assert_eq!(crate::image_known_decodable(&blob), None, "it may be decoded once there is room");
 }
 
+/// A group with a drop shadow, a blur or both, holding a square and an image that there is no room
+/// to decode. Given another image there is no room for, it draws the same pixels, so while
+/// interacting its rasters are moved: a frame that draws them names the new image only
+/// ([`crate::DecodeFailures`]).
+#[test]
+fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let png = |color: [u8; 4]| {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(20, 20, image::Rgba(color)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        ImageBlob::new("image/png", png)
+    };
+    let (old, new) = (png([201, 34, 77, 255]), png([12, 88, 203, 255]));
+    let mut base = Document::new(100.0, 100.0);
+    base.images.insert("old".into(), old.clone());
+    base.images.insert("new".into(), new.clone());
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+    let square = Node::path(base.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
+    let im = ImageObject {
+        key: "old".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((50.0, 50.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(base.alloc_id(), NodeKind::Image(Box::new(im)));
+    let (image_id, group_id, layer) = (image.id, base.alloc_id(), base.layers[0].id);
+    let group = Node::group(group_id, vec![std::sync::Arc::new(square), std::sync::Arc::new(image)]);
+    base.insert(Some(layer), 0, group).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    let shadow = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2}));
+    let blur = ("blur.gaussian", json!({"radius": 2.0}));
+    let _fonts = fonts_steady();
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+        let mut before = base.clone();
+        before.node_mut(group_id).unwrap().appearance.effects =
+            effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        let mut after = before.clone();
+        let NodeKind::Image(im) = &mut after.node_mut(image_id).unwrap().kind else { panic!("not an image") };
+        im.key = "new".into();
+        let frames = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            crate::with_decode_room(0, || {
+                [(&before, &still), (&after, &live), (&after, &live)].map(|(d, opts)| {
+                    let failures = crate::decode_failures();
+                    r.render(d, 100, 100, Affine::IDENTITY, opts);
+                    let failed = crate::DecodeFailures::since(failures);
+                    (r.stats.moved, failed.no_room_for(&old), failed.no_room_for(&new))
+                })
+            })
+        });
+        let (count, names) = (effects.len(), effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        assert_eq!(frames[0], (0, true, false), "{names:?}: the first frame names its image");
+        assert_eq!(frames[1], (count, false, true), "{names:?}: the frame that moves the rasters names the new image only");
+        assert_eq!(frames[2], (count, false, true), "{names:?}: and so does the next frame");
+    }
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.

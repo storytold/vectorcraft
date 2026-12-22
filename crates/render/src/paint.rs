@@ -858,6 +858,14 @@ impl DecodeMark {
         DECODE_FAILURES.set(self.count);
         NO_ROOM.set(self.no_room);
     }
+
+    /// The failures counted since, taken back: the draw that shows them counts them
+    /// ([`DecodeFailures::count_again`]).
+    pub(crate) fn take(self) -> DecodeFailures {
+        let failed = DecodeFailures::since(self.count);
+        self.restore();
+        failed
+    }
 }
 
 /// An RGBA image as a premultiplied pixmap.

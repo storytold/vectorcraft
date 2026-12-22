@@ -441,12 +441,14 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
-        let fallbacks = self.stats.contour_fallbacks;
+        let (fallbacks, decoded) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
-        // The frame charges the silhouette once: when it draws the moved raster, or draws the silhouette.
+        // The frame charges the silhouette, and counts the images that failed to decode in it,
+        // once: when it draws the moved raster, or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        let failed = decoded.take();
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         self.stats.contour_fallbacks = fallbacks;
         off.flush();
@@ -457,7 +459,7 @@ impl Renderer {
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contour_fallbacks, e.charge, e.short) = (contour_fallbacks, charge, short.to_vec());
+            (e.contour_fallbacks, e.charge, e.short, e.failed) = (contour_fallbacks, charge, short.to_vec(), failed);
             self.shadows.insert(key, e);
         }
     }
