@@ -244,6 +244,14 @@ impl Scratch {
         self.outline_error = outline_error;
     }
 
+    /// [`Self::prepare_patterns`] to look for transparency in: the tiles hold [`Self::inspected_art`],
+    /// so nothing may be drawn from them.
+    pub(super) fn inspect_patterns(&mut self) {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        self.prepare_patterns();
+        self.inspecting = previous;
+    }
+
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency. Decorated placements stay whole during planning.
