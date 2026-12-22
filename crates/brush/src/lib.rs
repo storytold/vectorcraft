@@ -1846,13 +1846,20 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
 /// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
 /// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
 /// preserving each piece's own transparency. `None` if nothing is brushed.
+///
+/// Expanding many nodes of one document: use [`node_pieces_with`] and one [`BrushLookup`], so the
+/// stored library is parsed once rather than once per node.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
+    node_pieces_with(doc, n, &BrushLookup::default())
+}
+
+/// [`node_pieces`], resolving brushes through `brushes`, which keeps what it parsed for the next node.
+pub fn node_pieces_with(doc: &Document, n: &Node, brushes: &BrushLookup) -> Option<Vec<Node>> {
     let bp = node_bezpath(n)?;
     // The library is parsed for a stroke that names a brush, not for every path.
     if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())) {
         return None;
     }
-    let brushes = BrushLookup::default();
     let mut out = vec![];
     let mut any = false;
     for item in &n.appearance.items {

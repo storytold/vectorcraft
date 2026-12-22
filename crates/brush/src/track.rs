@@ -5,7 +5,47 @@
 //! art bends smoothly; along a line of the path it stays on the line. At real corners the tangent
 //! stays discontinuous, so art folds there.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use craft_geom::{BezPath, PathEl, Point, Vec2};
+
+/// Construction work one brushed stroke may spend in total, across every track, tile and copy:
+/// each point a segment is subdivided into, and each node of art copied, counts one (a node with a
+/// long name more). It bounds what is built and thrown away as well as what the output retains
+/// (`MAX_ANCHORS` in `warp`), so art that places nothing, or is dropped by a later step, cannot
+/// run up unbounded allocations. Eight times the output budget: valid art never reaches it, since
+/// one track at every per-factor cap measures well under half of it.
+const MAX_WORK: usize = 16_000_000;
+
+/// The construction work a brushed stroke has left, shared by all its [`Track`]s.
+#[derive(Debug)]
+pub(crate) struct Work(AtomicUsize);
+
+impl Default for Work {
+    fn default() -> Self {
+        Work(AtomicUsize::new(MAX_WORK))
+    }
+}
+
+impl Work {
+    /// Spend `n` units if that many are left. Otherwise the allowance is emptied, so the stroke
+    /// stops building anything more, and `false` comes back.
+    pub(crate) fn spend(&self, n: usize) -> bool {
+        let left = self.0.load(Ordering::Relaxed);
+        if n > left {
+            self.0.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.0.store(left - n, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether nothing is left.
+    pub(crate) fn spent(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+}
 
 /// Turn angle (degrees) above which a vertex is a corner.
 pub const CORNER_DEG: f64 = 30.0;
@@ -30,6 +70,8 @@ pub struct Track {
     /// How far (radians) a curved segment's end tangents may turn from its direction for `frame`
     /// to follow a curve through them; 0 for a line.
     turn: Vec<f64>,
+    /// The construction work left to the stroke this track belongs to.
+    pub(crate) work: Arc<Work>,
 }
 
 fn unit(v: Vec2) -> Vec2 {
@@ -181,7 +223,7 @@ impl Track {
             }
             *t = held_within(*t, sides.map(|j| j.map(|j| (dirs[j], turn[j]))));
         }
-        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, curved, turn, source_origin })
+        Some(Track { verts: pts, cum, closed, dirs, tangents, corner, curved, turn, source_origin, work: Arc::default() })
     }
 
     pub fn len(&self) -> f64 {
@@ -404,6 +446,11 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
         }
     }
     flush(&mut cur, false, &mut out);
+    // One allowance for the whole stroke, not one per subpath.
+    let work = Arc::new(Work::default());
+    for t in &mut out {
+        t.work = Arc::clone(&work);
+    }
     out
 }
 

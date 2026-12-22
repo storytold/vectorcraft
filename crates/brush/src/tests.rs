@@ -3831,3 +3831,32 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
         assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
     }
 }
+
+/// Scatter art made of thousands of nodes that hold no anchors costs the stroke by its nodes, so a
+/// long stroke stops placing copies long before the copies it could place (20,000) are built.
+#[test]
+fn scatter_art_of_empty_groups_is_charged_by_its_nodes() {
+    let mut kids: Vec<std::sync::Arc<Node>> = vec![std::sync::Arc::new(rect_art(10.0, 4.0))];
+    kids.extend((1..9000).map(|i| std::sync::Arc::new(Node::group(NodeId(i), vec![]))));
+    let art = Node::group(NodeId(0), kids);
+    let b = Brush {
+        name: "s".into(),
+        kind: BrushKind::Scatter(Scatter { art, spacing: (1.0, 1.0), colorization: Colorization::None, ..Default::default() }),
+    };
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 100_000.0, 0.0), &stroke(1.0));
+    assert!(!out.is_empty(), "the first copies are drawn");
+    assert!(out.len() < 200, "{} copies of 9,000 nodes were kept", out.len());
+}
+
+/// Subdividing a subpath is paid for from the stroke's construction work, and a stroke with none
+/// left makes nothing, so many subpaths cannot each subdivide to their cap.
+#[test]
+fn an_empty_construction_allowance_densifies_nothing() {
+    use crate::track::Work;
+    let sp = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1.0e6, 0.0)], false);
+    let spent = Work::default();
+    assert!(!spent.spend(usize::MAX) && spent.spent());
+    assert!(crate::warp::densified_for_test(&sp, &spent).is_none());
+    let fresh = Work::default();
+    assert!(crate::warp::densified_for_test(&sp, &fresh).is_some_and(|d| d.len() > 2));
+}

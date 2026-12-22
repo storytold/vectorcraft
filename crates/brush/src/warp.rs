@@ -11,7 +11,7 @@ use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point,
 use kurbo::ParamCurveNearest;
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
 
-use crate::track::{Rng, Track, normal, tracks, tracks_at};
+use crate::track::{Rng, Track, Work, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
 
 /// Longest mapped segment (points in document space).
@@ -44,6 +44,7 @@ struct Warp<'a> {
     width_scale: f64,
     breaks: &'a [f64],
     source_origin: Vec2,
+    work: &'a Work,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -55,6 +56,9 @@ struct Warp<'a> {
 /// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
 /// dropped. The art of a linked opacity mask bends with the object it masks.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
+    if !warp.work.spend(node_cost(n)) {
+        return None;
+    }
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
     // Non-affine warps leave positioned gradients in source space. Move them into the
@@ -65,7 +69,7 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
-            *path = warp_path(path, f, warp.flat_tol, warp.max_du, fit_tol(warp.doc_tol), warp.breaks);
+            *path = warp_path(path, f, warp.flat_tol, warp.max_du, fit_tol(warp.doc_tol), warp.breaks, warp.work);
             if path.is_empty() {
                 return None;
             }
@@ -83,6 +87,12 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
     Some(out)
 }
 
+/// What copying `n` itself (not its children) costs against the stroke's construction work: one
+/// unit, and one more for each 32 bytes of its name.
+fn node_cost(n: &Node) -> usize {
+    1 + n.name.as_ref().map_or(0, |s| s.len() / 32)
+}
+
 /// Replace the art of `n`'s linked opacity mask, if it has one, with what `map` makes of it. Where
 /// `map` draws nothing, the mask's art becomes an empty group.
 fn map_mask(n: &mut Node, map: impl FnOnce(&Node) -> Option<Node>) {
@@ -97,10 +107,10 @@ fn map_mask(n: &mut Node, map: impl FnOnce(&Node) -> Option<Node>) {
 /// Each subpath of `p` through `f`: fitted cubics when they take no more anchors than the chords
 /// would, else the chords, both split at `breaks` ([`warp_node`]). Points `f` cannot place (not
 /// finite) are left out of the chords.
-fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, fit_tol: f64, breaks: &[f64]) -> PathData {
+fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, fit_tol: f64, breaks: &[f64], work: &Work) -> PathData {
     let mut subs = vec![];
     for sp in &p.subpaths {
-        let Some(dense) = densified(sp, flat_tol, max_du, breaks) else { continue };
+        let Some(dense) = densified(sp, flat_tol, max_du, breaks, work) else { continue };
         if let Some(fit) = fitted(sp, f, fit_tol, dense.len(), breaks) {
             subs.push(fit);
             continue;
@@ -116,7 +126,7 @@ fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f6
 /// `sp` flattened with `flat_tol` and its chords subdivided so none is longer than `max_du` along
 /// x, in art space, with a point where a chord crosses each of `breaks` (art x, in order): the
 /// points the chord route maps. `None` below two points.
-fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option<Vec<Point>> {
+fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64], work: &Work) -> Option<Vec<Point>> {
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
     let mut pts = vec![];
@@ -135,6 +145,10 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
     let mut dense = vec![*pts.first()?];
     for (i, (&a, &b)) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs).enumerate() {
         let k = (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB);
+        // Charged before the points are made; a subpath that outruns the stroke's allowance is dropped.
+        if !work.spend(k) {
+            return None;
+        }
         // The breaks the chord crosses, as parameters along it in order, go in among the even ones.
         let mut cuts: Vec<f64> = crossed(breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
         cuts.sort_by(f64::total_cmp);
@@ -151,6 +165,12 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option
         }
     }
     Some(dense)
+}
+
+/// [`densified`] with the settings a long straight chord needs, for the tests.
+#[cfg(test)]
+pub(crate) fn densified_for_test(sp: &SubPath, work: &Work) -> Option<Vec<Point>> {
+    densified(sp, 0.25, 1.5, &[], work)
 }
 
 /// The values of `breaks` (in order) strictly between `a` and `b`, either way round.
@@ -486,14 +506,17 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
 /// `width_scale` at every level rather than by the transform's own factor, the art of linked
 /// opacity masks included.
-fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale)?;
+fn affine_node(n: &Node, a: Affine, width_scale: f64, work: &Work) -> Option<Node> {
+    let mut out = prepared(n, width_scale, work)?;
     out.transform(a, false);
     Some(out)
 }
 
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
+fn prepared(n: &Node, width_scale: f64, work: &Work) -> Option<Node> {
+    if !work.spend(node_cost(n)) {
+        return None;
+    }
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
@@ -504,7 +527,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale, work)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
@@ -512,7 +535,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| prepared(art, width_scale));
+    map_mask(&mut out, |art| prepared(art, width_scale, work));
     Some(out)
 }
 
@@ -535,7 +558,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
         && t.is_straight(s_lo, s_hi)
         && let Some(a) = affine_fit(&f, b, flat_tol.max(1e-9))
     {
-        return affine_node(art, a, cross.abs());
+        return affine_node(art, a, cross.abs(), &t.work);
     }
     warp_node(
         art,
@@ -547,6 +570,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             source_origin: t.source_origin,
+            work: &t.work,
         },
     )
 }
@@ -582,6 +606,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             source_origin: t.source_origin,
+            work: &t.work,
         },
     )
 }
@@ -694,8 +719,12 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
     let (light, heavy) = a.width_range();
     let width = light.max(heavy);
     let cross = weight * width / 100.0;
-    let mut out = vec![];
+    let mut out = Budget::default();
     for t in tracks_at(bp, TRACK_TOL, origin) {
+        out.track(&t);
+        if out.full() {
+            break;
+        }
         let l = t.len();
         if l <= 1e-9 {
             continue;
@@ -715,12 +744,13 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &widen, &marks) {
-                out.push(n);
+            if out.full() {
+                break;
             }
+            out.take(art_on_run(&t, run, a, (&art, b), cross, &widen, &marks));
         }
     }
-    out
+    out.out
 }
 
 /// One of a scatter brush's values for the next copy: Fixed takes the first of `(a, b)`, Random a
@@ -776,6 +806,7 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();
     let mut out = Budget::default();
     for t in tracks(bp, TRACK_TOL) {
+        out.track(&t);
         if out.full() {
             break;
         }
@@ -810,6 +841,10 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             // Page rotation is counter-clockwise on screen (y-down), like the calligraphic angle.
             let base = if sc.rotation_relative_to_path { tg.y.atan2(tg.x) } else { 0.0 };
             let xf = Affine::translate(place.to_vec2()) * Affine::rotate(base - rot) * Affine::scale(size) * Affine::translate(-b.center().to_vec2());
+            // The copy is paid for before it is made, names and masks included.
+            if !reserve_copy(&t.work, &sc.art) {
+                break;
+            }
             let mut n = sc.art.clone();
             n.transform(xf, true);
             out.take(Some(n));
@@ -821,19 +856,21 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
     out.out
 }
 
-/// Anchors `n` and its children hold. Walked with a stack rather than by recursion, and a tree
-/// deeper or wider than [`MAX_WALK`] nodes is charged the whole budget rather than undercounted,
-/// so an art tile cannot buy room by nesting.
-fn anchors_of(n: &Node) -> usize {
-    let (mut total, mut seen) = (0usize, 0usize);
+/// Anchors `n` and its children hold, and what copying all of its nodes costs ([`node_cost`]).
+/// Walked with a stack rather than by recursion, and a tree deeper or wider than [`MAX_WALK`]
+/// nodes is charged everything rather than undercounted, so an art tile cannot buy room by nesting
+/// or by holding nodes with no anchors in them.
+fn tree_cost(n: &Node) -> (usize, usize) {
+    let (mut anchors, mut nodes, mut seen) = (0usize, 0usize, 0usize);
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         seen += 1;
         if seen > MAX_WALK {
-            return MAX_ANCHORS;
+            return (MAX_ANCHORS, MAX_ANCHORS);
         }
+        nodes = nodes.saturating_add(node_cost(n));
         if let NodeKind::Path { path, .. } = &n.kind {
-            total = total.saturating_add(path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
+            anchors = anchors.saturating_add(path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
         }
         if let Some(c) = n.children() {
             stack.extend(c.iter().map(Arc::as_ref));
@@ -842,7 +879,12 @@ fn anchors_of(n: &Node) -> usize {
             stack.push(&m.art);
         }
     }
-    total
+    (anchors, nodes)
+}
+
+#[cfg(test)]
+fn anchors_of(n: &Node) -> usize {
+    tree_cost(n).0
 }
 
 /// Brush output collected under [`MAX_ANCHORS`].
@@ -853,23 +895,48 @@ fn anchors_of(n: &Node) -> usize {
 struct Budget {
     out: Vec<Node>,
     anchors: usize,
+    /// The stroke's construction work, once a track has named it ([`Budget::track`]).
+    work: Option<Arc<Work>>,
 }
 
 impl Budget {
-    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing.
+    /// Count the construction work of `t`'s stroke as part of this budget.
+    fn track(&mut self, t: &Track) {
+        self.work = Some(Arc::clone(&t.work));
+    }
+
+    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing. A node
+    /// costs as much as four anchors, so art made of nodes without anchors is not free.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
             return;
         }
-        self.anchors = self.anchors.saturating_add(anchors_of(&n));
+        let (anchors, nodes) = tree_cost(&n);
+        self.anchors = self.anchors.saturating_add(anchors).saturating_add(nodes.saturating_mul(4));
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS
+        self.anchors >= MAX_ANCHORS || self.work.as_ref().is_some_and(|w| w.spent())
     }
+}
+
+/// `art` copied and moved by `xf`, if the stroke has the construction work left to copy it.
+fn placed_copy(work: &Work, art: &Node, xf: Affine) -> Option<Node> {
+    if !reserve_copy(work, art) {
+        return None;
+    }
+    let mut n = art.clone();
+    n.transform(xf, true);
+    Some(n)
+}
+
+/// Spend the construction work of copying all of `art` before it is cloned. `false` when the
+/// stroke has not that much left.
+fn reserve_copy(work: &Work, art: &Node) -> bool {
+    work.spend(tree_cost(art).1)
 }
 
 /// A tile placed on [s0, s1] of the track (stretched along, `cross` across).
@@ -1195,7 +1262,11 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin })
+        warp_node(
+            art,
+            f,
+            Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin, work: &t.work },
+        )
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1300,6 +1371,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
     let mut out = Budget::default();
     for t in tracks_at(bp, TRACK_TOL, origin) {
+        out.track(&t);
         if out.full() {
             break;
         }
@@ -1379,9 +1451,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let sides = b - a;
             let angle = sides.y.atan2(sides.x) - arms.y.atan2(arms.x);
             let xf = Affine::translate(t.verts[i].to_vec2()) * Affine::rotate(angle) * Affine::scale(kc) * Affine::translate(-bb.center().to_vec2());
-            let mut n = art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
+            out.take(placed_copy(&t.work, art, xf));
         }
         let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or(0.0, |t| t.unwrap_or(corner_half));
         // Runs between corners (closed tracks wrap past the end), with the corners they start and
@@ -1624,7 +1694,7 @@ mod tests {
         let f = |p: Point| t.map(along.at(p.x - x0), p.y - cy);
         let tol = tolerance(b.height().max(b.width()));
         let exact = traced(art, &f, 1000);
-        let chords: Vec<Point> = densified(art, tol, MAX_SEG, &[]).expect("the tile flattens").into_iter().map(f).collect();
+        let chords: Vec<Point> = densified(art, tol, MAX_SEG, &[], &Work::default()).expect("the tile flattens").into_iter().map(f).collect();
         let curves = traced(sp, &|p| p, 200);
         let (e_curves, e_chords) = (apart(&curves, &exact), apart(&chords, &exact));
         // Checked at eight points a piece, so a little room between them.
@@ -1650,7 +1720,7 @@ mod tests {
         let allowed: usize = path
             .subpaths
             .iter()
-            .filter_map(|sp| densified(sp, 0.25, 1.5, &[]))
+            .filter_map(|sp| densified(sp, 0.25, 1.5, &[], &Work::default()))
             .map(|dense| 1 + (FIT_CHECKS + 3) * (2 * dense.len() + FIT_DEPTH as usize + 1) + dense.len())
             .sum();
         let finite = |n: &Node| match &n.kind {
@@ -1675,7 +1745,7 @@ mod tests {
             let out = warp_node(
                 &tile,
                 &counted,
-                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO, work: &Work::default() },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
