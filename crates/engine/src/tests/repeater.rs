@@ -1469,13 +1469,14 @@ fn set_bounds_fits_the_outline_that_an_offset_effect_gives_the_resized_boundary(
 
 #[test]
 fn a_snap_after_a_whole_scale_scales_the_mask_repeater_whole_too() {
-    // Each case scales the rectangle to 12.3 points, and it snaps to 12. The source art of a Repeat scales
-    // whole, and so does an object that Transform Each reflects.
+    // Each case scales the rectangle to 12.3 points, and it snaps to 12. The source art of a Repeat and the
+    // art of a graph scale whole, and so does an object that Transform Each reflects.
     let cases = [
-        (true, "object.transform", json!({"matrix": [1.23, 0, 0, 1.23, 0, 0]})),
-        (false, "object.transformEach", json!({"scaleH": 123, "reflectX": true})),
+        ("repeat", "object.transform", json!({"matrix": [1.23, 0, 0, 1.23, 0, 0]})),
+        ("graph", "object.transform", json!({"matrix": [1.23, 0, 0, 1.23, 0, 0]})),
+        ("none", "object.transformEach", json!({"scaleH": 123, "reflectX": true})),
     ];
-    let mask_cells = |in_repeat: bool, command: &str, params: &Value, extent: bool| {
+    let mask_cells = |holder: &str, command: &str, params: &Value, extent: bool| {
         let mut s = session();
         let object = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
         s.execute("paint.setStroke", &json!({"ids": [object.0], "none": true})).unwrap();
@@ -1484,8 +1485,15 @@ fn a_snap_after_a_whole_scale_scales_the_mask_repeater_whole_too() {
         select(&mut s, &[object, repeater]);
         s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
         select(&mut s, &[object]);
-        if in_repeat {
+        if holder == "repeat" {
             s.execute("object.repeat.radial", &json!({})).unwrap();
+        } else if holder == "graph" {
+            let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+            s.edit("Mark as a graph", |doc, _| {
+                doc.node_mut(group).unwrap().extras_mut().graph = Some(Box::default());
+                Ok(())
+            })
+            .unwrap();
         }
         let mut params = params.clone();
         params["repeaterExtent"] = json!(extent);
@@ -1496,10 +1504,10 @@ fn a_snap_after_a_whole_scale_scales_the_mask_repeater_whole_too() {
         let RepeatKind::Repeater(grid) = &spec.kind else { panic!("The mask art must be a Repeater.") };
         (grid.extent_w, grid.extent_h)
     };
-    for (in_repeat, command, params) in cases {
-        let whole = mask_cells(in_repeat, command, &params, false);
-        assert!(whole.0 > 0.5, "{command}: {whole:?}");
-        assert_eq!(mask_cells(in_repeat, command, &params, true), whole, "{command}");
+    for (holder, command, params) in cases {
+        let whole = mask_cells(holder, command, &params, false);
+        assert!(whole.0 > 0.5, "{holder}, {command}: {whole:?}");
+        assert_eq!(mask_cells(holder, command, &params, true), whole, "{holder}, {command}");
     }
 }
 

@@ -636,7 +636,8 @@ pub struct Scaling {
     /// ([`crate::RepeatSpec::transform`]; General › Repeat › Resize Repeater Grids by Changing the
     /// Copy Count). Its cells keep their size and spacing, so more or fewer copies fit. The shapes it
     /// repeats and its own strokes and effects keep their size, and Fixed Tile Count fits the steps
-    /// to the new boundary.
+    /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
+    /// masks, scales whole.
     pub repeater_extent: bool,
 }
 

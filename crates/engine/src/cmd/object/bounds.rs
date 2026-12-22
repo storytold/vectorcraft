@@ -872,11 +872,12 @@ fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
 }
 
-/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone.
+/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone. A graph
+/// scales its art whole.
 fn holds_extent_grid(n: &vectorcraft_doc::Node, unclipped_only: bool) -> bool {
     use vectorcraft_doc::{NodeKind, RepeatKind};
 
-    if !n.visible {
+    if !n.visible || n.extras().graph.is_some() {
         return false;
     }
     match &n.kind {

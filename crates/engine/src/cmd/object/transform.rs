@@ -199,7 +199,8 @@ impl RepeaterExtentCheck {
 
 /// Reject a newly invalid layout in a Repeater that resizes by its boundary alone, or in a Repeater around it.
 /// Check the targets, their descendants, linked opacity masks and ancestors. The earlier document includes
-/// any copies made before the transform. Repeaters in the source art of another Repeat scale whole.
+/// any copies made before the transform. Repeaters in the source art of another Repeat, and in a graph,
+/// scale whole.
 fn check_repeater_extent(after: &Document, before: &Document, ids: &ExtentTargets, label: &str) -> Result<()> {
     // Each Repeater is matched with the one at the same place in the walk of `before`: a transform
     // keeps the tree, and ids inside mask art can repeat across copies.
@@ -236,16 +237,17 @@ fn check_containing_repeaters(after: &Document, before: &Document, ids: &[NodeId
 }
 
 /// Whether `node` is or holds a Repeater that resizes by its boundary alone. Mask art does not count:
-/// it adds nothing to the source of a Repeater around `node`.
+/// it adds nothing to the source of a Repeater around `node`. A graph scales its art whole.
 fn holds_extent_repeater(node: &Node) -> bool {
     match &node.kind {
+        _ if node.extras().graph.is_some() => false,
         NodeKind::Repeat(spec) => spec.is_extent_grid(),
         _ => node.children().into_iter().flatten().any(|child| holds_extent_repeater(child)),
     }
 }
 
 /// Walk the Grid Repeaters in the targets and their linked masks, including the masks of
-/// pixel-aligned compounds that hold a target. Skip the source art of each Repeat.
+/// pixel-aligned compounds that hold a target. Skip the source art of each Repeat, and graphs.
 fn extent_repeaters<'a>(doc: &'a Document, targets: &ExtentTargets) -> impl Iterator<Item = (NodeId, &'a vectorcraft_doc::RepeatSpec)> {
     let objects = targets.objects.iter().filter_map(|id| doc.node(*id));
     let masks = targets.compound_masks.iter().filter_map(|id| linked_mask_art(doc.node(*id)?));
@@ -288,6 +290,10 @@ pub(super) fn rebuild_extent_outlines(root: &mut Node) {
 fn walk_extent_repeaters(mut pending: Vec<&Node>) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
     std::iter::from_fn(move || {
         while let Some(node) = pending.pop() {
+            // A graph scales its art and masks whole.
+            if node.extras().graph.is_some() {
+                continue;
+            }
             if let Some(art) = linked_mask_art(node) {
                 pending.push(art);
             }

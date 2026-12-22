@@ -4644,6 +4644,28 @@ mod tests {
         assert_eq!(kept, plain, "a Template Repeater");
     }
 
+    /// A graph scales the Repeaters in its art and in the unlinked masks of its design copies whole,
+    /// as it draws both again together. The same group outside a graph resizes its Repeater's boundary.
+    #[test]
+    fn transforming_a_graph_scales_the_repeaters_in_its_art_and_masks_whole() {
+        let grid = |id| Node::new(NodeId(id), NodeKind::Repeat(repeater(false)));
+        let mut copy = (*sq(0.0, 0.0, 10.0)).clone();
+        copy.extras_mut().graph_design_art = true;
+        let mut mask = crate::node::OpacityMask::new(grid(3), true);
+        mask.linked = false;
+        copy.extras_mut().mask = Some(Box::new(mask));
+        let group = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(grid(5)), Arc::new(copy)], clip: false });
+        let scaled = |n: &Node, repeater_extent| {
+            let mut n = n.clone();
+            n.transform(Affine::scale_non_uniform(2.0, 1.0), crate::node::Scaling { repeater_extent, ..Default::default() });
+            n
+        };
+        let mut graph = group.clone();
+        graph.extras_mut().graph = Some(Box::default());
+        assert_eq!(scaled(&graph, true), scaled(&graph, false));
+        assert_ne!(scaled(&group, true), scaled(&group, false));
+    }
+
     #[test]
     fn transforming_a_random_repeater_scales_its_nested_grid_whole() {
         let mut outer = repeater(false);

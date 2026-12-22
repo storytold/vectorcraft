@@ -843,7 +843,10 @@ impl Node {
     }
 
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
+    /// A graph scales its art and masks whole, the Repeaters in them included.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
+        let whole = Scaling { repeater_extent: false, ..*sc };
+        let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.

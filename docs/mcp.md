@@ -11047,7 +11047,7 @@ and effects keep their size. Fixed Tile Count fits the steps to the new boundary
 nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Resizing a
 Repeater inside another Repeater is also refused if it would leave the outer one no source to repeat or take its
 layout past the work limit. Turns, skews and reflections transform the whole Repeater, as does any transform of another
-geometry or of a Template Repeater, and so do
+geometry or of a Template Repeater. Transforming a graph also scales the Repeaters in its art and masks whole, and so do
 `artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
 An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
 With `objects: false` no boundary resizes,
