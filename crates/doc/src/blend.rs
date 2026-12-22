@@ -4722,17 +4722,19 @@ pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> 
             let d = d.max(0.01);
             ((len / d).round() as i64 - 1).clamp(0, 1000) as usize
         }
-        BlendSpacing::SmoothColor => {
-            let bounds = a.visual_bounds().zip(b.visual_bounds());
-            match (color_distance(a, b), bounds) {
-                // Colors that differ by less than a thousandth of a step count as the same.
-                (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
-                (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
-                // Same colors, gradients and patterns: the distance between the objects.
-                (_, Some((ba, bb))) => spatial_steps(ba, bb),
-                (_, None) => 1,
-            }
-        }
+        BlendSpacing::SmoothColor => smooth_steps(a, b, color_distance(a, b)),
+    }
+}
+
+fn smooth_steps(a: &Node, b: &Node, distance: Option<f64>) -> usize {
+    let bounds = a.visual_bounds().zip(b.visual_bounds());
+    match (distance, bounds) {
+        // Colors that differ by less than a thousandth of a step count as the same.
+        (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
+        (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
+        // Same colors, gradients and patterns: the distance between the objects.
+        (_, Some((ba, bb))) => spatial_steps(ba, bb),
+        (_, None) => 1,
     }
 }
 
@@ -5569,23 +5571,22 @@ pub const MAX_BLEND_STEPS: usize = 100_000;
 
 /// The steps between each pair of keys, as the blend's spacing asks for them.
 fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> Vec<usize> {
-    if spec.plate_steps.len() == keys.len().saturating_sub(1) {
-        return spec.plate_steps.clone();
-    }
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
-            [a, b] => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
+            [a, b] => match spec.plate_color_distances.get(i) {
+                Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => smooth_steps(a, b, *distance),
+                _ => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
+            },
             _ => 0,
         })
         .collect()
 }
 
-/// Retain the composite's Smooth Color step requests before converting the keys into plate grays.
-/// Each plate still applies the ordinary nested-step budget when it generates intermediate art.
-pub fn retain_plate_steps(keys: &[Arc<Node>], spec: &mut BlendSpec) {
+/// Retain the composite's Smooth Color differences before turning the keys into plate grays.
+pub fn retain_plate_colors(keys: &[Arc<Node>], spec: &mut BlendSpec) {
     if matches!(spec.spacing, BlendSpacing::SmoothColor) {
-        spec.plate_steps = requested_steps(keys, spec, None);
+        spec.plate_color_distances = keys.iter().zip(keys.iter().skip(1)).map(|(a, b)| color_distance(a, b)).collect();
     }
 }
 
@@ -5594,11 +5595,11 @@ pub fn retain_plate_steps(keys: &[Arc<Node>], spec: &mut BlendSpec) {
 /// ([`Shape::Other`]), so Smooth Color between colors that differ makes no more than their color
 /// change asks for, whatever the copy's scale or rotation. By distance, a copy turned by Align to
 /// Path can measure its edges differently, so it counts as up to 1000.
-fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing) -> usize {
+fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing, retained: Option<Option<f64>>) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
         BlendSpacing::Distance(_) => 1000,
-        BlendSpacing::SmoothColor => match color_distance(a, b) {
+        BlendSpacing::SmoothColor => match retained.unwrap_or_else(|| color_distance(a, b)) {
             Some(d) if d * 255.0 > 1e-3 => level_steps(d) as usize,
             _ => 1000,
         },
@@ -6014,11 +6015,10 @@ impl StepCount {
     fn most(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> usize {
         let inside = self.nodes(keys, true);
         let stored = stored_matches(keys, spec);
-        let plate_steps = (spec.plate_steps.len() == keys.len().saturating_sub(1)).then_some(&spec.plate_steps);
         let pairs = keys.windows(2).enumerate().map(|(i, w)| match w {
             [a, b] => {
                 let cut = can_start_elsewhere(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
-                let count = plate_steps.map_or_else(|| most_steps(a, b, spec.spacing), |steps| steps[i]);
+                let count = most_steps(a, b, spec.spacing, spec.plate_color_distances.get(i).copied());
                 self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(count)
             }
             _ => 0,
@@ -13212,6 +13212,46 @@ mod tests {
         let outer = blend_of(inner(0.0), inner(500.0), BlendSpacing::Steps(200));
         let (keys, spec) = blend_parts(&outer).unwrap();
         assert_eq!(blend_steps(keys, spec), vec![99]);
+    }
+
+    #[test]
+    fn separated_nested_blends_use_the_placed_size_and_composite_budget() {
+        let cyan = Color::rgb8(0, 255, 255);
+        let key = |x: f64, size: f64, color: Color| smooth_key((x, 150.0), (size, size), Paint::solid(color), Paint::None, 0.0);
+        let inner = |x: f64, size: f64, end: Color| blend_of(key(x, size, cyan), key(x + size * 2.0, size, end), BlendSpacing::SmoothColor);
+        let separated = |mut inner: Node| {
+            let NodeKind::Blend { children, spec } = &mut inner.kind else { unreachable!() };
+            retain_plate_colors(children, spec);
+            for child in children {
+                Arc::make_mut(child).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            inner
+        };
+        let small = inner(0.0, 1.0, Color::WHITE);
+        let large = inner(500.0, 100.0, Color::WHITE);
+        let composite = blend_of(small.clone(), large.clone(), BlendSpacing::Steps(3));
+        let plate = blend_of(separated(small), separated(large), BlendSpacing::Steps(3));
+        let requested = |node: &Node| {
+            let (keys, spec) = blend_parts(node).unwrap();
+            blend_expand(keys, spec)
+                .iter()
+                .filter_map(|node| blend_parts(node))
+                .map(|(keys, spec)| blend_steps(keys, spec))
+                .collect::<Vec<_>>()
+        };
+        let expected = requested(&composite);
+        assert!(expected.iter().any(|steps| steps == &[254]));
+        assert_eq!(requested(&plate), expected);
+
+        let left = inner(0.0, 20.0, cyan);
+        let right = inner(500.0, 20.0, cyan);
+        let plate = blend_of(separated(left.clone()), separated(right.clone()), BlendSpacing::Steps(200));
+        let composite = blend_of(left, right, BlendSpacing::Steps(200));
+        let (keys, spec) = blend_parts(&composite).unwrap();
+        let expected = blend_steps(keys, spec);
+        assert!(expected[0] < 200);
+        let (keys, spec) = blend_parts(&plate).unwrap();
+        assert_eq!(blend_steps(keys, spec), expected);
     }
 
     /// A count is settled when moving the lengths by 0.01 pt and the colors by 0.001 can't change

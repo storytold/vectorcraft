@@ -468,7 +468,7 @@ impl<'a> Separator<'a> {
 /// Retain original paints for live blends and brush colorization before separating them.
 fn keep_brush_paints(node: &mut Node, blend_key: bool) {
     if let NodeKind::Blend { children, spec } = &mut node.kind {
-        vectorcraft_doc::blend::retain_plate_steps(children, spec);
+        vectorcraft_doc::blend::retain_plate_colors(children, spec);
     }
     // A plain key can supply its paint to a generated stroke that uses the other key's brush.
     let is_color_paint = |paint: &Paint| matches!(paint, Paint::Solid { .. } | Paint::Gradient(_));
