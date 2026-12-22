@@ -2958,11 +2958,10 @@ fn ai_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning() 
     assert_eq!(db.add_font(font), 1);
     let face = db.resolve("Facegap Sans", "Bold").unwrap().0;
     let own = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
-    let wider = |c: char| own(c) * 1.25;
     let note = format!("{}: FacegapSans-Bold (Facegap Sans Bold)", vectorcraft_text::OTHER_FACES_NOTE);
-    let cases: [(&str, &dyn Fn(char) -> f64, Option<&str>); 3] =
-        [("FacegapSans-Bold", &wider, Some("FacegapSans-Bold")), ("FacegapSans-Bold", &own, None), ("FacegapSansBold", &own, None)];
-    for (name, width, kept) in cases {
+    let cases = [("FacegapSans-Bold", 1.25, Some("FacegapSans-Bold")), ("FacegapSans-Bold", 1.0, None), ("FacegapSansBold", 1.0, None)];
+    for (name, scale, kept) in cases {
+        let width = |c| own(c) * scale;
         for (opts, page_width) in editing_copy_paths() {
             let case = format!("{name}, kept {kept:?}, page {page_width}, {:?}", opts.crop);
             let loaded = load_with("face.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
