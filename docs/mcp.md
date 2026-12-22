@@ -10891,13 +10891,17 @@ without changes for art it flattens or visible art it keeps. A hidden object it 
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
-reported. The rule is the same when only an object inside a group is selected.
+reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
+an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The art that the opacity masks of a placed file show counts toward it as well. When
-that does not fit, the command fails without changes: "Flatten Transparency: the opacity masks in a placed file make too
-many objects", or with the first message for a mask on art in a blend, envelope or repeat.
-The Repeats that `textToOutlines` replaces with placed copies have their own limit of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
+and repeats make too many objects". The art that the opacity masks of a placed file show counts toward it as well. The
+mask of an object at 0% opacity does not count. In EPS, PDF and print output that flattens transparency, only the masks of objects
+in the exported area count. When that art does not fit, the command fails without changes: "Flatten Transparency: the
+opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
+or repeat.
+The Repeats that `textToOutlines` replaces with placed copies have their own limit
+of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image

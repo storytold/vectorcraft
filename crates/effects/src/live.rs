@@ -424,7 +424,7 @@ mod tests {
             content.push(Arc::new(Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
             let mut masked = square(70, black()).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(envelope, false))));
 
-            let drawn = live::with_generation_budget(200, || crate::draw_mask_art(&doc, &mut masked, &mut 10_000, false));
+            let drawn = live::with_generation_budget(200, || crate::draw_mask_art(&doc, &mut masked, &mut 10_000, false, &|_| true));
 
             assert_eq!(drawn, fits, "{depth} clip groups");
             assert_eq!(live::is_live(&masked.extras().mask.as_ref().unwrap().art), !fits, "{depth} clip groups");

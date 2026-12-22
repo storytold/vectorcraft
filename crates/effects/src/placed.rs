@@ -64,7 +64,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     let mut art = Node::group(NodeId(0), vec![Arc::new(file.art())]);
     crate::group::members_as_drawn(Some(&host), &mut art);
     members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
-    masks_as_art(&host, &mut art, &drawn, nodes, (0, None));
+    masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
     art.children_mut()?.pop().map(Arc::unwrap_or_clone)
 }
@@ -76,9 +76,12 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// budget refuses art. → `false` then, and when a live object makes more objects than live evaluation
 /// takes: some of the masks still hold objects this leaves as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
-/// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
-/// paths without paint and effects, and of clipping paths without paint, stay as they are too.
-pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool) -> bool {
+/// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. An object at 0%
+/// opacity in a knockout group keeps its own mask as it is, but not the masks in it. The masks of
+/// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
+/// do the masks of the objects that `shown` turns down. It gets the object's place in `n`, as the
+/// index of a member at each level: copies in a repeat share their ids.
+pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
     }
@@ -87,10 +90,28 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
     let available = nodes.left();
     let refusals = vectorcraft_doc::live::generation_refusals();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    masks_as_art(doc, n, &drawn, &nodes, (0, Some(parent_knockout)));
+    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown }, (0, Some(parent_knockout)));
     *left -= available - nodes.left();
     !nodes.spent() && vectorcraft_doc::live::generation_refusals() == refusals
 }
+
+/// The object that [`masks_as_art`] looks at, and which objects it draws the masks of.
+struct MaskOwner<'a> {
+    /// The index of a member at each level from the art's root to the object.
+    place: Vec<usize>,
+    shown: &'a dyn Fn(&[usize]) -> bool,
+}
+
+impl MaskOwner<'_> {
+    /// The root of art whose masks are all drawn.
+    fn any() -> Self {
+        Self { place: vec![], shown: &|_| true }
+    }
+}
+
+/// The `knockout` of [`draws`] for the art of an opacity mask, whatever object it masks: mask art is
+/// drawn on its own, outside the knockout groups around the object.
+const IN_MASK: Option<bool> = Some(false);
 
 /// Whether `n` can draw. `knockout` tells whether the group around it is a knockout group, where an
 /// object at 0% opacity removes the art below it. A path needs paint or effects to draw. With `None`
@@ -103,6 +124,13 @@ fn draws(n: &Node, knockout: Option<bool>) -> bool {
             || n.appearance.items.iter().any(|i| crate::paints(i) || crate::draws_effects(n, i) && effects(i.effects()))
     };
     n.visible && knockout.is_none_or(|knockout| (n.opacity > 0.0 || knockout) && paints())
+}
+
+/// Whether the opacity mask of `n`, which [`draws`] with `knockout`, can change what shows. An object
+/// at 0% opacity in a knockout group removes the art below it by its shape without its mask, or, when
+/// its opacity and mask define that shape ([`Node::knockout_shape`]), removes nothing.
+fn shows_through_mask(n: &Node, knockout: Option<bool>) -> bool {
+    knockout.is_none() || n.opacity > 0.0
 }
 
 /// The `knockout` of [`draws`] for the member of `n` at an index. It is `None` where a member at 0%
@@ -118,20 +146,26 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
-/// [`draws`] keeps with `knockout`.
-fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, (depth, knockout): (usize, Option<bool>)) {
+/// [`draws`] keeps with `knockout` and `owner` shows.
+fn masks_as_art(
+    doc: &Document,
+    n: &mut Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    owner: &mut MaskOwner<'_>,
+    (depth, knockout): (usize, Option<bool>),
+) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
     if depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
         return;
     }
-    // Mask art is drawn on its own, outside the knockout groups around the object.
-    let in_mask = knockout.map(|_| false);
     let inside = member_knockout(n, knockout);
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+    let shows = shows_through_mask(n, knockout);
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
         crate::group::members_as_drawn(Some(doc), &mut art);
-        members_as_art(doc, &mut art, outline, nodes, &[], (0, in_mask));
-        masks_as_art(doc, &mut art, outline, nodes, (depth + 1, in_mask));
+        members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+        masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
         if let Some(mut art) = art.children_mut().and_then(Vec::pop) {
             if !mask.art.visible {
                 Arc::make_mut(&mut art).visible = false;
@@ -142,7 +176,9 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
     let clips = knockout.is_some() && n.clips();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
-            masks_as_art(doc, Arc::make_mut(c), outline, nodes, (depth, inside(i)));
+            owner.place.push(i);
+            masks_as_art(doc, Arc::make_mut(c), outline, nodes, owner, (depth, inside(i)));
+            owner.place.pop();
         }
     }
 }
@@ -225,8 +261,12 @@ fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let clips = knockout.is_some() && n.clips();
     let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
     draws(n, knockout)
-        && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.drawn_art(), knockout.map(|_| false)))
-            || n.children().into_iter().flatten().enumerate().any(member_changes))
+        && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
+}
+
+/// [`masks_change`] for the opacity mask of `n` alone.
+fn own_mask_changes(n: &Node, knockout: Option<bool>) -> bool {
+    shows_through_mask(n, knockout) && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.drawn_art(), IN_MASK))
 }
 
 /// Whether clipping path `n` paints something, which shows through its opacity mask. Without paint
@@ -242,7 +282,7 @@ fn mask_art_changes(n: &Node, knockout: Option<bool>) -> bool {
         && (matches!(n.kind, NodeKind::SymbolInstance { .. })
             || crate::has_geometry(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| crate::has_geometry(i.effects()))
-            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.drawn_art(), knockout.map(|_| false)))
+            || own_mask_changes(n, knockout)
             || n.children().into_iter().flatten().enumerate().any(|(i, c)| mask_art_changes(c, inside(i))))
 }
 
