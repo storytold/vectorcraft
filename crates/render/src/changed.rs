@@ -397,10 +397,13 @@ const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
 
 /// How far the strokes of `n` that are drawn wider at `px` points per output pixel
 /// ([`crate::renderer::min_display_width`]) can paint past its cull bounds, two output pixels
-/// included. 0 when none is drawn wider. An object whose reach cannot be measured counts for
-/// nothing. When the node budget runs out, keep the reach measured so far. Also whether the reach
-/// depends on the document's brushes, inline graphics or 9-slice scaling of character strokes,
-/// which can change while `n` stays the same.
+/// included. 0 when every stroke is known to be drawn at its own weight. A stroke that can be drawn
+/// at another weight (in an object with effects, live art, an inline graphic, a type path or a
+/// symbol instance that scales strokes, or with a brush) counts as drawn at half an output pixel,
+/// whatever its own weight. An object whose reach cannot be measured counts for nothing. When the
+/// node budget runs out, keep the reach measured so far. Also whether the reach depends on the
+/// document's brushes, inline graphics or 9-slice scaling of character strokes, which can change
+/// while `n` stays the same.
 pub(crate) fn widened_past_bounds(symbols: &SymbolBoxes, n: &Node, px: f64) -> (f64, bool) {
     fn past(n: &Node, symbols: &SymbolBoxes, known: &mut SymbolReach) -> f64 {
         if let Some(children) = members(n) {

@@ -119,12 +119,13 @@ fn sharp_corner(d: &mut Document, x: f64, width: f64) -> Node {
 }
 
 /// A stroke drawn wider than its weight keeps its whole miter in the art drawn offscreen: a group
-/// that blends with its backdrop, a masked object, an element of a knockout group, and an instance
-/// of a symbol.
+/// that blends with its backdrop, a masked object, an element of a knockout group, an instance of a
+/// symbol, a live object, an object with effects, and an element drawn once because of the knockout
+/// groups around it.
 #[test]
 fn a_miter_drawn_wider_than_its_stroke_is_whole_in_offscreen_art() {
     type Make = fn(&mut Document) -> Node;
-    let cases: [(&str, Make); 7] = [
+    let cases: [(&str, Make); 10] = [
         ("group", |d| {
             let mut n = sharp_corner(d, 50.0, 0.01);
             n.blend = Blend::Multiply;
@@ -174,6 +175,39 @@ fn a_miter_drawn_wider_than_its_stroke_is_whole_in_offscreen_art() {
                 vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
             n.blend = Blend::Multiply;
             group(d, vec![n], 0.5, Blend::Normal, false)
+        }),
+        ("live object", |d| {
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.blend = Blend::Multiply;
+            // One copy, in its source's place: another copy would widen the region.
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+            if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            let mut live = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            live.opacity = 0.5;
+            live
+        }),
+        ("group with an effect", |d| {
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.blend = Blend::Multiply;
+            let mut g = group(d, vec![n], 0.5, Blend::Normal, false);
+            // The shadow lies behind the art and adds nothing to its bounds.
+            let params = serde_json::json!({"x": 0, "y": 0, "blur": 0});
+            g.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            g
+        }),
+        ("deeply nested knockout element", |d| {
+            let n = sharp_corner(d, 50.0, 0.01);
+            // An element that holds a group counts as nesting. Nothing here blends, so only the
+            // element at half opacity is drawn offscreen.
+            let inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            let mut g = group(d, vec![inner], 0.5, Blend::Normal, false);
+            for _ in 0..=crate::group::MAX_KNOCKOUT_PASSES {
+                g = group(d, vec![g], 1.0, Blend::Normal, false);
+                g.knockout = Knockout::On;
+            }
+            g
         }),
     ];
     for (what, make) in cases {
