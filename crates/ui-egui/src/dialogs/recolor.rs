@@ -1773,9 +1773,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
             // keeps the model of the row's new colour (CMYK in a CMYK document, through its CMYK profile); inks or
             // Lab values the picker's fields answered stay as they are, in their own model.
-            let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
             let was = rows(&d.fields).get(row).and_then(to_color);
-            let in_model = exact.unwrap_or_else(|| was.map_or(picked, |was| in_row_model(was, picked)));
+            let in_model = exact.unwrap_or_else(|| in_row_model(was, [c.r, c.g, c.b]));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
             // picked from another swatch takes the row's swatch away.
             match d.picked_swatch.take().filter(|(r, _)| *r == row) {
@@ -2382,14 +2381,16 @@ fn hex_rgba(c: &Color) -> Rgba {
     Rgba::from_hex(&c.to_hex()).unwrap_or(Rgba::rgb(0, 0, 0))
 }
 
-/// `picked` in the color model of `was`, the new color of its row. A CMYK row takes the inks of the active CMYK profile,
-/// which the row shows its inks through.
-fn in_row_model(was: Color, picked: Color) -> Color {
-    if was.model() != Model::Cmyk {
-        return keep_model(was, picked);
-    }
+/// The color that shows as display sRGB `shown`, in the color model of `was`, the new color of its row (RGB for a row
+/// without one). A CMYK row takes the inks of the active CMYK profile, which the row shows its inks through.
+fn in_row_model(was: Option<Color>, shown: [f32; 3]) -> Color {
     let profiles = vectorcraft_color::cms::active();
-    profiles.convert(&picked, Model::Cmyk, profiles.settings().intent)
+    if was.is_some_and(|was| was.model() == Model::Cmyk) {
+        let [c, m, y, k] = profiles.srgb_to_cmyk(shown.map(|v| v.clamp(0.0, 1.0)), profiles.settings().intent);
+        return Color::Cmyk { c, m, y, k };
+    }
+    let picked = crate::screen_color::sampled(&profiles, shown);
+    was.map_or(picked, |was| keep_model(was, picked))
 }
 
 /// The new color of a row that has `was` once the hex field holds `typed`, a display color: in the row's color model, and
@@ -2400,7 +2401,7 @@ fn typed_hex(was: Color, typed: Rgba) -> Color {
     if hex_rgba(&was) == typed {
         was
     } else if was.model() == Model::Cmyk {
-        in_row_model(was, crate::screen_color::sampled(&vectorcraft_color::cms::active(), shown))
+        in_row_model(Some(was), shown)
     } else {
         was.showing(shown)
     }
