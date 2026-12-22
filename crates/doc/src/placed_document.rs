@@ -436,8 +436,9 @@ impl Document {
             for root in roots_mut(self) {
                 update(root, &doc, &designs);
             }
-            // The groups use the resources that were mounted, so they are the document's own.
+            // The groups use the resources and swatches that were mounted, so they are the document's own.
             self.placed_reads.mounted = Default::default();
+            self.placed_reads.private_swatches = Default::default();
         }
     }
 
@@ -1659,6 +1660,13 @@ mod tests {
         }
         assert!(host.swatch(own).is_none());
 
+        // The groups an older version gets link to the file's swatch, so it is not dropped.
+        let mut older = mounted.clone();
+        older.placed_as_groups();
+        older.drop_placed_resources();
+        assert_eq!(links(&older.layers[0]), relinked);
+        assert_eq!(older.swatch(own), Some(&spot(own, black)));
+
         *again.swatch_mut(own).unwrap() = spot(own, white);
         again.mount_placed_resources([p]);
         assert_eq!(again.swatch(own), Some(&spot(own, black)));
@@ -2010,6 +2018,11 @@ mod tests {
         let mut older = prepared.clone().into_owned();
         older.placed_as_groups();
         assert!(!older.has_placed());
+        // The groups use the resources, so they are not dropped with those only mounted.
+        older.drop_placed_resources();
+        let names: Vec<&str> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Star", "placed:doc1-1/Star", "placed:placed:doc1-1/inner/Star"]);
+        assert!(older.images.contains_key("placed:doc1-1/pic"));
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
