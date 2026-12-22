@@ -12091,10 +12091,53 @@ fn an_empty_point_does_not_import_a_joined_word_twice() {
 
 #[test]
 fn an_empty_point_does_not_hide_signs_or_punctuation_on_the_page() {
-    for drawn in ["20.14", "-2014", "2014%"] {
+    for drawn in ["20.14", "-2014", "2014%", "- 2014", "20 - 14"] {
         let r = word_beside_blank_point("\r", 1, drawn);
         let text = all_texts(&r.document);
         assert!(text.iter().any(|s| s == drawn), "{drawn}: {text:?}, {:?}", r.warnings);
+    }
+}
+
+/// A sign with spaces around it is counted with the same signs elsewhere in the page's type: one
+/// that a text object has doesn't stand for both.
+#[test]
+fn an_empty_point_does_not_hide_a_second_sign_on_the_page() {
+    let stories = [
+        ("-20\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0),
+        ("14\r", 0, (8182.6, 8180.0), (0.0, 0.0), 0.0),
+        ("\r", 0, (8200.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1) + &text_object(2))), &doc);
+    for (drawn, texts) in [("-20 14", &["-20", "14"][..]), ("-20 - 14", &["-20", "14", "-20 - 14"])] {
+        let page = format!("0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto ({drawn}) show");
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(all_texts(&r.document), texts, "{drawn}: {:?}", r.warnings);
+    }
+}
+
+/// A sign with spaces around it beside the letters and digits of one text object is that object's,
+/// spelled another way, also where the page draws another text object in the same piece: the blank
+/// one takes no copy. The object's one sign doesn't stand for two on the page.
+#[test]
+fn an_empty_point_takes_no_copy_of_type_the_page_spells_with_another_sign() {
+    let stories = [
+        ("+ 5555\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0),
+        ("77\r", 0, (8202.0, 8180.0), (0.0, 0.0), 0.0),
+        ("\r", 0, (8200.0, 8220.0), (0.0, 0.0), 0.0),
+    ];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1) + &text_object(2))), &doc);
+    for (drawn, texts) in [
+        ("(- 5555) show 60.5 61.5 moveto (77) show", &["+ 5555", "77"][..]),
+        ("(- 5555 77) show", &["+ 5555", "77"]),
+        ("(- 5555 - 77) show", &["+ 5555", "77", "- 5555 - 77"]),
+        // The "%" is beside "77", which has no sign.
+        ("(5555 77 %) show", &["+ 5555", "77", "5555 77 %"]),
+    ] {
+        let page = format!("0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto {drawn}");
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(all_texts(&r.document), texts, "{drawn}: {:?}", r.warnings);
     }
 }
 

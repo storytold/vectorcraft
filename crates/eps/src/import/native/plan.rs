@@ -275,8 +275,11 @@ pub(super) fn shows_made_words(infos: &[SlotInfo], made: &[Option<Made>]) -> boo
 /// The places in `shown` of the page's pieces with a word that no made type where they draw
 /// has by itself (two made text objects joined may spell it), and with more of a sign or mark
 /// than the made type there has: the "-" of "-2014" where "20" and "14" are made. [`spelling`] leaves
-/// those characters out of the word comparisons. Pieces with only signs or marks are missing if
-/// made type covers less than half of them. Pieces already kept aren't looked at.
+/// those characters out of the word comparisons. A sign or mark with spaces around it ("- 2014") is
+/// compared too, unless the made type spells it another way: one made text object has all the piece's
+/// letters and digits, or the word beside it and another mark that the piece doesn't have. Pieces with
+/// only signs or marks are missing if made type covers less than half of them. Pieces already kept
+/// aren't looked at.
 /// The second result says whether the check was left unfinished.
 fn words_with_unmade_marks(
     shown: &[Vec<Arc<Node>>],
@@ -338,42 +341,106 @@ fn words_with_unmade_marks(
             }
             continue;
         }
-        for word in word_pieces(&text).filter(|w| w.chars().any(|c| !c.is_alphanumeric())) {
-            let spelled = spelling(word);
-            if spelled.is_empty() {
-                continue;
-            }
-            let mut whole = false;
+        // Does one made text have all of `spelled`? `None` past the budget.
+        let in_one = |spelled: &str, budget: &mut usize| {
             for (_, text, _) in &near {
-                let Some(left) = budget.checked_sub(text.len().saturating_add(spelled.len()).max(1)) else { return (found, true) };
-                budget = left;
-                if text.contains(spelled.as_str()) {
-                    whole = true;
-                    break;
+                *budget = budget.checked_sub(text.len().saturating_add(spelled.len()).max(1))?;
+                if text.contains(spelled) {
+                    return Some(true);
                 }
             }
-            if whole {
-                continue;
-            }
-            let mut unmade = false;
-            for (c, mut left) in marks(word) {
+            Some(false)
+        };
+        // Which of `counts`' marks the made texts together don't have, and how many. `None` past the budget.
+        let not_made = |counts: BTreeMap<char, usize>, budget: &mut usize| {
+            let mut missing: BTreeMap<char, usize> = BTreeMap::new();
+            for (c, mut left) in counts {
                 for (_, _, has) in &near {
-                    let Some(remaining) = budget.checked_sub(1) else { return (found, true) };
-                    budget = remaining;
+                    *budget = budget.checked_sub(1)?;
                     left = left.saturating_sub(has.get(&c).copied().unwrap_or(0));
                     if left == 0 {
                         break;
                     }
                 }
                 if left > 0 {
-                    unmade = true;
-                    break;
+                    missing.insert(c, left);
                 }
             }
-            if unmade {
-                found.push((j, k));
+            Some(missing)
+        };
+        let mut unmade = false;
+        // The marks that stand apart from the letters and digits: the "-" of "- 2014".
+        let mut apart = std::collections::BTreeSet::new();
+        for word in word_pieces(&text).filter(|w| w.chars().any(|c| !c.is_alphanumeric())) {
+            let spelled = spelling(word);
+            if spelled.is_empty() {
+                apart.extend(word.chars());
+                continue;
+            }
+            let Some(whole) = in_one(&spelled, &mut budget) else { return (found, true) };
+            if whole {
+                continue;
+            }
+            let Some(missing) = not_made(marks(word), &mut budget) else { return (found, true) };
+            if !missing.is_empty() {
+                unmade = true;
                 break;
             }
+        }
+        // Those have no word to be looked for by: they are counted with the same marks elsewhere in
+        // the piece. The made type may spell them another way: one made text has all the piece's
+        // letters and digits, or the made texts with a word beside a missing one have as many marks
+        // that the piece doesn't (the page's "- 5555 USD" where "+ 5555" and "USD" are made).
+        if !unmade && !apart.is_empty() {
+            let mut drawn = marks(&text);
+            let counts = drawn.iter().filter(|(c, _)| apart.contains(c)).map(|(&c, &n)| (c, n)).collect();
+            let Some(missing) = not_made(counts, &mut budget) else { return (found, true) };
+            if !missing.is_empty() {
+                let Some(whole) = in_one(&spelling(&text), &mut budget) else { return (found, true) };
+                unmade = !whole;
+            }
+            if unmade {
+                let words: Vec<(&str, String)> = word_pieces(&text).map(|w| (w, spelling(w))).collect();
+                // The words beside a mark that is missing.
+                let mut beside = std::collections::BTreeSet::new();
+                for pair in words.windows(2) {
+                    for ((mark, none), (_, word)) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
+                        if none.is_empty() && !word.is_empty() && mark.chars().any(|c| missing.contains_key(&c)) {
+                            beside.insert(word.as_str());
+                        }
+                    }
+                }
+                let mut other = 0usize;
+                for (_, text, has) in &near {
+                    let mut holds = false;
+                    for word in &beside {
+                        let Some(left) = budget.checked_sub(text.len().saturating_add(word.len()).max(1)) else { return (found, true) };
+                        budget = left;
+                        if text.contains(word) {
+                            holds = true;
+                            break;
+                        }
+                    }
+                    if !holds {
+                        continue;
+                    }
+                    let Some(left) = budget.checked_sub(has.len()) else { return (found, true) };
+                    budget = left;
+                    // Marks that the piece draws too are taken from its count first.
+                    for (c, &n) in has {
+                        let same = drawn.get_mut(c).map_or(0, |left| {
+                            let same = n.min(*left);
+                            *left -= same;
+                            same
+                        });
+                        other = other.saturating_add(n - same);
+                    }
+                }
+                unmade = other < missing.values().sum();
+            }
+        }
+        if unmade {
+            found.push((j, k));
         }
     }
     (found, false)
