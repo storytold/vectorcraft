@@ -23356,7 +23356,10 @@ Tools:
   (`tool.options` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
   the document. With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
   of either tool's drag land within the snapping tolerance on the guides of live type, except Anchor Point, and the guide
-  shows during the drag.
+  shows during the drag. With Preferences › Smart Guides › Measure & Inspect › Show Curve Normals enabled
+  (`prefs.set` key `measureCurveNormals`), hold Shift over a curve to draw normals at equal Bézier parameter intervals,
+  Alt (Option) for the normal at the pointer, or both keys to see both. The lines extend to the centers of curvature
+  wherever the radius is finite. `measureCurveNormalDivisions` sets the number of Shift divisions from 2 to 1000.
 - **Parametric Shape Tool** (`parametricShape`): draws shapes that stay editable as numbers. A drag from the centre runs
   `addon.pathtools.shape.create`: the drag's length is the shape's size (height 2 × the distance, width in the last
   shape's proportions), its direction the rotation (Shift: 45° steps). While dragging, ↑/↓ change the kind's count or
