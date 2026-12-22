@@ -16948,7 +16948,9 @@ counts every hidden object. A PSD with `layers` and `hiddenLayers` counts the hi
 isn't counted; a live object such as a blend counts whole when any of it is on them. The note also counts the type that a hidden clipping path clips with, including type in live objects
 used as clipping paths, and hidden type in blend keys that the blend's steps draw. It counts the type of a pattern
 that a symbol instance's override or a drawn type path's own fill or stroke paints, and the type of a symbol that a
-visible 3D effect draws, an effect on a drawn type path included. Print counts the same kinds of type on the sheets it prints.
+visible 3D effect draws, an effect on a drawn type path included. A symbol on a 3D face that is not drawn is left out:
+a face turned away from the viewer, one the solid does not have, one on art with no paint, or any face of a wireframe.
+Print counts the same kinds of type on the sheets it prints.
 
 Batch exports (#1935):
 - **What:** `layers: [id…]` (each layer's art alone) or `selection: "one" | "each"` instead of artboards

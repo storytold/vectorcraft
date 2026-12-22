@@ -927,7 +927,7 @@ impl<'a> Printed<'a> {
         let type_path = type_path.iter().filter(|i| paints(i)).map(AppearanceItem::paint);
         let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(type_path).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
         let brushed = vectorcraft_brush::has_brush(n);
-        let graphics = shown_graphic_symbols(n);
+        let graphics = shown_graphic_symbols(self.d, n);
         if (mask.is_some() || !patterns.is_empty() || brushed || !graphics.is_empty()) && areas.is_none_or(|a| !open || self.meets(n, a)) {
             self.drawn_art(n, mask.map(|m| &*m.art), &patterns, brushed, &graphics);
         }
@@ -1243,29 +1243,16 @@ fn drawn_type_path_appearance(n: &Node) -> Option<&vectorcraft_doc::Appearance> 
     }
 }
 
-/// The symbols drawn by the shown 3D effects of `n` and of its type path.
-fn shown_graphic_symbols(n: &Node) -> Vec<String> {
-    let mut named = shown_appearance_graphic_symbols(&n.appearance);
-    if let Some(a) = drawn_type_path_appearance(n) {
-        named.extend(shown_appearance_graphic_symbols(a));
+/// The symbols that the shown 3D effects of `n` and of its type path draw on faces the viewer sees.
+fn shown_graphic_symbols(d: &Document, n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, shown_graphic_symbols};
+    let mut named = shown_graphic_symbols(d, n);
+    if drawn_type_path_appearance(n).is_some_and(|a| !appearance_graphic_symbols(a).is_empty())
+        && let Some(frame) = n.type_path_shape()
+    {
+        named.extend(shown_graphic_symbols(d, &frame));
     }
     named
-}
-
-/// The symbols drawn by visible 3D effects on the appearance and on its fills and strokes that paint.
-fn shown_appearance_graphic_symbols(a: &vectorcraft_doc::Appearance) -> Vec<String> {
-    let named = vectorcraft_render::effects::appearance_graphic_symbols(a);
-    let hidden = |e: &vectorcraft_doc::Effect| !e.visible;
-    if named.is_empty() || (!a.effects.iter().any(hidden) && a.items.iter().all(|i| paints(i) && !i.effects().iter().any(hidden))) {
-        return named;
-    }
-    let mut shown = a.clone();
-    shown.effects.retain(|e| e.visible);
-    shown.items.retain(paints);
-    for item in &mut shown.items {
-        item.effects_mut().retain(|e| e.visible);
-    }
-    vectorcraft_render::effects::appearance_graphic_symbols(&shown)
 }
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and

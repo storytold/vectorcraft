@@ -617,6 +617,86 @@ fn a_symbol_a_3d_effect_draws_warns_about_its_font_while_the_effect_shows() {
     assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})));
 }
 
+/// A symbol mapped to a face of a 3D object warns about the missing font of its type only when that
+/// face is drawn: it has to be turned toward the viewer, on art with paint and not on a wireframe.
+#[test]
+fn a_symbol_on_a_3d_face_that_is_not_drawn_does_not_warn_about_its_font() {
+    let mut s = session(200.0, 200.0, 1);
+    let t = missing_font_text(&mut s);
+    s.execute("symbol.new", &json!({"name": "Label", "ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let id = s.execute("path.create", &json!({"d": "M50 50L150 50L150 150L50 150Z"})).unwrap()["id"].as_u64().unwrap();
+    let mut warns = |effect: &str, extra: Value, painted: bool| {
+        let mut params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        s.edit("3D effect", |d, _| {
+            let mut a = if painted { vectorcraft_doc::Appearance::default_art() } else { vectorcraft_doc::Appearance::default() };
+            a.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: params.clone(), visible: true });
+            d.node_mut(vectorcraft_doc::NodeId(id)).unwrap().appearance = a.into();
+            Ok(())
+        })
+        .unwrap();
+        warns_of_missing_font(&mut s, json!({"format": "png"}))
+    };
+    let on = |face: &str| json!([{"symbol": "Label", "face": face}]);
+    let map = |surface: usize| json!([{"surface": surface, "symbol": "Label"}]);
+    let (extrude, inflate, classic) = ("threeD.extrude", "threeD.inflate", "threeD.classicExtrude");
+    // Each effect and its parameters, whether the art has paint, and whether the symbol is drawn.
+    let cases = [
+        (extrude, json!({"graphics": on("front")}), true, true),
+        (extrude, json!({"graphics": on("back")}), true, false),
+        (extrude, json!({"graphics": on("back"), "rotationY": 180.0}), true, true),
+        (extrude, json!({"graphics": on("front"), "rotationY": 180.0}), true, false),
+        (extrude, json!({"graphics": on("front"), "cap": false}), true, false),
+        (extrude, json!({"graphics": on("front"), "render": {"mode": "wireframe"}}), true, false),
+        (extrude, json!({"graphics": on("front")}), false, false),
+        (extrude, json!({"graphics": on("side")}), true, false),
+        (extrude, json!({"graphics": on("side"), "rotationY": 40.0}), true, true),
+        (inflate, json!({"graphics": on("front")}), true, true),
+        (inflate, json!({"graphics": on("back")}), true, false),
+        ("threeD.rotate", json!({"graphics": on("back")}), true, false),
+        ("threeD.revolve", json!({"graphics": on("front")}), true, true),
+        ("threeD.revolve", json!({"graphics": on("back")}), true, false),
+        (classic, json!({"mapArt": map(1)}), true, true),
+        (classic, json!({"mapArt": map(2)}), true, false),
+        (classic, json!({"mapArt": map(99)}), true, false),
+        (classic, json!({"mapArt": map(1), "surface": "wireframe"}), true, false),
+        ("threeD.classicRevolve", json!({"mapArt": map(1)}), true, true),
+    ];
+    for (effect, params, painted, drawn) in cases {
+        assert_eq!(warns(effect, params.clone(), painted), drawn, "{effect} {params} painted {painted}");
+    }
+}
+
+/// Map Art on the back of a 3D effect on the characters' own fill does not warn about its symbol's
+/// font when the type also has a painted frame; on the front it does.
+#[test]
+fn map_art_on_a_type_fill_warns_only_on_a_face_that_is_drawn() {
+    let mut s = session(200.0, 200.0, 1);
+    let t = missing_font_text(&mut s);
+    s.execute("symbol.new", &json!({"name": "Label", "ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let id =
+        s.execute("text.create", &json!({"x": 50, "y": 50, "text": "Body", "area": {"width": 100, "height": 100}})).unwrap()["id"].as_u64().unwrap();
+    for (surface, drawn) in [(1, true), (2, false)] {
+        s.edit("3D effect", |d, _| {
+            let n = d.node_mut(vectorcraft_doc::NodeId(id)).unwrap();
+            let mut a = vectorcraft_doc::Appearance::default_art();
+            a.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+                id: "threeD.classicExtrude".into(),
+                params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "mapArt": [{"surface": surface, "symbol": "Label"}]}),
+                visible: true,
+            });
+            n.appearance = a.into();
+            let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warns_of_missing_font(&mut s, json!({"format": "png"})), drawn, "surface {surface}");
+    }
+}
+
 /// A symbol mapped to a 3D effect on an area text frame warns about its font while the effect shows.
 #[test]
 fn a_symbol_a_type_path_3d_effect_draws_warns_about_its_font() {
