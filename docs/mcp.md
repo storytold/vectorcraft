@@ -7852,12 +7852,15 @@ already walks Image Trace. Short agent entry points:
   samples of a stroke add up (two samples at the center at intensity 5 apply it in full). The style's fill
   takes the place of the instance's stain. With `alt` and without `shift`, `userDefined` and `random` take the style
   off the same way, by the brush's strength, and remove its fill when its amount reaches 0; an instance whose fill is
-  not the style's (a stain) is left as it is. The style tool needs a `style` whose graphic style has a fill, except
+  not the style's (a stain) is left as it is. An instance whose top fill is visible and already has the stain's or
+  the style's paint only changes that fill's amount and keeps the fills under it; otherwise the new fill replaces
+  every fill. The style tool needs a `style` whose graphic style has a fill, except
   with `average` and no `shift`: without one (or with `null`), or with a style without a fill, the stroke is an error
   and changes nothing. A name the document has no graphic style for is an error with every method. [The help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/use-symbolism-tools-and-symbol-sets.html)
   has the style chosen in the Graphic Styles panel before the Styler is used. The Symbol Styler and the
-  Symbol Sprayer (its User Defined Style) send the style last clicked into the Graphic Styles panel's selection, and
-  no style once the panel has none selected. The desktop app starts with no style for either tool, as the panel starts
+  Symbol Sprayer (its User Defined Style) send the lead of the Graphic Styles panel's selection, and no style once
+  the panel has none selected. The lead is the style last clicked into the selection, or the last one that Duplicate
+  Graphic Style or Select All Unused selects. The desktop app starts with no style for either tool, as the panel starts
   with none selected. `tool.setOption` on a symbolism tool refuses a `method` or
   Symbol Sprayer option that is not one of its names, a non-number `diameter`, `intensity` or `density`, a
   `diameter` outside 2..2000 or an `intensity` or `density` outside 1..10, a non-boolean switch, and a `symbol` or

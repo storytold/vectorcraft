@@ -474,10 +474,12 @@ fn selected(app: &VectorcraftApp) -> Vec<String> {
     st.doc.graphic_styles.iter().filter(|g| app.ui.graphic_styles_panel.selection.contains(&g.name)).map(|g| g.name.clone()).collect()
 }
 
-/// Select `names` in the panel; the last is the lead.
+/// Select `names` in the panel; the last is the lead, which the symbolism tools take
+/// ([`follow_symbolism_style`]).
 fn select(app: &mut VectorcraftApp, names: Vec<String>) {
     let lead = names.last().cloned();
-    app.ui.graphic_styles_panel.selection = Selection::new(names, lead.clone(), lead);
+    let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, Selection::new(names, lead.clone(), lead));
+    follow_symbolism_style(app, &before);
 }
 
 /// The styles a command on `key` acts on: the selection when `key` is one of them, else `key` alone.
@@ -1904,6 +1906,10 @@ mod tests {
         assert_eq!(style(&app), json!(n[1]), "a selection without a lead keeps the style");
         follow(&mut app, Selection::new(Vec::<String>::new(), None, None));
         assert_eq!(style(&app), Value::Null, "no style selected, no style");
+        // The panel menu's commands change the selection outside the panel's own list.
+        duplicate(&mut app, &n[1..2]);
+        assert_eq!(selected(&app), [format!("{} copy", n[1])]);
+        assert_eq!(style(&app), json!(format!("{} copy", n[1])), "the highlighted copy");
     }
 
     /// At start the panel has no style selected, so the style the last session saved is not restored: the Symbol

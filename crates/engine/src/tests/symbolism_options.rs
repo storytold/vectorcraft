@@ -1052,6 +1052,67 @@ fn alt_with_the_styler_reduces_the_style_gradually() {
     assert!(state(&s) == before);
 }
 
+/// A stroke that changes the amount of the instance's top fill leaves the fills under it as they
+/// are, and Alt takes off only that fill at 0.
+#[test]
+fn the_styler_keeps_the_fills_under_the_style() {
+    let mut s = session();
+    let a = stained_dot(&mut s);
+    let stain = fills(&s, a);
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    s.active_mut()
+        .unwrap()
+        .doc
+        .node_mut(a)
+        .unwrap()
+        .appearance
+        .items
+        .push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(sunshine.clone())));
+    let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
+    let with = |amount: f32| [stain.clone(), vec![(sunshine.clone(), amount)]].concat();
+    adjust(&mut s, p(true));
+    assert_eq!(fills(&s, a), with(0.5));
+    adjust(&mut s, p(false));
+    assert_eq!(fills(&s, a), with(1.0));
+    adjust(&mut s, p(true));
+    adjust(&mut s, p(true));
+    assert_eq!(fills(&s, a), stain);
+    // The samples of one Alt stroke after the one that takes the top fill off leave the fills under
+    // it, whether they have the same paint or another.
+    let red = stain[0].0.clone();
+    let items = |fills: &[&vectorcraft_color::Paint]| -> Vec<_> {
+        fills.iter().map(|p| vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new((*p).clone()))).collect()
+    };
+    for (tool, top, under) in [("style", &sunshine, &sunshine), ("stain", &red, &sunshine)] {
+        s.active_mut().unwrap().doc.node_mut(a).unwrap().appearance.items = items(&[under, top]);
+        let points = vec![[100, 150]; 20];
+        adjust(
+            &mut s,
+            json!({"tool": tool, "points": points, "radius": 10, "intensity": 10, "style": "Sunshine", "color": "#ff0000", "alt": true}),
+        );
+        assert_eq!(fills(&s, a), [(under.clone(), 1.0)], "{tool}");
+    }
+}
+
+/// A hidden fill with the style's paint shows nothing: Alt leaves it, and a stroke puts a visible
+/// fill in its place.
+#[test]
+fn the_styler_replaces_a_hidden_fill_with_the_styles_paint() {
+    let mut s = session();
+    let a = dot(&mut s, 100.0, 150.0);
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    let mut hidden = vectorcraft_doc::FillLayer::new(sunshine.clone());
+    hidden.visible = false;
+    s.active_mut().unwrap().doc.node_mut(a).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(hidden)];
+    let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
+    let before = state(&s);
+    assert_eq!(adjust(&mut s, p(true))["count"], 0);
+    assert!(state(&s) == before);
+    adjust(&mut s, p(false));
+    assert_eq!(fills(&s, a), [(sunshine, 0.5)]);
+    assert!(node(&s, a).appearance.fill().unwrap().visible);
+}
+
 /// A sprayed instance's Average stain is the stain of the nearest instance whose stain shows: one
 /// at no opacity is passed over and counts as no stain in the mean amount.
 #[test]

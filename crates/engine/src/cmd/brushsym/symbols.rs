@@ -1294,6 +1294,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     // No undo step when no instance changes (none under the brush, or Average with each at the mean).
     let count = crate::cmd::colorcmds::edit_if_changed(s, label, |orig, d| {
         let mut touched = std::collections::BTreeSet::new();
+        // The instances whose top fill this stroke took off: Alt leaves the fills under it alone.
+        let mut taken_off = std::collections::BTreeSet::new();
         let mut sides = Sides::new();
         for (j, (q, pressure)) in pts.iter().enumerate() {
             let delta = j.checked_sub(1).and_then(|i| pts.get(i)).map_or(Vec2::ZERO, |(prev, _)| *q - *prev);
@@ -1419,7 +1421,10 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                             }
                             None => {
                                 let Some(paint) = paint else { continue };
-                                let top = n.appearance.fill().filter(|f| f.paint == paint).map(|f| f.opacity);
+                                if alt && taken_off.contains(id) {
+                                    continue;
+                                }
+                                let top = n.appearance.fill().filter(|f| f.visible && f.paint == paint).map(|f| f.opacity);
                                 // Alt with the Styler takes off only the style: an instance whose fill
                                 // is another paint (a stain) keeps it.
                                 if tool == "style" && alt && top.is_none() {
@@ -1437,11 +1442,23 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                                 (paint, if alt { cur - step } else { cur + step })
                             }
                         };
-                        n.appearance.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
-                        if o > 0.0 {
-                            let mut f = FillLayer::new(paint);
-                            f.opacity = o.min(1.0);
-                            n.appearance.items.insert(0, AppearanceItem::Fill(f));
+                        // A visible top fill that already has the paint only changes its amount, and
+                        // is taken off alone at 0. Otherwise the paint replaces every fill.
+                        let top = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+                        if let Some(at) = top.filter(|_| n.appearance.fill().is_some_and(|f| f.visible && f.paint == paint)) {
+                            if o <= 0.0 {
+                                n.appearance.items.remove(at);
+                                taken_off.insert(*id);
+                            } else if let Some(AppearanceItem::Fill(f)) = n.appearance.items.get_mut(at) {
+                                f.opacity = o.min(1.0);
+                            }
+                        } else {
+                            n.appearance.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
+                            if o > 0.0 {
+                                let mut f = FillLayer::new(paint);
+                                f.opacity = o.min(1.0);
+                                n.appearance.items.insert(0, AppearanceItem::Fill(f));
+                            }
                         }
                     }
                     _ => {
