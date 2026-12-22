@@ -1610,7 +1610,8 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
-/// from there) as a new untitled document. SVG sizing follows the File Handling preference.
+/// from there) as a new untitled document. New art starts with that document's default look, as in
+/// a document File › New makes. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
     let opts = LoadOptions {
         svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
@@ -1627,7 +1628,9 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     clear_resolved_link_warnings(&mut loaded);
-    open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
+    let opened = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    crate::cmd::newart::reset(s);
+    Ok(opened)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
