@@ -14938,6 +14938,9 @@ the view), `panWithSpaceWithoutClick` (off by default: hold Space and drag to pa
 `showToolCards` (off by default: with `showToolTips` on, resting the pointer on a tool button shows a card with what
 the tool does and the keys its hint-bar text lists, for the tools that have a description; a press, drag, key,
 modifier key, scroll or pinch puts the card away),
+`searchFindsSettings` (off by default: Help › Search Commands… also lists settings of the Preferences pages,
+main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window; a search
+lists each window or Preferences page once, as the window itself or as the setting that matches best),
 `anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
 nearest point a click could cut is highlighted even while the pointer is not on it), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
 default: in View › Pixel Preview at 600% zoom and above, a line at every document pixel over the art),
