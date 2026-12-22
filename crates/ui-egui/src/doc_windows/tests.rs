@@ -156,6 +156,32 @@ fn tab_drawn(shapes: &[Shape], title: &str) -> bool {
 }
 
 #[test]
+fn tab_menu_closes_the_displayed_docked_view_while_a_floating_view_is_current() {
+    let mut app = app_with(2);
+    let floating = app.session.documents()[1].uid;
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    assert_eq!(current(&app), Some((1, 1)));
+    let displayed = tab_window(&app).unwrap();
+    crate::chrome::TabCommand::Close(displayed).run(&mut app);
+
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.documents()[0].uid, floating);
+    assert_eq!(floating_windows(&app), [(0, 1)]);
+}
+
+#[test]
+fn tab_menu_consolidates_every_floating_view() {
+    let mut app = app_with(3);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    app.run("window.arrange.floatInWindow", json!({"index": 2})).unwrap();
+    assert_eq!(floating_windows(&app), [(1, 1), (2, 1)]);
+    crate::chrome::TabCommand::Consolidate.run(&mut app);
+
+    assert!(floating_windows(&app).is_empty());
+    assert_eq!(docked(&app), [0, 1, 2]);
+}
+
+#[test]
 fn float_in_window_moves_the_current_document_out_of_the_tabs() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();
