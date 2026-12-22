@@ -20717,10 +20717,13 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 ## Retype panel
 
-`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text. It compares each selected path
+`type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches. When two versions of a font are loaded,
+compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
+matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
+When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
@@ -20728,11 +20731,11 @@ name. `count` is a whole number from 1 to 96 (default 10); any other value is an
 font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
 `truncated` is true when shapes past the limits of `type.retype` were left out. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
-listed. The command does not change the document and records no undo step. With no path or compound path selected it
-is an error. `type.retypeFonts` also compares the installed fonts that are not
+listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
+is an error. For outlines, `type.retypeFonts` also compares the installed fonts that are not
 loaded yet, as described under Retype installed fonts, and reads every installed file within those limits, so one
 search can read up to 2 GiB; the fonts that match are loaded and ranked with the others while the list holds fewer
-than 96 fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
+than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 
