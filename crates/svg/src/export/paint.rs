@@ -3,9 +3,9 @@ use std::borrow::Cow;
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
-    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, LineCap, LineJoin,
-    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
-    base64_encode, blend_css, css, fmt_num, stroke, xml_escape,
+    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
+    LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
+    blend_css, css, fmt_num, stroke,
 };
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
@@ -48,22 +48,6 @@ pub(super) enum StrokePlan {
         /// The placed centerline when a scaled symbol needs its own stroke geometry.
         placed: Option<BezPath>,
     },
-}
-
-/// Visit `n` and the descendants the writer draws ([`Writer::node_body`]): a hidden layer or object
-/// and what it holds only with `hidden` (SVG Options › hidden layers kept), and a template layer's
-/// art never.
-fn walk_drawn<'a>(n: &'a Node, hidden: bool, f: &mut impl FnMut(&'a Node)) {
-    if !(n.visible || hidden) {
-        return;
-    }
-    f(n);
-    if matches!(n.kind, NodeKind::Layer { template: true, .. }) {
-        return;
-    }
-    for c in n.children().into_iter().flatten() {
-        walk_drawn(c, hidden, f);
-    }
 }
 
 type SourceInkList = std::sync::Arc<Vec<(Color, Option<String>)>>;
@@ -149,20 +133,6 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn count_colorized_images(&mut self, art: &Node) {
-        walk_drawn(art, self.opts.hidden_layers, &mut |n| {
-            let NodeKind::Image(im) = &n.kind else { return };
-            let Some(Paint::Solid { color, .. }) = n.extras().colorize.as_deref() else { return };
-            let shown = self.doc.shown_image(n, im);
-            let im = &*shown;
-            if self.doc.image_blob(im).is_none_or(|blob| blob.gray_source().is_none()) {
-                return;
-            }
-            let key = self.colorized_key(im, *color, n.colorize_opaque());
-            *self.colorized_counts.entry(key).or_default() += 1;
-        });
-    }
-
     fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let source = opaque.then(|| match color {
@@ -183,8 +153,9 @@ impl Writer<'_> {
         let opaque = n.colorize_opaque();
         let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let (href, bilevel) = if let Some(href) = self.colorized_hrefs.get(&key) {
-            href.clone()
+        // An image with pixels of its own (a glyph's art) has a key that names no image of the document.
+        let (image, bilevel) = if let Some(made) = self.colorized.get(&key).filter(|_| im.pixels.is_none()) {
+            made.clone()
         } else {
             // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
             let read = if opaque { blob.darkness_and_alpha() } else { blob.coverage().map(|(w, h, cover)| (w, h, cover, None)) };
@@ -229,8 +200,11 @@ impl Writer<'_> {
                 return;
             };
             let href = self.blob_href(&ImageBlob::png(png));
-            self.colorized_hrefs.insert(key.clone(), (href.clone(), bilevel));
-            (href, bilevel)
+            let image = self.image_tag(href, &im.width.to_string(), &im.height.to_string());
+            if im.pixels.is_none() {
+                self.colorized.insert(key, (image.clone(), bilevel));
+            }
+            (image, bilevel)
         };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
@@ -239,26 +213,7 @@ impl Writer<'_> {
         if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
             self.warn("SVG colorizes a linked image using its saved preview");
         }
-        let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
-            if let Some(id) = self.shared_colorized.get(&key) {
-                Some(id.clone())
-            } else {
-                let id = self.fresh_id("colorize-image");
-                self.def(
-                    0,
-                    &format!(
-                        "<image id=\"{id}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                        im.width,
-                        im.height,
-                        xml_escape(&href)
-                    ),
-                );
-                self.shared_colorized.insert(key, id.clone());
-                Some(id)
-            }
-        } else {
-            None
-        };
+        let ImageTag { name, size, aspect, href } = image;
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
         // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
@@ -271,36 +226,17 @@ impl Writer<'_> {
             let mut props = css::transparency(n);
             props.extend(hard);
             let outer = self.attrs(&props);
-            if let Some(shared) = shared {
-                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{pixelated} xlink:href=\"#{shared}\"/>"));
-            } else {
-                self.line(&format!(
-                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{pixelated} xlink:href=\"{}\"/>",
-                    im.width, im.height, xml_escape(&href)
-                ));
-            }
+            self.line(&format!("<{name}{id}{size} transform=\"{transform}\"{aspect}{outer}{pixelated} xlink:href=\"{href}\"/>"));
             return;
         }
         let outer = self.attrs(&css::transparency(n));
         let sampling = format!("{}{pixelated}", self.attrs(&hard));
         let mask = self.fresh_id("colorize-mask");
-        let size = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
-        let b = (self.xf * im.xf).transform_rect_bbox(size).inflate(1.0, 1.0);
+        let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+        let b = (self.xf * im.xf).transform_rect_bbox(pixels).inflate(1.0, 1.0);
         let (x, y, w, h) = (self.num(b.x0), self.num(b.y0), self.num(b.width()), self.num(b.height()));
         self.def(1, &format!("<mask id=\"{mask}\" {MASK} mask-type=\"alpha\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\">"));
-        if let Some(shared) = shared {
-            self.def(2, &format!("<use transform=\"{transform}\"{sampling} xlink:href=\"#{shared}\"/>"));
-        } else {
-            self.def(
-                2,
-                &format!(
-                    "<image width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{sampling} xlink:href=\"{}\"/>",
-                    im.width,
-                    im.height,
-                    xml_escape(&href)
-                ),
-            );
-        }
+        self.def(2, &format!("<{name}{size} transform=\"{transform}\"{aspect}{sampling} xlink:href=\"{href}\"/>"));
         self.def(1, "</mask>");
         self.line(&format!("<g{id} mask=\"url(#{mask})\"{outer}>"));
         self.depth += 1;
@@ -317,63 +253,34 @@ impl Writer<'_> {
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
         if let Some(link) = self.external_image_link(im) {
-            if let Some(observe) = self.observe_image {
-                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
-            }
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        Some(self.blob_href(&web_image(blob)))
+    }
+
+    /// Report that image object `im` is written: each object that shows it, also those that share
+    /// one `<image>`.
+    pub(super) fn note_image(&self, im: &vectorcraft_doc::ImageObject) {
+        if let Some(link) = self.external_image_link(im) {
+            if let Some(observe) = self.observe_image {
+                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
+            }
+            return;
+        }
+        let Some(blob) = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()) else { return };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
-        Some(self.blob_href(&web_image(blob)))
     }
 
-    fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
+    /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
+    /// are missing. `None` when the file holds its pixels.
+    pub(super) fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
         external.then_some(link)
-    }
-
-    pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
-        let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
-        (im.key.clone(), im.width, im.height, link)
-    }
-
-    /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
-    /// once; each piece then draws them with `<use>`.
-    pub(super) fn share_images(&mut self, art: &Node) {
-        self.count_colorized_images(art);
-        // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
-        walk_drawn(art, self.opts.hidden_layers, &mut |c| {
-            if let NodeKind::Image(im) = &c.kind {
-                let shown = self.doc.shown_image(c, im);
-                let im = &*shown;
-                if matches!(c.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
-                    && self.doc.image_blob(im).is_none_or(|b| b.gray_source().is_some())
-                {
-                    return;
-                }
-                seen.entry(self.shared_image_key(im)).or_insert_with(|| (0, im.clone())).0 += 1;
-            }
-        });
-        let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
-        repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, (_, im)) in repeated {
-            let Some(href) = self.image_href(&im) else { continue };
-            let id = self.fresh_id("image");
-            let (width, height) = (im.width, im.height);
-            self.def(
-                0,
-                &format!(
-                    "<image id=\"{id}\" width=\"{width}\" height=\"{height}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                    xml_escape(&href)
-                ),
-            );
-            self.shared_images.insert(key, id);
-        }
     }
 
     /// A fill or stroke value. Gradients resolve unset geometry against `bounds` (the space
@@ -828,10 +735,8 @@ impl Writer<'_> {
             Some(href) => {
                 let (x, y, w, h) = (self.num(cover.x0), self.num(cover.y0), self.num(cover.width()), self.num(cover.height()));
                 let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-                self.line(&format!(
-                    "<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                    xml_escape(&href)
-                ));
+                let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
+                self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{aspect} xlink:href=\"{href}\"/>"));
             }
             None => match quadrants {
                 Some(quadrants) => {
@@ -908,9 +813,9 @@ impl Writer<'_> {
         }
         self.filter_context.note_filter_dependent_art();
         if self.filter_context.active {
-            let geometry = self.contour_rect_attrs(bounds);
+            let [x, y, w, h, tr] = self.contour_rect(bounds);
             let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
-            self.line(&format!("<rect{geometry}{attrs} pointer-events=\"none\"/>"));
+            self.line(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} pointer-events=\"none\"/>"));
         }
     }
 
@@ -928,10 +833,11 @@ impl Writer<'_> {
         self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
     }
 
-    fn contour_rect_attrs(&self, bounds: Rect) -> String {
-        let (x, y, w, h) = (self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()));
+    /// The values of the `x`, `y`, `width` and `height` of a contour gradient's `bounds`, and its
+    /// `transform` attribute (nothing for the identity).
+    fn contour_rect(&self, bounds: Rect) -> [String; 5] {
         let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-        format!(" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}")
+        [self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()), tr]
     }
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
@@ -956,9 +862,10 @@ impl Writer<'_> {
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
-        let geometry = self.contour_rect_attrs(raster.bounds);
+        let [x, y, w, h, tr] = self.contour_rect(raster.bounds);
+        let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
-        self.line(&format!("<image{geometry}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>", xml_escape(&href)));
+        self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{attrs}{aspect} xlink:href=\"{href}\"/>"));
         Some(())
     }
 

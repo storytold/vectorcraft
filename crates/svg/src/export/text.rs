@@ -1,8 +1,8 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
-    Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
-    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
-    font_descriptor, xml_escape,
+    Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag, Justify, Node,
+    NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string,
+    fmt_num, font_descriptor,
 };
 
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
@@ -251,12 +251,8 @@ impl Writer<'_> {
                     let image_xf = xf * to_text;
                     let m = if scale.is_some() { super::paint::exact_matrix(image_xf) } else { self.matrix(image_xf) };
                     let href = self.blob_href(&image.blob);
-                    self.line(&format!(
-                        "<image width=\"{}\" height=\"{}\" transform=\"{m}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                        image.width,
-                        image.height,
-                        xml_escape(&href)
-                    ));
+                    let ImageTag { name, size, aspect, href } = self.image_tag(href, &image.width.to_string(), &image.height.to_string());
+                    self.line(&format!("<{name}{size} transform=\"{m}\"{aspect} xlink:href=\"{href}\"/>"));
                 }
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
                     self.node(&art);
