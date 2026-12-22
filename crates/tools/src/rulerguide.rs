@@ -158,6 +158,9 @@ impl GuideSnap {
         if cx.snap_to_grid {
             return cx.snap_grid_axis(v);
         }
+        if !cx.smart_guides && !cx.snap_to_point {
+            return v;
+        }
         let Some((t, tol)) = &self.targets else { return v };
         let (at, snapped) = t.of(cx).snap_guide(vertical, v, cx.tol(*tol));
         self.snapped = snapped;

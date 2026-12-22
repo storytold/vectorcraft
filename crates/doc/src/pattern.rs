@@ -593,8 +593,8 @@ pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
 }
 
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
-/// everything inside it, and the art stays where it is. A generated art object keeps the move, so
-/// its art drawn again has its tiles moved too.
+/// everything inside it, the art of a linked opacity mask included, and the art stays where it is.
+/// A generated art object keeps the move, so its art drawn again has its tiles moved too.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     transform_pattern_paints(n, m);
     if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
@@ -602,6 +602,11 @@ pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     }
     for c in n.children_mut().into_iter().flatten() {
         transform_patterns_only(Arc::make_mut(c), m);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && mask.linked
+    {
+        transform_patterns_only(Arc::make_mut(&mut mask.art), m);
     }
 }
 
