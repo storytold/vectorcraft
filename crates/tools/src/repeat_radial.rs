@@ -190,23 +190,42 @@ impl RadialHandles {
     /// The controls and their positions. At a radius of 0, the radius handle is the only control
     /// at the center and takes the press there.
     pub fn parts(&self) -> Vec<(RadialPart, Point)> {
-        let mut parts = vec![(RadialPart::Instances, self.instances_at), (RadialPart::Radius, self.radius_at)];
-        parts.extend(self.splitter_at.map(|at| (RadialPart::Splitter, at)));
-        if self.center_handle && self.radius > 0.0 {
-            parts.push((RadialPart::Center, self.center));
-        }
-        parts
+        self.parts_iter(false).collect()
     }
 
     /// The controls while a drag holds one. Includes the same controls as [`Self::parts`], plus
     /// the center handle at a radius of 0 when `center_handle` is on, so a captured press keeps
     /// its control until release.
     pub fn held_parts(&self) -> Vec<(RadialPart, Point)> {
-        let mut parts = self.parts();
-        if self.center_handle && self.radius == 0.0 {
-            parts.push((RadialPart::Center, self.center));
+        self.parts_iter(true).collect()
+    }
+
+    /// All shown controls in their hit-testing order, including a held center at zero radius.
+    pub fn parts_iter(&self, held: bool) -> impl Iterator<Item = (RadialPart, Point)> {
+        let show_center = self.center_handle && (self.radius > 0.0 || (held && self.radius == 0.0));
+        [(RadialPart::Instances, self.instances_at), (RadialPart::Radius, self.radius_at)]
+            .into_iter()
+            .chain(self.splitter_at.map(|at| (RadialPart::Splitter, at)))
+            .chain(show_center.then_some((RadialPart::Center, self.center)))
+    }
+
+    fn part_at(&self, cx: &ToolContext, p: Point, reach: f64) -> Option<RadialPart> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
         }
-        parts
+        let on_shown_center = self.center_handle && crate::select::hit_center(cx, p, cx.point_tol()).is_some();
+        let (part, _) = self
+            .parts_iter(false)
+            .filter(|(part, _)| !(on_shown_center && *part == RadialPart::Center))
+            .map(|(part, q)| (part, q.distance(p)))
+            .filter(|(_, d)| *d <= reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!crate::select::bbox_handle_at(cx, p)).then_some(part)
+    }
+
+    /// The cursor at `p` for these already measured controls, as the Selection tool would show it.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        self.part_at(cx, p, cx.tol(REACH)).map(|part| part_cursor(cx, self, part))
     }
 
     /// The control under `p` (the nearer within reach) and the repeat's controls, unless a
@@ -219,15 +238,8 @@ impl RadialHandles {
         }
         let h = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?.with_center(cx.radial_repeat_center);
         let reach = cx.tol(REACH);
-        let on_shown_center = h.center_handle && crate::select::hit_center(cx, p, cx.point_tol()).is_some();
-        let (part, _) = h
-            .parts()
-            .into_iter()
-            .filter(|(part, _)| !(on_shown_center && *part == RadialPart::Center))
-            .map(|(part, q)| (part, q.distance(p)))
-            .filter(|(_, d)| *d <= reach)
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!crate::select::bbox_handle_at(cx, p)).then_some((h, part))
+        let part = h.part_at(cx, p, reach)?;
+        Some((h, part))
     }
 
     /// The Repeat Options that dragging `part` by `d` (document points) from the press gives;
@@ -725,11 +737,17 @@ mod tests {
         let mut c = cx(&doc, &selection, &paint);
         let h = RadialHandles::of(&doc, &selection, crate::select::selection_box(&c), 1.0).unwrap();
         assert!(!h.parts().iter().any(|(p, _)| *p == RadialPart::Center), "off by default");
+        for (_, p) in h.parts_iter(false) {
+            assert_eq!(h.cursor_at(&c, p), cursor(&c, p));
+        }
         assert!(RadialDrag::hit(&c, h.center, Mods::default()).is_none(), "off: a press at the center takes no control");
         assert!(cursor(&c, h.center).is_none());
         c.radial_repeat_center = true;
         let h = h.with_center(true);
         assert!(h.parts().contains(&(RadialPart::Center, Point::new(150.0, 250.0))));
+        for (_, p) in h.parts_iter(false) {
+            assert_eq!(h.cursor_at(&c, p), cursor(&c, p));
+        }
         assert_eq!(cursor(&c, h.center), Some(Cursor::Move));
         assert!(RadialDrag::hit(&c, h.center, Mods::default()).is_some());
     }

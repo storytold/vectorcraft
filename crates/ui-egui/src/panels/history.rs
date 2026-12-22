@@ -163,10 +163,16 @@ pub(crate) fn shown(h: &vectorcraft_engine::HistoryEntry) -> String {
 /// to redo with the next one first. Empty with no document.
 fn names(app: &VectorcraftApp) -> Vec<String> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let mut names = vec![tl!("Open").to_string()];
-    names.extend(st.history.undo.iter().map(shown));
-    names.extend(st.history.redo.iter().rev().map(shown));
-    names
+    row_steps(st).map(row_name).collect()
+}
+
+/// The opening state and each history step, in list order, without formatting any labels yet.
+fn row_steps(st: &DocState) -> impl Iterator<Item = Option<&vectorcraft_engine::HistoryEntry>> {
+    std::iter::once(None).chain(st.history.undo.iter().map(Some)).chain(st.history.redo.iter().rev().map(Some))
+}
+
+fn row_name(step: Option<&vectorcraft_engine::HistoryEntry>) -> String {
+    step.map_or_else(|| tl!("Open").to_string(), shown)
 }
 
 /// The rows of the list: row `i` is state `i`, and the rows after the last undo step are redo
@@ -184,10 +190,9 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
             bookmarks.entry(Arc::as_ptr(&state)).or_insert(bookmark);
         }
     }
-    names(app)
-        .into_iter()
+    row_steps(st)
         .enumerate()
-        .filter_map(|(i, name)| {
+        .filter_map(|(i, step)| {
             let mark = history.state(now, i).and_then(|state| bookmarks.get(&Arc::as_ptr(state))).copied();
             if only && mark.is_none() {
                 return None;
@@ -197,7 +202,7 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
                 (None, 0) => "new_file",
                 (None, _) => "history",
             });
-            Some((HistoryRow::state(i as u64, name).icon(icon).redo(i > undone), mark))
+            Some((HistoryRow::state(i as u64, row_name(step)).icon(icon).redo(i > undone), mark))
         })
         .collect()
 }

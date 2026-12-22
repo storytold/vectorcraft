@@ -698,20 +698,25 @@ impl AnchorTool {
 
     /// Nearest point of this eligible spine, in document coordinates.
     fn spine_point(path: &craft_geom::PathData, p: Point, tol: f64) -> Option<usize> {
-        path.anchors()
-            .filter(|(si, _, a)| *si == 0 && a.p.distance(p) <= tol)
-            .min_by(|a, b| a.2.p.distance(p).total_cmp(&b.2.p.distance(p)))
-            .map(|(_, ai, _)| ai)
+        path.subpaths
+            .first()?
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(ai, a)| (ai, a.p.distance(p)))
+            .filter(|(_, distance)| *distance <= tol)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ai, _)| ai)
     }
 
     /// Nearest shown handle, only when closer than its own anchor (short handles).
     fn spine_handle(cx: &ToolContext, path: &craft_geom::PathData, p: Point, tol: f64) -> Option<(usize, bool)> {
-        let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
+        let anchors = &path.subpaths.first()?.anchors;
         if !cx.handles_multiple && anchors.len() > 1 {
             return None;
         }
         let mut best: Option<((usize, bool), f64)> = None;
-        for (_, ai, a) in anchors {
+        for (ai, a) in anchors.iter().enumerate() {
             for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
                 let d = h.distance(p);
                 if has && d <= tol && d < a.p.distance(p) && best.is_none_or(|b| d < b.1) {
