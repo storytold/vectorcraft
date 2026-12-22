@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Package",
         [],
         None,
-        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied",
+        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied",
         has_doc,
         package
     )]
@@ -322,14 +322,10 @@ impl<'a> Collector<'a> {
     }
 
     /// Copy the file of `face` into the package's Fonts folder, once → its path in the package, or why
-    /// it isn't copied. A document's own font is copied only when a file of it may be read; so is a
-    /// face released since it was found.
-    fn copy_font(&mut self, db: &vectorcraft_text::FontDb, face: Option<&vectorcraft_text::FontFace>) -> std::result::Result<&str, &'static str> {
+    /// it isn't copied ([`super::fontfiles::may_copy`]).
+    fn copy_font(&mut self, face: Option<&vectorcraft_text::FontFace>) -> std::result::Result<&str, &'static str> {
         let f = face.ok_or("not available on this computer")?;
-        let readable = |path: &Path| !path.as_os_str().is_empty() && crate::file_access::check_read(&path.to_string_lossy()).is_ok();
-        let copies = db.document_face_paths(f.id());
-        let installed = copies.is_none() && db.face_by_id(f.id()).is_some();
-        if !installed && !f.path().is_some_and(readable) && !copies.iter().flatten().any(|path| readable(path)) {
+        if !super::fontfiles::may_copy(f) {
             return Err("the document font file is outside the allowed read scope");
         }
         if !f.embeddable() {
@@ -536,7 +532,7 @@ impl<'a> Collector<'a> {
                     Some((f, vectorcraft_text::FontMatch::Style)) => format!(" (shown in {} {})", f.family, f.style),
                     _ => String::new(),
                 };
-                match self.copy_font(db, resolved.as_ref().map(|(f, _)| f.as_ref())) {
+                match self.copy_font(resolved.as_ref().map(|(f, _)| f.as_ref())) {
                     Ok(path) => lines.push(format!("{font}{shown} → {path}")),
                     Err(reason) => {
                         lines.push(format!("{font}{shown}: {reason}, not copied"));

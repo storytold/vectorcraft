@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_text::{FontDb, FontMatch, WantedFont, WantedFonts};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc};
@@ -97,6 +97,17 @@ pub(crate) fn shown(path: &Path) -> String {
     let readable = crate::file_access::current().is_none() || path.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
     let shown = if readable { Some(path.as_os_str()) } else { path.file_name() };
     shown.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Whether the caller may be given the whole font file `face` is from: an installed or bundled font's
+/// always, a document's own font's only when a copy of it that a document uses may be read. A face
+/// released since it was found counts as a document's own.
+pub(crate) fn may_copy(face: &FontFace) -> bool {
+    let db = FontDb::global();
+    let readable = |path: &Path| !path.as_os_str().is_empty() && crate::file_access::check_read(&path.to_string_lossy()).is_ok();
+    let copies = db.document_face_paths(face.id());
+    let installed = copies.is_none() && db.face_by_id(face.id()).is_some();
+    installed || face.path().is_some_and(readable) || copies.iter().flatten().any(|path| readable(path))
 }
 
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those

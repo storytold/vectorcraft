@@ -431,6 +431,40 @@ fn a_prepared_package_skips_another_documents_font_outside_its_read_roots() {
     assert_eq!(reply["skippedFonts"], json!([]));
 }
 
+/// A font that may only be embedded whole goes into an SVG as its whole file, so it needs the same
+/// access as a packaged copy.
+#[test]
+fn an_svg_embeds_another_documents_whole_font_only_inside_the_read_roots() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let family = "Beside Restricted Svg Sans";
+    let dir = TempDir::new("beside-restricted-svg");
+    let mut bytes = font(family, "Version 1.000");
+    // OS/2 `fsType`: no subsetting.
+    let os2 = bytes[12..].as_chunks::<16>().0.iter().find(|record| record[..4] == *b"OS/2").unwrap();
+    let os2 = u32::from_be_bytes(os2[8..12].try_into().unwrap()) as usize;
+    bytes[os2 + 8..os2 + 10].copy_from_slice(&0x0100_u16.to_be_bytes());
+    let (_, source) = package(&dir, "source", family, &[("Private.ttf", &bytes)]);
+    let (allowed, drawing) = package(&dir, "allowed", family, &[]);
+    let mut s = Session::new();
+    open(&mut s, &source);
+    s.execute("document.open", &json!({"path": drawing})).unwrap();
+    assert_eq!(status(&mut s, family), "exact");
+
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    let params = json!({"format": "svg", "embedFonts": true});
+    let embedded = |reply: &Value| reply["text"].as_str().unwrap().contains("@font-face{");
+    let reply = confine(Some(&roots), || s.execute("document.serialize", &params)).unwrap();
+    assert!(!embedded(&reply), "{}", reply["warnings"]);
+    let left_out = format!("the font {family} Regular can only be embedded whole, and its file is outside the allowed read scope");
+    assert!(reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with(&left_out)), "{}", reply["warnings"]);
+    assert!(embedded(&s.execute("document.serialize", &params).unwrap()));
+
+    std::fs::write(allowed.join("Fonts/Copy.ttf"), &bytes).unwrap();
+    confine(Some(&roots), || s.execute("text.useDocumentFonts", &json!({}))).unwrap();
+    assert!(embedded(&confine(Some(&roots), || s.execute("document.serialize", &params)).unwrap()));
+}
+
 /// Reverted, the document keeps the fonts; so does a batch that fails after it closed the document.
 #[test]
 fn a_revert_and_a_failed_batch_keep_the_fonts() {

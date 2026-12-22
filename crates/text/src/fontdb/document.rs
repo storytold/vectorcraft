@@ -90,9 +90,17 @@ impl FontDb {
         self.read_documents().iter().any(|held| held.face.id == id)
     }
 
-    /// The paths of the copies documents use for face `id`, if it is a document face.
+    /// The paths of the copies documents use for face `id`, if it is a document face or was
+    /// instanced from one ([`Self::instance`]).
     pub fn document_face_paths(&self, id: u32) -> Option<Vec<PathBuf>> {
-        self.read_documents().iter().find(|held| held.face.id == id).map(|held| held.users.values().cloned().collect())
+        let mut base = id;
+        {
+            let instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some((from, _)) = instances.recipes.get(&base) {
+                base = *from;
+            }
+        }
+        self.read_documents().iter().find(|held| held.face.id == base).map(|held| held.users.values().cloned().collect())
     }
 
     /// Whether any document faces are available.
@@ -471,8 +479,10 @@ mod tests {
         let made = db.instance(&base, &std::collections::BTreeMap::from([(tag, f64::from(far))]));
         assert_ne!(made.id(), base.id());
         assert!(db.face_by_id(made.id()).is_some());
+        assert_eq!(db.document_face_paths(made.id()), Some(vec![path]));
         assert!(db.release_document_fonts(1));
         assert!(db.face_by_id(made.id()).is_none());
+        assert_eq!(db.document_face_paths(made.id()), None);
     }
 
     #[test]
