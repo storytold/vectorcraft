@@ -5,7 +5,7 @@ use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf, pdf_with, pdf_with_catalog};
 
 use crate::import_color::{Colors, Space};
 use crate::*;
@@ -1193,6 +1193,67 @@ fn cmyk_without_one_icc_profile_leaves_the_document_untagged() {
     let r = import_with_report(&pdf_with(&[page], &[&cmyk_profile_object(&a), &cmyk_profile_object(&b)], None), &ImportOptions::default()).unwrap();
     assert!(r.document.color_profiles.cmyk.is_none());
     assert!(r.warnings.iter().any(|w| w == crate::import_profile::MIXED_CMYK_PROFILES), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_would() {
+    // GUARDS: a document read without importing the pages is tagged with the CMYK profile only when
+    // art on the pages paints in its spaces, as an import tags it: not for a space nothing paints
+    // in, or one of an image alone.
+    let profile = cmyk_profile_object(&made_up_cmyk_profile("Painted"));
+    let stream = |dict: &str, data: &str| format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let f = first_extra(1);
+    let space = format!("[/ICCBased {f} 0 R]");
+    let device = "0.15 0.85 0.35 0.05 k 0 0 10 10 re f";
+    let cell_dict = |resources: &str| {
+        format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << {resources} >>")
+    };
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /Filter /ASCIIHexDecode /ColorSpace";
+    let group = "<< /Type /OCG /Name (Off) >>".to_string();
+    let off = format!("/OCProperties << /OCGs [{0} 0 R] /D << /Order [{0} 0 R] /OFF [{0} 0 R] >> >> ", f + 1);
+    let shading = format!(
+        "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >> >> >>"
+    );
+    // The art, the page's other resources, an object they name, the catalog, whether it is painted.
+    let cases = [
+        ("unused", device.to_string(), String::new(), group.clone(), "", false),
+        (
+            "image",
+            format!("{device} q 10 0 0 10 20 0 cm /Im0 Do Q"),
+            format!("/XObject << /Im0 {} 0 R >>", f + 1),
+            stream(&format!("{image} {space}"), "00FFFF00>"),
+            "",
+            false,
+        ),
+        ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), group.clone(), "", true),
+        ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), group.clone(), "", true),
+        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), shading, "", true),
+        (
+            "pattern cell",
+            "/Pattern cs /P0 scn 0 0 10 10 re f".into(),
+            format!("/Pattern << /P0 {} 0 R >>", f + 1),
+            stream(&cell_dict(&format!("/ColorSpace << /CS0 {space} >>")), "/CS0 cs 0 1 1 0 scn 0 0 3 3 re f"),
+            "",
+            true,
+        ),
+        (
+            "layer that is off",
+            "/OC /MC0 BDC /CS0 cs 0 1 1 0 scn 0 0 10 10 re f EMC".into(),
+            format!("/Properties << /MC0 {} 0 R >>", f + 1),
+            group,
+            off.as_str(),
+            true,
+        ),
+    ];
+    for (what, content, resources, object, catalog, painted) in cases {
+        let page = PdfPage { resources: format!("/ColorSpace << /CS0 {space} >> {resources}"), ..PdfPage::new(100.0, 50.0, &content) };
+        let file = pdf_with_catalog(&[page], &[&profile, &object], catalog, None);
+        let imported = import(&file).unwrap().color_profiles.cmyk;
+        assert_eq!(imported.is_some(), painted, "{what}: the import");
+        let (mut other, mut notes) = (Document::new(1.0, 1.0), vec![]);
+        open_pdf(&file, None).unwrap().adopt_cmyk_profile(&mut other, &mut notes);
+        assert_eq!(other.color_profiles.cmyk, imported, "{what}: {notes:?}");
+    }
 }
 
 #[test]

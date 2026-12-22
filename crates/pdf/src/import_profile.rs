@@ -8,16 +8,26 @@ use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 
+use craft::pdf::interpret::font::Glyph;
+use craft::pdf::interpret::pattern::Pattern;
+use craft::pdf::interpret::{
+    BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+};
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
+use kurbo::{Affine, BezPath};
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::Document;
 
-use crate::import_color::{direct, items, values};
+use crate::import_color::{direct, is_icc_cmyk, items, paints_icc_cmyk, values};
+use crate::import_scan::Ocgs;
 
 /// The deepest nesting searched for colour spaces: the deepest direct nesting the parser reads.
 /// A scan cut off deeper can't tell the profiles are one, and leaves the document untagged.
 const MAX_DEPTH: u32 = 64;
+/// The deepest soft masks, patterns and type 3 glyphs are looked into within each other, as an
+/// import reads them.
+const MAX_NESTED: u32 = 8;
 /// The most `ICCBased` CMYK profile streams read.
 const MAX_STREAMS: usize = 64;
 
@@ -116,14 +126,123 @@ impl Walk {
     }
 }
 
-/// When colours were painted in `ICCBased` CMYK spaces (`painted`), tag `doc` with the profile
-/// those spaces in `pdf` hold, if they all hold the same one; a warning in `warnings` when they
-/// don't or it can't be used.
-pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: bool, doc: &mut Document, warnings: &mut Vec<String>) {
-    if !painted {
+/// Whether the pages of `pdf` paint any colour in an `ICCBased` CMYK space, on layers that are off
+/// too: what an import of them notes in [`crate::import_color::Colors::icc_cmyk`], without
+/// importing them. Images don't count: they keep their own profile. `false` when the read is
+/// cancelled.
+pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
+    let mut settings = InterpreterSettings {
+        warning_sink: std::sync::Arc::new(|_| {}),
+        extended_warning_sink: std::sync::Arc::new(|_| {}),
+        render_annotations: false,
+        ..Default::default()
+    };
+    Ocgs::read(pdf).show_all(&mut settings);
+    let cache = InterpreterCache::new();
+    let mut probe = Probe { seen: HashSet::new(), nested: 0, found: false };
+    for page in pdf.pages().iter() {
+        if vectorcraft_doc::cancel::is_cancelled() {
+            return false;
+        }
+        let (to_page, frame) = crate::pages::frame(page, crate::CropTo::Trim);
+        let mut ctx = Context::new(to_page, frame, &cache, pdf.xref(), settings.clone());
+        // A page that can't be read in full counts with what it drew.
+        let _ = craft::pdf::interpret_page(page, &mut ctx, &mut probe);
+        if probe.found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Looks for a colour painted in an `ICCBased` CMYK space, where [`crate::import`] takes colours.
+struct Probe {
+    /// The masks, pattern cells and type 3 glyphs looked into.
+    seen: HashSet<u128>,
+    nested: u32,
+    found: bool,
+}
+
+impl Probe {
+    /// Look into the art of a mask, pattern cell or type 3 glyph (`read`), once each.
+    fn nested(&mut self, key: u128, read: impl FnOnce(&mut Self)) {
+        if self.found || self.nested >= MAX_NESTED || !self.seen.insert(key) {
+            return;
+        }
+        self.nested += 1;
+        read(self);
+        self.nested -= 1;
+    }
+
+    fn mask(&mut self, mask: Option<SoftMask<'_>>) {
+        if let Some(m) = mask {
+            self.nested(m.cache_key(), |p| m.interpret(p));
+        }
+    }
+
+    fn paint(&mut self, paint: &Paint<'_>, stroke: bool) {
+        if self.found {
+            return;
+        }
+        match paint {
+            Paint::Color(c) => self.found = paints_icc_cmyk(c),
+            Paint::Pattern(p) => match p.as_ref() {
+                Pattern::Shading(sp) => self.found = is_icc_cmyk(&sp.shading.color_space),
+                // A cell whose content can't be decoded is empty.
+                Pattern::Tiling(t) => self.nested(t.cache_key(), |p| {
+                    let _ = t.interpret(p, Affine::IDENTITY, stroke);
+                }),
+            },
+        }
+    }
+}
+
+impl<'a> Device<'a> for Probe {
+    fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
+        self.mask(mask);
+    }
+    fn set_blend_mode(&mut self, _: BlendMode) {}
+    fn draw_path(&mut self, path: &BezPath, _: Affine, paint: &Paint<'a>, mode: &PathDrawMode) {
+        if !path.elements().is_empty() {
+            self.paint(paint, matches!(mode, PathDrawMode::Stroke(_)));
+        }
+    }
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, mask: Option<SoftMask<'a>>, _: BlendMode) {
+        self.mask(mask);
+    }
+    fn draw_glyph(&mut self, glyph: &Glyph<'a>, transform: Affine, glyph_transform: Affine, paint: &Paint<'a>, mode: &GlyphDrawMode) {
+        let stroke = match mode {
+            GlyphDrawMode::Fill => false,
+            GlyphDrawMode::Stroke(_) => true,
+            GlyphDrawMode::Clip | GlyphDrawMode::Invisible => return,
+        };
+        match glyph {
+            Glyph::Outline(_) => self.paint(paint, stroke),
+            // Its art is in the text's paint or in colours of its own.
+            Glyph::Type3(t3) => {
+                self.nested(t3.cache_key() ^ paint.cache_key(), |p| t3.interpret(p, transform, glyph_transform, paint));
+            }
+        }
+    }
+    fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
+        if let Image::Stencil(s) = image {
+            s.with_stencil(|_, paint| self.found |= matches!(paint, Paint::Color(c) if paints_icc_cmyk(c)), Some((1, 1)));
+        }
+    }
+    fn pop_clip_path(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+/// When colours were painted in `ICCBased` CMYK spaces (`painted`, asked only of a file that has
+/// such spaces), tag `doc` with the profile those spaces in `pdf` hold, if they all hold the same
+/// one; a warning in `warnings` when they don't or it can't be used.
+pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Document, warnings: &mut Vec<String>) {
+    let profiles = cmyk_profiles(pdf);
+    if profiles == CmykProfiles::None || !painted() {
         return;
     }
-    let warning = match cmyk_profiles(pdf) {
+    let warning = match profiles {
         CmykProfiles::One(bytes) => tag_cmyk(doc, &bytes).err(),
         CmykProfiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
         CmykProfiles::None => None,
