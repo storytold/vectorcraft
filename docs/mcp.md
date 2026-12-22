@@ -3189,7 +3189,10 @@ of `range` (default all; `{name}-{artboard}.ai` when several, listed in the resu
 or a colorize color (except a colorized image of black and white pixels, which is written as a 1-bit image mask in
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
-`outlineText: true` to write type as outlines instead of text objects. Type with rotated characters (Character
+`outlineText: true` to write type as outlines instead of text objects. Horizontal Japanese type stays text when its font
+is a Japanese one and has its characters: it is written in the `83pv-RKSJ-H` encoding, under the font's PostScript name
+with `-83pv-RKSJ-H` after it. A character that neither this encoding (髙, ～) nor Windows-1252 has makes its text object
+outlines, and vertical type is always outlines; `warnings` says so. Type with rotated characters (Character
 Rotation) is always written as outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
 characters)". An image that can't be decoded is left out of

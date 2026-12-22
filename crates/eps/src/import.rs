@@ -113,6 +113,7 @@ pub use native::{
     layered_ai, layered_ai_from,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
+pub(crate) use predefined_cmap::{JAPANESE, japanese_code, with_selectors};
 pub(crate) use text::{document_font, document_font_kept, postscript_face};
 pub use text::{family_style, page_widths_note};
 

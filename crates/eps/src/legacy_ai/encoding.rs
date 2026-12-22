@@ -1,7 +1,7 @@
 use super::writer::Writer;
 use super::{
     Affine, AreaOptions, BezPath, CharPosition, CharStyle, CompositeFont, Document, Gradient, GradientKind, Paint, ParaStyle, PathAlign, PathEffect,
-    StrokeLayer, TextKind, TextObject, Write, latin, ps,
+    StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
 };
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
@@ -82,7 +82,7 @@ pub(super) fn latin_string(name: &str) -> String {
     ps::bytes(&bytes)
 }
 
-/// Can type `t` of document `doc` be written as text: 8-bit text can hold it ([`holds_as_text`]),
+/// Can type `t` of document `doc` be written as text: text strings can hold it ([`holds_as_text`]),
 /// no character is rotated ([`rotated`]) and no run is set in one of the document's composite
 /// fonts, which a reader can't find by its name?
 pub(super) fn writable(doc: &Document, t: &TextObject) -> bool {
@@ -98,9 +98,41 @@ pub(super) fn rotated(t: &TextObject) -> bool {
     })
 }
 
-/// Can 8-bit text hold type `t`: horizontal, without ruby or warichu (which a text object can't
-/// hold), its runs plain characters (no inline graphics) that 8-bit text can hold, filled and
-/// stroked with colours?
+/// Run `r`'s characters as they are drawn and written: uppercase with All Caps.
+pub(super) fn shown_text(r: &TextRun) -> String {
+    if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }
+}
+
+/// Is run text `text` ([`shown_text`]) set in its font's Japanese form ([`japanese_code`]), as any
+/// character outside Windows-1252 makes it?
+pub(super) fn in_japanese(text: &str) -> bool {
+    text.chars().any(|c| latin::encode(c).is_none())
+}
+
+/// Can the strings of a run in style `st` hold its characters `text`? Each is in Windows-1252, or
+/// each of the others is in the Japanese encoding and the run's font is a Japanese one. An installed
+/// font is Japanese when it has kana, and it must have a glyph for each of the others too: the file
+/// names one font for the run, not the one the canvas draws a missing glyph in. A font that isn't
+/// installed is taken as Japanese when the run has kana, ideographs or full-width characters, not
+/// only characters the encoding shares with other scripts (Greek, Cyrillic, arrows). A character in
+/// Windows-1252 that the font lacks stays text in its font, as in a run of only those.
+fn encodable(text: &str, st: &CharStyle) -> bool {
+    if !in_japanese(text) {
+        return true;
+    }
+    if !with_selectors(text).all(|(c, selector)| (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some()) {
+        return false;
+    }
+    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| latin::encode(c).is_none());
+    match vectorcraft_text::FontDb::global().face_version(&st.font_family, &st.font_style, st.font_version.as_deref()) {
+        Some(face) => face.covers('あ') && others.all(|c| c.is_whitespace() || face.covers(c)),
+        None => others.any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')),
+    }
+}
+
+/// Can text strings hold type `t`: horizontal, without ruby or warichu (which a text object can't
+/// hold), its runs plain characters (no inline graphics) that the strings can hold
+/// ([`encodable`]), filled and stroked with colours?
 pub(super) fn holds_as_text(t: &TextObject) -> bool {
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::None);
     !t.vertical
@@ -114,7 +146,7 @@ pub(super) fn holds_as_text(t: &TextObject) -> bool {
                 // Long dash lists can reject the entire AI file. Keep their glyph paint by
                 // taking the existing type-outline path instead of writing a solid stroke.
                 && (!r.style.has_stroke() || crate::ai_ops::dash_fits(&r.style.stroke_layer()))
-                && (if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }).chars().all(|c| latin::encode(c).is_some())
+                && encodable(&shown_text(r), &r.style)
         })
 }
 
@@ -135,6 +167,7 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
     let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty() || p.list.is_some();
     t.runs.iter().any(|r| run_lost(&r.style))
         || t.paragraph_styles().iter().any(para_lost)
+        || (t.runs.iter().any(|r| in_japanese(&shown_text(r))) && lost_japanese_attributes(t))
         || t.optical_margin
         || t.system_layout
         || !t.fractional_widths
@@ -146,6 +179,21 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
                 || end_bracket(t)
                 || t.kind.starts_before_path()))
         || several_paths(&t.kind)
+}
+
+/// Has Japanese type `t` settings for Japanese type that the file is written without: tsume,
+/// Proportional Metrics and Character Alignment, and a paragraph's mojikumi, kinsoku, burasagari,
+/// repeated-character processing and leading model?
+fn lost_japanese_attributes(t: &TextObject) -> bool {
+    let run = |s: &CharStyle| s.tsume != 0.0 || s.proportional_metrics || s.char_align != CharStyle::default().char_align;
+    let default = ParaStyle::default();
+    let settings = |p: &ParaStyle| {
+        (
+            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.leading_model, p.burasagari),
+            (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi, p.kurikaeshi_moji_shori),
+        )
+    };
+    t.runs.iter().any(|r| run(&r.style)) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
 }
 
 /// Does type on a path `t` end before its path does (an open path's end, or once around a

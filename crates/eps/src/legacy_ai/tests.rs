@@ -2949,6 +2949,105 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
 }
 
+/// A document with point type `t` in font family `family`.
+fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::TextObject)) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let st = vectorcraft_doc::CharStyle { font_family: family.into(), ..style(12.0, red()) };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), text, st);
+    change(&mut t);
+    let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    doc
+}
+
+/// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
+/// specification §15.4.12), with é, which that encoding lacks, in the font's Windows-1252 form;
+/// it reads back as one run with its characters, paragraphs and kerning. 鍵 reads back with the
+/// variation selector that names the form of the glyph its code stands for, and is written the same
+/// with it.
+#[test]
+fn japanese_type_is_written_as_text_and_reads_back() {
+    let plain = typed_in("Ryumin", "日本 key 鍵\nCafé", |_| ());
+    let out = write(&plain);
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    for needle in [
+        "%%DocumentFonts: Ryumin-83pv-RKSJ-H\n%%+ Ryumin\n",
+        "%%IncludeFont: Ryumin-83pv-RKSJ-H\n",
+        "%AI3_BeginEncoding: _Ryumin-83pv-RKSJ-H Ryumin-83pv-RKSJ-H\n\
+         [/_Ryumin-83pv-RKSJ-H/Ryumin-83pv-RKSJ-H 0 1 0 TZ\n%AI3_EndEncoding AdobeType\n",
+        "(\\223\\372\\226{ key \\214\\256\\r) Tx\n",
+        "(Caf) Tx\n/_Ryumin 12 9 3 Tf\n(\\351) Tx\n",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+    let imported = crate::import(&out.bytes).unwrap().document;
+    let back = texts(&imported);
+    assert_eq!(back.len(), 1);
+    assert_eq!((back[0].1.plain_text().as_str(), back[0].1.paragraph_count()), ("日本 key 鍵\u{e0100}\nCafé", 2));
+    let again = String::from_utf8(write(&imported).bytes).unwrap();
+    assert!(again.contains("(\\223\\372\\226{ key \\214\\256\\r) Tx\n"), "{again}");
+    assert_eq!(back[0].1.runs.len(), 1, "one font: {:?}", back[0].1.runs);
+    assert_eq!(back[0].1.runs[0].style.font_family, "Ryumin");
+
+    let kerned = typed_in("Ryumin", "日é本", |t| t.runs[0].style.kerning = Some(40.0));
+    let back = texts(&crate::import(&write(&kerned).bytes).unwrap().document);
+    assert_eq!(back[0].1.plain_text(), "日é本");
+    assert!(back[0].1.runs.iter().all(|r| r.style.kerning == Some(40.0)), "{:?}", back[0].1.runs);
+}
+
+/// An installed Japanese font is written by its own name for the characters it has.
+#[test]
+fn japanese_type_in_an_installed_font_reads_back_in_it() {
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let out = write(&typed_in(REPEAT_MARK_FAMILY, "時々", |_| ()));
+    assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert!(text.contains("%%DocumentFonts: RepeattestSans-Regular-83pv-RKSJ-H\n"), "{text}");
+    assert!(text.contains(" 0 1 0 TZ\n%AI3_EndEncoding TrueType\n"), "{text}");
+    let back = texts(&crate::import(&out.bytes).unwrap().document);
+    assert_eq!(back[0].1.plain_text(), "時々");
+    assert_eq!(back[0].1.runs[0].style.font_family, REPEAT_MARK_FAMILY);
+    // 日 has no glyph in the font.
+    let out = write(&typed_in(REPEAT_MARK_FAMILY, "時日", |_| ()));
+    assert!(out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    assert!(!String::from_utf8_lossy(&out.bytes).contains(" To\n"));
+}
+
+/// Type stays outlines, with the warning, when the Japanese encoding lacks a character (髙) or the
+/// form a variation selector asks for (日 and U+E0100), when
+/// the encoding has the characters but the font isn't Japanese (Greek in a font that has it, or in
+/// one that isn't installed), and when the type is vertical.
+#[test]
+fn type_the_japanese_encoding_cant_hold_is_outlines() {
+    let latin = vectorcraft_doc::CharStyle::default().font_family;
+    for (family, text, vertical) in [
+        ("Ryumin", "髙橋", false),
+        ("Ryumin", "日\u{e0100}本", false),
+        (&latin, "Ωmega", false),
+        ("Ryumin", "Ωmega", false),
+        ("Ryumin", "日本", true),
+    ] {
+        let doc = typed_in(family, text, |t| t.vertical = vertical);
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == TYPE), "{text} in {family}: {:?}", out.warnings);
+        assert!(!String::from_utf8_lossy(&out.bytes).contains(" To\n"), "{text} in {family}");
+    }
+}
+
+/// Settings of Japanese type that the file is written without give the warning when the type is
+/// Japanese, and not when it is Latin, where they show nothing.
+#[test]
+fn japanese_type_settings_are_warned_as_left_out() {
+    let warned = |doc: &Document| write(doc).warnings.iter().any(|w| w == TYPE_ATTRIBUTES);
+    let mojikumi = vectorcraft_doc::ParaStyle { mojikumi: vectorcraft_doc::Mojikumi::YakumonoHankaku, ..vectorcraft_doc::ParaStyle::default() };
+    assert!(warned(&typed_in("Ryumin", "日本", |t| t.runs[0].style.proportional_metrics = true)));
+    assert!(warned(&typed_in("Ryumin", "日本", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(!warned(&typed_in("Ryumin", "Latin", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+}
+
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
 /// character between ordinary ones (turned either way, shifted off the baseline and scaled) are
 /// written as their outlines, with the warning, and read back as paths where the laid-out glyphs
