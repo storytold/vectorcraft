@@ -2673,13 +2673,13 @@ fn a_handle_drag_keeps_the_opposite_edge_of_the_offset_shape() {
 /// Holds the fonts, the hyphenation exceptions and the plug-ins steady on other threads: the memo
 /// also answers for them ([`vectorcraft_doc::hit::live_inputs`]), and a test that counts what it
 /// measures or checks must not count a refresh that another test's change caused.
-fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
+pub(super) fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
     (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
 }
 
 /// What `run` gives in a run during which no other test read a placed file, which the memo also
 /// answers for ([`vectorcraft_doc::placed_document::reads_revision`]).
-fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
+pub(super) fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
     loop {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         let out = run();

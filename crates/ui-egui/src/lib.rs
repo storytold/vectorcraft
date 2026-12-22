@@ -73,6 +73,7 @@ pub mod menus;
 pub mod opening;
 mod original_editor;
 pub mod os_window;
+pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;

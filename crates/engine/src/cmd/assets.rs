@@ -3,7 +3,7 @@
 //! settings Export for Screens shares (`document.exportSettings`). File → Export Selection collects
 //! the selection this way and opens Export for Screens on its Assets tab (a UI command).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
@@ -162,17 +162,22 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }
     // A 3D asset of the same art is another asset.
-    let existing =
-        |d: &vectorcraft_doc::Document, nodes: &[NodeId]| d.assets.iter().find(|a| a.nodes == nodes && a.format_3d.is_none()).map(|a| a.id);
     let d = &s.doc()?.doc;
+    let wanted: HashSet<&[NodeId]> = sets.iter().map(Vec::as_slice).collect();
+    let mut existing = HashMap::new();
+    for a in &d.assets {
+        if a.format_3d.is_none() && wanted.contains(a.nodes.as_slice()) {
+            existing.entry(a.nodes.clone()).or_insert(a.id);
+        }
+    }
     // Nothing new: no undo step.
-    if sets.iter().all(|set| existing(d, set).is_some()) {
-        return Ok(json!({ "assets": sets.iter().filter_map(|set| existing(d, set)).collect::<Vec<_>>(), "added": 0 }));
+    if sets.iter().all(|set| existing.contains_key(set)) {
+        return Ok(json!({ "assets": sets.iter().filter_map(|set| existing.get(set)).collect::<Vec<_>>(), "added": 0 }));
     }
     s.edit("Collect for Export", |d, _| {
         let (mut out, mut added) = (vec![], 0);
         for nodes in sets {
-            if let Some(id) = existing(d, &nodes) {
+            if let Some(&id) = existing.get(&nodes) {
                 out.push(id);
                 continue;
             }
@@ -182,6 +187,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let name = name.clone().or(own).unwrap_or_else(|| d.next_asset_name());
             let id = d.alloc_id().0;
+            existing.insert(nodes.clone(), id);
             d.assets.push(ExportAsset { id, name, nodes, format_3d: None });
             out.push(id);
             added += 1;
@@ -262,21 +268,31 @@ fn add_3d(s: &mut Session, p: &Value) -> Result<Value> {
             textured.insert(*id);
         }
     }
-    let existing = |d: &vectorcraft_doc::Document, id: NodeId| d.assets.iter().find(|a| a.nodes == [id] && a.format_3d.is_some()).map(|a| a.id);
+    let wanted: HashSet<NodeId> = ids.iter().copied().collect();
+    let mut existing = HashMap::new();
+    for a in &d.assets {
+        if let [node] = a.nodes.as_slice()
+            && a.format_3d.is_some()
+            && wanted.contains(node)
+        {
+            existing.entry(*node).or_insert(a.id);
+        }
+    }
     // Nothing new: no undo step.
-    if ids.iter().all(|id| existing(d, *id).is_some()) {
-        return Ok(json!({ "assets": ids.iter().filter_map(|id| existing(d, *id)).collect::<Vec<_>>(), "added": 0 }));
+    if ids.iter().all(|id| existing.contains_key(id)) {
+        return Ok(json!({ "assets": ids.iter().filter_map(|id| existing.get(id)).collect::<Vec<_>>(), "added": 0 }));
     }
     s.edit("Export 3D Object", |d, _| {
         let (mut out, mut added) = (vec![], 0);
         for node in ids {
-            if let Some(id) = existing(d, node) {
+            if let Some(&id) = existing.get(&node) {
                 out.push(id);
                 continue;
             }
             let name = d.node(node).and_then(|n| n.name.as_deref()).and_then(clean_name).unwrap_or_else(|| d.next_asset_name());
             let id = d.alloc_id().0;
             let format = if p.get("format").is_none() && textured.contains(&node) { "gltf".into() } else { format.clone() };
+            existing.insert(node, id);
             d.assets.push(ExportAsset { id, name, nodes: vec![node], format_3d: Some(format) });
             out.push(id);
             added += 1;

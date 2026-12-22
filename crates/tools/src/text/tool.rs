@@ -28,6 +28,11 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() {
+            self.snap.clear();
+        }
+    }
     fn edits_on_release(&self) -> bool {
         self.press.is_some()
     }
@@ -687,7 +692,7 @@ impl Tool for TypeTool {
         let line = |a, b| Some((page(a)?, page(b)?));
         let caret_line = |at| {
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
-            line(a, b).map(|(a, b)| Overlay::Line { a, b, color: [0, 0, 0], dashed: false })
+            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false })
         };
         // Frame / baseline path of the edited object.
         let frame: Option<BezPath> = match &t.kind {
@@ -718,7 +723,24 @@ impl Tool for TypeTool {
                 }
             }
         } else if a == b {
-            o.extend(caret_line(self.caret.min(len)));
+            let at = self.caret.min(len);
+            let primary = caret_line(at);
+            let primary_visible = primary.is_some();
+            o.extend(primary);
+            if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
+                if let Some((a, b)) = line(top, bottom) {
+                    o.push(Overlay::TextCaret { a, b, dashed: true });
+                }
+                let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
+                let d = bottom - top;
+                let toward = top + craft_geom::Vec2::new(d.y, -d.x) * if primary_rtl { -1.0 } else { 1.0 };
+                if primary_visible
+                    && let Some((a, b)) = line(top, toward)
+                    && (b - a).hypot2() > 1e-12
+                {
+                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false });
+                }
+            }
         } else {
             for q in vectorcraft_text::selection_quads(&lay, a, b) {
                 if let [Some(a), Some(b), Some(c), Some(d)] = q.map(page) {
