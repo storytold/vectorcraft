@@ -8712,9 +8712,9 @@ already walks Image Trace. Short agent entry points:
   Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
   name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
   the format it writes, including `svgz` for an SVG export to a
-  `.svgz` name. Export As, Export Selection, and Save for Office Documents keep the effective `richBlack` value
-  when they record a raster export. An explicit `richBlack` value overrides the `blackOutput` preference for RGB
-  raster output. The recorded step leaves out `acknowledgeLoss`.
+  `.svgz` name. Export As, Export Selection, Save for Office Documents, and Save for Web keep the effective
+  `richBlack` value when they record a raster export. An explicit `richBlack` value overrides the `blackOutput`
+  preference for RGB raster output. The recorded step leaves out `acknowledgeLoss`.
   The status bar explains when a file is written and the action skips its step. This applies to a save or export
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
   settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
@@ -14870,10 +14870,10 @@ stroke paints up to half its width along the curve's normals. `blackOnScreen`
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
 Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
-`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`), for the
-artboard renders of `screenshot`, `render_preview` and `document.compare`, which draw as a PNG export does, and for
-Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink exports and the document's
-colours stay as they are. `antiAliasedBitmaps` (off by default;
+`document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
+`document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
+draw as a PNG export does, and for Print as Bitmap: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
+exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
@@ -18338,6 +18338,13 @@ couldn't be decoded and is missing from the image; the files are written all the
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
 `document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
 key and keeps the remembered value (`webExport.settings`).
+
+Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
+dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
+`document.exportForWeb`, `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` or
+`webExport.optimizeToFileSize`; it is not one of the settings that `webExport.settings` and the presets keep.
+A recorded `document.exportForWeb` or `document.exportForWeb.saveColorTable` step holds the `richBlack` value the call
+used, so it writes the same black after the preference changes.
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
@@ -23441,23 +23448,29 @@ the stems run straight and roughly parallel, and the bar runs across both.
 Results have no fill and use the source fill as their stroke.
 Source-supported square ends and sharp corners are recovered before curve fitting, including corners on closed rings.
 A branch with matching end caps remains one editable path. Different free-end caps split into two adjoining paths only
-at a straight, constant-width seam; this requires a visible, opaque solid fill. An unsupported opposite end or
-insufficient room for a safe seam refuses the whole command. Recovered ends are placed so that the stroke ends at the
-source's faces at the width it uses. Corners need separated straight runs and enough samples to distinguish
-a point from rounding. Width is the mean recovered diameter, or sampled diameters along an open variable-width stroke
-when `variableWidth` is true. Skeleton rings remain closed; variable-width rings are refused.
+at a straight, constant-width seam; this requires a visible, opaque solid fill. Insufficient room for a safe seam
+refuses the command, as does a square cap opposite an unclassified end on a uniform-width stroke. Recovered ends are
+placed so that the stroke ends at the source's faces at the width it uses. Corners need separated straight runs and
+enough samples to distinguish a point from rounding. Width is the mean recovered diameter. With `variableWidth` true,
+an open stroke instead keeps a width profile measured from its path to the source outline, separately on each side, so
+the stroke follows bends, corners and junctions that the mask samples within about the tolerance. A side with no
+outline within 2.5 inscribed radii plus two mask cells, as where another arm begins, uses the inscribed radius. A free
+end with no recovered square or round face then runs on to the outline and its profile closes there. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
 Limits per object are 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches and
-200,000 fitted anchors. The command permits 200,000,000 cell-anchor tests in total. End and corner recovery also has
-a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)). Clipping boundaries and
-components too small to produce a center path are refused. A contour with no interior sample, including a tiny hole,
-is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
+200,000 fitted anchors. The command permits 50,000,000 mask cells, 4,000,000 straight pieces of outline, and
+200,000,000 crossings of outline edges with rows of cells in total. End and corner recovery also has
+a mask-probe budget of max(32,768, min(16 × mask cells, 8,000,000)), and measuring a shape's width profiles has one of
+max(32,768, 16 × mask cells), shared by all its branches. Widths are measured at most one mask cell apart.
+Clipping boundaries and components too small to produce a center path are refused. A contour with no interior sample,
+including a tiny hole, is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
-does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour. Unsupported input,
+does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour, and a notch or spike
+narrower than one mask cell (half the tolerance) can pass between the sample points and be left out. Unsupported input,
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
-limit is exceeded. This is an approximation; the stroked skeleton does not exactly reconstruct arbitrary filled outlines.
+limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
 The command is always available through automation. Its desktop menu entry, Object › Plug-ins › Path Precision Tools ›
 Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks › Plug-ins › Show Centerline Command
