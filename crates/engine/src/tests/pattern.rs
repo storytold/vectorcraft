@@ -1414,6 +1414,77 @@ fn transforms_of_patterns_alone_reach_type_in_groups_and_linked_masks() {
     assert_only_tiles_moved(&node(&s, id), &before, Affine::translate((5.0, 7.0)), "with its group");
 }
 
+/// Where the tiles of the pattern fill of `n` are placed.
+fn fill_tiles(n: &Node) -> Affine {
+    let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern fill") };
+    xf
+}
+
+/// The art of the opacity mask of `n`.
+fn mask_art(n: &Node) -> Node {
+    (*n.extras().mask.as_ref().unwrap().art).clone()
+}
+
+/// `pattern.transform` moves and counts the tiles in the art of a linked opacity mask, the linked
+/// mask of that art included, with those of the object, once each and as one undo step. The tiles in
+/// an unlinked mask stay and are not counted.
+#[test]
+fn pattern_transform_moves_the_tiles_in_linked_masks() {
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0, masked.0], "swatch": "Dots"})).unwrap();
+    let mut art = node(&s, tile);
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(node(&s, text), true)));
+    sel(&mut s, &[masked]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let (matrix, m) = (json!([2, 0, 0, 2, 5, 7]), Affine::new([2.0, 0.0, 0.0, 2.0, 5.0, 7.0]));
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
+        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        for ids in [vec![masked.0], vec![group.0, masked.0, group.0]] {
+            let before = node(&s, masked);
+            let steps = crate::tests::history(&s).0;
+            let r = s.execute("pattern.transform", &json!({"ids": ids, "matrix": matrix})).unwrap();
+            let why = format!("linked: {linked}, ids {ids:?}");
+            assert_eq!(r["count"], if linked { 3 } else { 1 }, "{why}");
+            assert_eq!(crate::tests::history(&s).0, steps + 1, "{why}: one undo step");
+            let after = node(&s, masked);
+            assert_eq!(after.geometric_bounds(), before.geometric_bounds(), "{why}: the object stays");
+            assert_eq!(fill_tiles(&after), m * fill_tiles(&before), "{why}: the object's tiles");
+            let by = if linked { m } else { Affine::IDENTITY };
+            let (now, was) = (mask_art(&after), mask_art(&before));
+            assert_eq!(now.geometric_bounds(), was.geometric_bounds(), "{why}: the mask's art stays");
+            assert_eq!(fill_tiles(&now), by * fill_tiles(&was), "{why}: the tiles of the mask's art");
+            assert_only_tiles_moved(&mask_art(&now), &mask_art(&was), by, &why);
+        }
+    }
+}
+
+/// A script's `translate` with only its pattern arguments on moves the tiles in the art of a linked
+/// opacity mask of an object without a pattern of its own.
+#[test]
+fn a_script_translate_of_patterns_alone_moves_the_tiles_in_a_linked_mask() {
+    let mut s = session();
+    make_dots(&mut s);
+    let tile = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "swatch": "Dots"})).unwrap();
+    let art = node(&s, tile);
+    let masked = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [masked.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [masked.0], "none": true})).unwrap();
+    for linked in [true, false] {
+        let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(art.clone(), true) };
+        edit_node(&mut s, masked, |n| n.extras_mut().mask = Some(Box::new(mask)));
+        let source = "app.activeDocument.pageItems[0].translate(5, 7, false, true, false, true);";
+        s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+        let by = if linked { Affine::translate((5.0, -7.0)) } else { Affine::IDENTITY };
+        assert_eq!(fill_tiles(&mask_art(&node(&s, masked))), by * fill_tiles(&art), "linked: {linked}");
+    }
+}
+
 /// Type in the unlinked mask of a graph's copy of a design has its tiles moved with the graph's, and
 /// out of a graph they stay.
 #[test]

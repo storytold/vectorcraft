@@ -15,14 +15,13 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::hit::drawn_transforms;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::frame_marker;
 use super::edit::{outermost, selected_roots};
-use super::oncanvas::stored_transform_in;
+use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
@@ -119,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Patterns",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters included, by the matrix in document coordinates (Transform Patterns) → {count: objects with a pattern paint}",
+            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters and of the art of the opacity masks that move with the objects included, by the matrix in document coordinates (Transform Patterns); generated art drawn again keeps it → {count: objects with a pattern paint, those in that mask art included}",
             has_selection_or_ids,
             pattern_transform
         ),
@@ -972,29 +971,19 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing selected"));
     }
     let n = s.edit("Transform Patterns", |d, _| {
-        let mut all = vec![];
+        // An object given twice, or with a group that holds it, moves its tiles once.
         let mut seen = HashSet::new();
-        for id in &ids {
-            if let Some(n) = d.node(*id) {
-                n.walk(&mut |c| {
-                    // An object given twice, or with a group that holds it, moves its tiles once.
-                    if pattern::uses_pattern(c, None) && seen.insert(c.id) {
-                        all.push(c.id);
-                    }
-                });
+        let moves: Vec<(NodeId, Affine)> = outermost(d, ids).into_iter().filter(|id| seen.insert(*id)).map(|id| (id, m)).collect();
+        let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
+        let mut count = 0;
+        for (id, _) in &moves {
+            if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
+                count += pattern::count_patterned_with_linked_masks(n);
+                pattern::transform_patterns_only(n, m);
             }
         }
-        // A blend that turns a key turns the tiles on its characters too, so those take the
-        // transform where the key is stored.
-        let typed: Vec<NodeId> = all.iter().copied().filter(|id| d.node(*id).is_some_and(|n| pattern::characters_use_pattern(n, None))).collect();
-        let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, typed).into_iter().collect();
-        for id in &all {
-            if let Some(n) = d.node_mut(*id) {
-                pattern::transform_pattern_paints(n, m);
-                pattern::transform_character_patterns(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), m));
-            }
-        }
-        Ok(all.len())
+        transform_character_tiles(d, &moves);
+        Ok(count)
     })?;
     Ok(json!({ "count": n }))
 }

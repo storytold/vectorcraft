@@ -665,6 +665,19 @@ pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
     uses(n, MaskScope::default())
 }
 
+/// The number of objects at and under `n`, and in the art of the opacity masks that move with them
+/// ([`MaskScope`]), with a pattern fill or stroke: those whose tiles [`transform_patterns_only`] and
+/// [`transform_character_patterns`] move.
+pub fn count_patterned_with_linked_masks(n: &Node) -> usize {
+    fn count(n: &Node, outer: MaskScope) -> usize {
+        let scope = outer.at(n);
+        usize::from(uses_pattern(n, None))
+            + n.extras().mask.as_deref().filter(|m| scope.moves(m)).map_or(0, |m| count(&m.art, scope.mask_art()))
+            + n.children().into_iter().flatten().map(|c| count(c, scope)).sum::<usize>()
+    }
+    count(n, MaskScope::default())
+}
+
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
 /// everything inside it, the art of the opacity masks that move with it ([`MaskScope`]) included,
 /// and the art stays where it is. A generated art object keeps the move, so its art drawn again has
