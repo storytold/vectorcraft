@@ -553,10 +553,13 @@ pub(crate) fn settings(
 ) -> Option<(&'static str, ColorRequest)> {
     let id = shown_format(fields);
     let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
-    // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too.
+    // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too,
+    // and `none` and `transparent` alike for no color.
     for (key, choices) in [("background", png_options::BACKGROUNDS), ("matte", png_options::MATTES)] {
-        if let Some(value) = mine.get_mut(key)
-            && !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
+        let Some(value) = mine.get_mut(key) else { continue };
+        if value.as_str().is_some_and(|text| ["none", "transparent"].iter().any(|word| text.eq_ignore_ascii_case(word))) {
+            *value = json!(choices[0]);
+        } else if !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
             && let Some(color) = color_value(value)
         {
             *value = json!(color.to_hex());
@@ -758,6 +761,20 @@ mod tests {
         answer_picker(&mut panel, picker, Some("#204060"), true);
         expected["gif"]["matte"] = json!("#204060");
         assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    /// Either word for no color shows as the row's own word for it, without a swatch.
+    #[test]
+    fn transparent_format_settings_have_no_color_swatches() {
+        let mut panel = export_panel();
+        for value in ["NoNe", "TrAnSpArEnT"] {
+            set(&panel, "settings", json!({"gif": {"background": value, "matte": value}}));
+            show_settings(&mut panel, "gif", &[]);
+            assert_eq!(panel.value_role("Background Color:", Role::COMBO_BOX).as_deref(), Some("Transparent"), "{value}");
+            assert_eq!(panel.value_role("Matte:", Role::COMBO_BOX).as_deref(), Some("None"), "{value}");
+            assert!(!panel.shows_role("Background Color:", Role::COLOR_WELL));
+            assert!(!panel.shows_role("Matte:", Role::COLOR_WELL));
+        }
     }
 
     #[test]

@@ -232,9 +232,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
         host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&open.opening, &dialog.opening)).map(|dialog| {
             let visible = dialog.entries(true);
             let asked = dialog.asked.take().filter(|asker| dialog.asker_at(asker).is_some()).map(|asker| {
-                let request = (Arc::clone(&dialog.opening), asker.clone());
-                dialog.texturing.push(asker);
-                request
+                let number = dialog.next_texture_request;
+                dialog.next_texture_request += 1;
+                dialog.texturing.push((number, asker));
+                (Arc::clone(&dialog.opening), number)
             });
             (dialog.preview_on && !visible.is_empty(), stack_batch_params(&visible), asked)
         })
@@ -249,13 +250,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
         app.status(why);
     }
     app.effect_dialogs.gallery = Some(open);
-    if let Some((opening, asker)) = asked {
-        ask_texture(app, id, opening, asker);
+    if let Some((opening, number)) = asked {
+        ask_texture(app, id, opening, number);
     }
 }
 
 /// Load Texture follows the layer within its gallery opening while it keeps the filter that asked.
-fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, asker: Asker) {
+fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, number: u64) {
     effect::pick_texture(app, Owner::Free, move |app, _, fields| {
         let live = app.effect_dialogs.gallery.as_ref().is_some_and(|open| {
             Arc::ptr_eq(&opening, &open.opening) && app.session.documents().iter().any(|doc| (doc.uid, doc.reverts) == open.source)
@@ -266,7 +267,7 @@ fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, asker: 
         let Some(dialogs) = app.dialogs() else { return };
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&opening, &dialog.opening)) {
-                dialog.answer_texture(&asker, fields);
+                dialog.answer_texture(number, fields);
             }
         });
     });
@@ -376,8 +377,10 @@ pub(crate) struct EffectGalleryDialog {
     held: HeldAnswer<Value>,
     /// A Browse press waiting for the app's file dialog, with the layer and filter that asked.
     asked: Option<Asker>,
-    /// The layers and filters waiting for texture files.
-    texturing: Vec<Asker>,
+    /// Numbered texture requests with their layers and filters. A canceled file dialog may leave an entry here.
+    texturing: Vec<(u64, Asker)>,
+    /// The number of the next texture request; it never goes back.
+    next_texture_request: u64,
     /// A color swatch press waiting for the app's color picker, with the layer and filter that asked.
     color_request: Option<(Asker, ColorRequest)>,
     /// The layer the open color picker answers, and the filter whose color it picks.
@@ -407,6 +410,7 @@ impl EffectGalleryDialog {
             held: HeldAnswer::new(),
             asked: None,
             texturing: Vec::new(),
+            next_texture_request: 0,
             color_request: None,
             coloring: None,
             canvas: preview_canvas(app),
@@ -420,10 +424,10 @@ impl EffectGalleryDialog {
     }
 
     /// Writes the picked texture into the layer that asked while it still has its filter.
-    fn answer_texture(&mut self, asker: &Asker, fields: [(&'static str, FieldValue); 2]) {
-        let Some(pending) = self.texturing.iter().position(|waiting| waiting == asker) else { return };
-        self.texturing.remove(pending);
-        let Some(at) = self.asker_at(asker) else { return };
+    fn answer_texture(&mut self, number: u64, fields: [(&'static str, FieldValue); 2]) {
+        let Some(pending) = self.texturing.iter().position(|(waiting, _)| *waiting == number) else { return };
+        let (_, asker) = self.texturing.remove(pending);
+        let Some(at) = self.asker_at(&asker) else { return };
         let Some(mut values) = self.session.effects.get(at).map(|effect| effect.fields.clone()) else { return };
         for (key, value) in fields {
             values.set(key, value);
@@ -439,7 +443,7 @@ impl EffectGalleryDialog {
         // A filter picked again later starts from its defaults, so a layer that lost its filter stops waiting.
         self.coloring = self.coloring.take().filter(|asker| self.asker_at(asker).is_some());
         let mut texturing = std::mem::take(&mut self.texturing);
-        texturing.retain(|asker| self.asker_at(asker).is_some());
+        texturing.retain(|(_, asker)| self.asker_at(asker).is_some());
         self.texturing = texturing;
     }
 
@@ -1275,13 +1279,17 @@ mod tests {
         let layer = json!({ "filter": "artistic.roughPastels", "visible": true, "params": {} });
         set(&app, &ctx, "effects", json!([layer, layer]));
         let dialogs = app.dialogs().unwrap();
-        for row in 0..2 {
+        let ask = |app: &mut VectorcraftApp, row: usize| {
             dialogs.with(|host| {
                 let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
                 let layer = &dialog.session.effects[row];
                 dialog.asked = Some((layer.id, layer.filter.clone()));
             });
-            frame(&mut app, &ctx);
+            frame(app, &ctx);
+            dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().texturing.last().unwrap().0)
+        };
+        for row in 0..2 {
+            ask(&mut app, row);
         }
         assert_eq!(picker.requests().len(), 2);
 
@@ -1303,6 +1311,23 @@ mod tests {
             assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((width, 4)));
             assert_eq!(params["texture"], "loaded");
         }
+
+        set(&app, &ctx, "select", json!(0));
+        let first = ask(&mut app, 0);
+        set(&app, &ctx, "filter", json!("distort.glass"));
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        let second = ask(&mut app, 0);
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            let before = dialog.json_fields().unwrap();
+            dialog.answer_texture(first, super::effect::texture_fields(&png(6)).unwrap());
+            assert_eq!(dialog.json_fields().unwrap(), before);
+            dialog.answer_texture(second, super::effect::texture_fields(&png(8)).unwrap());
+            let fields = dialog.json_fields().unwrap();
+            let params = &fields["effects"][0]["params"];
+            assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((8, 4)));
+            assert_eq!(params["texture"], "loaded");
+        });
     }
 
     #[test]
