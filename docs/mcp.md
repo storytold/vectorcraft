@@ -10635,6 +10635,13 @@ loads the symbols of any document VectorCraft opens as a library to add from (a 
 symbols and no layers gives the symbols it defines, in the order of its symbol list); a file it can't read is an
 error.
 
+## Ink coverage
+
+`color.samplePlate {x, y, plate}` samples a process or spot plate at document coordinates in points.
+Get the plate name from `color.plates`. The reply contains `plate` and `percent`. It uses the
+current proof setup and composited separations, including overprint. Both the command and the desktop
+Separations Preview panel measure the same one-point document cell containing the sample point.
+
 ## Brush libraries
 
 Brush libraries are read-only sets of brushes: twenty-one generated in code (Art Ribbons, Ink and Wash, Calligraphic Nibs, Pressure Sensitive with Flex Ribbon, Pulse Stroke, Round Flow and Chisel Flow, Bristle

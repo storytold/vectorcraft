@@ -1815,6 +1815,27 @@ fn deferred_stages_are_listed_at_their_effects_places() {
     assert_eq!(places, [(a.0, None, 1), (a.0, None, 2), (b.0, Some(0), 1), (b.0, Some(0), 2)]);
 }
 
+#[test]
+fn sampling_a_plate_preserves_normal_preview_deferrals() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    let out = json!({"objects": [{"path": square_at(110.0)}]}).to_string();
+    install_wat(&mut s, &tpl::returning(&tpl::manifest("test.engine.deferred.plate", "effect", "{}"), &out));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "plugin.test.engine.deferred.plate"}));
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3_000));
+    let fx = vectorcraft_plugins::deferred::Deferrals::with_clock(stepping_clock(&step));
+    s.doc_mut().unwrap().plugin_effects = fx.clone();
+    fx.view(|| drawn(&s));
+    fx.first_view_done();
+    let before = fx.list();
+    assert_eq!(before.len(), 1);
+
+    step.store(0, std::sync::atomic::Ordering::Relaxed);
+    let sample = run(&mut s, "color.samplePlate", json!({"x": 15.0, "y": 10.0, "plate": "Magenta"}));
+    assert!(sample["percent"].is_number());
+    assert_eq!(fx.list(), before);
+}
+
 /// A refresh that does not draw a stage (its object, or a group holding it, is hidden) leaves it
 /// deferred, and a stage whose effect has been removed or hidden, or whose object has been removed,
 /// is no longer listed and does not enable Effect › Refresh Deferred Effects.
