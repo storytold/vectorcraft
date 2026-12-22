@@ -193,14 +193,17 @@ struct Membership {
     library: String,
     active_document: Option<(u64, u64)>,
     /// The group of each grouped item, by its index in the library's groups.
-    index: HashMap<(ItemKind, String), usize>,
+    index: HashMap<ItemKind, HashMap<String, usize>>,
     /// The groups' names, in the library's order.
     names: Vec<String>,
 }
 
 impl Membership {
     fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>) -> Self {
-        let index = lib.group_index().into_iter().map(|((kind, item), group)| ((kind, item.to_string()), group)).collect();
+        let mut index: HashMap<ItemKind, HashMap<String, usize>> = HashMap::new();
+        for ((kind, item), group) in lib.group_index() {
+            index.entry(kind).or_default().insert(item.to_owned(), group);
+        }
         Membership { library: library.to_string(), active_document, index, names: lib.groups.iter().map(|g| g.name.clone()).collect() }
     }
 
@@ -225,7 +228,7 @@ impl Membership {
     }
 
     fn group_of(&self, kind: ItemKind, key: &str) -> Option<usize> {
-        self.index.get(&(kind, key.to_string())).copied()
+        self.index.get(&kind)?.get(key).copied()
     }
 
     /// `params` with the name of `group` when there is one; without it an item goes out of every group.

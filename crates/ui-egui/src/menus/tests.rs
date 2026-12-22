@@ -90,7 +90,7 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
         ("Snap to Glyph", "view.snapToGlyph"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
     ];
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 8);
     assert_eq!(separators(items), [5]);
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
@@ -162,6 +162,55 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     }
     assert!(menu.enabled("Pixel Snapping Options…"));
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
+}
+
+#[test]
+fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let command = super::snapping_presets::COMMAND;
+    let view = menu_nodes("View");
+    let snapping = submenu_nodes(&view, "Snapping").unwrap();
+    let presets = submenu_nodes(snapping, "Presets").unwrap();
+    assert_eq!(command_rows(presets).iter().map(|(label, _, _)| *label).collect::<Vec<_>>(), vec!["Default", "Grid", "Pixel", "Glyph", "Custom"]);
+    for (_, id, params) in command_rows(presets) {
+        assert_eq!(insertable("View", "Preset", id, params), params["preset"] != "custom");
+    }
+    let history = app.session.active().unwrap().history.undo.len();
+    app.ui.view.rulers = true;
+    app.ui.view.grid = true;
+    app.ui.view.snap_to_pixel = false;
+    app.session.prefs.alignment_guides = false;
+    let original = app.ui.view.clone();
+    let flags = |v: &crate::state::ViewFlags| [v.smart_guides, v.snap_to_point, v.snap_to_grid, v.snap_to_pixel, v.snap_to_glyph];
+    assert_eq!(app.run(command, json!({})).unwrap(), json!({"preset": "default"}));
+    for (name, expected) in [
+        ("grid", [false, false, true, false, false]),
+        ("pixel", [false, false, false, true, false]),
+        ("glyph", [true, false, false, false, true]),
+        ("default", [true, true, false, false, false]),
+    ] {
+        assert_eq!(app.run(command, json!({"preset": name})).unwrap(), json!({"preset": name}));
+        assert_eq!(flags(&app.ui.view), expected);
+        for (_, id, params) in command_rows(presets) {
+            let selected = params["preset"] == name;
+            assert_eq!(checked(&app, id, params), Some(selected));
+            assert_eq!(super::state::shown_state(&app, id, params), Some((params["preset"] != "custom", Some(selected))));
+        }
+        assert!(app.ui.view.rulers && app.ui.view.grid);
+        assert!(!app.session.prefs.alignment_guides);
+    }
+    assert_eq!(app.ui.view, original, "returning to Default restores the five switches only");
+    app.run("view.snapToGrid", json!({})).unwrap();
+    assert_eq!(app.run(command, json!({})).unwrap(), json!({"preset": "custom"}));
+    let custom = json!({"preset": "custom"});
+    assert_eq!(super::state::shown_state(&app, command, &custom), Some((false, Some(true))));
+    let before = app.ui.view.clone();
+    for invalid in [custom, json!({"preset": "invalid"}), json!({"preset": "pixel", "grid": false}), json!({"preset": 1})] {
+        assert!(app.run(command, invalid).is_err());
+        assert_eq!(app.ui.view, before, "an invalid preset cannot change any switch");
+    }
+    assert_eq!(app.session.active().unwrap().history.undo.len(), history);
 }
 
 #[test]
