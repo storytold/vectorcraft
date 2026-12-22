@@ -91,7 +91,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             (
                 st.and_then(|st| ui.asset_export_panel.docs.get(&st.uid)).map(|doc| {
                     (
-                        doc.selection.items.clone(),
+                        borrowed(ctx, "asset-export-selection", &doc.selection.items),
                         doc.selection.lead,
                         doc.selection.anchor,
                         doc.applied.clone(),
