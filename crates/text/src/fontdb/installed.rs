@@ -131,7 +131,7 @@ pub struct UnloadedFile {
     /// The faces read, not loaded.
     pub faces: Vec<Arc<FontFace>>,
     /// The bytes read from the file, those of a file longer than the limit included (at most one
-    /// past it). A suitcase font's fork counts once for each font read from it.
+    /// past it). A suitcase font's fork counts once for each font looked for in it.
     pub bytes: u64,
     /// The file, or the fork read once for each font, is longer than the limit: no face was read.
     pub too_long: bool,

@@ -144,7 +144,7 @@ pub(super) struct CatalogedFonts {
     /// fork ([`crate::suitcase`]). None when it can't be read.
     pub(super) fonts: Vec<Vec<u8>>,
     /// The bytes read, those of a file longer than the limit included (at most one past it). A
-    /// suitcase font's fork counts once for each font read from it.
+    /// suitcase font's fork counts once for each font looked for in it.
     pub(super) bytes: u64,
     /// The file, or the fork read once for each font, is longer than the limit: no font is given.
     pub(super) too_long: bool,
@@ -163,22 +163,8 @@ pub(super) fn cataloged_fonts(catalog: &Catalog, faces: &[FaceInfo], max_len: u6
         let mut fonts: Vec<&FaceInfo> = faces.iter().collect();
         fonts.sort_by_key(|f| f.index);
         fonts.dedup_by_key(|f| f.index);
-        // The catalog reads the fork again for each font: all those reads are within the limit, or
-        // none is made.
-        let fork_len = crate::suitcase::fork_len(path);
-        if fonts.len() > 1 && fork_len.saturating_mul(fonts.len() as u64) > max_len {
-            return CatalogedFonts { too_long: true, ..Default::default() };
-        }
-        let mut out = CatalogedFonts::default();
-        for font in fonts {
-            match catalog.load_within(font, max_len) {
-                Ok(data) => out.fonts.push(data.bytes.to_vec()),
-                Err(FontFileError::TooLarge { size, .. }) => return CatalogedFonts { bytes: size, too_long: true, ..Default::default() },
-                Err(_) => {}
-            }
-        }
-        out.bytes = fork_len.saturating_mul(out.fonts.len() as u64);
-        return out;
+        let load = |font: &&FaceInfo, most: u64| catalog.load_within(font, most).map(|data| data.bytes.to_vec());
+        return suitcase_fonts(&fonts, max_len, || crate::suitcase::fork_len(path), load);
     }
     let Ok(file) = face.open_file() else { return CatalogedFonts::default() };
     let most = max_len.saturating_add(1);
@@ -192,6 +178,47 @@ pub(super) fn cataloged_fonts(catalog: &Catalog, faces: &[FaceInfo], max_len: u6
         return CatalogedFonts { bytes, too_long: true, ..Default::default() };
     }
     CatalogedFonts { fonts: vec![data], bytes, too_long: false }
+}
+
+/// [`cataloged_fonts`] of a suitcase font. `load` reads one of `fonts`, and for each of them the
+/// whole resource fork again, no further than one byte past the length it is given. `fork_len` gives
+/// the fork's length now. All those reads together are within `max_len`, or none is made; when the
+/// fork grows meanwhile, the read that passes what is left of `max_len` is the last one.
+#[cfg(not(target_arch = "wasm32"))]
+fn suitcase_fonts<T>(
+    fonts: &[T],
+    max_len: u64,
+    fork_len: impl Fn() -> u64,
+    mut load: impl FnMut(&T, u64) -> Result<Vec<u8>, FontFileError>,
+) -> CatalogedFonts {
+    let mut len = fork_len();
+    if fonts.len() > 1 && len.saturating_mul(fonts.len() as u64) > max_len {
+        return CatalogedFonts { too_long: true, ..Default::default() };
+    }
+    let mut out = CatalogedFonts::default();
+    for font in fonts {
+        // Without a limit, the catalog reads the start of a fork longer than it reads whole.
+        let left = if max_len == u64::MAX { max_len } else { max_len.saturating_sub(out.bytes) };
+        let read = load(font, left);
+        // The catalog doesn't tell how much it read: the longer of the fork's lengths before and
+        // after the read counts, as the fork may have been written meanwhile.
+        let before = std::mem::replace(&mut len, fork_len());
+        let fork_read = before.max(len).min(left);
+        match read {
+            Ok(data) => {
+                out.bytes = out.bytes.saturating_add(fork_read.max(data.len() as u64));
+                out.fonts.push(data);
+            }
+            // The fork was read, and holds the font no more.
+            Err(FontFileError::NotAFont) => out.bytes = out.bytes.saturating_add(fork_read),
+            Err(FontFileError::TooLarge { size, .. }) => {
+                return CatalogedFonts { bytes: out.bytes.saturating_add(size), too_long: true, ..Default::default() };
+            }
+            // Removed, no longer readable, or outside its confined folder: nothing was read.
+            Err(_) => {}
+        }
+    }
+    out
 }
 
 /// `faces` with a file, those of one file together, the files in path order.
@@ -364,5 +391,57 @@ pub fn is_suitcase(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    /// Each read of a suitcase font's fork counts, one that finds no font in it too, and each is
+    /// given what the reads before it left of the limit.
+    #[test]
+    fn every_read_of_a_suitcase_fork_counts_towards_the_limit() {
+        let limits = RefCell::new(vec![]);
+        let read = suitcase_fonts(&[0, 1, 2], 300, || 100, |font, most| {
+            limits.borrow_mut().push(most);
+            if *font == 1 { Err(FontFileError::NotAFont) } else { Ok(vec![0; 40]) }
+        });
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 300, false));
+        assert_eq!(*limits.borrow(), [300, 200, 100]);
+
+        // A file that can't be opened, or is outside its confined folder, is not read.
+        let refused = suitcase_fonts(&[0, 1], 300, || 100, |_, _| Err(FontFileError::Gone));
+        assert_eq!((refused.fonts.len(), refused.bytes, refused.too_long), (0, 0, false));
+    }
+
+    /// A fork that grows between two reads is read no further than the limit for both, and the bytes
+    /// of the first read count with those of the second.
+    #[test]
+    fn a_suitcase_fork_that_grows_between_reads_keeps_to_the_limit() {
+        let len = Cell::new(100);
+        let read = suitcase_fonts(&[0, 1], 250, || len.get(), |font, most| {
+            if *font == 0 {
+                return Ok(vec![0; 40]);
+            }
+            len.set(200);
+            assert_eq!(most, 150);
+            Err(FontFileError::TooLarge { size: most + 1, max: most })
+        });
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (0, 251, true));
+    }
+
+    /// The read of a fork that is shortened right after it counts at the length the fork had.
+    #[test]
+    fn a_suitcase_fork_that_shrinks_after_a_read_counts_at_its_earlier_length() {
+        let len = Cell::new(100);
+        let read = suitcase_fonts(&[0, 1], 250, || len.get(), |_, _| {
+            len.set(50);
+            Ok(vec![0; 40])
+        });
+        assert_eq!((read.fonts.len(), read.bytes, read.too_long), (2, 150, false));
     }
 }
