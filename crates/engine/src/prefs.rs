@@ -92,9 +92,10 @@ pub struct Prefs {
     /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
     /// General › Repeat › Start New Repeaters from the Last Settings (off by default).
-    /// `object.repeater.make` starts from the settings of the Repeater made, changed or released
-    /// last in the session, and applies the options it is given over them. Off, a new Repeater
-    /// starts from the default settings.
+    /// With this on, `object.repeater.make` starts from the last Repeater made, changed or
+    /// released in the session. Given `data` always takes precedence. Without `data`, saved
+    /// steps and plug-in calls use defaults, as do other calls with this off. Call options apply
+    /// over any starting settings.
     pub repeater_last_settings: bool,
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.

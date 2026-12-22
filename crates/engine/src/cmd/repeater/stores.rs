@@ -131,6 +131,7 @@ fn paste(s: &mut Session, params: &Value) -> Result<Value> {
     apply_geometry(s, params, geometry, PASTE)
 }
 
+/// Check the copied geometry format and deserialize its geometry as a Repeater grid.
 pub(super) fn packet_geometry(packet: &Value, command: &str) -> Result<RepeaterGrid> {
     if packet["format"] != FORMAT {
         return Err(bad(command, "data must contain copied Repeater geometry"));

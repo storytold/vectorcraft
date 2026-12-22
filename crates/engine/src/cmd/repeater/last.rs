@@ -24,6 +24,8 @@ pub(crate) struct LastRepeater {
     /// The node `geometry` was read from. [`follow`] does not copy the settings again while the
     /// document still holds this node.
     settings_node: Weak<Node>,
+    /// The last snapshot checked in which the bound id was absent or was not a Repeater.
+    missing_in: Weak<Document>,
 }
 
 impl PartialEq for LastRepeater {
@@ -48,7 +50,12 @@ pub(crate) fn of(s: &Session, ids: &[NodeId]) -> Option<LastRepeater> {
     let st = s.active()?;
     ids.iter().rev().find_map(|id| {
         let node = st.doc.node_arc(*id)?;
-        Some(LastRepeater { node: Some((st.uid, st.reverts, *id)), geometry: Box::new(settings(node)?), settings_node: Arc::downgrade(node) })
+        Some(LastRepeater {
+            node: Some((st.uid, st.reverts, *id)),
+            geometry: Box::new(settings(node)?),
+            settings_node: Arc::downgrade(node),
+            missing_in: Weak::new(),
+        })
     })
 }
 
@@ -69,8 +76,11 @@ pub(crate) fn remember(s: &mut Session, last: Option<LastRepeater>) {
 
 /// Take `last`'s settings from `doc` while its id is a Repeater there. When it is not, and `doc`
 /// can give the id to a new object, unbind `last` from it; otherwise keep the settings.
-fn follow(last: &mut LastRepeater, doc: &Document) {
+fn follow(last: &mut LastRepeater, doc: &Arc<Document>) {
     let Some((_, _, id)) = last.node else { return };
+    if std::ptr::eq(last.missing_in.as_ptr(), Arc::as_ptr(doc)) {
+        return;
+    }
     if let Some(node) = doc.node_arc(id) {
         if std::ptr::eq(Weak::as_ptr(&last.settings_node), Arc::as_ptr(node)) {
             return;
@@ -83,6 +93,8 @@ fn follow(last: &mut LastRepeater, doc: &Document) {
     }
     if id.0 >= doc.peek_next_id() {
         last.node = None;
+    } else {
+        last.missing_in = Arc::downgrade(doc);
     }
 }
 
@@ -133,7 +145,13 @@ pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<
     let Some(last) = tentative.or(s.repeater_last.as_ref()) else { return Ok(None) };
     let geometry = last
         .node
-        .and_then(|(uid, reverts, id)| s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc.node(id))
+        .and_then(|(uid, reverts, id)| {
+            let doc = &s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc;
+            if std::ptr::eq(last.missing_in.as_ptr(), Arc::as_ptr(doc)) {
+                return None;
+            }
+            doc.node(id)
+        })
         .and_then(settings)
         .unwrap_or_else(|| last.geometry.as_ref().clone());
     s.note_journal("data", geometry_packet(&geometry));

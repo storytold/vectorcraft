@@ -98,6 +98,27 @@ fn a_new_repeater_takes_the_last_repeaters_current_settings() {
     assert_eq!(info(&mut s)["spaceX"], json!(5.0), "the closed document's Repeater's settings after the Undo");
 }
 
+#[test]
+fn a_deleted_repeater_supplies_its_changed_settings_after_undo() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let clear = json!({"ids": [made.0]});
+    s.execute("edit.clear", &clear).unwrap();
+    let deleted = s.doc().unwrap().doc.clone();
+    for _ in 0..2 {
+        s.execute("object.repeater.info", &json!({})).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&deleted, &s.doc().unwrap().doc));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("object.transform", &json!({"ids": [made.0], "matrix": [2, 0, 0, 2, 0, 0]})).unwrap();
+    s.execute("edit.clear", &clear).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(14.0));
+}
+
 /// After a revert, a new Repeater starts from the settings the last Repeater had just before it, an
 /// Undo included, not from the reverted document's Repeater with the same id.
 #[test]
@@ -248,6 +269,21 @@ fn a_copy_that_takes_an_undone_repeaters_id_does_not_count() {
     assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the undone Repeater's settings, not the copy's");
 }
 
+#[test]
+fn a_make_in_a_canceled_undo_group_supplies_its_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    let (b, sq) = shapes(&mut s);
+    s.begin_undo_group();
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().doc.node(made).is_none());
+    s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0]})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(3.0));
+}
+
 /// The journal records the settings the preference supplied as `data`; saved steps take theirs
 /// from `data` only, with the preference on or off.
 #[test]
@@ -291,7 +327,9 @@ fn make_starts_from_given_data_and_refuses_a_bad_packet() {
     let other = json!({"format": "other", "geometry": packet["geometry"]});
     let mut shrunk = packet.clone();
     shrunk["geometry"]["extentW"] = json!(-5);
-    for (data, named) in [(other, "copied Repeater geometry"), (shrunk, "extentW")] {
+    let mut mistyped = packet.clone();
+    mistyped["geometry"]["extentW"] = json!("10");
+    for (data, named) in [(other, "copied Repeater geometry"), (shrunk, "extentW"), (mistyped, "invalid Repeater geometry")] {
         let err = s.execute("object.repeater.make", &json!({"data": data})).unwrap_err().to_string();
         assert!(err.contains(named), "{err}");
         assert_eq!(undo_steps(&s), steps, "{err}");
@@ -321,6 +359,16 @@ fn a_make_whose_shapes_match_no_template_area_uses_the_grid_geometry() {
     let params = json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0, "spaceX": 7});
     s.execute("object.repeater.make", &params).unwrap();
     let packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    let (_, matching) = shapes(&mut s);
+    s.edit("Name matching source", |doc, _| {
+        doc.node_mut(matching).unwrap().name = Some("Tile".into());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let matching_packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    assert_eq!(matching_packet, packet, "the matching source keeps the Template geometry");
+
     let (boundary, square) = shapes(&mut s);
     let error = s.execute("object.repeater.make", &json!({"data": packet})).unwrap_err().to_string();
     assert!(error.contains("match a template area"), "{error}");
@@ -605,17 +653,26 @@ fn a_run_that_is_put_back_leaves_the_repeater_new_ones_start_from() {
     assert!(s.execute("command.batch", &json!({"commands": [make, refused]})).is_err());
     assert_eq!(s.repeater_last, before, "the failed batch");
     let turn = json!({"command": "object.repeater.options", "params": {"ids": [made.0], "angle": 45}});
-    assert!(s.execute("command.batch", &json!({"discard": true, "commands": [turn, refused]})).is_err());
+    // Undo commits the turn before undoing it, which ends the interaction the batch needs.
+    let undo = json!({"command": "edit.undo"});
+    let error = s.execute("command.batch", &json!({"discard": true, "commands": [turn, undo]})).unwrap_err().to_string();
+    assert!(error.contains("`edit.undo`) failed: it ended the preview it ran in"), "{error}");
     assert_eq!(s.repeater_last, before, "the failed batch with discard");
     let source = format!("vc.run('object.repeater.make', {{ids: [{}, {}], spaceX: 3}}); throw new Error('stop');", b.0, sq.0);
-    assert!(s.execute("script.run", &json!({"source": source, "name": "t.js"})).is_err());
+    let error = s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap_err().to_string();
+    assert!(error.contains("Error: stop"), "{error}");
     assert_eq!(s.repeater_last, before, "the failed script run");
+    s.execute("object.transform", &json!({"ids": [made.0], "matrix": [2, 0, 0, 2, 0, 0]})).unwrap();
+    assert_eq!(s.repeater_last, before, "the transform leaves the remembered settings to be read by the next command");
     let before_doc = s.doc().unwrap().doc.clone();
     let run = crate::cmd::plugin_call::transaction(&mut s, "Make Repeater", |s| {
-        s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).expect("the make succeeds before rollback");
+        let calls = crate::cmd::plugin_call::Calls::of(s, true, true);
+        crate::cmd::plugin_call::call(s, &calls, "object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3}))
+            .expect("the make succeeds before rollback");
+        assert_ne!(s.repeater_last, before, "the make refreshes the remembered settings from the transformed Repeater");
         Err(EngineError::Other("stop".into()))
     });
-    assert!(run.is_err(), "the plug-in run fails");
+    assert!(matches!(run, Err(EngineError::Other(reason)) if reason == "stop"));
     assert_eq!(s.repeater_last, before, "the plug-in run's put-back");
     assert!(std::sync::Arc::ptr_eq(&before_doc, &s.doc().unwrap().doc), "the plug-in run restores the document");
 }
