@@ -1378,8 +1378,10 @@ fn the_tiles_on_characters_move_once_with_the_type() {
     let after = character_tiles(&node(&s, id));
     assert!(!before.is_empty() && after.len() == before.len());
     for (now, was) in after.into_iter().zip(before) {
-        let (now, want) = (now.as_coeffs(), (Affine::translate((5.0, 7.0)) * was).as_coeffs());
-        assert!(now.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{now:?}, not {want:?}");
+        let want = Affine::translate((5.0, 7.0)) * was;
+        for (a, b) in now.as_coeffs().into_iter().zip(want.as_coeffs()) {
+            assert!((a - b).abs() < 1e-6, "{now:?}, not {want:?}");
+        }
     }
 }
 
