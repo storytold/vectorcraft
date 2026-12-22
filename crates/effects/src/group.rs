@@ -394,7 +394,7 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 /// ([`operated`]), the fills and strokes of `m`, below or above the paint the shape has of its own
 /// as the contents slot says: the canvas paints the compound shape's result with them. An unplaced
 /// gradient is placed across all the shapes when there are several. With a fill that paints, the
-/// open rings that Outline leaves are closed ([`close_ring`]), so that they take part filled.
+/// open outlines that Outline leaves are closed ([`close_outlines`]), so that they take part filled.
 fn paint_members(m: &mut Node) {
     fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], filled: bool) {
         for c in n.children_mut().into_iter().flatten().map(Arc::make_mut) {
@@ -404,8 +404,8 @@ fn paint_members(m: &mut Node) {
             }
             let own = std::mem::take(&mut c.appearance.items);
             c.appearance.items = below.iter().cloned().chain(own.into_iter().filter(paints)).chain(above.iter().cloned()).collect();
-            if filled && let NodeKind::Path { path, .. } = &mut c.kind {
-                path.subpaths.iter_mut().for_each(close_ring);
+            if filled {
+                close_outlines(c);
             }
         }
     }
@@ -423,19 +423,34 @@ fn paint_members(m: &mut Node) {
     paint(m, below, above, top_painting_fill(&own).is_some());
 }
 
-/// Close `sp` when it is open and ends where it starts, joining the two end anchors into one. A
+/// Close the open subpaths of `n`, a path or a compound path ([`close_outline`]). A Transform effect
+/// that makes copies gives an outline and its copies as the members of a compound path.
+fn close_outlines(n: &mut Node) {
+    match &mut n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter_mut().for_each(close_outline),
+        NodeKind::Compound { children, .. } => children.iter_mut().for_each(|c| close_outlines(Arc::make_mut(c))),
+        _ => {}
+    }
+}
+
+/// Close `sp` when it is open, as a fill does: with a straight line when its ends are apart, as
+/// Roughen and Zig Zag leave them, or by joining the two end anchors into one when they meet. A
 /// single curve that loops keeps both.
-fn close_ring(sp: &mut SubPath) {
-    let (Some(first), Some(last)) = (sp.anchors.first(), sp.anchors.last()) else { return };
-    if sp.closed || sp.anchors.len() < 2 || first.p.distance(last.p) > 1e-6 {
+fn close_outline(sp: &mut SubPath) {
+    let (Some(&first), Some(&last)) = (sp.anchors.first(), sp.anchors.last()) else { return };
+    if sp.closed || sp.anchors.len() < 2 {
         return;
     }
     sp.closed = true;
-    if sp.anchors.len() > 2
-        && let Some(last) = sp.anchors.pop()
-        && let Some(first) = sp.anchors.first_mut()
-    {
-        first.h_in = last.h_in;
+    let joined = first.p.distance(last.p) <= 1e-6 && sp.anchors.len() > 2;
+    if joined {
+        sp.anchors.pop();
+    } else if let Some(end) = sp.anchors.last_mut() {
+        // A handle that points past an end would bend the closing line.
+        end.h_out = last.p;
+    }
+    if let Some(start) = sp.anchors.first_mut() {
+        start.h_in = if joined { last.h_in } else { first.p };
     }
 }
 

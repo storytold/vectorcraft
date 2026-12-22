@@ -1,5 +1,5 @@
 use super::*;
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{Anchor, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
@@ -2439,6 +2439,55 @@ fn a_nested_compound_shapes_effect_runs_before_its_geometry_effects() {
         assert!((n.opacity - 0.5).abs() < 1e-6, "{}", n.opacity);
         assert_eq!(n.blend, BlendMode::Multiply);
     }
+}
+
+/// The outlines that Outline leaves of a filled compound shape take part filled after the compound
+/// shape's geometry effects too: a Transform effect that copies them, and Roughen, which moves the
+/// two ends of an outline apart. The pieces of a Divide around it cover both.
+#[test]
+fn a_nested_compound_shapes_reshaped_outlines_take_part_filled() {
+    let copied = effect("distort.transform", serde_json::json!({"moveH": 40, "copies": 1}));
+    let rough = effect("distort.roughen", serde_json::json!({"size": 1, "relative": false, "points": "corner"}));
+    // Two 30 by 30 squares apart; one whose sides move by up to 1 in or out.
+    for (e, least, most, right) in [(copied, 1799.9, 1800.1, 70.0), (rough, 784.0, 1024.0, 30.0)] {
+        let id = e.id.clone();
+        let shape = with_effect(framed_shape("pathfinder.outline", serde_json::json!({})), e);
+        let g = with_effect(Node::group(NodeId(20), vec![Arc::new(shape)]), effect("pathfinder.divide", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        let got: f64 = out.iter().map(|n| area(n)).sum();
+        assert!(got > least && got < most, "{id}: {got}");
+        let bounds = out.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(bounds.x0.abs() < 1.01 && (bounds.x1 - right).abs() < 1.01, "{id}: {bounds:?}");
+        for n in &out {
+            assert_eq!(n.appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "{id}: the compound shape's fill");
+        }
+    }
+}
+
+/// An open outline closes as a fill closes it: with a straight line between ends that are apart,
+/// whatever their handles, and with one anchor where the ends meet.
+#[test]
+fn an_open_outline_closes_as_its_fill_does() {
+    let corner = |x: f64, y: f64| Anchor::corner(Point::new(x, y));
+    let mut apart = SubPath::new(
+        vec![
+            Anchor::with_handles(Point::new(0.0, 0.0), Point::new(-5.0, 5.0), Point::new(0.0, 0.0)),
+            corner(10.0, 0.0),
+            Anchor::with_handles(Point::new(10.0, 10.0), Point::new(10.0, 10.0), Point::new(5.0, 15.0)),
+        ],
+        false,
+    );
+    close_outline(&mut apart);
+    assert!(apart.closed);
+    assert_eq!(apart.anchors.len(), 3);
+    assert!(apart.segment_is_line(2), "{apart:?}");
+    let into = Point::new(-5.0, 5.0);
+    let mut ring =
+        SubPath::new(vec![corner(0.0, 0.0), corner(10.0, 0.0), corner(10.0, 10.0), Anchor::with_handles(Point::ZERO, into, Point::ZERO)], false);
+    close_outline(&mut ring);
+    assert!(ring.closed);
+    assert_eq!(ring.anchors.len(), 3);
+    assert_eq!(ring.anchors[0].h_in, into);
 }
 
 /// The fills and strokes of a compound shape paint each shape its effect leaves below or above the

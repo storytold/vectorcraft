@@ -11313,7 +11313,8 @@ without area, so Intersect with it is empty. A compound shape takes a member gro
 leaves out the effects on its members' fills and strokes, which it does not draw.
 A compound shape with a Pathfinder effect of its own takes part as the shapes that effect leaves of its area, each
 painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
-part without area, and one with Outline as the outlines of its area, so a hole in it is filled as it is on the canvas.
+part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
+take part filled, a hole in the area included, as on the canvas.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
