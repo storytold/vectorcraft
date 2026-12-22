@@ -4038,6 +4038,30 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
+/// With Select Blends and Envelopes by Artwork on, a double-click between the keys of a blend acts
+/// on the art underneath, as a press there does.
+#[test]
+fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
+    use vectorcraft_doc::{Appearance, Node, NodeKind, live};
+    let (mut d, rect) = doc_with_rect();
+    let mut key = |x: f64| {
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 140.0, x + 10.0, 160.0));
+        std::sync::Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()))
+    };
+    let children = vec![key(0.0), key(290.0)];
+    // Its one step is drawn from x = 145 to 155.
+    let spec = live::BlendSpec { spacing: live::BlendSpacing::Steps(1), ..Default::default() };
+    let (l, blend) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), usize::MAX, Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) })).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let double = |by_art| {
+        let c = ToolContext { painted_live_art_only: by_art, ..cx(&d, &s, &p) };
+        SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, 120.0, 150.0))
+    };
+    assert_eq!(double(false), vec![], "the blend's bounds take it");
+    assert_eq!(double(true), vec![Action::Exec("object.isolate".into(), json!({"id": rect.0}))]);
+}
+
 #[test]
 fn a_double_click_on_repeated_art_opens_its_style() {
     use std::sync::Arc;
