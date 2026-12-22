@@ -1367,7 +1367,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|f| super::compositefonts::with_font(&fonts_before, f))
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
-        super::compositefonts::check_set(after, C)?;
+        super::compositefonts::check_set(after, &fonts_before, C)?;
     }
     let fonts_changed = match &fonts {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),

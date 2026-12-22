@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::depth::with_deep_stack;
+use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
 use super::state::Builder;
@@ -886,6 +886,30 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+    }
+
+    /// Type is measured on the import's own thread in the composite fonts lent where the import
+    /// starts, not in the front document's.
+    #[test]
+    fn an_import_reads_type_in_the_composite_fonts_lent_to_it() {
+        const NAME: &str = "PDF Import Front Composite";
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let db = vectorcraft_text::FontDb::global();
+        db.set_composite_font(&vectorcraft_doc::CompositeFont::new(NAME, "Inter", "Regular"));
+        let seen = Mutex::new(Vec::new());
+        let import = || {
+            import_on_deep_stack(|| {
+                seen.lock().unwrap().push(db.composite_font(NAME).is_some());
+                read(&bytes, &ImportOptions::default())
+            })
+            .unwrap();
+        };
+        import();
+        let lent = db.lend_document_composite_fonts(&[]);
+        import();
+        drop(lent);
+        db.remove_composite_font(NAME);
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
     }
 
     #[test]
