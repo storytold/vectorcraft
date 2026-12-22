@@ -247,7 +247,7 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{AppearanceItem, NodeKind};
     let pattern_can = |name: &str, seen: &mut std::collections::HashMap<(String, u32), bool>| {
-        if depth >= 3 {
+        if depth >= MAX_TILE_DEPTH {
             return true;
         }
         if let Some(&can) = seen.get(&(name.to_string(), depth)) {
@@ -450,13 +450,22 @@ fn rasterize_as<T>(
     (finish(r, &mut ctx), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
 }
 
+/// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray
+/// placeholder.
+pub(crate) const MAX_TILE_DEPTH: u32 = 3;
+
+/// How many pattern tiles this thread is drawing, one inside another.
+pub(crate) fn tile_depth() -> u32 {
+    CACHE.with(|c| c.borrow().depth)
+}
+
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
 /// uses a pattern whose art uses a pattern…).
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     let keep = !vectorcraft_effects::requires_complete_outlines();
     let r = CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.depth >= 3 {
+        if c.depth >= MAX_TILE_DEPTH {
             return None;
         }
         c.depth += 1;

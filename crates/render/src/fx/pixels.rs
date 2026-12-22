@@ -1849,10 +1849,12 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
+                let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                let f = &*frame;
+                let layered = fl.opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal;
                 if layered {
                     ctx.set_transform(Affine::IDENTITY);
-                    ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                    ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                 }
                 ctx.set_transform(f.view);
                 if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
