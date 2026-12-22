@@ -99,7 +99,7 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        let (arr, report) = po::shape_builder_with_gap_report(&shapes, with_edges, gap);
+        let (arr, report) = po::shape_builder_with_mixed_lines(&shapes, with_edges, gap);
         Self::from_arrangement(shapes, gap, arr, report)
     }
 
@@ -139,7 +139,7 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        match po::try_shape_builder_with_gap_report(&shapes, with_edges, gap) {
+        match po::try_shape_builder_with_mixed_lines(&shapes, with_edges, gap) {
             Ok((arr, report)) => Self::from_arrangement(shapes, gap, arr, report),
             Err(_) => {
                 GAP_SEARCHES.with(|n| n.set(n.get() + 1));
@@ -455,6 +455,8 @@ pub fn merge_inputs(leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeI
 pub struct Rest {
     pub path: PathData,
     pub united: bool,
+    /// Open contours left out of the planar map, kept with the input's fill rule.
+    pub fallback_open: PathData,
 }
 
 /// The new shapes of a Shape Builder merge or delete ([`merge_geometry`]).
@@ -490,7 +492,8 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
         .map(|(i, sh)| {
             let input = inputs.get(i)?;
             let in_union = picked.iter().any(|r| r.sources.contains(&i));
-            if map.lines.iter().any(|(l, _)| l.key == i as u64) || (!in_union && cuts.is_empty()) {
+            let has_line_pieces = map.lines.iter().any(|(line, _)| line.key == i as u64);
+            if (has_line_pieces && !sh.path.subpaths.iter().any(|sp| sp.closed)) || (!in_union && cuts.is_empty()) {
                 return None;
             }
             let mut parts: Vec<PathData> = if in_union {
@@ -513,14 +516,34 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
                     })
                     .collect()
             } else {
-                vec![input.outline.clone().unwrap_or_else(|| sh.path.clone())]
+                let mut outline = input.outline.clone().unwrap_or_else(|| sh.path.clone());
+                if has_line_pieces {
+                    // The caller retains separately tracked open pieces.
+                    outline.subpaths.retain(|sp| sp.closed || input.fill_closes && po::encloses_area(sp));
+                }
+                vec![outline]
+            };
+            let mut fallback_open = if in_union && !has_line_pieces {
+                // Without split line pieces, keep open contours separate from the NonZero faces.
+                let drawn = input.outline.as_ref().unwrap_or(&sh.path);
+                PathData::new(
+                    sh.path
+                        .subpaths
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, sp)| !sp.closed)
+                        .map(|(k, sp)| drawn.subpaths.get(k).filter(|s| !s.closed).unwrap_or(sp).clone())
+                        .collect(),
+                )
+            } else {
+                PathData::default()
             };
             // Edges come back from the planar map within a few hundredths of the outlines they
             // follow, whatever else is selected.
             let cut_tol = outline_snap(&sh.path);
             let mut cut = false;
             // An edge can be on the outline of several unions, and is cut out of each.
-            for part in &mut parts {
+            for part in parts.iter_mut().chain(std::iter::once(&mut fallback_open)) {
                 for piece in &cuts {
                     if let Some(r) = po::cut_out(part, piece, input.fill_closes, cut_tol) {
                         *part = r;
@@ -529,7 +552,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
                 }
             }
             let path = PathData::new(parts.into_iter().flat_map(|p| p.subpaths).collect());
-            (in_union || cut).then_some(Rest { path, united: in_union })
+            (in_union || cut).then_some(Rest { path, united: in_union, fallback_open })
         })
         .collect();
     MergeGeometry { union, rests, winding_limited }

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::contact::{self, Outline};
+use super::contact::{self, Outline, Work};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
@@ -994,6 +994,12 @@ pub(super) fn can_push_together(s: &Session) -> std::result::Result<(), String> 
 /// the order their outlines start in along the axis. The key object (or the selected group it is
 /// in) stays where it is and the others come to it from both sides; without one, the first stays.
 pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
+    push_together_within(s, p, &mut Work::new())
+}
+
+/// [`push_together`] with the work it may do. An error that changes nothing when that is not enough
+/// or the command is canceled.
+pub(super) fn push_together_within(s: &mut Session, p: &Value, work: &mut Work) -> Result<Value> {
     const C: &str = "object.pushTogether";
     check_switches(p, &["patterns"], C)?;
     let horiz = choice(p, C, "axis", &["horizontal", "vertical"])? != Some("vertical");
@@ -1001,7 +1007,10 @@ pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
     let gap = spacing(p, C)?.unwrap_or(0.0);
     let ids = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let mut items: Vec<(NodeId, Outline)> = ids.iter().filter_map(|id| Some((*id, Outline::of(d, d.node(*id)?, preview, horiz)?))).collect();
+    let mut items: Vec<(NodeId, Outline)> = vec![];
+    for (id, n) in ids.iter().filter_map(|id| Some((*id, d.node(*id)?))) {
+        items.extend(Outline::of(d, n, preview, horiz, work)?.map(|o| (id, o)));
+    }
     if items.len() < 2 {
         return Err(EngineError::Other("select at least two objects".into()));
     }
@@ -1009,7 +1018,7 @@ pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
     items = in_order(items, |i| placed.contains_key(&i.0), |i| i.1.start());
     let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
     let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
-    let shifts = contact::shifts(&outlines, kept, gap);
+    let shifts = contact::shifts(&outlines, kept, gap, work)?;
     let moves: Vec<(NodeId, Vec2)> =
         order.into_iter().zip(shifts).map(|(id, d)| (id, if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) })).collect();
     if !moves.iter().all(|(_, d)| d.is_finite()) {

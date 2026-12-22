@@ -180,6 +180,7 @@ fn a_framed_run_waits_at_each_dialog_and_takes_the_persons_answer() {
         color: None,
         cmyk_document: false,
         profiles: (None, None),
+        picker_document: None,
     };
     assert_eq!(s.script_dialog(), Some(want));
     assert!(!s.script_answer(DialogAnswer::Ok), "an answer for another kind of dialog is refused");
@@ -445,4 +446,30 @@ fn a_framed_run_waits_at_the_color_picker() {
     assert!(s.script_answer(DialogAnswer::ColorPicker(None)));
     let r = pump(&mut s).unwrap().unwrap();
     assert_eq!(r["log"], json!(["RGBColor,0,0,255", 0]), "{r}");
+}
+
+#[test]
+fn a_script_color_picker_captures_swatches_from_its_working_document() {
+    let mut s = one_doc();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+    framed(
+        &mut s,
+        "app.activeDocument = app.documents[1]; \
+         vc.run('swatch.new', {name: 'Script document only', color: '#112233'}); \
+         var color = new RGBColor(); color.red = 255; app.showColorPicker(color);",
+    );
+
+    let picker = s.script_dialog().unwrap();
+    let source = picker.picker_document.expect("the picker carries the working document");
+    assert!(
+        source.swatches.iter().any(|swatch| swatch.name == "Script document only"),
+        "picker swatches: {:?}",
+        source.swatches.iter().map(|swatch| &swatch.name).collect::<Vec<_>>()
+    );
+    assert!(!source.swatches.iter().any(|swatch| swatch.name == "Front document only"));
+    let front = &s.active().unwrap().doc;
+    assert!(front.swatches.iter().any(|swatch| swatch.name == "Front document only"));
+    assert!(s.script_answer(DialogAnswer::ColorPicker(None)));
+    pump(&mut s).unwrap().unwrap();
 }

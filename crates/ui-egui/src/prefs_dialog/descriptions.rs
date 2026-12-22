@@ -230,6 +230,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "marqueeSelection",
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
+    ("selectBlendsAndEnvelopesByArt", "Select blends and envelopes by clicking the artwork they draw."),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
         "selectInsideUnfilledShapes",
@@ -351,6 +352,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
+    (
+        "measureCurveNormals",
+        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
+    ),
+    (
+        "measureCurveNormalDivisions",
+        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
+    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
         "drawingSpacingGuides",
@@ -365,7 +374,9 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
@@ -423,10 +434,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "toolStripsInRow",
         "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
-    ),
-    (
-        "addToolMenuBeside",
-        "The Add Tool… menu of a toolbar you made opens beside the toolbar so it does not cover the toolbar, on the side with more room when it does not fit after it, and under or over the + button when it fits on neither side; off, it opens under the + button.",
     ),
     (
         "addToolSubmenus",

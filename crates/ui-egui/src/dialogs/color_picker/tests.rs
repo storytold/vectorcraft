@@ -1805,7 +1805,7 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let (mut app, _ctx) = app();
     assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
     let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
-    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())), None);
     let open = app.color_dialogs.pickers.last().unwrap();
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
     let shown = |cms: &cms::Cms| {
@@ -2519,6 +2519,58 @@ fn artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_prof
     assert_eq!(expected.unwrap().map(|color| previews_of(&mut panel, color)), [1, 0]);
 }
 
+/// The fill's picker keeps the numbers of the drawing it opened on when another one comes in front.
+#[test]
+fn a_fill_picker_keeps_the_numbers_of_its_own_drawing() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing};
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_fill_picker_keeps_the_numbers_of_its_own_drawing") {
+        return;
+    }
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("paint.setFill", json!({"color": "#608090"})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    panel.frame();
+    panel.frame();
+    let channels = |panel: &Panel| ["Red", "Green", "Blue"].map(|name| panel.value_role(name, craft::ui::contract::Role::SPIN_BUTTON).unwrap());
+    assert_eq!(channels(&panel), ["96", "128", "144"], "its drawing is in front");
+    behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#608090").unwrap());
+    panel.frame();
+    panel.frame();
+    assert_eq!(channels(&panel), ["96", "128", "144"], "behind another drawing");
+}
+
+/// The gamut warning of the fill's picker offers the nearest printable color of the drawing it opened on, also when
+/// another one with other inks comes in front.
+#[test]
+fn a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks() {
+    use crate::tests::panel_harness::Panel;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_fill_pickers_gamut_warning_keeps_its_own_drawings_inks") {
+        return;
+    }
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    app.run("paint.setFill", json!({"color": VIVID.to_hex()})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.app().run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    panel.frame();
+    let printable = |app: &VectorcraftApp| gamut(app).nearest(srgba(&VIVID)).expect("outside the gamut").to_hex();
+    let own = printable(&panel.app());
+    panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    assert_ne!(printable(&panel.app()), own, "the two profiles print the color differently");
+    panel.click("Out of gamut for printing: click for the nearest printable color");
+    let picker = id(&panel.app());
+    let picked = panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+    assert_eq!(picked.expect("the picker holds a color").color.to_hex(), own);
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]
@@ -2533,7 +2585,10 @@ fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
     assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
 
     let before = GAMUT_MAPS.get();
-    let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let mut panel = swatch_view_panel("rgb", |app| {
+        let doc = app.session.active().map(|state| state.doc.clone());
+        open_for_script(app, Color::WHITE, true, profiles.clone(), doc.as_deref());
+    });
     let mapped = GAMUT_MAPS.get();
     assert!(mapped > before, "the first frame maps the swatches");
     let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
@@ -2570,6 +2625,21 @@ fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
         assert!(app.ui.color_guide_spot.is_some());
         assert_eq!(undo_len(&app), before);
     }
+}
+
+#[test]
+fn a_script_picker_lists_swatches_from_its_document() {
+    let (mut app, _ctx) = app();
+    app.run("swatch.new", json!({"name": "Script document only", "color": "#112233"})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    app.run("file.new", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+
+    open_for_script(&mut app, Color::BLACK, false, (None, None), Some(&doc));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let (_, swatches) = open.view.iter().find(|(key, _)| key == swatchlib::DOCUMENT_SWATCHES).expect("the document's swatches");
+    assert!(swatches.iter().any(|swatch| swatch.name == "Script document only"));
+    assert!(!swatches.iter().any(|swatch| swatch.name == "Front document only"));
 }
 
 /// A form dialog's color row draws an out-of-gamut color as it was picked over an RGB document and, once the document

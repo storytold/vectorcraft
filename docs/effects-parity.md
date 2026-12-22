@@ -22,13 +22,13 @@ The catalogue counts above describe named menu entries. Several filters still us
 
 - **Effect Gallery and Appearance.** The Gallery uses separate preview, filter-folder and settings columns (#10980). The Effect menu and Gallery respect an Appearance-targeted layer (#11673, #12068). Editing a matching effect on multiple selected objects leaves other effects in place (#12601), and inline Warp and Rasterize editors apply their changes (#10982).
 - **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835).
-- **Effects and clipping.** Flatten Transparency, Expand and outlined clipping type preserve clipping by the glyphs and the geometry effects on those outlines (#12891, #12961, #13277).
+- **Effects and clipping.** Flatten Transparency, Expand and outlined clipping type preserve clipping by the glyphs and the geometry effects on those outlines (#12891, #12961, #13277). Flatten Transparency finds translucency in a symbol definition drawn by a pattern tile and checks visible pattern-painted clipping-path appearances (#13244).
 - **Performance.** Live-effect fills and strokes draw within the visible viewport guard band (#13247, #13251). Unchanged stroke outlines and measured fill-effect geometry can be reused (#13228, #13085). No new timing estimate is available.
 
 ### Pending changes and remaining work
 
-- Open PR #2266 changes Round Corners on straight-sided corners to a circular arc. PR #13244 addresses flattening symbols painted by pattern tiles, and PR #13325 addresses clipping-effect bounds when separated type paint is grouped. These remain pending integration.
-- The 3D and Materials catalogue has all named object types. Material library and rendered-mode depth are described in [3D and Materials](three-d.md). Ray tracing remains a separate gap. Optional AmbientCG catalogue access (#13072) and named rotation presets through CLI and MCP (#11910) are open PRs.
+- Round Corners retains its existing outline geometry. The curve-to-line corner fix is merged (#2281), and the circular-arc proposal (#2266) was closed to preserve existing artwork. Live Corners supplies true arcs. The clipping-effect bounds fix for grouped separated type paint is merged (#13325). Opacity or blending on an instance of an otherwise opaque symbol in an ordinary pattern tile, including a group containing only such instances, needs separate regression coverage.
+- The 3D and Materials catalogue has all named object types. Material library and rendered-mode depth are described in [3D and Materials](three-d.md). The desktop Materials panel supports optional AmbientCG catalogue access (#13072). Named rotation presets through CLI and MCP remain in open PR #11910. Ray tracing remains a separate gap.
 
 ## Illustrator effects
 

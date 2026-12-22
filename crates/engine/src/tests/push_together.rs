@@ -658,6 +658,21 @@ fn accumulated_spacing_that_overflows_changes_nothing() {
     assert_eq!((ids.map(|id| bounds(&s, id)), undo_steps(&s)), (before, steps));
 }
 
+#[test]
+fn a_canceled_push_changes_nothing() {
+    let mut s = session();
+    let ids = triangles(&mut s);
+    let state = |s: &Session| (lefts(s, &ids), s.doc().unwrap().revision, undo_steps(s));
+    let before = state(&s);
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    let r = cancel::scope(&token, None, || s.execute("object.pushTogether", &json!({})));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    assert_eq!(state(&s), before);
+    run(&mut s, "object.pushTogether", json!({}));
+    all_near(&lefts(&s, &ids), &[20.0, 70.0, 120.0, 170.0, 220.0], 1e-9);
+}
+
 /// A group's own stroke goes around its members, and preview bounds take it in.
 #[test]
 fn a_stroke_of_the_group_counts_with_preview_bounds() {

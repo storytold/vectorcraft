@@ -32,14 +32,14 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
-        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
                 &symbols.document().inline_bounds(),
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |_, _| Ok(None),
+                |art, xf| Ok(place_inline(art, xf)),
             )
             .ok()
             .flatten()
@@ -142,6 +142,8 @@ impl Session {
             pending_paint: None,
             swatch_libraries: Default::default(),
             material_library_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_material_source: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),

@@ -1057,7 +1057,7 @@ pub(crate) fn expand_transparent_image_patterns_within(
             if !d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).all(drawn) {
                 return Ok(None);
             }
-            let which = |d: &Document, i: &AppearanceItem| transparent_pattern_fill(d, l, i, see_through, colorize, levels);
+            let which = |d: &Document, i: &AppearanceItem| transparent_pattern_paint(d, l, i, see_through, colorize, levels, false);
             let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
@@ -1082,19 +1082,21 @@ const PATTERN_LEVELS: u32 = 3;
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub(crate) fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
-    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize))
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, false))
 }
 
 /// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
 /// envelopes, repeats and Intertwine groups) with a pattern fill that
-/// [`transparent_pattern_fill`] counts. Guides, clipping paths and template layers don't count.
+/// [`transparent_pattern_paint`] counts. With `painted_clips`, include patterns painted by clipping
+/// paths when checking entire groups for flattening. Guides and template layers do not count.
 pub(crate) fn holds_transparent_image_patterns(
     d: &Document,
     n: &Node,
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
+    painted_clips: bool,
 ) -> bool {
-    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS)
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS, painted_clips, false)
 }
 
 /// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
@@ -1104,16 +1106,24 @@ fn holds_transparent_image_patterns_within(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     levels: u32,
+    painted_clips: bool,
+    clip_child: bool,
 ) -> bool {
     if !drawn(n) {
         return false;
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(|i| transparent_pattern_fill(d, n, i, see_through, colorize, levels))
+            let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
+            n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
         }
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels))),
+        _ => n.children().is_some_and(|children| {
+            children.iter().enumerate().any(|(index, child)| {
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+            })
+        }),
     }
 }
 
@@ -1161,7 +1171,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels) {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false, false) {
                     out.push(n.id);
                 }
             }
@@ -1198,36 +1208,37 @@ fn expand_live_with_transparent_image_patterns(
     Ok(count)
 }
 
-/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds transparency
-/// ([`transparent_image`], through pattern fills in that art down to `levels` patterns),
-/// counting the fill's and the shape's opacity and blending mode.
-fn transparent_pattern_fill(
+/// Whether a pattern painted by `i` holds transparency, including the paint and shape opacity
+/// and blending mode. With `include_stroke`, also check a clipping path's painted stroke.
+fn transparent_pattern_paint(
     d: &Document,
     l: &Node,
     i: &AppearanceItem,
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     levels: u32,
+    include_stroke: bool,
 ) -> bool {
     let shape = d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(blended);
-    pattern_fill_holds_transparent_image(d, i, see_through, colorize, shape, levels)
+    pattern_paint_holds_transparent_image(d, i, see_through, colorize, shape, levels, include_stroke)
 }
 
-/// Whether `i` is a pattern fill whose tile art holds transparency ([`transparent_image`]),
-/// down to `levels` patterns, counting the fill's opacity and blending mode, or anything when `on`.
-fn pattern_fill_holds_transparent_image(
+/// Whether `i` paints pattern tiles with transparency down to `levels` patterns.
+fn pattern_paint_holds_transparent_image(
     d: &Document,
     i: &AppearanceItem,
     keys: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     on: bool,
     levels: u32,
+    include_stroke: bool,
 ) -> bool {
-    if levels == 0 {
+    if levels == 0 || !i.visible() || matches!(i, AppearanceItem::Stroke(stroke) if !include_stroke || stroke.width <= 0.0) {
         return false;
     }
-    let Some((f, def, _)) = pattern_fill(d, i) else { return false };
-    let on = on || f.opacity < 1.0 || f.blend != BlendMode::Normal;
+    let Paint::Pattern { pattern, .. } = i.paint() else { return false };
+    let Some(def) = d.pattern(pattern) else { return false };
+    let on = on || i.opacity() < 1.0 || i.blend() != BlendMode::Normal;
     def.art.iter().any(|a| transparent_image(d, a, keys, colorize, on, levels - 1))
 }
 
@@ -1250,7 +1261,7 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
-                || n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
+                || n.appearance.items.iter().any(|i| pattern_paint_holds_transparent_image(d, i, keys, colorize, on, levels, false))
         }
         NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
         _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
