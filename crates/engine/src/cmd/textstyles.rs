@@ -62,6 +62,12 @@ const FONT_POSTSCRIPT: &str = "font_postscript";
 /// The keys that name a font: its family and style.
 const FONT: [&str; 2] = ["font_family", "font_style"];
 
+/// The keys of the attributes that go with one font, each with its value for none: the version, the
+/// PostScript name and the Variable Font settings.
+fn font_selectors() -> [(&'static str, Value); 3] {
+    [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))]
+}
+
 /// Paragraph style attributes `attrs` with Kinsoku Set as one attribute: one that gives only
 /// `kinsoku` gets no custom set, and one that gives only `kinsoku_set` gets Hard beside it.
 fn kinsoku_pair(attrs: &mut Map<String, Value>) {
@@ -172,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "charStyle.edit",
         "Edit Character Style",
         &[],
-        "{name, to, attrs: {…}} replace name and sparse attributes in one undo step; [Normal Character Style] takes only `to` equal to `name`; users keep local overrides; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings",
+        "{name, to, attrs: {…}} replace name and sparse attributes in one undo step; [Normal Character Style] takes only `to` equal to `name`; users keep local overrides; text that goes back to the Normal style's font takes the font version, PostScript name and fontAxes Normal gives; changed numeric attrs: size 0.1..=1296 pt, explicit leading 0.1..=5000 pt, h/v scale 1..=10000%, baseline shift and Tate-chu-yoko offsets -1296..=1296 pt, tracking and kerning -1000..=10000, rotation -360..=360°, stroke miter limit 1..=500, Small Caps 1..=200%, finite stroke dashes and variable font axis settings",
         |s, p| edit_style(s, p, Kind::Char),
         true,
     ));
@@ -353,6 +359,7 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     let pair = |m: &Map<String, Value>| KINSOKU.map(|k| m.get(k).cloned());
     let own = pair(&m);
     let (own_font, own_postscript) = (FONT.map(|k| m.get(k).cloned()), m.get(FONT_POSTSCRIPT).cloned());
+    let own_selectors = font_selectors().map(|(k, _)| m.get(k).cloned());
     for (k, v) in new {
         if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
             m.insert(k.clone(), v.clone());
@@ -366,15 +373,32 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             m.insert(k.clone(), base_value.clone());
         }
     }
+    let font = FONT.map(|k| m.get(k).cloned());
+    let followed = own_font == FONT.map(|k| old.get(k).or_else(|| old_base.get(k)).cloned());
+    let fits = font == FONT.map(|k| new.get(k).or_else(|| base.get(k)).cloned());
+    // The selectors the new style does not give are those of the base's font: a run that goes to
+    // that font takes them, and a run in another font does not.
+    for ((k, none), own) in font_selectors().into_iter().zip(own_selectors) {
+        if new.contains_key(k) {
+            continue;
+        }
+        if !fits {
+            // Also one the old style gave with the base's own value.
+            if own.as_ref() == old.get(k) {
+                m.insert(k.into(), none);
+            }
+        } else if font != own_font
+            && own.as_ref() == old.get(k).or_else(|| old_base.get(k))
+            && let Some(v) = base.get(k)
+        {
+            m.insert(k.into(), v.clone());
+        }
+    }
     // A font's PostScript name goes with that font: only a run in the old style's font takes the
     // new one's. Another run keeps its own name while the style gives one and its font stays.
-    if m.get(FONT_POSTSCRIPT) != own_postscript.as_ref() {
-        let font = FONT.map(|k| m.get(k).cloned());
-        let followed = own_font == FONT.map(|k| old.get(k).or_else(|| old_base.get(k)).cloned());
-        if !followed || font != FONT.map(|k| new.get(k).or_else(|| base.get(k)).cloned()) {
-            let kept = own_postscript.filter(|_| new.contains_key(FONT_POSTSCRIPT) && font == own_font);
-            m.insert(FONT_POSTSCRIPT.into(), kept.unwrap_or(Value::Null));
-        }
+    if new.contains_key(FONT_POSTSCRIPT) && m.get(FONT_POSTSCRIPT) != own_postscript.as_ref() && !(followed && fits) {
+        let kept = own_postscript.filter(|_| font == own_font);
+        m.insert(FONT_POSTSCRIPT.into(), kept.unwrap_or(Value::Null));
     }
     // Kinsoku Set's two keys change together: a paragraph whose Kinsoku Set is not the old
     // style's keeps its own.
@@ -542,7 +566,7 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
     if kind == Kind::Char {
         for (under, attrs) in [(&mut base, new), (&mut old_base, old)] {
             if FONT.iter().any(|k| attrs.get(*k).is_some_and(|v| under.get(*k) != Some(v))) {
-                for (k, none) in [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))] {
+                for (k, none) in font_selectors() {
                     under.insert(k.into(), none);
                 }
             }
@@ -575,7 +599,11 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
                             r.style.leading = l;
                         }
                         let was = r.style.leading;
-                        r.style = font_change(&r.style, restyle(&r.style, char_run_attrs, old, new, &base, &old_base), &given);
+                        let styled = restyle(&r.style, char_run_attrs, old, new, &base, &old_base);
+                        // Text that ends up in another font takes only what the definition itself gives.
+                        let fits =
+                            [&styled.font_family, &styled.font_style] == FONT.map(|k| given.get(k).and_then(Value::as_str).unwrap_or_default());
+                        r.style = font_change(&r.style, styled, if fits { &given } else { new });
                         changed = true;
                         if r.style.leading != was && leading_at.is_none() {
                             leading_at = Some(off);
