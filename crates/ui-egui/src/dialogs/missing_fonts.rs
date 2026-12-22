@@ -44,6 +44,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::file_access::{ScopeHandle, check_read};
 
 use crate::VectorcraftApp;
 use crate::caches::{FontsKey, MissingFontsCache};
@@ -89,8 +90,8 @@ struct State {
     chosen: Vec<Value>,
     /// The search's `folder` and the keys of [`PROGRESS_KEYS`] its answers set.
     status: Map<String, Value>,
-    /// A folder automation asked to search.
-    search_folder: String,
+    /// The folder automation asked to search and the request's file access scope.
+    search_folder: Option<(String, ScopeHandle)>,
     /// Automation asked for Find Fonts.
     discard: bool,
     /// The document is a PDF read from its PDF content with its text as type, so it can open with
@@ -115,7 +116,7 @@ impl State {
             found: Vec::new(),
             chosen: Vec::new(),
             status: Map::new(),
-            search_folder: String::new(),
+            search_folder: None,
             discard: false,
             download: Default::default(),
         }
@@ -164,8 +165,8 @@ impl State {
         for (k, v) in &self.status {
             f[k.as_str()] = v.clone();
         }
-        if !self.search_folder.is_empty() {
-            f["searchFolder"] = json!(self.search_folder);
+        if let Some((folder, _)) = &self.search_folder {
+            f["searchFolder"] = json!(folder);
         }
         if self.discard {
             f["discard"] = json!(true);
@@ -181,7 +182,9 @@ impl State {
             return set;
         }
         match (field, &value) {
-            ("searchFolder", Value::String(folder)) => self.search_folder = folder.clone(),
+            ("searchFolder", Value::String(folder)) => {
+                self.search_folder = (!folder.is_empty()).then(|| (folder.clone(), ScopeHandle::capture()));
+            }
             ("discard", Value::Bool(on)) => self.discard = *on,
             ("chosen", Value::Array(files)) => self.chosen = files.clone(),
             ("searchFolder" | "discard" | "chosen", _) => return Err(FieldRefusal::Rejects(&value).message(field)),
@@ -193,21 +196,20 @@ impl State {
 }
 
 /// What the user chose, which needs the app.
-#[derive(Clone, Copy)]
 enum Act {
     /// Copy the chosen files into the Fonts folder and close.
     Add,
     /// Type › Find Font on the first missing font; the dialog closes.
     Find,
-    /// Search `search_folder`, and stay open.
-    Search,
+    /// Search the requested folder, and stay open.
+    Search(String, ScopeHandle),
     /// Stop the running search, and stay open.
     Stop,
     /// Ask for a folder to search: the dialog closes, and comes back searching it.
     Pick,
     /// Use the fonts next to the document while it is open: the dialog closes, and comes back once
     /// they are read if fonts are still missing.
-    Beside,
+    Beside(ScopeHandle),
     /// Download fonts, stop doing so, or allow it, and stay open.
     Download(download::Ask),
 }
@@ -237,13 +239,22 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &mut DialogHost, params:
     if dialog.state.discard {
         return Ok(());
     }
-    if dialog.state.beside.asked
-        && dialog.state.download.asked().is_none()
-        && let Some(reason) = dialog.state.beside_refusal()
-    {
-        return Err(reason.into());
+    if dialog.state.download.asked().is_some() {
+        return dialog.state.download.check_confirm(app);
     }
-    dialog.state.download.check_confirm(app)
+    if let Some(scope) = dialog.state.beside.asked.clone() {
+        if let Some(reason) = dialog.state.beside_refusal() {
+            return Err(reason.into());
+        }
+        let scope = scope.within_current();
+        scope.clone().run(|| beside::check_folder(app, dialog.state.uid))?;
+        dialog.state.beside.asked = Some(scope);
+    } else if let Some((folder, scope)) = &mut dialog.state.search_folder {
+        let confirmed = scope.clone().within_current();
+        confirmed.clone().run(|| check_read(folder))?;
+        *scope = confirmed;
+    }
+    Ok(())
 }
 
 impl StackDialog for MissingFontsDialog {
@@ -267,13 +278,13 @@ impl StackDialog for MissingFontsDialog {
             Act::Find
         } else if let Some(ask) = state.download.asked() {
             Act::Download(ask)
-        } else if state.beside.asked {
+        } else if let Some(scope) = &state.beside.asked {
             if state.beside_refusal().is_some() {
                 return None;
             }
-            Act::Beside
-        } else if !state.search_folder.is_empty() {
-            Act::Search
+            Act::Beside(scope.clone())
+        } else if let Some((folder, scope)) = &state.search_folder {
+            Act::Search(folder.clone(), scope.clone())
         } else if state.can_add() {
             Act::Add
         } else {
@@ -300,7 +311,7 @@ impl StackDialog for MissingFontsDialog {
         let any_found = self.state.found.iter().any(|f| f["files"].as_array().is_some_and(|files| !files.is_empty()));
         let mut act = None;
         let MissingFontsDialog { state, .. } = &mut *self;
-        let State { fonts, next, found, chosen, can_pick, search_folder, pdf_outlines, beside, download, .. } = state;
+        let State { fonts, next, found, chosen, can_pick, pdf_outlines, beside, download, .. } = state;
         let shown = FormDialog::new(tl!("Missing Fonts"), Bind::bound(chosen))
             .ok_label(tl!("Add Fonts"))
             .cancel_label(tl!("Close"))
@@ -350,13 +361,12 @@ impl StackDialog for MissingFontsDialog {
                     }
                     Row::new().show(ui, |ui, _| {
                         if beside.button(ui, can_use_beside) {
-                            act = Some(Act::Beside);
+                            act = Some(Act::Beside(ScopeHandle::capture()));
                         }
                         if !next.is_empty()
                             && clicked(&Button::new(tl!("Search Fonts Folder")).id_salt("next").enabled(!searching).tooltip(next.clone()).show(ui))
                         {
-                            *search_folder = next.clone();
-                            act = Some(Act::Search);
+                            act = Some(Act::Search(next.clone(), ScopeHandle::capture()));
                         }
                         // The app asks for the folder, as Type › Find Font's Find in Folder… does. The dialog closes
                         // for it, which would stop a download.
@@ -519,15 +529,15 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
 /// Run what `answer` asks, and open the dialog again when it stays open (a search or a download
 /// starts or stops, or the action failed: the status bar says why).
 fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
-    let search_folder = std::mem::take(&mut state.search_folder);
+    state.search_folder = None;
     state.discard = false;
-    state.beside.asked = false;
+    state.beside.asked = None;
     let done = match act {
         Act::Add => add_fonts(app, &state.chosen).map(|_| false),
         Act::Find => find_fonts(app, state.uid).map(|()| false),
-        Act::Beside => beside::start(app, state.uid).map(|()| false),
+        Act::Beside(scope) => scope.run(|| beside::start(app, state.uid)).map(|()| false),
         // The folder is searched once: one that doesn't start leaves the dialog without it.
-        Act::Search => start_search(app, &mut state, &search_folder).map(|()| true),
+        Act::Search(folder, scope) => scope.run(|| start_search(app, &mut state, &folder)).map(|()| true),
         // The app asks for the folder, as Type › Find Font's Find in Folder… does; the dialog comes back
         // searching it. A question that is cancelled leaves the dialog closed.
         Act::Pick => find_in_folder_for(app, state.uid, None).map(|_| false),

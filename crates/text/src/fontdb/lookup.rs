@@ -968,7 +968,7 @@ impl FontDb {
                 for font in t.file_fonts_in_use() {
                     if t.runs.iter().any(|r| r.style.font_family == font.family && r.style.font_style == font.style)
                         && t.file_fonts.as_ref().is_none_or(|fonts| fonts.face(&font.key).is_none())
-                        && db.resolve(&font.family, &font.style).is_none_or(|(_, m)| m != super::traits::FontMatch::Exact)
+                        && !db.overrides_file_font(&font.family, &font.style)
                     {
                         let note = format!(
                             "the file font {} {} could not be used (missing, invalid or live-font limit reached); its text uses a substitute",
@@ -1019,11 +1019,14 @@ impl FontDb {
         self.file_faces.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// For each run of `t`, the font a file carried that draws it ([`vectorcraft_doc::FileFonts`]):
-    /// while its text is the file's, the font the run names isn't available as named (missing, or
-    /// another style of its family stands in) and the font kept for that family and style is
-    /// bound to its owning blob. `None` for runs drawn in their named font or substitute;
-    /// empty when none is drawn in such a font.
+    /// Whether a loaded or installed exact match takes precedence over an embedded face.
+    pub fn overrides_file_font(&self, family: &str, style: &str) -> bool {
+        self.resolve(family, style).is_some_and(|(face, matched)| matched == FontMatch::Exact && !self.is_document_face(face.id()))
+    }
+
+    /// For each run of `t`, the font a file carried that draws it ([`vectorcraft_doc::FileFonts`]).
+    /// The font must be bound to its owning blob and the run must lack a loaded or installed exact
+    /// match. Returns `None` for runs drawn in another font, or an empty vector if none use a file font.
     pub fn file_faces(&self, t: &vectorcraft_doc::TextObject) -> Vec<Option<Arc<FontFace>>> {
         if t.file_fonts.is_none() {
             return vec![];
@@ -1043,7 +1046,7 @@ impl FontDb {
                     let face = fonts
                         .iter()
                         .find(|f| f.family == family && f.style == style)
-                        .filter(|_| self.resolve(family, style).is_none_or(|(_, m)| m != super::traits::FontMatch::Exact))
+                        .filter(|_| !self.overrides_file_font(family, style))
                         .and_then(|f| t.file_fonts.as_ref()?.face(&f.key))
                         .and_then(|face| self.read_file_faces().by_id.get(&face.id()).and_then(std::sync::Weak::upgrade));
                     known.push((family, style, face.clone()));

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -577,7 +577,7 @@ fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
         for reference in t.file_fonts_in_use() {
             let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
             if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
-                let available = db.resolve(&reference.family, &reference.style).is_some_and(|(_, m)| m == FontMatch::Exact);
+                let available = db.overrides_file_font(&reference.family, &reference.style);
                 fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
             }
         }

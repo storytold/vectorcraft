@@ -99,6 +99,39 @@ fn use_for_this_document_uses_the_fonts_beside_it_until_it_closes() {
 }
 
 #[test]
+fn confirming_document_fonts_outside_the_read_roots_is_refused() {
+    let (root, mut app, _) = opened("denied", &["Besideblock A"], &["Besideblock A"], false);
+    let allowed = root.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    confine(Some(&roots), || ask(&app, json!(true))).unwrap();
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("readable Fonts folder"), "{reply}");
+    pump(&mut app);
+    assert!(app.document_fonts.is_empty());
+    assert_eq!(missing(&mut app), json!(1));
+
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        crate::dialogs::host::pump(app, ui.ctx());
+    });
+    panel.app().run("ui.missingFontsDialog", json!({})).unwrap();
+    confine(Some(&roots), || {
+        ask(&panel.app(), json!(true)).unwrap();
+        ask(&panel.app(), json!(false)).unwrap();
+    });
+    assert!(fields(&panel.app()).unwrap().get("useForDocument").is_none());
+    panel.click("Use for This Document");
+    assert_eq!(missing(&mut panel.app()), json!(0));
+}
+
+#[test]
 fn finishing_a_font_read_names_files_outside_the_callers_roots_by_file_name() {
     let family = "Besidescope A";
     let (root, mut app, _) = opened("scope", &[family], &[], false);
@@ -107,9 +140,8 @@ fn finishing_a_font_read_names_files_outside_the_callers_roots_by_file_name() {
     std::fs::write(root.join("Fonts").join("Own.ttf"), own).unwrap();
 
     let roots = AutomationRoots::new(&[root.as_ref()], &[]).unwrap().unwrap();
-    let uid = app.session.active().unwrap().uid;
-    confine(Some(&roots), || start(&mut app, uid)).unwrap();
-    assert_eq!(finish(&mut app), [uid]);
+    confine(Some(&roots), || ask(&app, json!(true))).unwrap();
+    confirm(&mut app);
     let (_, notes) = app.ui.status_notes.as_ref().unwrap();
     assert!(notes.iter().any(|note| note.contains("is drawn from Besidescope A.ttf,")), "{notes:?}");
 }
@@ -420,7 +452,7 @@ fn the_button_is_drawn_where_the_folder_was_not_looked_in() {
         let mut shown = false;
         let _ = crate::testing::ui_context().run_ui(Default::default(), |ui| {
             let before = ui.min_rect();
-            Part { offered, asked: false }.button(ui, true);
+            Part { offered, asked: None }.button(ui, true);
             shown = ui.min_rect() != before;
         });
         assert_eq!(shown, offered);

@@ -84,18 +84,13 @@ impl FontDb {
         // Each family and style's match, and the displayed version's PostScript names.
         let mut matches = HashMap::new();
         for_each_text(d, |t| {
-            let bound: Vec<(&str, &str)> = t
-                .file_fonts_in_use()
-                .iter()
-                .filter(|font| t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some())
-                .map(|font| (font.family.as_str(), font.style.as_str()))
-                .collect();
-            for run in &t.runs {
+            let faces = self.file_faces(t);
+            for (i, run) in t.runs.iter().enumerate() {
                 let (family, style) = (run.style.font_family.as_str(), run.style.font_style.as_str());
                 if family.is_empty() || run.text.is_empty() || run.inline.is_some() {
                     continue;
                 }
-                let carried = bound.contains(&(family, style));
+                let carried = faces.get(i).is_some_and(Option::is_some);
                 let version = run.style.font_version.as_deref().filter(|_| run.style.font_postscript.is_some());
                 let resolved = matches.entry((family, style, version)).or_insert_with(|| {
                     self.resolve(family, style).map(|(face, found)| {
@@ -116,10 +111,9 @@ impl FontDb {
                     .zip(resolved.as_ref())
                     .filter(|(name, (_, _, aliases))| !aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
                 let (list, name) = match (found, carried, other_face) {
-                    // An exact installed face wins over a bound file font in `file_faces`.
+                    (FontMatch::Exact | FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Exact, _, Some((name, (_, face, _)))) => (&mut out.other_faces, format!("{name} ({} {})", face.family, face.style)),
                     (FontMatch::Exact, _, _) => continue,
-                    (FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Missing, false, _) => (&mut out.missing, family.to_string()),
                     (FontMatch::Style, true, _) => (&mut out.carried_styles, format!("{family} {style}")),
                     (FontMatch::Style, false, _) => (&mut out.missing_styles, format!("{family} {style}")),

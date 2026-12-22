@@ -23,24 +23,24 @@ use crate::VectorcraftApp;
 const READING: &str = "Reading the fonts next to the document…";
 
 /// What the dialog shows and edits for Use for This Document.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Part {
     /// The document's Fonts folder can be searched for its missing fonts or versions.
     pub offered: bool,
-    /// Automation asked for it.
-    pub asked: bool,
+    /// The file access scope of the automation request.
+    pub asked: Option<ScopeHandle>,
 }
 
 impl Part {
     /// Offer the action when the current folder, fonts, or versions still need a search.
     pub fn of(st: &DocState) -> Self {
-        Self { offered: documentfonts::can_search_current_folder(st), asked: false }
+        Self { offered: documentfonts::can_search_current_folder(st), asked: None }
     }
 
     /// Add its fields to the dialog's `fields`.
-    pub fn json(self, fields: &mut Value) {
+    pub fn json(&self, fields: &mut Value) {
         fields["canUseForDocument"] = json!(self.offered);
-        if self.asked {
+        if self.asked.is_some() {
             fields["useForDocument"] = json!(true);
         }
     }
@@ -52,7 +52,7 @@ impl Part {
                 Some(Err("there is no Fonts folder next to the document that wasn't looked in already".into()))
             }
             ("useForDocument", Value::Bool(on)) => {
-                self.asked = *on;
+                self.asked = (*on).then(ScopeHandle::capture);
                 Some(Ok(()))
             }
             ("useForDocument", _) => Some(Err(FieldRefusal::Rejects(value).message(field))),
@@ -61,7 +61,7 @@ impl Part {
     }
 
     /// The button, where it is offered → whether it was clicked.
-    pub fn button(self, ui: &mut Ui, enabled: bool) -> bool {
+    pub fn button(&self, ui: &mut Ui, enabled: bool) -> bool {
         self.offered
             && clicked(
                 &Button::new(tl!("Use for This Document"))
@@ -86,13 +86,19 @@ pub(crate) struct Reading {
     done: Receiver<Result<Found, String>>,
 }
 
+/// Check that the document's Fonts folder can be read in the current scope.
+pub(super) fn check_folder(app: &VectorcraftApp, uid: u64) -> Result<(), String> {
+    let st = app.session.documents().iter().find(|d| d.uid == uid).ok_or("that document is no longer open")?;
+    documentfonts::folder_for(st).map(|_| ()).ok_or_else(|| "there is no readable Fonts folder next to the document".into())
+}
+
 /// Read the fonts the document `uid` lacks from the Fonts folder next to it, on a job of its own;
 /// [`finish`] uses them.
 pub(super) fn start(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let scope = ScopeHandle::capture();
     let st = app.session.documents().iter().find(|d| d.uid == uid).ok_or("that document is no longer open")?;
     let search = Search::of(st, app.session.search_rules.clone()).ok_or("there is no Fonts folder next to the document")?;
     let reverts = st.reverts;
-    let scope = ScopeHandle::capture();
     read(app, uid, reverts, search, scope);
     Ok(())
 }
