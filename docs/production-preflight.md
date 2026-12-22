@@ -3,12 +3,15 @@
 Open **Window > Production Preflight** before delivering artwork. Choose **PDF**, **Print** or
 **Screen**, set the minimum image resolution, and optionally check only the active artboard.
 The default minimum is 300 ppi for PDF/Print and 96 ppi for Screen. These are editable workflow
-defaults, not a guarantee of suitability for a particular printer or display.
+defaults, not a guarantee of suitability for a particular printer or display. Confirming another
+Output preset refreshes its default threshold. Escape while highlighting another preset keeps the
+current Output and Custom PPI value (#9724).
 
 The panel checks:
 
 - **Fonts:** unavailable font families and styles that will use a fallback or a substitute.
-- **Text Overflow:** area type or type on a path whose text extends beyond its frame.
+- **Text Overflow:** area type or type on a path whose text extends beyond its frame. A text
+  finding with code `rubyOmitted` means the selected output omitted Ruby readings to keep layout bounded.
 - **Linked Files:** missing files and files that changed since they were read.
 - **Image Resolution:** effective resolution along both pixel axes at the image's placed size.
   Print includes the job's page transform, so enlarging the print can lower effective resolution.
@@ -24,12 +27,19 @@ or change artwork just by checking it.
 
 Results refresh after document edits, Undo/Redo, document switches and changes to the panel's
 options. During an interaction the panel waits for the edit to finish. External files are
-checked again every two seconds while the panel is visible; **Recheck** runs immediately.
+checked again every two seconds while the panel is visible; **Recheck** runs immediately. The panel reuses the grouping of finding rows until
+its cached report changes (#13332).
 
 PDF and Screen inspect visible artwork intersecting the chosen artboards. Print reuses the saved
 Print settings with the chosen artboards, including which layers print and what fits on the
-sheet; it also shows the existing print-preview geometry/settings warnings. Locked artwork is
-still checked because locking it does not prevent output. Hidden artwork is checked only if the
+sheet; it also shows the existing print-preview geometry/settings warnings. Visible repeated copies are included even when the first copy falls outside the printable sheet
+(#12146). Artboard background fills count as artwork for Skip Blank (#12130). By default, Preflight
+uses its selected artboards in place of the saved Print artboard mode. An Ignore Artboards print job
+can therefore print artwork outside the selected artboards that Preflight has not checked. Pending
+PR #13546 adds an optional **Use Print Artboard Settings** scope that follows saved All, Range or
+Ignore Artboards settings, including artwork outside artboards when the saved job prints it. It also
+includes the existing Print preview bitmap-resolution warning for either Print scope. Locked
+artwork is still checked because locking it does not prevent output. Hidden artwork is checked only if the
 Print settings include hidden layers.
 
 For PDF, a CMYK document that holds RGB images or RGB colors gets the warning that Save PDF shows
@@ -41,8 +51,8 @@ images shown as saved previews.
 ## Coverage limits
 
 This is a check of the document and selected output context, not validation or certification of
-an exported file. PDF export presets, colour conversion, ink coverage, bleed adequacy and
-accessibility compliance are not checked by this first version.
+an exported file. The CMYK PDF warning described above covers default PDF export settings. Validation
+of a selected PDF preset's full output, ink coverage, bleed adequacy and accessibility compliance remains outside these checks.
 
 Resolution inside symbols, patterns, brushes, opacity masks and placed documents is reported as
 **Not checked**, because the resource's local transform alone does not establish its final output
