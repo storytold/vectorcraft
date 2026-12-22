@@ -14827,6 +14827,11 @@ Guides change where a snapped point lands:
   points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
   pointer after changing this setting during a drag to update the preview before releasing. If snapping
   does not resume, start a new drag.
+- `snapToSizeReference` (off by default): resizing a selection snaps its width or height to the marked size within
+  `snappingTolerance`. `select.markSizeReference` marks the selection's width and height in the current document and
+  returns them as `{width, height}`; `select.clearSizeReference` clears them. The mark is not saved with the file and
+  is not an undo step. It has no effect with `allowSnapping` off, with Snap to Grid or Pixel Preview on, or while
+  Snap to Pixel applies to scaling.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
