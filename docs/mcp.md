@@ -582,15 +582,16 @@ names, as in `{"500":"Medium","700":"Bold","900":"Black"}`.
 Use `features.intermediateMasters` to assign additional compatible drawings
 at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
 sets C as the 650-weight drawing for A. A also needs a heavy master at
-900. All drawings for A require matching converted TrueType points.
+900. TTF, WOFF and WOFF2 require matching converted TrueType points in
+all drawings for A. Variable OTF requires matching cubic commands.
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
 -12 degrees. The slant axis requires the Regular or Bold style. Italic and
 Bold Italic styles cannot use it. Both axes can accompany variable weight.
 They adjust the interpolated weight outlines. Kerning adjustments keep their
-font-unit values across all axis positions. Export these fonts as TTF, WOFF
-or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
+font-unit values across all axis positions. Export these fonts as TTF, OTF,
+WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
 To package a family in one file, open the drawings of two to four styles, save
@@ -603,6 +604,8 @@ with its saved settings. Each drawing needs a different style. Faces share table
 that are identical, such as matching outlines, and keep their own names and
 character maps. The collection can be at most 128 MiB. When a drawing cannot be
 exported, the error names its style.
+
+A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
 
 `document.exportFontCollection` accepts `format` as `ttc` or `otc`, an optional
 `documents` array of zero-based open drawing indices in face order, `path` and
@@ -755,8 +758,13 @@ and no custom metrics in the family, each of those drawings exports its own
 combined fill instead of its drawn contours.
 Initial metrics for a glyph in such a family measure the contours export uses
 once those metrics are saved. Unpaired glyphs stay
-fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
-ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
+CFF2 cubic outlines and requires matching cubic commands in its weight masters.
+Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
+font units and reports detected changes in fill or winding. Rounding can
+change small gaps and overlaps. Ligature carets follow changes in advance
+across the weight and width axes.
+All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
 to the solid colors from the layer rules and the stop colors of `C@gradient` sources.
@@ -1357,10 +1365,11 @@ more than one pixel is an error that names both sizes. The render and the image 
 `over` counts the pixels with a channel that differs by more than `threshold` (0 to 1, default 0.08) of the
 total `total`. `diffPath` writes a PNG of each pixel's absolute R, G and B differences (black where the two
 match) and adds `diffPath` to the reply. As in a PNG export, linked images and placed documents are drawn
-from their files rather than from the previews saved for them. The reply's `warnings` are a PNG export's, in
-the same order: type on the artboard that doesn't fit its frame, an embedded image that couldn't be decoded (it
-is missing from the render), type in a font or style that isn't available, and a linked file that can't be read
-(its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
+from their files rather than from the previews saved for them, the artboard's background color is drawn behind
+its art, and the temporary layer of symbol or opacity mask editing is left out. The reply's `warnings` are a
+PNG export's, in the same order: type on the artboard that doesn't fit its frame, an embedded image that
+couldn't be decoded (it is missing from the render), type in a font or style that isn't available, and a linked
+file that can't be read (its preview is drawn). `path` is read through the automation read root, and `diffPath` is written through the
 write root. The command does not change the document, and it is not available in the web app.
 
 ### Completions
@@ -1464,7 +1473,7 @@ The older names below remain listed because existing workflows use them.
 | `command_run` | `id`, optional `params`; runs the command through the existing backend. An unknown key in `params` is an error that names it and the nearest key the command takes (`invalid parameters for `file.new`: unknown parameter `widht`; did you mean `width`?`), so a misspelt key no longer runs the command with its default (see [Parameter keys](#parameter-keys)). `run_command` runs a command the same way and takes its id as `command` |
 | `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step; failures set `isError`. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
-| `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
+| `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
 | `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_inspect`'s `perf` gives timings in milliseconds. `frameMs` is the last presented UI pass, with plug-in event handlers, and `renderMs` and `fps` are the canvas render time and the frame rate. The other fields describe the main window's last finished frame: `inputMs` is the work before its passes (the menu refresh and the commands the frame before fired that its passes did not run, such as those of the in-window menus, buttons, the palette and a floating document window's keys), which `frameMs` leaves out; `dockMs` is the panel area in its last pass (`panel_docking::show`: the docked and floating panels and the canvas group); `canvasMs` is every document canvas drawn in its last pass, with each floating document window counted by its own last pass; `passes` counts its UI passes, `passesMs` adds up the time the UI took in each of them (input handling, layout, the commands of the main window's keys that ran in that pass, and the plug-in event handlers after the pass), discarded passes included, and `discardReasons` lists each request the UI made in those passes to discard a pass as `file:line reason`, a request that egui's pass limit denied included. A pass that dispatched a key press to its command, or a tool key's release or repeat that changed the tool, asks to discard itself with the reason `app commands ran`, also when the command then changed nothing, so that egui draws the pass again with the command's result; when egui's pass limit denies it, the next frame shows the result. A rerun that the interface framework asks for after the UI is counted in `passes` but is not listed. `inputRuns` counts the times the work before a frame ran since the app started, and `accesskit` says whether the frame's last pass built an accessibility tree. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
 
 `ui_inspect` (and the control channel's `ui.inspect`) also returns `pluginRuns`,
@@ -1592,14 +1601,16 @@ HSB uses degrees for hue and percentages for saturation and brightness derived f
 and Web Safe RGB snaps each one to the nearest multiple of 0x33, as `swatch.edit` with `mode: "web"` does. Their visible
 Hex Color field shows and takes the display sRGB of the color. Setting a valid `hex` dialog field applies that
 display-sRGB input once on the next draw, which removes the key.
-Artboard Options also refuses to save a draft after its opening color context changes.
+When the opening color context changes, Artboard Options refreshes the background swatches. Reopen the dialog to
+edit Background Color or save the draft.
+Raster export options that offer an output color model use that model for the background swatch and its Color Picker.
 `ui.colorPanel` selects the panel mode. A rejected conversion leaves
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
-Selecting a tile uses the swatch's display RGB value.
+Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
@@ -1754,7 +1765,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
-| `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
+| `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files and the artboard's background color behind its art, leaves out the temporary layer of symbol or opacity mask editing, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
 | `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 6; default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; a document on an infinite canvas can't be written below version 6, and an older version is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), a PNG of the first artboard is embedded unless `preview: false` is given or remembered, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out, live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
@@ -1857,7 +1868,15 @@ Point selection with `index: null` clears the mark even after the frame paint ce
 frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
 selected point's displayed frame and row; it refuses a mark on a different paint kind. Frame points remain while dragged
-inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
+inside the frame or its painted stroke. A saved edit of selected frames (`paint.setFill`, `paint.setStroke`,
+`paint.none`, `paint.setGradientGeom`, the freeform edits, `appearance.setItem` and `transparency.set`) replays on the
+type paths of the text frames selected then, also when they are selected as objects, and keeps the row it edited. It
+is refused without editing when anything else, or nothing, is selected, and a missing row leaves typing in progress as
+it is. A freeform point edit without `index` keeps the point and row it edited. Recorded with one frame selected, it
+needs one frame; recorded with several, it edits the frame at the same place in the selection.
+The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
+`typePath: objectId` keeps that id, and still needs that type path selected.
+With `aligned: true` and an explicit `item`, fill, stroke, gradient,
 and recoloring edits resolve the same paint kind and rank in each frame. Frames without that row
 are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
 commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
@@ -1939,6 +1958,8 @@ is held during the drag; while Space is held, the origin moves with the pointer,
 Shift puts the end on the corner of the square on the pointer's side, and Alt puts the start at the point opposite the
 second end across the origin, so with Shift and Alt together the start is opposite the square's corner. The tool's
 `lengthX`, `lengthY` and `reference` options are for the click dialog only.
+
+The Arc Segment Tool Options preview updates when the current fill, stroke, or document color mode changes.
 
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
 and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the drag's
@@ -2720,6 +2741,11 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+`file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
+that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or
+a failed write changes neither. A `format` or `range` that is not a string and a `useArtboards` that is not true or
+false are errors. With `path`, no remembered choice applies.
 
 For TXT, `file.exportAs` with `selectionOnly: true` writes text from the selected objects. Set `selectionOnly: false` or
 omit it to write text from the whole document unless `selectedOnly` or `exportSelection` is true. Recorded
@@ -6207,7 +6233,9 @@ document, and in a CMYK document they then separate through that document's CMYK
 picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
 document's profiles. The picker's CMYK fields, its gamut warning and the swatch of a CMYK color it opens on use the
 CMYK profile of the run's active document, in an RGB document too; an RGB color opens as the document the window
-shows draws it, the profile its RGB fields read. An answer taken from `answers`
+shows draws it, the profile its RGB fields read. Its Color Swatches view lists the solid-color swatches of the run's active
+document, changes the script made included, and of the swatch libraries, drawn through that document's profiles; OK on a
+swatch returns the swatch's own color, an RGB swatch separated to CMYK in a CMYK document. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
@@ -7532,6 +7560,10 @@ and `order` for each toolbar.
 
 Dragging the toolbar's title bar also docks and floats it. Placement is kept with the
 workspace. These are VectorCraft's own layout rules.
+
+The toolbar's + button (Add Tool…) opens its menu beside the toolbar, level with the + button: after the toolbar in
+reading order, or before it when the menu does not fit after it and there is more room before. A menu that fits on
+neither side opens under or over the + button's row. This placement is VectorCraft's own.
 
 ```json
 {"name":"invoke_menu","arguments":{"command":"window.toolbar.dock","params":{"name":"Toolbar 1","side":"left","order":0}}}
@@ -9636,6 +9668,24 @@ effect's `material` object. The native format keeps the referenced image resourc
 
 See [the material library](three-d.md#material-library) for the file and rendering limits.
 
+## AmbientCG material source (desktop)
+
+- `material.source.search {query,offset?,consent:true}` reads one page of the external CC0 catalog. It returns
+  material IDs, titles, credit URLs, available texture resolutions and sizes, and a next-page offset.
+- `material.source.preview {assetId,consent:true}` returns the selected material's preview as `dataBase64`.
+- `material.source.install {assetId,variant,consent:true}` downloads the selected JPG or PNG texture archive,
+  validates its maps and adds it to the active document as an editable material. Variants are `1K-JPG`, `1K-PNG`,
+  `2K-JPG`, `2K-PNG`, `4K-JPG` and `4K-PNG` when the catalog offers them within the file-size limit.
+  In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
+  session, `material.export {name,format:zip,path}` saves the same portable library package.
+  Recorded download steps require a new explicit download. Import the local archive for offline playback.
+- `material.source.import {assetId,title,path | dataBase64}` imports an already downloaded texture ZIP with ambientCG
+  source credit. It contacts no network endpoint. `path` names a ZIP in the read folders. Use it for an archive that is too
+  large to send as `dataBase64` in one request.
+
+Search, preview and install send requests only after explicit consent and use the public ambientCG material
+source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+
 ## 3D object type
 
 `effect.setParams {index: int, threeDType: "plane" | "extrude" | "revolve" | "inflate", params?, item?, ids?, aligned?}`
@@ -10654,7 +10704,9 @@ direction of the text around it and the line's reordering places it.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
-where the layout puts it.
+where the layout puts it. The type's geometry effects and its perspective plane reshape the graphics with the letters,
+on the canvas and in exports. The effects take their reference box from the letters and the type's painted frame,
+without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 
 ## Flatten Transparency
 
@@ -10978,6 +11030,12 @@ The layout options, template areas and samples save with the document.
 While the selected targets or their repeat kinds differ from those Repeat Options opened on, Preview skips the edit
 and OK keeps the dialog open and asks you to reopen it.
 
+The Repeater panel's footer shows the Make, Release, Options… and Expand buttons whether or not a Repeater is selected.
+Make is dimmed when Make Repeater would refuse the selection. A Repeater that would go past the canvas range is
+refused after the click, with the reason in the status bar.
+Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
+During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
+or is dimmed with "Finish the active edit first." if there is no result.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
 Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
@@ -10999,13 +11057,19 @@ the changed one without a source to place.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
+The Repeater panel menu runs these commands on the Repeater the panel shows. Save Geometry Style… and Save Geometry
+Preset… ask for a name and save the geometry under it, Apply Geometry Style and Apply Geometry Preset list the saved
+names, and Copy Geometry and Paste Geometry copy and paste the geometry.
+After Undo, Redo or a canceled edit in the document the name dialog opened on, OK keeps the dialog open and asks to
+reopen it.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together. A Repeater that does not fit is written without the distortion and without geometry effects or color
-adjustments of its own, and the reply's `warnings` says so. A legacy `.ai` file (`aiVersion`) holds every distorted
-Repeater that way, and other files hold those in the art of linked placed documents that way, with the same warning.
-Outside placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
+objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
+written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+says so. Print as Bitmap draws each Repeater with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes that way, and other files
+hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
+art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
@@ -11701,8 +11765,10 @@ saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option
 or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay the same when you move the dimension,
 edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
-CMYK values. A changed color is converted through the active color settings, including an extension color changed
-while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
+CMYK values. The Properties panel draws the selected dimension's swatches from valid saved CMYK inks and uses the
+active CMYK conversion when a saved ink is invalid. The Dimension picker's swatches preview the ink the chosen RGB values
+apply. The active color settings convert changed colors, including an extension color changed while its lines are
+hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
 the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
 from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
 An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
@@ -14584,12 +14650,9 @@ default: the Swatches panel and the Fill and Stroke Swatches popovers list every
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
-on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
-(off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
-button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
-on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
-menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
-and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolSubmenus`
+(off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
+and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
 For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
@@ -14878,6 +14941,25 @@ Guides change where a snapped point lands:
   rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
   string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
   for a scale.
+- `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
+  bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
+  turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on
+  either side of an axis of symmetry, comes to lie level. The anchors are those the drag turns: every anchor of the
+  selected objects, or with the Rotate tool and anchors selected with Direct Selection, those anchors and the paths
+  selected whole (an Alt drag, which turns a copy of the whole objects, uses all their anchors). Visible paths in
+  groups, Intertwine groups and compound paths count; hidden paths, guide paths, connectors, dimensions, pixel-aligned
+  objects, a Shaper Group's originals, paths inside envelopes, blends, symbols or repeats, and objects attached to an
+  Objects on Path spine selected without their group or attached to a connector or pixel-aligned spine do not. At most
+  64 anchors are read, and two anchors less than 0.01 pt apart do not count. A turn snaps when its pointer comes within
+  `snappingTolerance` of where the level turn would put it, measured around the circle through the pointer (at least 24
+  px out). At a level turn, a line in the Smart Guides color runs through each row that lies level (at most 8), 24 px
+  past its end anchors, the first labeled "level" while `anchorPathLabels` is on. The level is checked before the angle
+  ticks of `rotationAngleTicks`. Shift still turns in 45° steps. With the Rotate tool, a pointer that Smart Guides, Snap
+  to Grid or Snap to Pixel already pulled keeps that place. With the Selection tool, Cmd/Ctrl pressed during the drag
+  turns the snapping off.
+  During a bounding-box rotation with the Selection tool or a rotation drag with the Rotate tool, holding the backquote
+  key turns only pattern tiles and prevents snapping to a level. Off, a rotation drag does not snap to levels and shows
+  no level lines. A value other than `true` or `false` (a boolean or that string) is refused.
 - `snapToLastLocation` (Snap to Last Location, off by default): with Smart Guides on, a selection moved by dragging
   (Selection, Group Selection or Direct Selection tool / `pointer_gesture` with `selection`, Shift too) goes back to
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it
@@ -15342,7 +15424,8 @@ set. The reply also has `warnings?: [string]` when the file sets `regularWidthTa
 the condensed tab-title face. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
-value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
+value and the choices `Startup` and `None` are read. A preference an earlier version had
+(`addToolMenuBeside`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
@@ -16125,10 +16208,11 @@ the color. With Simulate Colored Paper on, it multiplies the color with the pape
 artboard × paper / 255; artboards without a color show the paper color. The transparency grid still covers it while
 it shows. Copies, duplicates and the native format keep the color. Exports draw it behind the art of each artboard
 they write (raster formats, a transparent background too; PDF, SVG and EPS pages; `.ai` files' PDF pages; Export for
-Screens; `file.print` and its preview), as a rectangle of the artboard filled with the color in its own model, on a
+Screens; Save for Web with `clipToArtboard`; `file.print` and its preview), as a rectangle of the artboard filled with the color in its own model, on a
 layer of its own below the others; files that carry the editing data (Preserve Editing, `.ai`, EPS, native rows of
 Export for Screens) keep it as the artboard's color, not as art. `includeArtboardFill: false` on `document.export`,
-`document.serialize`, `document.exportForScreens` (Include Artboard Fill) or `file.print` leaves it out. `inspect_document`
+`document.serialize`, `document.exportForScreens` (Include Artboard Fill), `document.exportForWeb` or `file.print`
+leaves it out. `inspect_document`
 lists it as the artboard's `color` (`#rrggbb`), and `ui.colorPicker {artboard: index}` opens the Color Picker for it.
 The artboard preview and confirmation require the opening document to be active.
 
@@ -16172,6 +16256,13 @@ draws as usual while the Artboard tool moves or resizes an artboard and darker a
 artboards would leave more than 4,096 separate rectangles in view, only the area outside the box around all the
 artboards draws darker. Presentation Mode, exports and print do not change. The user guide describes both checkboxes under Artboard options
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf).
+
+With the Artboard tool, the Properties panel has the same controls for these settings: Guide Label, the marks, Show Video
+Safe Areas and the Video Ruler Pixel Aspect Ratio change the active artboard and the other selected ones in one undo
+step, and the two Global checkboxes set the preferences. A mark or a ratio that differs between the selected artboards
+shows as mixed. The panel's Preset menu, and the Control bar's, also has Fit to Artwork Bounds (`artboard.fitToArt` for
+the selected artboards: each one that is not locked and has art fits that art) and Fit to Selected Art
+(`artboard.fitToSelection` for the active artboard).
 
 ```json
 {"name":"run_command","arguments":{"command":"artboard.copy","params":{"index":0}}}
@@ -18074,6 +18165,10 @@ after a Windows device name such as `aux` (`slices: selected` writes the selecte
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
 couldn't be decoded and is missing from the image; the files are written all the same.
 
+With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
+key and keeps the remembered value (`webExport.settings`).
+
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make
 some of them transparent and keep the rest in a diffusion pattern, an 8×8 ordered pattern or noise. With `pattern`,
@@ -19301,7 +19396,7 @@ Clipping type without glyphs becomes an empty clipping path and goes on hiding t
 Clipping type remains editable if Create Outlines cannot apply all the geometry effects needed for its painted outlines.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
-`type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
+`type.retype` (Type › Retype to Editable Text) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
 an available font. With `tolerance` (0 to 0.05), a shape of at most 8 contours that is no glyph exactly becomes a
 glyph it is close to when its leftover distance from that glyph, relative to the shape's outline spread (the root
 mean square distance of its sampled outline points from their center), is at most the
@@ -20191,7 +20286,10 @@ default) its fonts join the document's, replacing a font of the same name, as on
 only returns them. Opening a `.vccomposite` file imports it.
 
 Type › Composite Fonts… (shown with Show East Asian Options) opens the Composite Fonts dialog on the document's fonts:
-Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. New adds a
+Composite Font picks one, and a table sets each class's and each custom set's font, style, size, baseline and scales. Units
+shows those numeric attributes in percent (the default) or in Q, using VectorCraft's fixed display reference of 13 Q
+per 100%. Switching the display unit preserves the stored percentages, and Q edits convert to the same percentages
+and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
 one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
@@ -20760,10 +20858,11 @@ the result's `texts` list holds an object's lines joined by `\n`, and each entry
 
 ## Retype panel
 
+In the open window, `ui.retype` opens **Type › Retype**, also available in the context menu for supported artwork and the Properties quick action. Opening the panel leaves the selected artwork unchanged. Find Matching Fonts runs the font search described below.
+
 `type.retypeFonts {count?, installed?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
-first, by the matching `type.retype` uses, and it counts only exact matches of whole shapes: it does not split a
-compound path into glyphs or take near matches for outlines. Selected placed images are traced using the same
+first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
 matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
 When two versions of a font are loaded,
@@ -22367,9 +22466,12 @@ point's own fills and strokes and the ones they replace, so a gradient the point
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
-their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
-per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
-and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
+their tints, and colors in different spaces (or Lab) by their RGB values over 255. A change of opacity counts the same
+way when it is larger than the color change: the keys' object opacities, and the opacities of the compared fills and
+strokes that have a paint on both keys and show on at least one, so a color fading to the same
+color at 0% opacity makes 254 steps. The count is then at most eight per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
+and when a key has no bounds it is the color count alone. A solid paint against no paint adds no color or opacity
+difference of its own. When the compared colors and opacities show no difference, or a
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and

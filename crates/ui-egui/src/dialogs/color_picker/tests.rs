@@ -1805,7 +1805,7 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let (mut app, _ctx) = app();
     assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
     let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
-    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())), None);
     let open = app.color_dialogs.pickers.last().unwrap();
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
     let shown = |cms: &cms::Cms| {
@@ -2435,6 +2435,90 @@ fn dialog_swatch_views_follow_the_use_of_the_color() {
     }
 }
 
+#[test]
+fn artboard_color_picker_follows_the_opening_drawing() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::artboard_color_picker_follows_the_opening_drawing") {
+        return;
+    }
+    for (opening_mode, front_mode) in [("cmyk", "rgb"), ("rgb", "cmyk")] {
+        let mut printable = VIVID;
+        let mut panel = swatch_view_panel(opening_mode, |app| {
+            app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+            let profiles = doc_cms(&app.session.doc().unwrap().doc);
+            let shown = gamut_of(profiles).nearest(srgba(&VIVID)).expect("outside the owner's gamut");
+            printable = Color::from_hex(&shown.to_hex()).unwrap();
+            assert_ne!(printable.to_hex(), VIVID.to_hex());
+
+            app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": front_mode})).unwrap();
+            app.run("document.activate", json!({"index": 1})).unwrap();
+            let front_printable = printable_display(true, srgba(&VIVID));
+            assert_ne!(shown.to_hex(), front_printable.to_hex(), "the two profiles print the color differently");
+            app.run("swatch.new", json!({"name": "Front drawing only", "color": "#17683F", "keepModel": true})).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            app.dialogs().unwrap().with(|h| {
+                let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+                parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+            });
+            frame(app, &ctx);
+        });
+
+        assert!(panel.shows("Vivid"), "the opening drawing's swatch is listed");
+        assert!(!panel.shows("Front drawing only"), "the active drawing's swatch is absent");
+        let previews = [printable, VIVID].map(|color| previews_of(&mut panel, color));
+        let expected = if opening_mode == "cmyk" { [1, 0] } else { [0, 1] };
+        assert_eq!(previews, expected, "{opening_mode} owner with {front_mode} in front");
+    }
+}
+
+/// A picker opened from Artboard Options while its drawing is in the background shows that drawing's swatches through
+/// its assigned RGB profile, not the front drawing's.
+#[test]
+fn artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::dialogs::color_context::ColorContext;
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+
+    if !crate::testing::in_own_process(
+        "dialogs::color_picker::tests::artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile",
+    ) {
+        return;
+    }
+    let mut expected = None;
+    let mut panel = swatch_view_panel("rgb", |app| {
+        app.run("swatch.new", json!({"name": "Profile blue", "color": "#336699", "keepModel": true})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let owner = &app.session.doc().unwrap().doc;
+        let color = owner.swatches.iter().find(|s| s.name == "Profile blue").unwrap().paint.color().unwrap();
+        let [r, g, b] = ColorContext::new(owner).profiles.display_rgb(&color);
+        let owner_shown = Srgba::rgb(r, g, b);
+
+        app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        let front_shown = srgba(&color);
+        assert_ne!(owner_shown.to_hex(), front_shown.to_hex(), "the fixture must display differently in the two profiles");
+        expected = Some([owner_shown, front_shown].map(|shown| Color::from_hex(&shown.to_hex()).unwrap()));
+
+        app.dialogs().unwrap().with(|h| {
+            let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+            parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        frame(app, &ctx);
+    });
+
+    assert!(panel.shows("Profile blue"));
+    assert_eq!(expected.unwrap().map(|color| previews_of(&mut panel, color)), [1, 0]);
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]
@@ -2449,7 +2533,10 @@ fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
     assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
 
     let before = GAMUT_MAPS.get();
-    let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let mut panel = swatch_view_panel("rgb", |app| {
+        let doc = app.session.active().map(|state| state.doc.clone());
+        open_for_script(app, Color::WHITE, true, profiles.clone(), doc.as_deref());
+    });
     let mapped = GAMUT_MAPS.get();
     assert!(mapped > before, "the first frame maps the swatches");
     let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
@@ -2485,5 +2572,76 @@ fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
         assert_eq!(paint_of(&app, false), expected, "palette size {count}");
         assert!(app.ui.color_guide_spot.is_some());
         assert_eq!(undo_len(&app), before);
+    }
+}
+
+#[test]
+fn a_script_picker_lists_swatches_from_its_document() {
+    let (mut app, _ctx) = app();
+    app.run("swatch.new", json!({"name": "Script document only", "color": "#112233"})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    app.run("file.new", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+
+    open_for_script(&mut app, Color::BLACK, false, (None, None), Some(&doc));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let (_, swatches) = open.view.iter().find(|(key, _)| key == swatchlib::DOCUMENT_SWATCHES).expect("the document's swatches");
+    assert!(swatches.iter().any(|swatch| swatch.name == "Script document only"));
+    assert!(!swatches.iter().any(|swatch| swatch.name == "Front document only"));
+}
+
+/// A form dialog's color row draws an out-of-gamut color as it was picked over an RGB document and, once the document
+/// turns CMYK, as its nearest CMYK color, keeping the picked value. A dialog of screen colors draws it as picked in
+/// both modes.
+#[test]
+fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+    use craft::ui::contract::Bind;
+    use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+
+    let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false), ("jpgOptions", false)] {
+        let (app, _) = app();
+        let mut panel = Panel::new(app, |app, ui| {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            pump(app, ui.ctx());
+        });
+        panel.room(egui::vec2(900.0, 700.0));
+        let ctx = panel.ctx().clone();
+        let fields = DialogFields::from_pairs([("tint", FieldValue::Color(picked)), ("colorModel", FieldValue::Text("rgb".into()))]);
+        let dialog = HostedParamDialog::new(&ctx, key, fields, move |fields| {
+            let rows = vec![Param::new("tint", "Tint", ParamKind::color(None)), Param::new("colorModel", "Output", ParamKind::text("rgb"))];
+            ParamDialog::new(key, "Tint", rows).values(Bind::bound(fields))
+        });
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|h| h.open(dialog));
+        panel.frame();
+        panel.frame();
+        assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's row draws the picked color for {key}");
+
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        panel.frame();
+        panel.frame();
+        if printed {
+            assert_shown_printable(&mut panel, VIVID, 1);
+        } else {
+            assert_eq!(previews_of(&mut panel, VIVID), 1, "a screen color draws as picked over a CMYK document");
+        }
+        if key == "jpgOptions" {
+            dialogs.with(|h| h.set_json_field(&ctx, dialog_id(key), "colorModel", json!("cmyk"))).unwrap();
+            panel.frame();
+            panel.frame();
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+            let ink = profiles.lab_to_cmyk(cms::lab::srgb_to_lab(picked), profiles.settings().intent);
+            let samples = ink.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [c, m, y, k] = samples.map(|sample| f32::from(sample) / 255.0);
+            let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+            let expected = Color::from_hex(&Srgba::rgb(r, g, b).to_hex()).unwrap();
+            assert_eq!(previews_of(&mut panel, expected), 1, "the row switches to the selected CMYK output profile");
+        }
+        let kept = dialogs.with(|h| h.get::<HostedParamDialog>().and_then(|d| d.fields().color("tint")));
+        assert_eq!(kept, Some(picked), "the row keeps the picked value for {key}");
     }
 }

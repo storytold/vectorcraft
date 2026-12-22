@@ -27,6 +27,7 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
@@ -76,7 +77,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -1088,6 +1089,10 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
+
+/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
+/// Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

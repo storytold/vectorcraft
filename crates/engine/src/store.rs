@@ -204,19 +204,38 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    read_capped_checked(path, max, |_| Ok(()))
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_opened_capped(file, max)
 }
 
-/// [`read_capped`], reading the file only when `opened` accepts it once it is open.
+/// [`read_capped`] for a regular file the caller checks again through its open handle.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = open_regular_for_read(path).map_err(|e| e.to_string())?;
     opened(&file)?;
+    read_opened_capped(file, max)
+}
+
+fn read_opened_capped(file: std::fs::File, max: u64) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));
     }
     Ok(bytes)
+}
+
+/// Open a regular file for reading. Unix opens without waiting on nonregular files
+/// ([`open_unwaited`]).
+fn open_regular_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = open_unwaited(path)?;
+    require_regular(&file)?;
+    Ok(file)
+}
+
+/// Refuses the open file `f` with [`NOT_PLAIN`] unless it is a regular file.
+fn require_regular(f: &std::fs::File) -> std::io::Result<()> {
+    if f.metadata()?.is_file() { Ok(()) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, NOT_PLAIN)) }
 }
 
 /// The first `max + 1` bytes of `path` at most, so that a result longer than `max` shows the file is
@@ -586,7 +605,7 @@ fn list_stored_plugins(
                 if let Some(opened) = &opened {
                     opened(f, &read).map_err(|why| refusal.get_or_init(|| why).0.clone())?;
                 }
-                if f.metadata().map_err(|e| e.to_string())?.is_file() { Ok(()) } else { Err(NOT_PLAIN.to_string()) }
+                require_regular(f).map_err(|e| e.to_string())
             };
             let mut bytes = vec![];
             let got = open_unwaited(&read).map_err(|e| e.to_string()).and_then(|f| {
