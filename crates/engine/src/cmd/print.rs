@@ -455,6 +455,7 @@ pub(super) fn preflight_context<'a>(
         let mut seen = BTreeSet::new();
         pv.sheets.iter().filter_map(|sheet| sheet.artboard).filter(|index| seen.insert(*index)).collect()
     });
+    pv.setting_notes.extend(super::printadvanced::bitmap_notes("document.preflight", filled.as_ref().unwrap_or(&full), &set)?);
     pv.warnings.append(&mut pv.setting_notes);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings, saved_artboards })
