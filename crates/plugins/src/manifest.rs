@@ -260,6 +260,8 @@ pub enum PanelEvent {
     Selection,
     /// The active document or its persistent content changed.
     Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
@@ -595,7 +597,7 @@ pub struct Command {
     /// Parameters in declaration (dialog) order, declared as the manifest's own are.
     #[serde(default, deserialize_with = "ordered_params", serialize_with = "params_as_object")]
     pub params: Vec<(String, Param)>,
-    /// Overrides the filter's input scope. Omission or `null` inherits the manifest's scope;
+    /// Overrides the filter's input scope. An omitted value inherits the manifest's scope;
     /// an explicit `selection` restricts even a manifest that declares a broader scope.
     #[serde(default, rename = "inputScope")]
     pub input_scope: Option<InputScope>,
@@ -1102,7 +1104,12 @@ impl Manifest {
             p.spec.validate(k)?;
             p.ui.validate(self, i, k)?;
         }
-        if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
+        let mut ungrouped = std::collections::HashMap::new();
+        for (_, p) in self.params.iter().filter(|(_, p)| p.ui.group.is_none()) {
+            *ungrouped.entry(p.ui.tab.as_deref()).or_insert(0usize) += 1;
+        }
+        let shared = ungrouped.remove(&None).unwrap_or_default();
+        if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
         }
         Ok(())
@@ -1480,14 +1487,12 @@ const SCOPE_NAMES: &str = "`inputScope` must be selection, activeLayer or docume
 
 fn scope_value(value: Value) -> std::result::Result<InputScope, &'static str> {
     match value {
-        Value::Null => Ok(InputScope::Selection),
         Value::String(name) => InputScope::parse(&name).ok_or(SCOPE_NAMES),
         _ => Err(SCOPE_NAMES),
     }
 }
 
-/// A manifest's `null` scope is the default selection; a command's `null` is handled separately
-/// by [`ordered_commands`] because it inherits the manifest's scope.
+/// A manifest scope must name a supported scope. [`ordered_commands`] handles command inheritance.
 fn scope_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<InputScope, D::Error> {
     scope_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
@@ -1609,7 +1614,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Command, A::Error> {
             let (mut id, mut label, mut params, mut menu) = (None::<String>, None::<String>, None::<Params>, Vec::<Value>::new());
-            let mut scope = None::<Option<InputScope>>;
+            let mut scope = None::<InputScope>;
             let named = |id: &Option<String>, e: &dyn std::fmt::Display| {
                 A::Error::custom(format!("command {}: {e}", command_name(self.0, id.as_deref().unwrap_or_default())))
             };
@@ -1630,7 +1635,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
                     }
                     "inputScope" if scope.is_none() => {
                         let value = map.next_value::<Value>()?;
-                        scope = Some(if value.is_null() { None } else { Some(scope_value(value).map_err(|error| named(&id, &error))?) });
+                        scope = Some(scope_value(value).map_err(|error| named(&id, &error))?);
                         false
                     }
                     // A repeated `menu` is refused only where the key is read ([`Manifest::parse`]).
@@ -1658,7 +1663,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
                 id,
                 label,
                 params: params.map(|p| p.0).unwrap_or_default(),
-                input_scope: scope.flatten(),
+                input_scope: scope,
                 place: None,
                 context: Vec::new(),
                 declared_menu: menu,
@@ -2061,7 +2066,7 @@ mod tests {
             "id": "scope", "name": "Scope", "kind": "filter", "api": SCOPE_API,
             "permissions": ["doc.read"], "inputScope": "activeLayer",
             "commands": [
-                {"id": "inherit", "label": "Inherit", "inputScope": null},
+                {"id": "inherit", "label": "Inherit"},
                 {"id": "selected", "label": "Selected", "inputScope": "selection"},
                 {"id": "all", "label": "All", "inputScope": "document"}
             ]
@@ -2072,6 +2077,12 @@ mod tests {
         manifest["api"] = serde_json::json!(SCOPE_API - 1);
         assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs plug-in API level"));
         manifest["api"] = serde_json::json!(SCOPE_API);
+        manifest["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["inputScope"] = serde_json::json!("activeLayer");
+        manifest["commands"][0]["inputScope"] = Value::Null;
+        assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains(SCOPE_NAMES));
+        manifest["commands"][0].as_object_mut().unwrap().remove("inputScope");
         manifest["permissions"] = serde_json::json!([]);
         assert!(Manifest::parse(manifest.to_string().as_bytes()).unwrap_err().to_string().contains("needs the permission"));
     }

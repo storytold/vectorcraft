@@ -1315,7 +1315,12 @@ struct FilterWalk<'a> {
 
 impl FilterWalk<'_> {
     fn skips(&self, node: &Node) -> bool {
-        !node.visible || node.locked || (self.scoped && node.is_template())
+        !node.visible
+            || node.locked
+            || (self.scoped
+                && (node.is_template()
+                    || matches!(&node.kind, NodeKind::Compound { children, .. }
+                        if children.iter().any(|child| self.skips(child) || is_guide(child) || child.is_clipping_path()))))
     }
 
     /// `source`: the list is inside the clipping object of a clip group.

@@ -23,21 +23,100 @@ use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
 use super::attributes::side_name;
 use super::selection_len;
+use super::transform::{nearer_quarter_turn, turned_flip_icons};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
 pub const ID: &str = "repeater";
 
-/// The Grid layout's flips: (options key, label, icon).
-pub(crate) const FLIPS: [(&str, &str, &str); 4] = [
-    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", "flip-horizontal-2"),
-    ("flipRowsVertical", "Flip Alternate Rows Vertically", "flip-vertical-2"),
-    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", "flip-horizontal-2"),
-    ("flipColumnsVertical", "Flip Alternate Columns Vertically", "flip-vertical-2"),
+/// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
+/// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
+/// icon and description follow the grid's Angle ([`flip_look`]).
+pub(crate) const FLIPS: [(&str, &str, bool, bool); 4] = [
+    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true, true),
+    ("flipRowsVertical", "Flip Alternate Rows Vertically", true, false),
+    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", false, true),
+    ("flipColumnsVertical", "Flip Alternate Columns Vertically", false, false),
 ];
+
+/// The icon of a flip that mirrors every other grid row or column running across the page, left to right.
+const FLIP_ROWS_LEFT_RIGHT_ICON: &str = "dc-flip-rows-left-right";
+
+/// The icon of a flip that mirrors every other grid row or column running across the page, top to bottom.
+const FLIP_ROWS_TOP_BOTTOM_ICON: &str = "dc-flip-rows-top-bottom";
+
+/// The icon of a flip that mirrors every other grid row or column running down the page, left to right.
+const FLIP_COLUMNS_LEFT_RIGHT_ICON: &str = "dc-flip-columns-left-right";
+
+/// The icon of a flip that mirrors every other grid row or column running down the page, top to bottom.
+const FLIP_COLUMNS_TOP_BOTTOM_ICON: &str = "dc-flip-columns-top-bottom";
+
+/// The sentence that a flip button's description adds while another flip button is on.
+const FLIP_COMBINE_NOTE: &str =
+    tl_later!("Where two flips mirror the same copy, two mirrors the same way cancel, and a mirror each way turns it halfway around.");
+
+/// The sentence that a flip button's description adds while Rotate by Tone turns the copies.
+const FLIP_TONE_NOTE: &str = tl_later!("Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it.");
+
+/// The sentence that a flip button's description adds while Distorted is on.
+const FLIP_DISTORTED_NOTE: &str =
+    tl_later!("Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.");
+
+/// The icon and the English description of a flip of alternate grid `rows` (or columns) that is
+/// `horizontal` (or vertical) along the axes of a grid turned by `angle` degrees. The icon draws
+/// the grid rows or columns that the button mirrors as straight bands running across or down the
+/// page, following the direction of those lines at the grid's Angle, and shows the page direction
+/// of the mirror. When the grid is nearer a quarter turn than upright ([`nearer_quarter_turn`]),
+/// its rows run nearer up and down the page, so the row and column icons swap. When Shift Y for a
+/// row flip or Shift X for a column flip is not a whole multiple of 200% (`staggered`), the mirrored
+/// copies stop forming straight bands and the icon shows only the page direction of the mirror
+/// ([`turned_flip_icons`]). The description names the grid rows or columns that the button flips,
+/// wherever Shift X and Shift Y move them, and the page direction of the mirror, which swaps at a
+/// quarter turn too. It adds "tilted with the grid" when the turn the layout applies, read from
+/// the sine and cosine of the angle in radians, is more than a rounding tolerance away from a
+/// multiple of 90 degrees.
+fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'static str, &'static str) {
+    let turned = nearer_quarter_turn(angle);
+    let icon = if staggered {
+        let [h, v] = turned_flip_icons(angle);
+        if horizontal { h } else { v }
+    } else {
+        match (rows != turned, horizontal != turned) {
+            (true, true) => FLIP_ROWS_LEFT_RIGHT_ICON,
+            (true, false) => FLIP_ROWS_TOP_BOTTOM_ICON,
+            (false, true) => FLIP_COLUMNS_LEFT_RIGHT_ICON,
+            (false, false) => FLIP_COLUMNS_TOP_BOTTOM_ICON,
+        }
+    };
+    let (on_axes, tilted) = match (rows, horizontal != turned) {
+        (true, true) => {
+            (tl_later!("Mirror every other grid row left to right"), tl_later!("Mirror every other grid row left to right, tilted with the grid"))
+        }
+        (true, false) => {
+            (tl_later!("Mirror every other grid row top to bottom"), tl_later!("Mirror every other grid row top to bottom, tilted with the grid"))
+        }
+        (false, true) => (
+            tl_later!("Mirror every other grid column left to right"),
+            tl_later!("Mirror every other grid column left to right, tilted with the grid"),
+        ),
+        (false, false) => (
+            tl_later!("Mirror every other grid column top to bottom"),
+            tl_later!("Mirror every other grid column top to bottom, tilted with the grid"),
+        ),
+    };
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let on_page_axes = sin.abs().min(cos.abs()) <= 1e-9;
+    (icon, if on_page_axes { on_axes } else { tilted })
+}
 
 #[cfg(test)]
 thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+thread_local! {
+    /// The (options key, icon) of each flip button the panel showed.
+    static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 fn selected(app: &mut VectorcraftApp) -> Option<Value> {
@@ -491,10 +570,36 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
             }
+            let toned = flag("rotateByTone") && num("toneRotation") != 0.0;
+            let distorted = flag("distorted");
+            let rows_staggered = num("shiftY") % 200.0 != 0.0;
+            let columns_staggered = num("shiftX") % 200.0 != 0.0;
             Row::new().show(ui, |ui, _| {
-                for (key, label, icon) in FLIPS {
+                for (key, label, rows, horizontal) in FLIPS {
                     let label = tl!(label);
-                    let out = ToggleButton::new(label, Bind::given(flag(key))).icon(IconId::new(icon)).icon_only().tooltip(label).show(ui);
+                    let staggered = if rows { rows_staggered } else { columns_staggered };
+                    let (icon, description) = flip_look(rows, horizontal, num("angle"), staggered);
+                    let mut description = tl!(description).to_owned();
+                    if FLIPS.iter().any(|&(other, ..)| other != key && flag(other)) {
+                        description.push('\n');
+                        description.push_str(tl!(FLIP_COMBINE_NOTE));
+                    }
+                    if toned {
+                        description.push('\n');
+                        description.push_str(tl!(FLIP_TONE_NOTE));
+                    }
+                    if distorted {
+                        description.push('\n');
+                        description.push_str(tl!(FLIP_DISTORTED_NOTE));
+                    }
+                    #[cfg(test)]
+                    SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().push((key, icon)));
+                    let out = ToggleButton::new(label, Bind::given(flag(key)))
+                        .icon(IconId::new(icon))
+                        .icon_only()
+                        .tooltip(format!("{label}\n{description}"))
+                        .description(description)
+                        .show(ui);
                     edits.extend(out.events.committed().map(|on| json!({ key: on })));
                 }
             });
@@ -742,6 +847,318 @@ mod tests {
         assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
         panel.click("Clipped Content");
         assert_eq!(option(&panel, "clipped"), json!(false));
+    }
+
+    /// The grid of the selected Repeater.
+    fn grid(panel: &Panel) -> vectorcraft_doc::repeater::RepeaterGrid {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let grid = st.selection.objects.iter().find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
+            Some(vectorcraft_doc::NodeKind::Repeat(spec)) => match &spec.kind {
+                vectorcraft_doc::RepeatKind::Repeater(grid) => Some((**grid).clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        grid.unwrap()
+    }
+
+    /// What the selected Repeater's flip does to its copies on the page, read from the layout:
+    /// whether the mirrored copies make up every other row of the page rather than every other
+    /// column, read from the nearest mirrored and kept copies and meaningful only while Shift X and
+    /// Shift Y leave those lines straight; whether they mirror nearer left to right than top to
+    /// bottom; and whether the mirror is tilted off the page's axes.
+    fn page_flip(panel: &Panel) -> (bool, bool, bool) {
+        use craft_geom::{Affine, FillRule, Rect, shapes};
+        use vectorcraft_doc::repeater::repeater_transforms;
+        let source = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let grid = vectorcraft_doc::repeater::RepeaterGrid { clipped: false, ..grid(panel) };
+        let boundary = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+        let copies = repeater_transforms(&grid, source, &boundary, FillRule::NonZero);
+        let (mirrored, kept): (Vec<_>, Vec<_>) = copies.iter().partition(|m| m.determinant() < 0.0);
+        assert!(!mirrored.is_empty() && !kept.is_empty(), "the flip mirrors some copies and keeps the others");
+        // A mirror along the page's axes keeps x and y apart: its matrix has no `b` term.
+        let look = |m: &Affine| {
+            let [a, b, ..] = m.as_coeffs();
+            (a < 0.0, b.abs() > 1e-9)
+        };
+        let (left_right, tilted) = look(mirrored[0]);
+        assert!(mirrored.iter().all(|&m| look(m) == (left_right, tilted)), "every mirrored copy mirrors the same way");
+        // Each transform takes the document point that the grid's source frame measures as the
+        // source's center to the middle of the copy's cell. The nearest mirrored and kept copies are
+        // in neighboring rows (or columns) of the grid, so the step between them runs nearer up and
+        // down the page when the mirrored copies make up page rows.
+        let middle = grid.source_frame().inverse() * source.center();
+        let step = mirrored
+            .iter()
+            .flat_map(|m| kept.iter().map(move |k| **k * middle - **m * middle))
+            .min_by(|a, b| a.hypot2().total_cmp(&b.hypot2()))
+            .unwrap();
+        (step.y.abs() > step.x.abs(), left_right, tilted)
+    }
+
+    /// On a grid without Shift X or Shift Y, each flip button's icon shows how its mirrored lines
+    /// lie on the page, as read from the layout. Its description names the grid rows or columns it
+    /// flips and the page direction of the mirror, with "tilted with the grid" when the angle is off
+    /// the page axes.
+    #[test]
+    fn each_flip_button_shows_the_mirror_its_copies_make() {
+        // The icons are keyed by whether the lines are page rows and whether the mirror is left to right.
+        let icons = [
+            ((true, true), "dc-flip-rows-left-right"),
+            ((true, false), "dc-flip-rows-top-bottom"),
+            ((false, true), "dc-flip-columns-left-right"),
+            ((false, false), "dc-flip-columns-top-bottom"),
+        ];
+        // The descriptions are keyed by whether the button flips grid rows and whether the mirror is left to right.
+        let descriptions = [
+            ((true, true), "Mirror every other grid row left to right", "Mirror every other grid row left to right, tilted with the grid"),
+            ((true, false), "Mirror every other grid row top to bottom", "Mirror every other grid row top to bottom, tilted with the grid"),
+            ((false, true), "Mirror every other grid column left to right", "Mirror every other grid column left to right, tilted with the grid"),
+            ((false, false), "Mirror every other grid column top to bottom", "Mirror every other grid column top to bottom, tilted with the grid"),
+        ];
+        for angle in [0.0, 30.0, 90.0, -60.0] {
+            for (key, label, ..) in FLIPS {
+                let mut panel = panel();
+                panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
+                panel.frame();
+                panel.click(label);
+                assert_eq!(option(&panel, key), json!(true), "{label} at {angle}°");
+                let (rows, left_right, tilted) = page_flip(&panel);
+                let (_, icon) = icons.iter().find(|(look, _)| *look == (rows, left_right)).unwrap();
+                SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+                panel.frame();
+                let shown = SHOWN_FLIP_ICONS.with(|shown| shown.borrow().clone());
+                assert!(shown.contains(&(key, *icon)), "{label} at {angle}° mirrors rows {rows}, left to right {left_right}, but shows {shown:?}");
+                let grid_rows = label.contains("Rows");
+                let (_, on_axes, off_axes) = descriptions.iter().find(|(look, ..)| *look == (grid_rows, left_right)).unwrap();
+                let description = if tilted { off_axes } else { on_axes };
+                assert_eq!(panel.description(label).as_deref(), Some(*description), "{label} at {angle}°");
+            }
+        }
+    }
+
+    /// Typing a quarter turn into Angle swaps the icons in the open panel. The description of
+    /// a horizontal row flip still names grid rows and now says the mirror is top to bottom.
+    #[test]
+    fn the_flip_icons_follow_an_angle_typed_into_the_panel() {
+        let mut panel = panel();
+        SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+        panel.frame();
+        SHOWN_FLIP_ICONS.with(|shown| {
+            let shown = shown.borrow();
+            assert!(shown.contains(&("flipRowsHorizontal", "dc-flip-rows-left-right")));
+            assert!(shown.contains(&("flipColumnsHorizontal", "dc-flip-columns-left-right")));
+            assert!(shown.contains(&("flipRowsVertical", "dc-flip-rows-top-bottom")));
+            assert!(shown.contains(&("flipColumnsVertical", "dc-flip-columns-top-bottom")));
+        });
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+
+        panel.type_into("Angle", "90");
+        assert_eq!(option(&panel, "angle"), json!(90.0));
+        SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+        panel.frame();
+        SHOWN_FLIP_ICONS.with(|shown| {
+            let shown = shown.borrow();
+            assert!(shown.contains(&("flipRowsHorizontal", "dc-flip-columns-top-bottom")));
+            assert!(shown.contains(&("flipColumnsHorizontal", "dc-flip-rows-top-bottom")));
+            assert!(shown.contains(&("flipRowsVertical", "dc-flip-columns-left-right")));
+            assert!(shown.contains(&("flipColumnsVertical", "dc-flip-rows-left-right")));
+        });
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row top to bottom"));
+    }
+
+    /// The row flip description names grid rows even when Shift Y staggers the copies.
+    #[test]
+    fn the_row_flip_description_names_grid_rows_when_shift_y_staggers_copies() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "shiftY": 50 })).unwrap();
+        panel.frame();
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+    }
+
+    /// Shift Y can stagger the grid rows, and Shift X can stagger the grid columns. A flip of
+    /// staggered lines shows only the page direction of its mirror, and the other two buttons keep
+    /// their band icons. A shift that is a whole multiple of 200% keeps all four band icons.
+    /// The test also covers a quarter-turned grid, whose direction icons swap with the page axes.
+    #[test]
+    fn staggered_flips_show_only_the_page_direction_of_their_mirror() {
+        for (shift_key, shift, angle, kinds) in [
+            ("shiftY", 100.0, 0.0, [None, None, Some("dc-flip-columns"), Some("dc-flip-columns")]),
+            ("shiftX", 50.0, 0.0, [Some("dc-flip-rows"), Some("dc-flip-rows"), None, None]),
+            ("shiftY", 200.0, 0.0, [Some("dc-flip-rows"), Some("dc-flip-rows"), Some("dc-flip-columns"), Some("dc-flip-columns")]),
+            ("shiftY", 100.0, 90.0, [None, None, Some("dc-flip-rows"), Some("dc-flip-rows")]),
+        ] {
+            for ((key, label, ..), kind) in FLIPS.into_iter().zip(kinds) {
+                let mut panel = panel();
+                panel.app().run("object.repeater.options", json!({ shift_key: shift, "angle": angle })).unwrap();
+                panel.frame();
+                panel.click(label);
+                let (_, left_right, _) = page_flip(&panel);
+                SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
+                panel.frame();
+                let expected = match (kind, left_right) {
+                    (None, true) => "flip-vertical-2".to_owned(),
+                    (None, false) => "flip-horizontal-2".to_owned(),
+                    (Some(band), true) => format!("{band}-left-right"),
+                    (Some(band), false) => format!("{band}-top-bottom"),
+                };
+                SHOWN_FLIP_ICONS.with(|shown| {
+                    let shown = shown.borrow();
+                    assert!(
+                        shown.contains(&(key, expected.as_str())),
+                        "{label} with {shift_key} at {shift}% and Angle {angle} should show {expected}, but shows {shown:?}"
+                    );
+                });
+            }
+        }
+    }
+
+    /// Rotating a Repeater can leave its Angle a rounding residual away from a quarter turn
+    /// (`RepeaterGrid::transform` measures the angle again with `atan2`). Such an angle keeps the
+    /// flip descriptions on the page's axes.
+    #[test]
+    fn a_rounding_residual_in_the_angle_keeps_the_flip_descriptions_on_the_page_axes() {
+        let mut panel = panel();
+        for angle in [-1.4e-14, 180.0 - 3e-14] {
+            panel.app().run("object.repeater.options", json!({ "angle": angle })).unwrap();
+            panel.frame();
+            assert_eq!(
+                panel.description("Flip Alternate Rows Horizontally").as_deref(),
+                Some("Mirror every other grid row left to right"),
+                "at {angle}°"
+            );
+        }
+    }
+
+    /// An angle that is a large multiple of 90 degrees can turn the grid off the page's axes once
+    /// the layout converts it to radians. The flip description then says "tilted with the grid".
+    #[test]
+    fn a_huge_angle_that_turns_the_grid_off_the_page_axes_is_described_as_tilted() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "angle": 90.0 * 2f64.powi(54) })).unwrap();
+        panel.frame();
+        panel.click("Flip Alternate Rows Horizontally");
+        let (_, left_right, tilted) = page_flip(&panel);
+        assert!(tilted, "the layout turns the grid off the page's axes");
+        panel.frame();
+        let expected = if left_right {
+            "Mirror every other grid row left to right, tilted with the grid"
+        } else {
+            "Mirror every other grid row top to bottom, tilted with the grid"
+        };
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some(expected));
+    }
+
+    /// A flip description explains how mirrors combine when another flip button is on.
+    #[test]
+    fn the_flip_descriptions_say_how_mirrors_combine() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "flipColumnsHorizontal": true })).unwrap();
+        panel.frame();
+        assert_eq!(
+            panel.description("Flip Alternate Rows Horizontally").as_deref(),
+            Some(
+                "Mirror every other grid row left to right\n\
+                 Where two flips mirror the same copy, two mirrors the same way cancel, and a mirror each way turns it halfway around."
+            )
+        );
+        assert_eq!(panel.description("Flip Alternate Columns Horizontally").as_deref(), Some("Mirror every other grid column left to right"));
+
+        panel.app().run("object.repeater.options", json!({ "flipColumnsHorizontal": false })).unwrap();
+        panel.frame();
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+    }
+
+    /// With Rotate by Tone on and a Tone Rotation other than 0, the copies turn after their flips by an
+    /// angle set by the darkness of the backdrop under each one, so the flip descriptions add a
+    /// sentence that says so. A Tone Rotation of 0, or Rotate by Tone off, leaves the descriptions as
+    /// they are.
+    #[test]
+    fn the_flip_descriptions_say_when_rotate_by_tone_turns_the_copies() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "rotateByTone": true, "toneRotation": 45 })).unwrap();
+        panel.frame();
+        assert_eq!(
+            panel.description("Flip Alternate Rows Horizontally").as_deref(),
+            Some(
+                "Mirror every other grid row left to right\n\
+                 Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it."
+            )
+        );
+
+        panel.app().run("object.repeater.options", json!({ "toneRotation": 0 })).unwrap();
+        panel.frame();
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+
+        panel.app().run("object.repeater.options", json!({ "rotateByTone": false, "toneRotation": 45 })).unwrap();
+        panel.frame();
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+    }
+
+    /// With Distorted on, any visible object-level geometry effects of the boundary apply to the
+    /// copies after their flips, so the flip descriptions add a sentence that says so, after the
+    /// Rotate by Tone sentence when there is one. Turning Distorted off removes the sentence.
+    #[test]
+    fn the_flip_descriptions_say_when_distorted_applies_boundary_effects() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "distorted": true })).unwrap();
+        panel.frame();
+        assert_eq!(
+            panel.description("Flip Alternate Rows Horizontally").as_deref(),
+            Some(
+                "Mirror every other grid row left to right\n\
+                 Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group."
+            )
+        );
+
+        panel.app().run("object.repeater.options", json!({ "rotateByTone": true, "toneRotation": 45 })).unwrap();
+        panel.frame();
+        assert_eq!(
+            panel.description("Flip Alternate Rows Horizontally").as_deref(),
+            Some(
+                "Mirror every other grid row left to right\n\
+                 Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it.\n\
+                 Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group."
+            )
+        );
+
+        panel.app().run("object.repeater.options", json!({ "distorted": false, "rotateByTone": false })).unwrap();
+        panel.frame();
+        assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
+    }
+
+    /// A rest on a flip button shows a tooltip that names the button and says which way it mirrors.
+    /// The tooltip follows the grid's Angle.
+    #[test]
+    fn a_flip_buttons_tooltip_names_it_and_says_which_way_it_mirrors() {
+        let mut panel = panel();
+        panel.frame();
+        let painted = |panel: &Panel, text: &str| panel.texts().iter().any(|(shown, _)| shown.contains(text));
+        for (label, direction) in [
+            ("Flip Alternate Rows Horizontally", "Mirror every other grid row left to right"),
+            ("Flip Alternate Rows Vertically", "Mirror every other grid row top to bottom"),
+            ("Flip Alternate Columns Horizontally", "Mirror every other grid column left to right"),
+            ("Flip Alternate Columns Vertically", "Mirror every other grid column top to bottom"),
+        ] {
+            assert!(!painted(&panel, direction), "{label}: no tooltip says {direction} before the rest");
+            panel.hover(label);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            assert!(painted(&panel, label) && painted(&panel, direction), "{label}: the tooltip names it and says {direction}");
+        }
+
+        panel.app().run("object.repeater.options", json!({ "angle": 90.0 })).unwrap();
+        panel.frame();
+        let label = "Flip Alternate Rows Horizontally";
+        let direction = "Mirror every other grid row top to bottom";
+        assert!(!painted(&panel, direction), "{label}: no tooltip says {direction} before the rest");
+        panel.hover(label);
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        assert!(painted(&panel, label) && painted(&panel, direction), "{label}: the tooltip names it and says {direction}");
     }
 
     #[test]

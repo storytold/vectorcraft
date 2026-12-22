@@ -320,10 +320,7 @@ impl FilterRun {
         let inputs = if scope.is_selection() {
             let selected = match ids {
                 Some(ids) => ids,
-                None => {
-                    super::edit::refuse_symbol_part(s)?;
-                    st.selection.objects.clone()
-                }
+                None => filter_selection_ids(s)?,
             };
             if may.contains(&Permission::DocRead) { objects::filter_targets_with(&st.doc, &selected, &kinds) } else { Vec::new() }
         } else if may.contains(&Permission::DocRead) {
@@ -757,6 +754,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         panel::Event::Document if !m.panel_events.contains(&PanelEvent::Document) => {
             return Err(bad(C, format!("{} doesn't ask for document events (`panelEvents` in its manifest)", m.name)));
         }
+        panel::Event::Theme { .. } if !m.panel_events.contains(&PanelEvent::Theme) => {
+            return Err(bad(C, format!("{} doesn't ask for theme events (`panelEvents` in its manifest)", m.name)));
+        }
         event => event,
     };
     let values = match p.get("values") {
@@ -774,7 +774,7 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     // commands is, so the commands it answers with act on what it was given. While a run holds
     // the documents, its edit stays open (its commands are refused below), and so does the edit
     // when the event is automatic, whose answer runs no commands.
-    if !matches!(event, panel::Event::Selection | panel::Event::Document) && !s.plugin_calls_open() {
+    if !matches!(event, panel::Event::Selection | panel::Event::Document | panel::Event::Theme { .. }) && !s.plugin_calls_open() {
         s.settle_for_plugin_run()?;
     }
     let state = s.panel_states.get(&m.id).filter(|(at, _)| *at == removed).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
@@ -795,6 +795,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if event == panel::Event::Document && !answer.commands.is_empty() {
         return Err(bad(C, format!("{} may not run commands in answer to a document event: they could change the document again", m.name)));
+    }
+    if matches!(event, panel::Event::Theme { .. }) && !answer.commands.is_empty() {
+        return Err(bad(C, format!("{} may not run commands in answer to a theme event", m.name)));
     }
     if let Some((c, why)) = answer.commands.iter().find_map(|c| super::plugin_call::panel_refuses(m, &c.command, &c.params).map(|why| (c, why))) {
         let (name, command) =
@@ -1039,6 +1042,7 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
         |label: &str| label_key(label) == key || SWITCHING_LABELS.contains(&label) && other_state(label).is_some_and(|o| label_key(&o) == key);
     if super::command_specs().iter().any(|s| s.menu == place.path && reads_like(s.label))
         || DESKTOP_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
+        || cfg!(target_arch = "wasm32") && WEB_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
     {
         return None;
     }
@@ -1064,6 +1068,9 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
     }
     Some(place.path)
 }
+
+/// Additional labels reserved by the browser's built-in menus.
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
@@ -1209,6 +1216,12 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
 /// capped, and followed by the plug-in's name when it is listed in another menu), its menu
 /// ([`placed_menu`], else Object › Plug-ins › the plug-in's name, or Effect › Plug-ins › it for a
 /// live effect) and its params description.
+/// The current selection for a filter that does not use a broader input scope.
+pub fn filter_selection_ids(s: &Session) -> Result<Vec<NodeId>> {
+    super::edit::refuse_symbol_part(s)?;
+    Ok(s.doc()?.selection.objects.clone())
+}
+
 fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let m = p.manifest();
     let id = command_id(&m.id, &c.id);
@@ -1218,14 +1231,16 @@ fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let name = permissions::display_text(m.name.trim(), permissions::MAX_SHOWN_NAME);
     let submenu = [top, "Plug-ins", name.as_str()];
     let path: &[&str] = placed.unwrap_or(&submenu);
-    let mut fields = String::from("ids?: [object id] (left out: the selection), params?: {…} (its parameters; or give them as top-level keys)");
-    let doc = m.for_command(c).params_doc();
+    let command = m.for_command(c);
+    let scope = command.input_scope.name();
+    let mut fields = format!("ids?: [object id] (left out: {scope}), params?: {{…}} (its parameters; or give them as top-level keys)");
+    let doc = command.params_doc();
     if let Some(own) = doc.strip_prefix('{').and_then(|d| d.strip_suffix('}')).filter(|d| !d.is_empty()) {
         fields.push_str(", ");
         fields.push_str(own);
     }
     let params = format!(
-        "{{{fields}}} run “{label}”, a command of plug-in {}, on the selected paths and compound paths as plugin.run runs a filter, with _context.command {:?}: one undo step, none when the run changes nothing → {{plugin, command, ids, notice?, pluginName?}} (pluginName, the plug-in's name, comes with notice)",
+        "{{{fields}}} run “{label}”, a command of plug-in {}, on the paths and compound paths within the resolved input scope, with _context.command {:?}: one undo step, none when the run changes nothing → {{plugin, command, ids, notice?, pluginName?}} (pluginName, the plug-in's name, comes with notice)",
         m.id, c.id
     );
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2684,7 +2699,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Plug-in",
             [],
             None,
-            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the manifest's inputScope, which defaults to selection), …the plug-in's parameters as top-level keys} run an object filter on the selected paths and compound paths (inside selected groups and layers too; hidden, locked, guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the selected objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with the memory-budget error for a selection too large to hand over), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. With nothing selected it gets no objects (generators add theirs to the current layer). A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
+            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden, locked, guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
         ),
@@ -2693,7 +2708,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plug-in Panel Event",
             [],
             None,
-            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\"|\"document\" (automatic events only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are), artboard?: index (the active artboard; the app passes it, and the answer's command.batch gets it as its artboard)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with fileAccess false, so neither the answer nor a replay of its journal entry reads or writes a file. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action, and an answer with commands is refused while a filter's run holds the documents. Numeric panel items may request widget: slider at API level 6, with finite increasing min and max; the host validates these controls before it accepts commands or state. A slider sends a change only when its edit commits → {plugin, panel: what it shows, results: the batch's results}",
+            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\"|\"document\"|\"theme\" (theme takes a boolean dark; automatic events only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are), artboard?: index (the active artboard; the app passes it, and the answer's command.batch gets it as its artboard)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with fileAccess false, so neither the answer nor a replay of its journal entry reads or writes a file. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action, and an answer with commands is refused while a filter's run holds the documents. Numeric panel items may request widget: slider at API level 6, with finite increasing min and max; the host validates these controls before it accepts commands or state. A slider sends a change only when its edit commits → {plugin, panel: what it shows, results: the batch's results}",
             always,
             panel_event
         ),

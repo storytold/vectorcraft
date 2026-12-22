@@ -8637,7 +8637,8 @@ fn scoped_input_scene(s: &mut Session) -> ScopedInputScene {
     })
     .unwrap();
     let (a, b) = (rect(s, 45.0, "#00ff00"), rect(s, 60.0, "#00ff00"));
-    run(s, "object.group", json!({"ids": [a.0, b.0]}));
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(s, "object.group", json!({}));
     let sub = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
     run(s, "layer.setCurrent", json!({"id": sub}));
     let in_sub = rect(s, 75.0, "#0000ff");

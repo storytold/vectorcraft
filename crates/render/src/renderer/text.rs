@@ -683,7 +683,7 @@ impl Renderer {
                     }
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
-                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st) {
+                    if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st, item) {
                         self.draw_stroke(ctx, f, Affine::IDENTITY, stroke, FillRule::NonZero, st, None, tb);
                     }
                 }
