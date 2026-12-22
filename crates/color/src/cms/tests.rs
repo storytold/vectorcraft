@@ -755,7 +755,7 @@ fn tagged_builtin_cmyk_keeps_its_ink_values() {
     for name in [GENERIC_CMYK, DEVICE_CMYK] {
         let destination = Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap();
         let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(name).unwrap()).unwrap();
-        assert_eq!(destination.tagged_cmyk(&Arc::new(profile), values), Color::cmyk(values[0], values[1], values[2], values[3]));
+        assert_eq!(destination.tagged_cmyk(&Arc::new(profile), values), Some(Color::cmyk(values[0], values[1], values[2], values[3])));
     }
 }
 

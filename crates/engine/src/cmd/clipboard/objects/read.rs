@@ -348,7 +348,11 @@ impl Reader<'_> {
             ColourSpace::Gray => Color::gray(1.0 - v(0)),
             ColourSpace::Lab => Color::lab(v(0), v(1), v(2)),
             ColourSpace::Rgb if c.profile.is_none() && !self.destination.rgb_is_srgb() => {
-                let [r, g, b] = self.destination.srgb_to_rgb([v(0), v(1), v(2)]);
+                let srgb = [v(0), v(1), v(2)];
+                let [r, g, b] = self.destination.assumed_srgb_to_rgb(srgb).unwrap_or_else(|| {
+                    self.report.drop_feature(Feature::Profile);
+                    srgb
+                });
                 Color::rgb(r, g, b)
             }
             _ => Color::rgb(v(0), v(1), v(2)),
@@ -367,7 +371,7 @@ impl Reader<'_> {
             }
             (ColourSpace::Cmyk, ProfileKind::Cmyk) => {
                 let inks = [component(0), component(1), component(2), component(3)];
-                Some(self.destination.tagged_cmyk(profile, inks))
+                self.destination.tagged_cmyk(profile, inks)
             }
             (ColourSpace::Gray, ProfileKind::Gray) => {
                 let [r, g, b] = self.destination.tagged_to_rgb(profile, &[component(0)])?;
@@ -422,7 +426,7 @@ fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>>
             .find(|bytes| super::write::icc_hash(bytes) == profile.icc_hash)?;
         IccProfile::from_bytes(None, &bytes).ok()?
     };
-    (parsed.device_or_color_space() && parsed.usable()).then(|| Arc::new(parsed))
+    parsed.device_or_color_space().then(|| Arc::new(parsed))
 }
 
 fn arrowhead(s: ArrowheadShape) -> Option<Arrowhead> {
