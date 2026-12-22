@@ -3502,7 +3502,7 @@ fn coverage_tile_drawn_again_in_the_same_mode_counts() {
     tile.reserve(20);
     let mut r = Renderer::new();
     let start = r.band_pixels.clone();
-    let lefts = [[false, true, true, false], [true, false, false, true]].map(|modes| {
+    let lefts = [[false, true, true, false], [true, false, false, true], [false, false, true, true]].map(|modes| {
         let (left, _) = r.bitmap_coverage_pass(&start, |r| {
             modes.map(|coverage| {
                 let id = TileId { art: 1, coverage };
@@ -3529,7 +3529,11 @@ fn coverage_tile_drawn_again_in_the_same_mode_counts() {
     FRAME_BANDED_PIXEL_BUDGET.set(budget);
 
     let expected = [(100, 80), (100, 80), (80, 60), (60, 40)];
-    assert_eq!(lefts, [expected; 2], "pixels left before and after each draw, live first and coverage first");
+    assert_eq!(
+        lefts,
+        [expected, expected, [(100, 80), (80, 60), (80, 60), (60, 40)]],
+        "pixels left before and after each draw, live first, coverage first, and two live draws first"
+    );
     assert_eq!(admitted, [true, true, true, false], "only the new draw in the same mode needs more room");
 }
 

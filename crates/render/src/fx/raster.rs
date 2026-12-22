@@ -395,14 +395,14 @@ impl BandPixels {
     }
 
     /// The charges that drawing `tile` starts with. In a coverage pass that has drawn it in the
-    /// other opacity mode only, the pixels of that draw are free, so both draws have room for the same
-    /// images.
+    /// other opacity mode only, the pixels of the last counted draw are free, so both draws have room
+    /// for the same images.
     pub(crate) fn tile_start(&self, tile: TileId) -> Self {
         let mut start = self.clone();
-        if self.drew_other_mode(tile, |_| true) {
-            for charge in start.shared.values_mut().filter(|c| c.tile.is_some_and(|t| t.art == tile.art)) {
-                charge.repeats = true;
-            }
+        if self.drew_other_mode(tile, |_| true)
+            && let Some(charge) = start.shared.values_mut().rev().find(|c| !c.repeats && c.tile.is_some_and(|t| t.art == tile.art))
+        {
+            charge.repeats = true;
         }
         start
     }
