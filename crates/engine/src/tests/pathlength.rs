@@ -699,6 +699,78 @@ fn a_segment_shift_clicked_as_a_length_is_entered_keeps_the_picked_anchors() {
     assert_eq!(picks(true), picks(false), "the anchors picked on the square as it was shown");
 }
 
+/// A Shift-click or a Shift-marquee keeps the points and segments picked on every other path, as it does without a
+/// length to enter. Without the shown picks put back, those paths stay selected as whole objects.
+#[test]
+fn a_shift_click_as_a_length_is_entered_keeps_the_picks_on_the_other_paths() {
+    let picks = |entering: bool, tool: &str, at: (f64, f64), to: (f64, f64)| {
+        let mut s = session();
+        let third = rect(&mut s, 400.0, 400.0, 20.0, 20.0);
+        let (first, second) = (rect(&mut s, 100.0, 100.0, 100.0, 100.0), rect(&mut s, 300.0, 100.0, 100.0, 100.0));
+        s.select(|_, sel| {
+            sel.set([first, second]);
+            for id in [first, second] {
+                sel.anchors.insert(id, (0..4).map(|anchor| (0, anchor)).collect());
+            }
+            sel.segments.insert(second, (0..4).map(|segment| (0, segment)).collect());
+        })
+        .unwrap();
+        s.select_tool(tool, no_snapping()).unwrap();
+        let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+        if entering {
+            scale_and_press_with(&mut s, Point::new(at.0, at.1), mods);
+        } else {
+            s.pointer(&PointerEvent::new(PointerKind::Down, at.0, at.1).with_mods(mods), no_snapping()).unwrap();
+        }
+        if to != at {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, to.0, to.1).with_mods(mods), no_snapping()).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, to.0, to.1).with_mods(mods), no_snapping()).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        let of = |id: NodeId| {
+            let count = |picked: Option<usize>| picked.unwrap_or(0);
+            let anchors = count(selection.partial(id).map(|anchors| anchors.len()));
+            (selection.contains(id), anchors, count(selection.segments.get(&id).map(|segments| segments.len())))
+        };
+        [of(first), of(second), of(third)]
+    };
+    let (first, second) = ((true, 4, 0), (true, 4, 4));
+    for (tool, at, to, want) in [
+        ("directSelection", (200.0, 200.0), (200.0, 200.0), [(true, 3, 0), second, (false, 0, 0)]),
+        ("directSelection", (400.0, 400.0), (400.0, 400.0), [first, second, (true, 1, 0)]),
+        ("directSelection", (380.0, 380.0), (440.0, 440.0), [first, second, (true, 0, 0)]),
+        ("groupSelection", (330.0, 170.0), (330.0, 170.0), [first, (false, 0, 0), (false, 0, 0)]),
+        ("selection", (330.0, 170.0), (330.0, 170.0), [first, (false, 0, 0), (false, 0, 0)]),
+        ("selection", (415.0, 405.0), (415.0, 405.0), [first, second, (true, 0, 0)]),
+    ] {
+        assert_eq!(picks(false, tool, at, to), want, "{tool} at {at:?} with no length to enter");
+        assert_eq!(picks(true, tool, at, to), want, "{tool} at {at:?} as a length is entered");
+    }
+}
+
+/// A selection made while a Shift-marquee is held stays as it was made: the points picked before the press do not come
+/// back on release.
+#[test]
+fn a_selection_made_during_a_shift_marquee_keeps_the_shown_picks_away() {
+    let mut s = session();
+    let third = rect(&mut s, 400.0, 400.0, 20.0, 20.0);
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.select(|_, sel| {
+        sel.anchors.insert(square, (0..4).map(|anchor| (0, anchor)).collect());
+    })
+    .unwrap();
+    s.select_tool("directSelection", no_snapping()).unwrap();
+    let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+    scale_and_press_with(&mut s, Point::new(380.0, 380.0), mods);
+    select(&mut s, &[square]);
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 440.0, 440.0).with_mods(mods), no_snapping()).unwrap();
+    }
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [square, third]);
+    assert_eq!(selection.partial(square), None, "the square was selected as a whole during the press");
+}
+
 /// Shift+Alt on a curved segment straightens it when the press also enters a length.
 #[test]
 fn a_segment_clicked_with_shift_and_alt_as_a_length_is_entered_becomes_straight() {

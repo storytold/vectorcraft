@@ -1,7 +1,7 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
 use craft_geom::Point;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
@@ -21,6 +21,24 @@ pub struct ShownDocument {
     revision: u64,
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     selection: Selection,
+}
+
+/// The selection of the art a press was made on, when it held picked points, and the active document's
+/// uid and revision, which moves with the selection, at the press.
+pub(crate) struct ShownPicks {
+    state: Option<(u64, u64)>,
+    selection: Selection,
+}
+
+/// Whether `action` changes the selection: `Some(true)` when it keeps the rest of it, as a Shift-click does.
+fn changes_selection(action: &Action) -> Option<bool> {
+    let Action::Exec(cmd, args) = action else { return None };
+    match cmd.as_str() {
+        "select.toggle" | "select.add" | "select.remove" => Some(true),
+        "guide.select" => Some(args["toggle"] == true),
+        cmd if cmd.starts_with("select.") => Some(matches!(args["mode"].as_str(), Some("toggle" | "add" | "subtract"))),
+        _ => None,
+    }
 }
 
 pub(crate) struct FreeformPointPick {
@@ -997,6 +1015,27 @@ impl Session {
         acts
     }
 
+    /// Picks the points and segments of the art the held press was made on again, on every path that the edit the
+    /// press entered left selected as a whole, before the first of `acts` that adds to the selection or takes from it.
+    fn put_back_shown_picks(&mut self, acts: &mut Vec<Action>) {
+        let Some((at, keeps)) = acts.iter().enumerate().find_map(|(at, action)| Some((at, changes_selection(action)?))) else { return };
+        let Some(picks) = self.shown_picks.take() else { return };
+        let Some(st) = self.active().filter(|st| keeps && picks.state == Some((st.uid, st.revision))) else { return };
+        let now = &st.selection;
+        let lost = |id: &NodeId| now.contains(*id) && now.partial(*id).is_none();
+        let anchors: Vec<Value> =
+            picks.selection.anchors.iter().filter(|(id, _)| lost(id)).map(|(id, anchors)| json!({ "id": id.0, "anchors": anchors })).collect();
+        if anchors.is_empty() {
+            return;
+        }
+        let segments = picks.selection.segments.iter().filter(|(id, _)| lost(id));
+        let segments =
+            segments.map(|(id, segments)| Action::Exec("select.segments".into(), json!({ "id": id.0, "segments": segments, "mode": "add" })));
+        let anchors = Action::Exec("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" }));
+        let back: Vec<Action> = std::iter::once(anchors).chain(segments).collect();
+        acts.splice(at..at, back);
+    }
+
     /// Tell the active tool when the history moved, or another document became active, since it
     /// last handled a pointer event or was last told ([`vectorcraft_tools::Tool::history_moved`]).
     /// A lent selection tool is not told.
@@ -1430,10 +1469,19 @@ impl Session {
             self.doc()?.target_parent()?;
         }
         let shown = self.press_shown.take().filter(|shown| ev.kind == PointerKind::Down && self.shows_other_state(shown));
+        if ev.kind == PointerKind::Down {
+            let picked = shown.as_ref().map(|shown| &shown.selection).filter(|selection| !selection.anchors.is_empty());
+            self.shown_picks =
+                picked.map(|selection| ShownPicks { state: self.active().map(|st| (st.uid, st.revision)), selection: selection.clone() });
+        }
         let mut acts = match shown {
             Some(shown) => self.press_tool_on(shown, ev, view),
             None => self.with_tool_cx(view, |t, cx| t.pointer(cx, ev)),
         };
+        self.put_back_shown_picks(&mut acts);
+        if ev.kind == PointerKind::Up {
+            self.shown_picks = None;
+        }
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }

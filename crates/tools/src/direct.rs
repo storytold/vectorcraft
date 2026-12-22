@@ -739,24 +739,6 @@ fn line_end_leave(cx: &ToolContext, grab: Point) -> Option<Leave> {
     sp.segment_is_line(seg).then(|| Leave::contact(sp.anchors[other].p))
 }
 
-/// Puts the anchors and segments picked on the art `shown` back before the Shift-click `action` that toggles one of
-/// them, where the edit the press entered left the path selected as a whole; any other action as it is.
-fn toggle_shown_picks(shown: &ToolContext, now: &ToolContext, action: Action) -> Vec<Action> {
-    let Action::Exec(cmd, args) = &action else { return vec![action] };
-    if !matches!(cmd.as_str(), "select.anchors" | "select.segments") || args["mode"] != "toggle" {
-        return vec![action];
-    }
-    let Some(id) = args["id"].as_u64().map(NodeId) else { return vec![action] };
-    let (Some(anchors), None) = (shown.selection.partial(id), now.selection.partial(id)) else { return vec![action] };
-    let anchors = json!({"items": [{"id": id.0, "anchors": anchors}], "mode": "replace"});
-    let mut out = vec![Action::Exec("select.anchorsMany".into(), anchors)];
-    if let Some(segments) = shown.selection.segments.get(&id) {
-        out.push(Action::Exec("select.segments".into(), json!({"id": id.0, "segments": segments, "mode": "add"})));
-    }
-    out.push(action);
-    out
-}
-
 /// Does the anchor of the art `shown` at `p` stand there in the art there is `now` too?
 pub(crate) fn anchor_still_at(shown: &ToolContext, now: &ToolContext, p: Point) -> bool {
     let tol = now.tol(0.01);
@@ -1505,7 +1487,7 @@ impl Tool for DirectSelectionTool {
 
     /// The press picks on `shown`; a move held by a point that is no longer where it was snaps by the pointer.
     fn press_shown(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        let out: Vec<Action> = self.pointer(shown, ev).into_iter().flat_map(|action| toggle_shown_picks(shown, now, action)).collect();
+        let out = self.pointer(shown, ev);
         self.guide.on_moved(now);
         if let State::SegmentEdit { press, target } = self.state {
             // What a drag does with the press is picked now, while the art shown under it is at hand.
