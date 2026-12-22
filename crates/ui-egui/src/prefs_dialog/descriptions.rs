@@ -125,6 +125,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
     ),
     (
+        "scissorsCutWidthProfile",
+        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
+    ),
+    (
         "selectWidthEditedPaths",
         "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
     ),
@@ -288,6 +292,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "unitsAsianType",
         "Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.",
     ),
+    ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
@@ -422,10 +427,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "toolStripsInRow",
         "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
-    ),
-    (
-        "addToolMenuBeside",
-        "The Add Tool… menu of a toolbar you made opens beside the toolbar so it does not cover the toolbar, on the side with more room when it does not fit after it, and under or over the + button when it fits on neither side; off, it opens under the + button.",
     ),
     (
         "addToolSubmenus",

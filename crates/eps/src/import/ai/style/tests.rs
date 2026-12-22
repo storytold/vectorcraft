@@ -876,6 +876,28 @@ fn close(a: &serde_json::Value, want: f64) -> bool {
     a.as_f64().is_some_and(|a| (a - want).abs() < 1e-6)
 }
 
+#[test]
+fn a_warp_keeps_its_typed_settings_and_leaves_bad_settings_as_drawn() {
+    let valid = "4 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n-0.2 /Real (DeformHoriz) ,\n1 /Bool (Rotate) ,\n";
+    let style = distort_effect_style(DEFORM, valid);
+    assert!(style.plain, "{style:?}");
+    let [effect] = style.effects.as_slice() else { panic!("{style:?}") };
+    assert_eq!(effect.id, "warp.arch");
+    assert_eq!(
+        (&effect.params["bend"], &effect.params["horizontal"], &effect.params["orientation"]),
+        (&json!(40.0), &json!(-20.0), &json!("vertical"))
+    );
+
+    for malformed in [
+        valid.replace("4 /Int", "4.5 /Int"),
+        valid.replace("4 /Int", "-1e30 /Int"),
+        valid.replace("0.4 /Real", "2 /Real"),
+        valid.replace("1 /Bool", "2 /Bool"),
+    ] {
+        assert!(!distort_effect_style(DEFORM, &malformed).plain, "{malformed}");
+    }
+}
+
 /// Every switch of the Transform effect, as files write them.
 const SWITCHES: &str = "0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
 

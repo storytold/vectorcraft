@@ -6221,7 +6221,9 @@ document, and in a CMYK document they then separate through that document's CMYK
 picks, and typed values that Only Web Colors snaps, start in display sRGB and convert only through the active
 document's profiles. The picker's CMYK fields, its gamut warning and the swatch of a CMYK color it opens on use the
 CMYK profile of the run's active document, in an RGB document too; an RGB color opens as the document the window
-shows draws it, the profile its RGB fields read. An answer taken from `answers`
+shows draws it, the profile its RGB fields read. Its Color Swatches view lists the solid-color swatches of the run's active
+document, changes the script made included, and of the swatch libraries, drawn through that document's profiles; OK on a
+swatch returns the swatch's own color, an RGB swatch separated to CMYK in a CMYK document. An answer taken from `answers`
 keeps the color model it was given. The picker opens on the color as
 given, whatever Only Web Colors was left at in another picker. OK with both the color and its model unchanged, and Cancel, return a new object of the color the
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
@@ -7546,6 +7548,10 @@ and `order` for each toolbar.
 
 Dragging the toolbar's title bar also docks and floats it. Placement is kept with the
 workspace. These are VectorCraft's own layout rules.
+
+The toolbar's + button (Add Tool…) opens its menu beside the toolbar, level with the + button: after the toolbar in
+reading order, or before it when the menu does not fit after it and there is more room before. A menu that fits on
+neither side opens under or over the + button's row. This placement is VectorCraft's own.
 
 ```json
 {"name":"invoke_menu","arguments":{"command":"window.toolbar.dock","params":{"name":"Toolbar 1","side":"left","order":0}}}
@@ -9650,6 +9656,24 @@ effect's `material` object. The native format keeps the referenced image resourc
 
 See [the material library](three-d.md#material-library) for the file and rendering limits.
 
+## AmbientCG material source (desktop)
+
+- `material.source.search {query,offset?,consent:true}` reads one page of the external CC0 catalog. It returns
+  material IDs, titles, credit URLs, available texture resolutions and sizes, and a next-page offset.
+- `material.source.preview {assetId,consent:true}` returns the selected material's preview as `dataBase64`.
+- `material.source.install {assetId,variant,consent:true}` downloads the selected JPG or PNG texture archive,
+  validates its maps and adds it to the active document as an editable material. Variants are `1K-JPG`, `1K-PNG`,
+  `2K-JPG`, `2K-PNG`, `4K-JPG` and `4K-PNG` when the catalog offers them within the file-size limit.
+  In a desktop session, `material.library.save {name}` keeps the entry for other drawings. In a headless
+  session, `material.export {name,format:zip,path}` saves the same portable library package.
+  Recorded download steps require a new explicit download. Import the local archive for offline playback.
+- `material.source.import {assetId,title,path | dataBase64}` imports an already downloaded texture ZIP with ambientCG
+  source credit. It contacts no network endpoint. `path` names a ZIP in the read folders. Use it for an archive that is too
+  large to send as `dataBase64` in one request.
+
+Search, preview and install send requests only after explicit consent and use the public ambientCG material
+source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+
 ## 3D object type
 
 `effect.setParams {index: int, threeDType: "plane" | "extrude" | "revolve" | "inflate", params?, item?, ids?, aligned?}`
@@ -11029,10 +11053,11 @@ reopen it.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together. A Repeater that does not fit is written without the distortion and without geometry effects or color
-adjustments of its own, and the reply's `warnings` says so. A legacy `.ai` file (`aiVersion`) holds every distorted
-Repeater that way, and other files hold those in the art of linked placed documents that way, with the same warning.
-Outside placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
+objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
+written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+says so. Print as Bitmap draws each Repeater with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes that way, and other files
+hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
+art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
@@ -14613,12 +14638,9 @@ default: the Swatches panel and the Fill and Stroke Swatches popovers list every
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
-on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
-(off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
-button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
-on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
-menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
-and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolSubmenus`
+(off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
+and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
 For example, Show Grid stays labeled Show Grid while the grid is visible), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
@@ -15401,7 +15423,8 @@ the condensed tab-title face, or `invertTextSelection` to true without a window 
 selected text. It checks every value first, as `prefs.set` does: a file over 1 MB, malformed JSON,
 another `format`, a newer `version`, an empty `prefs`, an unknown preference, a value of the wrong type or out of range, or a folder preference
 is an error, and nothing changes. For `scratchPrimary` and `scratchSecondary` only a folder is an error: an empty
-value and the choices `Startup` and `None` are read. Preferences the file leaves out keep their values. An import leaves the open
+value and the choices `Startup` and `None` are read. A preference an earlier version had
+(`addToolMenuBeside`) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values. An import leaves the open
 document's units as they are, records no undo step, and is saved with the other preferences. An open Preferences
 dialog shows the imported values. `prefs.import` is refused as a `command.batch` step and as a dialog's preview. The dialog's Export Preferences… and Import Preferences… buttons run the two
 commands with a save or open dialog; the web build downloads the exported file and has no Import Preferences… button.
@@ -16231,6 +16254,13 @@ draws as usual while the Artboard tool moves or resizes an artboard and darker a
 artboards would leave more than 4,096 separate rectangles in view, only the area outside the box around all the
 artboards draws darker. Presentation Mode, exports and print do not change. The user guide describes both checkboxes under Artboard options
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf).
+
+With the Artboard tool, the Properties panel has the same controls for these settings: Guide Label, the marks, Show Video
+Safe Areas and the Video Ruler Pixel Aspect Ratio change the active artboard and the other selected ones in one undo
+step, and the two Global checkboxes set the preferences. A mark or a ratio that differs between the selected artboards
+shows as mixed. The panel's Preset menu, and the Control bar's, also has Fit to Artwork Bounds (`artboard.fitToArt` for
+the selected artboards: each one that is not locked and has art fits that art) and Fit to Selected Art
+(`artboard.fitToSelection` for the active artboard).
 
 ```json
 {"name":"run_command","arguments":{"command":"artboard.copy","params":{"index":0}}}
@@ -22430,9 +22460,12 @@ point's own fills and strokes and the ones they replace, so a gradient the point
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
-their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
-per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
-and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
+their tints, and colors in different spaces (or Lab) by their RGB values over 255. A change of opacity counts the same
+way when it is larger than the color change: the keys' object opacities, and the opacities of the compared fills and
+strokes that have a paint on both keys and show on at least one, so a color fading to the same
+color at 0% opacity makes 254 steps. The count is then at most eight per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
+and when a key has no bounds it is the color count alone. A solid paint against no paint adds no color or opacity
+difference of its own. When the compared colors and opacities show no difference, or a
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and

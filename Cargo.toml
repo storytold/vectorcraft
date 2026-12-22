@@ -64,6 +64,7 @@ craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "352e490444
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }
 craft-texture = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }
 craft-materialx = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }
+craft-material-source = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }
 craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }
 craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e", default-features = false, features = ["gltf"] }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "352e49044479550d90b81cc51db848ad80e4d21e" }

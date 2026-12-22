@@ -442,7 +442,7 @@ pub fn opened_path(f: &std::fs::File) -> std::io::Result<Option<std::path::PathB
 /// Runs `check` on the open file `f`, opened by `path`, as [`OpenedCheck`] says: with the file's
 /// real path, or with `None` when the system fails to name it ([`opened_path`]); not at all on a
 /// system that doesn't name open files. `Err` is the check's reason; when the system failed to
-/// name the file, the reason follows `path` and is followed by the error.
+/// name the file, the reason comes first, followed by the path and the naming error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn check_opened(check: &OpenedCheck, f: &std::fs::File, path: &std::path::Path) -> std::result::Result<(), String> {
     check_opened_result(opened_path(f), check, path)
@@ -458,7 +458,7 @@ fn check_opened_result(
     match named {
         Ok(Some(real)) => check(Some(&real)),
         Ok(None) => Ok(()),
-        Err(e) => check(None).map_err(|why| format!("{}: {why} ({e})", path.display())),
+        Err(e) => check(None).map_err(|why| format!("{why} ({}: {e})", path.display())),
     }
 }
 
@@ -1191,7 +1191,7 @@ mod tests {
             assert!(real.is_none());
             Err("not named".into())
         };
-        assert_eq!(check_opened_result(naming_error(), &refuse, path), Err("x.wasm: not named (name lookup failed)".into()));
+        assert_eq!(check_opened_result(naming_error(), &refuse, path), Err("not named (x.wasm: name lookup failed)".into()));
 
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = calls.clone();
