@@ -1,6 +1,6 @@
 //! A centerline traced away from its command, off the UI thread.
 use super::{COMMAND, Settings, Strokes, trace};
-use crate::cmd::{bad, brushsym, edit};
+use crate::cmd::{bad, brushsym, edit, params::check_params};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use std::sync::Arc;
@@ -53,12 +53,15 @@ impl CenterlineRun {
         baseline(s).is_ok_and(|(doc, selection)| {
             Arc::ptr_eq(doc, &self.shapes.doc) && selection.objects == self.selected && (self.ids.is_some() || selection.symbol_part.is_none())
         }) && p.get("ids") == self.ids.as_ref()
+            && check_params(COMMAND, p).is_ok()
             && Settings::of(p).is_ok_and(|settings| settings == self.shapes.settings)
     }
 
     /// What a preview of the command with params `p` traces in the active document: the art and the selection of the
-    /// interaction in progress, which each preview starts from, or the document's own.
+    /// interaction in progress, which each preview starts from, or the document's own. A key the command does not take is
+    /// refused, as the command refuses it before it runs.
     pub fn prepare(s: &Session, p: &Value) -> Result<Self> {
+        check_params(COMMAND, p)?;
         let settings = Settings::of(p)?;
         let (doc, selection) = baseline(s)?;
         let roots = match p.get("ids") {

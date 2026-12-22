@@ -23,6 +23,8 @@ pub(super) struct CenterlinePreview {
     found: Option<Arc<CenterlineFound>>,
     /// What the dialog's values traced when they were last looked up.
     asked: Option<CenterlineRun>,
+    /// The status bar's text after the last preview, when the command refused it.
+    refusal: Option<String>,
     /// Held by a test to keep a trace from starting on its thread.
     #[cfg(test)]
     pub(super) gate: Arc<Mutex<()>>,
@@ -137,6 +139,21 @@ impl CenterlinePreview {
         }
         if app.ui.status == label() {
             app.ui.status.clear();
+        }
+    }
+
+    /// Records whether the preview that just ran was `refused`; its reason is on the status bar then.
+    pub(super) fn previewed(&mut self, app: &VectorcraftApp, refused: bool) {
+        self.refusal = refused.then(|| app.ui.status.clone());
+    }
+
+    /// [`CenterlinePreview::stop`] when the dialog is back on the values of its last preview, which the command refused:
+    /// the reason takes the place of the canceled trace's line.
+    pub(super) fn stop_on_refusal(&mut self, app: &mut VectorcraftApp) {
+        let tracing = app.ui.status == label();
+        self.stop(app);
+        if tracing && let Some(refusal) = &self.refusal {
+            app.status(refusal.clone());
         }
     }
 

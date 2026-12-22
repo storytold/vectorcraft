@@ -23475,8 +23475,8 @@ Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks �
 (`prefs.set {key: "showCenterlineCommand", value: true}`) shows it. The dialog offers Preview; Cancel restores the
 opening artwork, and OK commits one undo step. The desktop app traces the preview in the background: the artwork or the
 last preview stays on show until the new one is ready, changing `tolerance`, `minimumBranchLength` or `variableWidth`
-cancels the trace of the old values, and the status bar shows why a preview was refused. OK waits for the trace
-of the dialog's values.
+cancels the trace of the old values, and the status bar shows why a preview was refused, again when the refused
+values return while other values are traced. OK waits for the trace of the dialog's values.
 
 Path Precision Tools is a built-in add-on for exact anchor and path work: its commands are `addon.pathtools.*`, and in
 the desktop app it lives in Object › Plug-ins › Path Precision Tools, in its Anchor Inspector panel

@@ -120,7 +120,7 @@ fn a_run_is_for_its_own_settings_objects_and_art() {
     let (mut s, source) = bar();
     let run = CenterlineRun::prepare(&s, &json!({})).unwrap();
     assert!(run.is_for(&s, &json!({"keepOriginal":true})));
-    for p in [json!({"tolerance":2}), json!({"tolerance":0}), json!({"ids":[source]})] {
+    for p in [json!({"tolerance":2}), json!({"tolerance":0}), json!({"tolerence":1}), json!({"ids":[source]})] {
         assert!(!run.is_for(&s, &p), "{p}");
     }
     s.execute("select.none", &json!({})).unwrap();
@@ -139,6 +139,7 @@ fn prepare_refuses_bad_values_and_objects() {
         json!({"tolerance":"wide"}),
         json!({"variableWidth":1}),
         json!({"keepOriginal":1}),
+        json!({"tolerence":1}),
         json!({"ids":null}),
         json!({"ids":[source, 999_999]}),
     ] {

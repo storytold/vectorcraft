@@ -320,7 +320,15 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
         if open.command == crate::addons::pathtools::CENTERLINE {
             // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
             // art to trace.
-            if !open.preview.due(app, previewing, &open.command, &value) || app.session.tool_editing() {
+            if !open.preview.due(app, previewing, &open.command, &value) {
+                if open.preview.refused(app, &open.command, &value) {
+                    open.centerline.stop_on_refusal(app);
+                } else {
+                    open.centerline.stop(app);
+                }
+                return;
+            }
+            if app.session.tool_editing() {
                 open.centerline.stop(app);
                 return;
             }
@@ -329,7 +337,10 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
         }
         // The preview reports a refusal in the status bar itself.
-        let _ = open.centerline.with_found(app, |app| open.preview.run(app, previewing, &open.label, &open.command, &value));
+        let answer = open.centerline.with_found(app, |app| open.preview.run(app, previewing, &open.label, &open.command, &value));
+        if let Some(answer) = answer {
+            open.centerline.previewed(app, answer.is_err());
+        }
         if open.history_restores.is_some() {
             // Repeat Options keeps edits made outside the dialog.
             open.preview.keep_outside_edits(app);
@@ -2701,6 +2712,51 @@ mod tests {
         ));
         assert_eq!(tracing(&mut app).started, 1);
         assert_eq!(art(&app), before);
+    }
+
+    /// Back on refused values while another value is traced, the status bar gives the reason again, and a message shown
+    /// in the meantime stays.
+    #[test]
+    fn centerline_preview_gives_a_refusal_again_when_its_values_return() {
+        let mut app = centerline(1000.0, 1000.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        let refusal = app.ui.status.clone();
+        assert!(refusal.contains("sampling budget"), "{refusal}");
+
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        let token = tracing(&mut app).token().expect("the new value is traced");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(0.5));
+        assert!(token.is_cancelled());
+        assert_eq!(app.ui.status, refusal);
+        assert_eq!(tracing(&mut app).started, 2, "the refused values are not traced again");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        assert!(tracing(&mut app).token().is_some());
+        app.status("another message");
+        set(&mut app, "tolerance", json!(0.5));
+        assert_eq!(app.ui.status, "another message");
+    }
+
+    /// Values with a key the command does not take are refused without a trace.
+    #[test]
+    fn centerline_preview_traces_nothing_for_a_key_the_command_does_not_take() {
+        let mut app = centerline(100.0, 16.0);
+        let params = json!({"tolerance": 0.5, "__params": {"tolerence": 1}});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+        assert!(app.ui.status.contains("tolerence"), "{}", app.ui.status);
+        assert_eq!(shown_tolerance(&app), None);
     }
 
     /// OK before the trace is done waits for it and keeps its result as one step.

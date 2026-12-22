@@ -123,8 +123,7 @@ impl LivePreview {
                 || self.baseline_revision != it.revision
                 || self.owner.as_ref().is_some_and(|owner| owner.selection.as_ptr() != Arc::as_ptr(&it.selection))
         });
-        let same = self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params);
-        if same && !taken_off {
+        if self.ran_last(cmd, params) && !taken_off {
             return false;
         }
         // Another dialog's, a panel's or a tool's edit in progress gets no preview of this one. Typing
@@ -139,6 +138,17 @@ impl LivePreview {
             }
         }
         true
+    }
+
+    /// Did this preview last run `cmd` with `params`?
+    fn ran_last(&self, cmd: &str, params: &Value) -> bool {
+        self.previewed.as_ref().is_some_and(|(c, p)| c == cmd && p == params)
+    }
+
+    /// After [`LivePreview::due`] found nothing to run: whether that is because `cmd` refused `params` the last time it
+    /// ran, on the same art.
+    pub(crate) fn refused(&self, app: &VectorcraftApp, cmd: &str, params: &Value) -> bool {
+        !self.shown && self.ran_last(cmd, params) && !app.session.dialog_preview_suspended()
     }
 
     /// OK: keeps the previewed `cmd` as one undo step, or, when its preview is not running, keeps typing in progress
