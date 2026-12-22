@@ -1937,6 +1937,8 @@ Shift puts the end on the corner of the square on the pointer's side, and Alt pu
 second end across the origin, so with Shift and Alt together the start is opposite the square's corner. The tool's
 `lengthX`, `lengthY` and `reference` options are for the click dialog only.
 
+The Arc Segment Tool Options preview updates when the current fill, stroke, or document color mode changes.
+
 With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, the Arc tool's drag
 and its click dialog draw the arc along the turned x and y axes: the drag sends `x1`, `y1` at the first end (the drag's
 origin, which Space moves as above, or with Alt the point opposite the second end across the origin), `x2`, `y2` offset from it by the arc's run along those axes,
@@ -11698,8 +11700,10 @@ saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option
 or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay the same when you move the dimension,
 edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
-CMYK values. A changed color is converted through the active color settings, including an extension color changed
-while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
+CMYK values. The Properties panel draws the selected dimension's swatches from valid saved CMYK inks and uses the
+active CMYK conversion when a saved ink is invalid. The Dimension picker's swatches preview the ink the chosen RGB values
+apply. The active color settings convert changed colors, including an extension color changed while its lines are
+hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
 the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
 from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
 An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
