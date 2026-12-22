@@ -205,6 +205,25 @@ fn pasted_hex_geometry_fits_the_shapes_it_lands_on() {
     assert_numbers(&i, &[("extentW", 20.0), ("extentH", 10.0), ("spaceY", 2.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
 }
 
+/// A make that starts from settings with a hex grid fits it to the shapes it repeats. `hexGrid: "none"` keeps their cell.
+#[test]
+fn a_make_that_starts_from_a_hex_grid_fits_it_to_the_new_shapes() {
+    let mut s = session();
+    let from = repeater(&mut s, 20.0, HEXAGON_HEIGHT, json!({"hexGrid": "auto", "hexGap": 2}));
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": from.0})).unwrap();
+    s.execute("prefs.set", &json!({"key": "repeaterLastSettings", "value": true})).unwrap();
+    for start in [json!({}), json!({"data": packet})] {
+        repeater(&mut s, 40.0, 20.0, start);
+        let i = info(&mut s);
+        assert_eq!((i["hexGrid"].clone(), i["hexGap"].clone()), (json!("auto"), json!(2.0)));
+        assert_numbers(&i, &[("extentW", 20.0), ("extentH", 10.0), ("spaceY", 2.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
+    }
+    repeater(&mut s, 40.0, 20.0, json!({"data": packet, "hexGrid": "none"}));
+    let i = info(&mut s);
+    assert_eq!(i["hexGrid"], json!("none"));
+    assert_numbers(&i, &[("extentW", 20.0), ("extentH", HEXAGON_HEIGHT), ("shiftX", 50.0)]);
+}
+
 /// A symbol whose art was edited no longer has the size its instances were placed at. A hex grid fits its cell to the
 /// art and draws the copies at the cell's size, while a grid without one keeps fitting the size of the instance.
 #[test]
