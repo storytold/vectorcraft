@@ -9,7 +9,7 @@ mod tests;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
 use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, font_unavailable};
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family isn't available in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
+            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
             has_doc,
             replace_fonts
         ),
@@ -1042,8 +1042,19 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     // Any name of the family is stored as its own name, and a composite font as its own name.
     let composite = db.composite_font(wanted).is_some();
     let family = db.stored_family(wanted, "Regular").ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
-    let missing = |st: &CharStyle| db.resolve(&st.font_family, &st.font_style).is_none_or(|(_, m)| m == FontMatch::Missing);
-    let lacks = |t: &TextObject| t.runs.iter().any(|r| missing(&r.style));
+    let missing = |run: &TextRun| {
+        if run.text.is_empty() || (run.inline.is_some() && edit::is_inline_text(&run.text)) {
+            return false;
+        }
+        let st = &run.style;
+        let Some((face, matched)) = db.resolve(&st.font_family, &st.font_style) else { return true };
+        matched == FontMatch::Missing
+            || st.font_postscript.as_ref().is_some_and(|name| {
+                let face = db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()).unwrap_or(face);
+                !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))
+            })
+    };
+    let lacks = |t: &TextObject| t.runs.iter().any(missing);
     let d = &s.doc()?.doc;
     let mut ids = vec![];
     for l in &d.layers {
@@ -1063,7 +1074,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     let runs = s.edit("Replace Missing Fonts", |d, _| {
         let mut runs = 0;
         let mut replace = |t: &mut TextObject| {
-            for r in t.runs.iter_mut().filter(|r| missing(&r.style)) {
+            for r in t.runs.iter_mut().filter(|r| missing(r)) {
                 // The style the font has closest to the one the character had (a composite font's
                 // parts name their own styles: the character keeps its style).
                 if !composite {
@@ -1071,6 +1082,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 r.style.font_family = family.clone();
                 r.style.font_version = None;
+                r.style.font_postscript = None;
                 r.style.font_axes.clear();
                 runs += 1;
             }

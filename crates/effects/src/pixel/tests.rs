@@ -1047,6 +1047,28 @@ fn lengths_are_document_units() {
 }
 
 #[test]
+fn gaussian_alternating_buffers_match_copy_after_each_pass() {
+    let pixels: Vec<Px16> = (0..20u16).map(|i| [i * 103, i * 307, i * 503, i * 1000]).collect();
+    for w in [1, 3, 4, 7, 20, 21] {
+        for sigma in [0.2, 0.8, 2.5, f64::NAN] {
+            let mut expected = pixels.clone();
+            let mut tmp = vec![[0u16; 4]; expected.len()];
+            for r in gauss_boxes(sigma) {
+                box_rows(&expected, &mut tmp, w, r);
+                expected.copy_from_slice(&tmp);
+            }
+            for r in gauss_boxes(sigma) {
+                box_cols(&expected, &mut tmp, w, r);
+                expected.copy_from_slice(&tmp);
+            }
+            let mut got = pixels.clone();
+            gaussian(&mut got, w, sigma);
+            assert_eq!(got, expected, "width {w}, sigma {sigma}");
+        }
+    }
+}
+
+#[test]
 fn gaussian_and_plane_blurs_keep_their_mass() {
     let (w, h) = (30, 30);
     let mut d = image(w, h, |x, y| if (10..20).contains(&x) && (10..20).contains(&y) { grey(255) } else { [0, 0, 0, 0] });

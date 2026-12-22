@@ -2147,6 +2147,66 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
     }
 }
 
+/// Locked clipping type without glyphs or frame paint stays locked as the empty clipping path that
+/// takes its place.
+#[test]
+fn outlining_locked_empty_clipping_type_keeps_it_locked() {
+    for command in ["object.expand", "type.createOutlines"] {
+        let mut s = session();
+        let art = backdrop(&mut s);
+        let t = type_at(&mut s, 120.0, " ");
+        let g = clip(&mut s, t, art);
+        s.edit("Lock the type", |d, _| {
+            d.node_mut(t).unwrap().locked = true;
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "select.set", json!({"ids": [g.0]}));
+        run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
+        let inner = first_clip(&node(&s, g)).unwrap();
+        let path = &inner.children().unwrap()[0];
+        assert!(path.path_data().is_some_and(|p| p.is_empty()), "{command}: {}", path.kind_label());
+        assert!(path.locked, "{command}");
+        assert!(!node(&s, art).locked, "{command}");
+    }
+}
+
+/// Locked area type with frame paint and a geometry effect in a selected group stays locked as its
+/// art, and the frame and outlines in that art are unlocked.
+#[test]
+fn expanding_locked_framed_type_locks_only_its_art() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let area = json!({"x": 50, "y": 50, "area": {"width": 60, "height": 40}, "text": "HI", "size": 18});
+    let t = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
+    apply(&mut s, t, OFFSET);
+    let other = small_square(&mut s, 150.0);
+    run(&mut s, "select.set", json!({"ids": [t.0, other.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    s.edit("Frame paint and lock", |d, _| {
+        let n = d.node_mut(t).unwrap();
+        n.locked = true;
+        let NodeKind::Text(t) = &mut n.kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let art = node(&s, t);
+    assert!(art.locked, "{}", art.kind_label());
+    let mut leaves = 0;
+    for c in art.children().unwrap() {
+        c.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_)), "the type is outlined");
+            leaves += usize::from(c.children().is_none());
+            assert!(!c.locked, "unlocking the art unlocks the frame and outlines");
+        });
+    }
+    assert!(leaves >= 2, "{leaves} pieces");
+}
+
 /// The outlines of clipping type with a fill and a stroke go on painting them: the fill under the
 /// clipped art, the stroke over it.
 #[test]
