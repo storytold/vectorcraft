@@ -1262,7 +1262,8 @@ impl Renderer {
     /// Draw both Bitmap passes with the same starting work allowances and return the coverage result.
     /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
     /// passes. The enclosing draw is charged for the band pixels of both passes and the larger charge
-    /// of each other kind.
+    /// of each other kind. Inside the coverage pass of another Bitmap, only the coverage pass counts
+    /// against the pixels left, as the outer live pass draws this Bitmap once.
     fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
@@ -1275,7 +1276,7 @@ impl Renderer {
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
-        let (coverage, coverage_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, opts));
+        let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| draw(r, opts));
         self.charge_bitmap_passes(band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((

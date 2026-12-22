@@ -384,6 +384,55 @@ fn bitmap_live_and_coverage_draws_make_the_same_choice_for_a_tile_painted_earlie
     }
 }
 
+/// The live and coverage draws of a transparent Bitmap make the same choice for each tile when they
+/// hold another transparent Bitmap, which draws its content live in the coverage draw too.
+#[test]
+fn bitmap_live_and_coverage_draws_make_the_same_choice_around_a_nested_bitmap() {
+    // The objects in the outer Bitmap, bottom first: the pattern, and the resolution of the nested
+    // Bitmap that holds it. A tile takes about 112,000 pixels, so 250,000 hold two and 150,000 one.
+    // The outer Bitmap's image needs about 640,000, so it always falls back and both draws run.
+    type Objects<'a> = &'a [(&'a str, Option<u32>)];
+    let cases: [(&str, Objects, u64, u64); 6] = [
+        ("tile before the nested Bitmap", &[("Checks", None), ("Checks", Some(72)), ("Other", None)], 250_000, 1),
+        ("tile after the nested Bitmap", &[("Checks", Some(72)), ("Other", None), ("Checks", None)], 250_000, 1),
+        // The coverage tile of "Outer" repeats the live "Checks" tile inside the nested Bitmap.
+        ("nested tile after the nested Bitmap", &[("Checks", Some(72)), ("Outer", None), ("Other", None)], 250_000, 1),
+        // "Other" falls back in both draws.
+        ("room for one tile", &[("Checks", None), ("Checks", Some(72)), ("Other", None)], 150_000, 3),
+        // The nested image needs more than 1,000,000 pixels, so it falls back in both draws, and in
+        // the coverage draw it has a live and a coverage draw of its own.
+        ("nested Bitmap at the drawing's resolution", &[("Checks", Some(576)), ("Other", None)], 250_000, 3),
+        // Both of those draws reuse the tile painted below the nested Bitmap.
+        ("tile before a nested Bitmap at the drawing's resolution", &[("Checks", None), ("Checks", Some(576))], 150_000, 3),
+    ];
+    for (name, objects, budget, expected) in cases {
+        let width = 200.0 / objects.len() as f64;
+        let column = |i: usize| Rect::new(i as f64 * width, 0.0, (i + 1) as f64 * width, 200.0);
+        let fills: Vec<_> = objects.iter().enumerate().map(|(i, (pattern, _))| (*pattern, column(i))).collect();
+        let mut d = doc_with_two_rasterized_patterns(&fills);
+        if objects.iter().any(|(pattern, _)| *pattern == "Outer") {
+            add_outer_pattern(&mut d);
+        }
+        for (i, (_, nested)) in objects.iter().enumerate() {
+            if let Some(resolution) = nested {
+                put_in_transparent_bitmap(&mut d, i, column(i), *resolution, vec![]);
+            }
+        }
+        let layer = Some(d.layers[0].id);
+        let children = std::mem::take(d.children_mut(layer).unwrap());
+        let mut outer = Node::group(d.alloc_id(), children);
+        let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 288});
+        outer.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(layer, 0, outer).unwrap();
+
+        let (_, fallbacks) = with_band_budgets(budget, |opts| {
+            let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
+            Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+        });
+        assert_eq!(fallbacks, expected, "{name}: apart from the outer Bitmap, each image falls back in both draws or in neither");
+    }
+}
+
 /// A transparent Bitmap reuses the tiles that an earlier one charged in both ink planes, so two
 /// Bitmaps of the same pattern look the same when the allowance holds one tile of each plane.
 #[test]

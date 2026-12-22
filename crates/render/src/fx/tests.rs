@@ -3393,13 +3393,14 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
 /// tiles they charge are free in both passes of a later Bitmap with the same kind of passes.
 #[test]
 fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
-    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET};
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
 
     let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
     let mut tile = BandPixels::default();
     tile.reserve(20);
+    let id = TileId { art: 1, coverage: false };
     let mut r = Renderer::new();
-    let kept = r.charge_shared_draw(tile.clone(), false);
+    let kept = r.charge_tile_draw(tile.clone(), id, false, false, &Default::default());
 
     let start = r.band_pixels.clone();
     let (reused_left, reused) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
@@ -3407,7 +3408,7 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
         r.band_pixels.left()
     });
     let (drawn_left, drawn) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
-        r.charge_shared_draw(tile, false);
+        r.charge_tile_draw(tile, id, false, false, &Default::default());
         r.band_pixels.left()
     });
     r.charge_bitmap_passes(start, BitmapPasses::Inks, [reused, drawn]);
@@ -3424,6 +3425,70 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
     assert_eq!(left, 50, "the kept tile is charged once and the tile drawn again is charged again");
     assert!(inks, "a later Bitmap reuses the tiles of both ink planes");
     assert!(!coverage, "live and coverage passes have not both charged the tile");
+}
+
+/// Both passes of a transparent Bitmap have the same pixels left after a Bitmap inside it, whose own
+/// live pass draws again in the outer coverage pass. The frame is charged for all three draws.
+#[test]
+fn a_nested_bitmap_leaves_both_outer_passes_the_same_pixels() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+
+    // Each draw of the nested Bitmap paints the tile, painted below it too, and plans 10 pixels more.
+    let start = r.band_pixels.clone();
+    let ((live_tile, live_left), live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+        let kept = r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, false, &Default::default());
+        r.band_pixels.reserve(10);
+        (kept, r.band_pixels.left())
+    });
+    let (coverage_left, coverage) = r.bitmap_coverage_pass(&start, |r| {
+        let kept = r.charge_tile_draw(tile, TileId { art: 1, coverage: true }, false, false, &Default::default());
+        let start = r.band_pixels.clone();
+        let ((), nested_live) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| {
+            r.replay_band_pixels(&live_tile);
+            r.band_pixels.reserve(10);
+        });
+        let ((), nested_coverage) = r.bitmap_coverage_pass(&start, |r| {
+            r.replay_band_pixels(&kept);
+            r.band_pixels.reserve(10);
+        });
+        r.charge_bitmap_passes(start, BitmapPasses::Coverage, [nested_live, nested_coverage]);
+        r.band_pixels.left()
+    });
+    r.charge_bitmap_passes(start, BitmapPasses::Coverage, [live, coverage]);
+    let left = r.band_pixels.left();
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!([live_left, coverage_left], [70, 70], "both passes count the tile and the nested image once");
+    assert_eq!(left, 30, "the frame counts the live and coverage tiles and three nested images");
+}
+
+/// In a coverage pass, a tile drawn again in the other opacity mode is free only when it is waived.
+#[test]
+fn coverage_tile_redraw_counts_unless_waived() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET, TileId};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let [redrawn_left, waived_left] = [false, true].map(|waived| {
+        let (left, _) = r.bitmap_coverage_pass(&start, |r| {
+            r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: false }, false, false, &Default::default());
+            r.charge_tile_draw(tile.clone(), TileId { art: 1, coverage: true }, false, waived, &Default::default());
+            r.band_pixels.left()
+        });
+        left
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(redrawn_left, 60, "a redraw without a reusable tile counts again");
+    assert_eq!(waived_left, 80, "a waived redraw is free");
 }
 
 /// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy
