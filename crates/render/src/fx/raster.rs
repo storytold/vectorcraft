@@ -1,4 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::work::RasterCharge;
 use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
@@ -360,8 +361,9 @@ pub(crate) struct PixelEntry {
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
-    /// Source pixels the request plans for Rasterize bands.
-    pub(super) banded_pixels: u64,
+    /// What drawing the content charged the frame's allowances: each frame that reuses the raster
+    /// charges it again.
+    pub(super) charge: RasterCharge,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,

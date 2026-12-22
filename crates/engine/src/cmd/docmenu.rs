@@ -819,6 +819,9 @@ pub(crate) fn guide_ids(d: &vectorcraft_doc::Document) -> Vec<NodeId> {
 /// The `guide.list` indexes of ruler guides `ids`, in the order of `ids` (an id that is not a ruler
 /// guide is left out).
 pub fn guide_indexes(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<usize> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let all = guide_ids(d);
     ids.iter().filter_map(|id| all.binary_search(id).ok()).collect()
 }

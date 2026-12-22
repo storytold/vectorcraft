@@ -344,7 +344,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
-        "scissors" => &[("Click", true), (" a path to split it there  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)],
+        "scissors" => &[
+            ("Click", true),
+            (" a path to split it there  |  ", false),
+            ("Alt+Click", true),
+            (" a path to add an anchor point  |  ", false),
+            ("Shift+Alt+Click", true),
+            (" to also cut the width profile", false),
+        ],
         "knife" => &[
             ("Drag", true),
             (" across shapes to cut them  |  ", false),
@@ -830,9 +837,12 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             }
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
-                    let pretty = crate::keymap::chord_text(text);
-                    let shown = pretty.strip_suffix(key).map_or(pretty.clone(), |m| format!("{m}{}", tl!(key)));
-                    (Cow::Owned(shown), bold)
+                    let mut pretty = crate::keymap::chord_text(text);
+                    if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
+                        pretty.truncate(prefix_len);
+                        pretty.push_str(tl!(key));
+                    }
+                    (Cow::Owned(pretty), bold)
                 }
                 _ => (Cow::Owned(crate::keymap::chord_text(tl!(text))), bold),
             }

@@ -521,6 +521,15 @@ impl CanvasTool for SessionTool<'_> {
         // The release goes to the session after the samples of its pass, which preview the stroke once before it.
         self.send_sample(up);
         self.send_samples();
+        // The Puppet tool drops its stale idle turn ring when a drag ends at a different point.
+        // Ask for a new hover only if the release is available to this canvas.
+        if pointer.button == craft::behavior::PointerButton::Primary && !given_up && !covered && cx.rect.contains(pointer.pos) {
+            let mut app = self.app();
+            if app.session.tool_id() == "puppetWarp" && app.session.tool_wants_rehover() {
+                app.canvas.tool_hover = ToolHover::Pending;
+                self.ctx.request_repaint();
+            }
+        }
         // The value box's keys after the release reach it now, before this pass's Enter or Escape.
         if pointer.button == craft::behavior::PointerButton::Primary {
             self.value_delivered(super::value_box::ValueKey::Pointer { pressed: false });

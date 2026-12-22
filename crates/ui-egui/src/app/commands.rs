@@ -380,7 +380,11 @@ impl VectorcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
         if self.font_preview_owner.is_some() {
+            if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
+                panels::character::check_panel_preview_text_range(self)?;
+            }
             let dismiss = match id {
+                "edit.cut" if self.session.tool_wants_text() => false,
                 "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
                 // The font menu can resize its own sample rows while a preview is active.
                 "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
