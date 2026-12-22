@@ -1635,7 +1635,6 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
             apply_fill_draft(app);
         }
     }
-    let swatches = gradient_swatches(app);
     let chevron = IconButton::new(IconId::new("chevron-down"))
         .label(tl!("Gradient swatches"))
         .tooltip(tl!("Gradient swatches"))
@@ -1644,6 +1643,7 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
     let mut chosen = None;
     let mut save = false;
     Menu::new(tl!("Gradient swatches")).opened_by(&chevron.response, Trigger::Press).show(ui, |ui, _| {
+        let swatches = gradient_swatches(app);
         if swatches.is_empty() {
             MenuItem::new(tl!("No gradient swatches")).enabled(false).show(ui);
         }

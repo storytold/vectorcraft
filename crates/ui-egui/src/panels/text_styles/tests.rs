@@ -54,7 +54,7 @@ fn switching_documents_dismisses_text_styles_row_menus() {
 
 // PLAN: assumed type-w19 items reachable through `super::*`: `run_action(app, kind, action)`,
 // `StylesPanel { highlight: Vec<String>, .. }` and `StylesPanels { char, para, made }` at
-// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> Vec<String>`, `TextStyleAction`, and a
+// `app.ui.text_styles`, `highlighted(app, kind, listed: &[&str]) -> &[String]`, `TextStyleAction`, and a
 // style id that is the style's row in `styles` (Normal is 0).
 
 /// Runs `action` as the panel's button or menu does.
@@ -85,7 +85,7 @@ fn undo_len(app: &VectorcraftApp) -> usize {
 fn highlighted_now(app: &mut VectorcraftApp, ctx: &egui::Context, kind: Kind) -> Vec<String> {
     draw(app, ctx, kind);
     let all = styles(app, kind);
-    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>())
+    highlighted(app, kind, &all.iter().map(|s| s.0.as_str()).collect::<Vec<_>>()).to_vec()
 }
 
 /// Highlights `names` in `kind`'s panel through a `show` pass, as a row click does.
