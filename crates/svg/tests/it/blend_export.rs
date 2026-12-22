@@ -179,10 +179,12 @@ fn a_translucent_knockout_shape_keeps_the_art_below_as_on_the_canvas() {
 
 /// Object opacity is written inside the raster effect's filter. The knockout mask allows for
 /// that opacity when it scales the effect, as with Gaussian blur, or when SVG omits the effect.
-/// The mask hides the entire knockout shape for an outer glow.
+/// The mask hides the entire knockout shape for an outer glow and for an SVG filter written as it is.
 #[test]
 fn a_knockout_mask_allows_for_opacity_only_where_it_scales_the_effect() {
+    let flood = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
     for (id, params, has_filter, has_table) in [
+        ("svg.filter", serde_json::json!({ "xml": flood }), true, false),
         ("stylize.outerGlow", serde_json::json!({"blur": 3.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal"}), true, false),
         ("blur.gaussian", serde_json::json!({"radius": 3.0}), true, true),
         ("blur.radial", serde_json::json!({"amount": 30, "quality": "draft"}), false, true),
@@ -304,6 +306,63 @@ fn an_instance_under_many_knockout_masks_does_not_change_the_others() {
     for (what, image) in [("file", resvg_render(&svg, 60, 20)), ("canvas", render_artboard(&d))] {
         let got = image.over_white(50, 10);
         assert!(within(got, [164, 64, 114], 4), "{what}: {got:?}\n{svg}");
+    }
+}
+
+/// A knockout group of `bottom` under eight 10 × 10 squares at its top left, which alternate between
+/// two opacities: `bottom` is in as many knockout masks as may nest.
+fn under_eight_masks(d: &mut Document, bottom: Vec<Node>) -> Node {
+    let mut elements: Vec<std::sync::Arc<Node>> = bottom.into_iter().map(Into::into).collect();
+    for i in 0..8 {
+        let mut s = rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 160, 0]);
+        s.opacity = if i % 2 == 0 { 0.6 } else { 0.5 };
+        elements.push(s.into());
+    }
+    let mut group = Node::group(d.alloc_id(), elements);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    group
+}
+
+/// The art of an opacity mask and of a pattern tile is a picture of its own: the masks of a
+/// knockout group in it are not counted with those around the object that uses it.
+#[test]
+fn knockout_masks_in_mask_art_and_pattern_tiles_are_counted_on_their_own() {
+    for case in ["mask", "pattern"] {
+        let mut d = Document::new(60.0, 20.0);
+        let red = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        let blue = half_opaque_group(&mut d, [0, 0, 200], 0.5);
+        let mut art = Node::group(d.alloc_id(), vec![red.into(), blue.into()]);
+        art.knockout = vectorcraft_doc::Knockout::On;
+        let mut bottom = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [90, 90, 90]);
+        if case == "mask" {
+            bottom.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        } else {
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![art.into()]));
+            bottom.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Badge"));
+        }
+        let group = under_eight_masks(&mut d, vec![bottom]);
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        // The eight around the object, and those in its art.
+        assert!(svg.matches("<mask id=\"knockout").count() > 8, "{case}: {svg}");
+        assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "{case}: {warnings:?}");
+    }
+}
+
+/// Past the limit on nested knockout masks, an element that overlaps nothing below it needs no
+/// more of them: the export warns only when one that needs a mask is left.
+#[test]
+fn a_knockout_element_over_nothing_needs_no_mask_past_the_limit() {
+    for (x, warns) in [(40.0, false), (5.0, true)] {
+        let mut d = Document::new(60.0, 40.0);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        // Clear of the eight squares, and over the one below only in the second case.
+        let mut beside = rect(&mut d, Rect::new(x, 15.0, x + 15.0, 30.0), [0, 0, 200]);
+        beside.opacity = 0.5;
+        let group = under_eight_masks(&mut d, vec![below, beside]);
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), warns, "x {x}: {warnings:?}\n{svg}");
     }
 }
 
