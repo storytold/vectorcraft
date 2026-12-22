@@ -1098,6 +1098,80 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
 }
 
+/// Template layers in the objects of a blend, envelope, repeat or Intertwine object are emptied like
+/// those in groups. [`Document::without_template_layers`] leaves them in a blend, envelope or repeat
+/// that holds other art, which their boxes help to place. The boundary of a Repeater stays as it is.
+#[test]
+fn template_layers_in_live_objects_are_emptied() {
+    for other_art in [false, true] {
+        for holder in ["blend", "envelope", "repeat", "repeater", "intertwine"] {
+            let mut d = Document::new(100.0, 100.0);
+            let square = |d: &mut Document| {
+                let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let notes = |d: &mut Document| {
+                let mut layer = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                    *template = true;
+                    children.push(square(d));
+                }
+                let id = layer.id;
+                (id, Arc::new(Node::group(d.alloc_id(), vec![Arc::new(layer)])))
+            };
+            let (inner, group) = notes(&mut d);
+            let mut children = vec![group];
+            if other_art {
+                children.push(square(&mut d));
+            }
+            let mut boundary = None;
+            let kind = match holder {
+                "blend" => NodeKind::Blend { children, spec: Box::default() },
+                "envelope" => NodeKind::Envelope {
+                    content: children,
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: live::EnvelopeOptions::default(),
+                    frame: Box::default(),
+                },
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    NodeKind::Repeat(RepeatSpec { kind, source: children })
+                }
+                "repeater" => {
+                    let (id, group) = notes(&mut d);
+                    boundary = Some(id);
+                    children.push(group);
+                    let grid = repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0));
+                    NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source: children })
+                }
+                _ => NodeKind::Intertwine { children },
+            };
+            let live = Node::new(d.alloc_id(), kind);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, live).unwrap();
+            let held = |d: &Document, id| d.node(id).unwrap().children().unwrap().len();
+            assert_eq!(held(&d.without_template_sublayers(), inner), 1, "{holder}: no appearance reads the template");
+            let stays = other_art && holder != "intertwine";
+            assert_eq!(held(&d.without_template_layers(), inner), usize::from(stays), "{holder}, other art: {other_art}");
+            let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+            d.node_mut(layer).unwrap().appearance.effects.push(effect);
+            for out in [d.without_template_sublayers(), d.without_template_layers()] {
+                assert_eq!(held(&out, inner), 0, "{holder}, other art: {other_art}: the layer's effect reads the template");
+                assert_eq!(boundary.map(|id| held(&out, id)), boundary.map(|_| 1), "{holder}: the boundary");
+            }
+        }
+    }
+}
+
 /// The art's bounds without template layers leave out the art of template layers and the instances of
 /// symbols that hold only template art, also inside other symbols, wherever their origins are.
 #[test]
