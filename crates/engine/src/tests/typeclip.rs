@@ -410,8 +410,8 @@ fn outlining_clipping_type_keeps_the_look_of_seeded_opacity_masks() {
             let mut main = mask(Rect::new(395.0, 230.0, 515.0, 520.0));
             let mut disabled = mask(Rect::new(400.0, 230.0, 720.0, 520.0));
             disabled.disabled = true;
-            Arc::make_mut(&mut main.art).extras_mut().mask = Some(disabled);
-            d.node_mut(text).unwrap().extras_mut().mask = Some(main);
+            Arc::make_mut(&mut main.art).extras_mut().mask = Some(Box::new(disabled));
+            d.node_mut(text).unwrap().extras_mut().mask = Some(Box::new(main));
             Ok(())
         })
         .unwrap();
