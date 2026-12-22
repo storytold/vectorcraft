@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
@@ -6,7 +8,7 @@ use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
     json, roots_of, shape_node, str_param, targets,
 };
-use crate::cmd::switch_or;
+use crate::cmd::{named_ids, switch_or};
 
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
 /// contents; hidden and locked objects and clipping paths are left alone.
@@ -143,7 +145,8 @@ impl Overprints {
 /// What flattening would do (Window → Flattener Preview, `flattener.preview`).
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
-    /// Scratch document with selected Repeat source copies placed, when needed.
+    /// The document the report was made from, when it is not the live one: without its template
+    /// layers, or with selected Repeat source copies placed.
     prepared: Option<Document>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
@@ -323,14 +326,25 @@ impl Session {
         }
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
-        // document flattens as it prints: without template sublayers.
-        let (roots, art) = if p.get("ids").is_some() {
-            (target_roots(self, p)?, std::borrow::Cow::Borrowed(doc))
+        // document flattens as an export flattens it, without its template layers.
+        let (roots, art) = if named_ids(p)?.is_some() {
+            (target_roots(self, p)?, Cow::Borrowed(doc))
         } else {
             let layers: Vec<u64> = doc.layers.iter().map(|l| l.id.0).collect();
-            (target_roots(self, &json!({ "ids": layers }))?, doc.without_template_sublayers())
+            let mut roots = target_roots(self, &json!({ "ids": layers }))?;
+            let art = doc.without_template_layers();
+            if matches!(art, Cow::Owned(_)) {
+                // A layer or group whose art is all in template layers has nothing left to flatten.
+                let draws = |d: &Document, id| d.node(id).is_some_and(|n| n.visual_bounds().is_some());
+                roots.retain(|&id| art.is_visible(id) && (draws(&art, id) || !draws(doc, id)));
+            }
+            (roots, art)
         };
-        let r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
+        let mut r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
+        // The highlight and its bounds leave out the template layers too.
+        if let Cow::Owned(art) = art {
+            r.prepared.get_or_insert(art);
+        }
         Ok((o, r))
     }
 }
