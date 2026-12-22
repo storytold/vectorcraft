@@ -10860,10 +10860,15 @@ shapes keep their size and move as far as the center of the boundary's bounds mo
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch that would take such a
 Repeater past the layout work limit is refused and changes nothing. Turns, skews and reflections
 transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
-`artboard.setProps {scaleArt}` and the arrange commands that resize art. The journal and Transform Again keep
+`artboard.setProps {scaleArt}` and the arrange commands that resize art. With `objects: false` no boundary resizes,
+so `repeaterExtent` does not apply. The journal and Transform Again keep
 `repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
-off, the drawn size changes as whole copies come and go, so `object.setBounds` and Transform Each's Absolute sizes
-can leave a drawn size that differs from the one asked for; the boundary is not collapsed to reach it.
+off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
+box, `object.setBounds` doubles the boundary scale up to the original size. It keeps a larger sample only if
+both it and the next sample draw the same width and height. If the original size matches, it keeps that size.
+If the chosen layout exceeds the work limit, it keeps the initial fit.
+Transform Each's Absolute sizes apply one resize ratio per axis per object
+and can leave a drawn size that differs from the one asked for.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.

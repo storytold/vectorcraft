@@ -1351,6 +1351,128 @@ fn preview_bounds_below_one_copy_keeps_the_repeater_boundary_wide() {
 }
 
 #[test]
+fn set_bounds_below_one_copy_keeps_a_wider_and_taller_repeater_boundary() {
+    for preview in [false, true] {
+        for params in [json!({"width": 0.01, "basis": "page", "proportional": true}), json!({"width": 0.01, "height": 0.01, "basis": "page"})] {
+            let mut s = session();
+            let (boundary, _) = shapes(&mut s);
+            s.execute("prefs.set", &json!({"values": {"usePreviewBounds": preview, "repeaterResizeChangesCount": true}})).unwrap();
+            s.execute("object.repeater.make", &json!({"clipped": false})).unwrap();
+            let (w, h, _) = cells_and_copies(&mut s);
+
+            s.execute("object.setBounds", &params).unwrap();
+
+            let bounds = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+            let (cell_w, cell_h, copies) = cells_and_copies(&mut s);
+            // The next centers enter at a boundary size of 25 points. The kept size is
+            // above a quarter and at most half of that size on each axis.
+            assert!(bounds.width() > 0.5 * w && bounds.height() > 0.5 * h, "Use Preview Bounds {preview}, {params}: boundary {bounds:?}");
+            assert_eq!((cell_w, cell_h, copies), (w, h, 1), "Use Preview Bounds {preview}, {params}");
+        }
+    }
+}
+
+#[test]
+fn set_bounds_keeps_one_repeater_column_after_pixel_snapping() {
+    let mut s = session();
+    let boundary = id_of(&s.execute("path.create", &json!({"d": "M0 0 L101 0 L101 10 L0 10 Z"})).unwrap());
+    let tile = rect(&mut s, 0.0, 0.0, 14.2, 10.0);
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0, tile.0], "none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [boundary.0], "on": true})).unwrap();
+    select(&mut s, &[boundary, tile]);
+    s.execute(
+        "object.repeater.make",
+        &json!({"boundary": boundary.0, "clipped": false, "extentW": 14.2, "extentH": 10.0, "spaceX": -1.75, "spaceY": 2.5}),
+    )
+    .unwrap();
+    assert_eq!(cells_and_copies(&mut s).2, 9);
+
+    // The 12.45 point pitch adds two columns at 24.9 points. A width of about 24.85
+    // points centered at 50.5 snaps to 25 points, putting both centers inside.
+    s.execute("object.setBounds", &json!({"width": 14.0, "basis": "page", "repeaterExtent": true})).unwrap();
+
+    let bounds = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+    assert_eq!((bounds.x0.fract(), bounds.x1.fract()), (0.0, 0.0), "{bounds:?}");
+    assert_eq!(cells_and_copies(&mut s).2, 1, "{bounds:?}");
+}
+
+#[test]
+fn set_bounds_keeps_the_prior_fit_when_the_larger_layout_exceeds_its_work_limit() {
+    let mut s = session();
+    let d = "M3.4375 -500 L3.5625 -500 L4.5625 500 L4.4375 500 Z M-3.5625 -500 L-3.4375 -500 L-4.4375 500 L-4.5625 500 Z";
+    let boundary = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+    let tile = rect(&mut s, -0.5, -0.5, 1.0, 1.0);
+    select(&mut s, &[boundary, tile]);
+    let hidden = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 3.5, "spaceY": 0.5}),
+        )
+        .unwrap(),
+    );
+
+    let frame = rect(&mut s, -4.0, -0.5, 8.0, 1.0);
+    let tile = rect(&mut s, -5.0, -0.5, 10.0, 1.0);
+    select(&mut s, &[frame, tile]);
+    let visible = id_of(&s.execute("object.repeater.make", &json!({"boundary": frame.0, "clipped": false, "spaceY": 4000})).unwrap());
+    let tall = rect(&mut s, -1.0, -0.5, 2.0, 1.0);
+    select(&mut s, &[hidden, visible, tall]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    select(&mut s, &[hidden]);
+    s.execute("object.hide", &json!({})).unwrap();
+    select(&mut s, &[group]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let hidden_width = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+    let before = hidden_width(&s);
+
+    // The visible copy is ten points wide at each scale. At quarter and half width, neither
+    // hidden strip contains a column center. At full width, the strips reach the columns at
+    // plus and minus four and scan over a million empty rows before reaching the first copy.
+    // The full-width candidate exceeds the layout work limit, so the command keeps the quarter-width fit.
+    s.execute("object.setBounds", &json!({"basis": "page", "width": 2.5, "height": 4000, "repeaterExtent": true})).unwrap();
+
+    let after = hidden_width(&s);
+    assert!(after <= before / 2.0, "The boundary changed from {before} to {after}.");
+}
+
+#[test]
+fn resizing_only_pattern_tiles_beside_a_grid_repeater_ignores_the_copy_count_preference() {
+    let tiles = |copy_count: bool, params: &Value| {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+        select(&mut s, &[tile]);
+        s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 20, "height": 20})).unwrap();
+        s.execute("object.pattern.done", &json!({})).unwrap();
+        let filled = rect(&mut s, 40.0, 40.0, 10.0, 10.0);
+        s.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [filled.0]})).unwrap();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("prefs.set", &json!({"values": {"repeaterResizeChangesCount": copy_count}})).unwrap();
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+        select(&mut s, &[repeater, filled]);
+        let placement = |s: &Session| {
+            let items = &s.doc().unwrap().doc.node(filled).unwrap().appearance.items;
+            let tile = items.iter().find_map(|item| if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint() { Some(*xf) } else { None });
+            tile.expect("the shape has a pattern fill")
+        };
+        let bounds = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+        let (before, boundary_before) = (placement(&s), bounds(&s));
+
+        s.execute("object.setBounds", params).unwrap();
+
+        assert_eq!(bounds(&s), boundary_before, "{params}");
+        assert!(s.journal.last().unwrap().1.get("repeaterExtent").is_none(), "{:?}", s.journal.last());
+        assert_ne!(placement(&s), before, "{params}");
+        placement(&s)
+    };
+    for params in [
+        json!({"width": 5, "basis": "page", "proportional": true, "objects": false, "patterns": true}),
+        json!({"width": 5, "height": 5, "basis": "page", "objects": false, "patterns": true}),
+    ] {
+        assert_eq!(tiles(true, &params), tiles(false, &params), "{params}");
+    }
+}
+
+#[test]
 fn proportional_preview_bounds_smaller_than_fixed_stroke_margins_keep_the_repeater_open() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

@@ -114,10 +114,11 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 /// Does a stretch resize only the boundary of a Grid Repeater, so that its copies keep their size
 /// and more or fewer fit ([`Scaling::repeater_extent`])? The `repeaterExtent` param, else General ›
 /// Repeat › Resize Repeater Grids by Changing the Copy Count for fresh commands; false on replay.
-/// The object transform commands and Transform Each read it; the artboard and arrange commands
-/// that scale art scale Repeaters whole.
+/// Also false when the command leaves the objects where they are ([`transforms_objects`]), which
+/// resizes no boundary. The object transform commands and Transform Each read it; the artboard
+/// and arrange commands that scale art scale Repeaters whole.
 pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
-    bool_or(p, "repeaterExtent", s.prefs.repeater_resize_changes_count && !s.replaying())
+    transforms_objects(p) && bool_or(p, "repeaterExtent", s.prefs.repeater_resize_changes_count && !s.replaying())
 }
 
 /// An error when a transform left a Repeater among `ids`, inside them or in their linked opacity
@@ -146,7 +147,15 @@ pub(crate) fn check_repeater_extent(after: &Document, before: &Document, ids: &[
 /// `repeaterExtent` resizes by their boundary alone, with their ids, in the order of a walk that
 /// does not enter the source art of a Repeat.
 fn extent_repeaters<'a>(doc: &'a Document, ids: &[NodeId]) -> impl Iterator<Item = (NodeId, &'a vectorcraft_doc::RepeatSpec)> {
-    let mut pending: Vec<&Node> = ids.iter().filter_map(|id| doc.node(*id)).collect();
+    walk_extent_repeaters(ids.iter().filter_map(|id| doc.node(*id)).collect())
+}
+
+/// Walk the Repeaters that resize by their boundary alone in a single root and its linked masks.
+pub(super) fn extent_repeaters_in(root: &Node) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
+    walk_extent_repeaters(vec![root])
+}
+
+fn walk_extent_repeaters(mut pending: Vec<&Node>) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
     std::iter::from_fn(move || {
         while let Some(node) = pending.pop() {
             if let Some(mask) = node.extras().mask.as_deref().filter(|mask| mask.linked) {
