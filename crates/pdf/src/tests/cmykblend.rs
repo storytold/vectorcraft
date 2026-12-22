@@ -466,11 +466,16 @@ fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isol
     assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
 }
 
-/// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
-/// "open" (non-isolated).
-fn page_group(d: &Document, artboard: usize) -> &'static str {
+/// The file of the page at `artboard` of `d`, exported alone, as text with spaces removed.
+fn page_text(d: &Document, artboard: usize) -> String {
     let bytes = export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap();
-    let t = String::from_utf8_lossy(&bytes).replace(' ', "");
+    String::from_utf8_lossy(&bytes).replace(' ', "")
+}
+
+/// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
+/// "open" (non-isolated). Groups that art or color glyphs open of their own count as the page's.
+fn page_group(d: &Document, artboard: usize) -> &'static str {
+    let t = page_text(d, artboard);
     match (t.contains("/CS/DeviceCMYK"), t.contains("/S/Alpha")) {
         (false, _) => "none",
         (true, false) => "isolated",
@@ -898,9 +903,9 @@ fn text_appearance_patterns_count_only_on_pages_with_letters() {
     }
 }
 
-/// The groups of two pages that type in the font `family` runs across: only its last letter, the
-/// color glyph `E`, is on the second page.
-fn color_glyph_page_groups(family: &str) -> [&'static str; 2] {
+/// Two artboards that type in the font `family` runs across: only its last letter, the color glyph
+/// `E`, is on the second.
+fn color_glyph_doc(family: &str) -> Document {
     let mut d = magenta(ColorMode::Cmyk);
     let mut artboard = d.artboards[0].clone();
     artboard.id += 1;
@@ -916,6 +921,12 @@ fn color_glyph_page_groups(family: &str) -> [&'static str; 2] {
     assert!((t.xf * glyph.xf).translation().x > 101.0, "{family}: on the second page");
     assert!(letters.iter().all(|g| g.image.is_none() && g.colour.is_none()), "{family}: plain letters");
     add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    d
+}
+
+/// The groups of the two pages of [`color_glyph_doc`].
+fn color_glyph_page_groups(family: &str) -> [&'static str; 2] {
+    let d = color_glyph_doc(family);
     [page_group(&d, 0), page_group(&d, 1)]
 }
 
@@ -927,9 +938,15 @@ fn see_through_color_layers_of_glyphs_put_a_cmyk_page_in_a_group() {
         fonts.add_font(colr_alpha_font(family, alpha).unwrap());
         assert_eq!(color_glyph_page_groups(family), ["none", group], "a layer at {alpha}");
     }
-    // Blending between the layers of a glyph stays in the glyph.
+    // Blending between the layers of a glyph stays in the glyph. The font in both files holds the
+    // groups of the glyph's layers, and the second page adds its own.
     fonts.add_font(colr_font(true).unwrap());
-    assert_eq!(color_glyph_page_groups(colr_family(true))[1], "isolated", "blended layers");
+    let d = color_glyph_doc(colr_family(true));
+    let files = [page_text(&d, 0), page_text(&d, 1)];
+    let [first, second] = files.each_ref().map(|t| t.matches("/CS/DeviceCMYK").count());
+    assert!(first > 0, "the glyph's layers are written in groups");
+    assert_eq!(second, first + 1, "the page's group");
+    assert!(files.iter().all(|t| !t.contains("/S/Alpha")), "the page's group is isolated");
 }
 
 #[test]
