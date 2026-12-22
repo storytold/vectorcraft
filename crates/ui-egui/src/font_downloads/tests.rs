@@ -65,6 +65,8 @@ fn test_index() -> Index {
             { "family": "Zz Display", "license": "OFL", "license_path": null,
               "files": [file("ofl/display/Display.ttf", 15, "normal", 400, &["ZzAlias-Display"])] },
             { "family": "Zz Leaning", "license": "OFL", "license_path": null, "files": [leaning, upright] },
+            { "family": "Zz One", "license": "OFL", "license_path": null,
+              "files": [file("ofl/one/One.ttf", 19, "normal", 400, &["Zz-One"])] },
             { "family": "Zz Plain", "license": "OFL", "license_path": null,
               "files": [file("ofl/plain/Plain.ttf", 17, "normal", 400, &["ZzPlainFace"])] },
             { "family": "ZzRoman", "license": "OFL", "license_path": null,
@@ -218,6 +220,9 @@ fn only_the_exact_family_and_style_is_offered() {
     // The hyphen of these names is inside the family's name, which names the width too.
     assert_eq!(path("Zz Narrow Kin", "Regular").as_deref(), Some("ofl/kin/Kin.ttf"));
     assert_eq!(path("Zz Narrow Kin", "Bold").as_deref(), Some("ofl/kin/KinBold.ttf"));
+    for family in ["Zz One", "Zz-One"] {
+        assert_eq!(path(family, "Regular").as_deref(), Some("ofl/one/One.ttf"), "{family}: One is in the family's name");
+    }
     assert_eq!(path("Zz Variable", "SemiBold").as_deref(), Some("ofl/variable/Variable[wght].ttf"));
     assert_eq!(path("Zz Leaning", "Bold").as_deref(), Some("ofl/leaning/Leaning[wght].ttf"));
     assert_eq!(path("Zz Leaning", "Book").as_deref(), Some("ofl/leaning/Leaning-Italic[wght].ttf"));
@@ -225,6 +230,8 @@ fn only_the_exact_family_and_style_is_offered() {
     assert_eq!(path("zzstatic-bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "in any case");
     assert_eq!(path("Zz Static Bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "a normalized PostScript name");
     assert_eq!(path("zzalias", "Display").as_deref(), Some("ofl/display/Display.ttf"), "a split PostScript name");
+    assert_eq!(path("ZzStatic", "Bold").as_deref(), Some("apache/static/Static-Bold.ttf"), "split from a name like its family's");
+    assert_eq!(path("Zz Roman", "Regular").as_deref(), Some("ofl/roman/Roman.ttf"), "the family's name with a space");
     assert_eq!(path("ZzShared-Regular", "Regular"), None, "two families have this PostScript name");
     for (family, style, why) in [
         ("ZzShared", "Regular", "two families have this joined PostScript name"),
@@ -233,6 +240,8 @@ fn only_the_exact_family_and_style_is_offered() {
         ("Zz Static", "Light", "a style the family lacks"),
         ("Zz Static", "Bold Italic", "a style the family lacks"),
         ("ZzRoman", "Black", "the family's PostScript name is for Regular"),
+        ("Zz Roman", "Black", "the same, with a space in the family's name"),
+        ("Zz One", "One", "a part of the family's name"),
         ("Zz Static", "Book", "another name for the weight"),
         ("Zz Book", "Regular", "the weight is 400 but the PostScript style is Book"),
         ("Zz Variable", "Medium", "a weight on the axis with no name in the font"),

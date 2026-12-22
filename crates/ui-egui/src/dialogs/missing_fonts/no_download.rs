@@ -21,7 +21,7 @@ impl Part {
         None
     }
 
-    pub(super) fn check_confirm(&self, _: &VectorcraftApp) -> Result<(), String> {
+    pub(super) fn check_confirm(&mut self, _: &VectorcraftApp) -> Result<(), String> {
         Ok(())
     }
 

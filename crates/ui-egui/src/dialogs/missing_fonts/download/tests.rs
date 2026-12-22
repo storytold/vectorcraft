@@ -9,7 +9,7 @@ use vectorcraft_engine::Session;
 
 use super::super::tests::{answer_cancel, answer_ok, app_for, family, fields, folder, is_open, open, pump, save_doc, set_field};
 use super::*;
-use crate::font_downloads::tests::Fake;
+use crate::font_downloads::{Store, tests::Fake};
 
 /// An app whose downloads go to `store`.
 fn app_with(root: &std::path::Path, store: &Arc<Fake>) -> VectorcraftApp {
@@ -92,10 +92,15 @@ fn automation_confirms_report_that_only_the_person_can_allow_downloads() {
     let ctx = app.ui_ctx.clone().unwrap();
 
     for (method, params) in [("ui.dialog.set", json!({"field": "download", "value": true, "action": "confirm"})), ("ui.dialog.confirm", json!({}))] {
+        if method == "ui.dialog.confirm" {
+            set_field(&app, "download", json!(true)).unwrap();
+        }
         let (request, _reply) = craft::automation::ControlRequest::new(method, params);
         let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("{method} answered later") };
         assert_eq!(reply, json!({"ok": false, "error": font_downloads::ONLY_THE_PERSON}), "{method}");
         assert!(is_open::<MissingFontsDialog>(&app), "{method} leaves the dialog open");
+        assert_eq!(field(&app, "download"), false, "{method}");
+        assert_eq!(field(&app, "stopDownload"), false, "{method}");
         pump(&mut app);
         assert!(field(&app, "downloadError").is_null(), "{method} did not settle a download");
         assert_eq!((store.access(), installed(&store), app.font_downloads.progress()), (Access::NotChosen, vec![], None));
@@ -112,10 +117,15 @@ fn automation_confirms_report_that_no_download_is_running() {
     for (method, params) in
         [("ui.dialog.set", json!({"field": "stopDownload", "value": true, "action": "confirm"})), ("ui.dialog.confirm", json!({}))]
     {
+        if method == "ui.dialog.confirm" {
+            set_field(&app, "stopDownload", json!(true)).unwrap();
+        }
         let (request, _reply) = craft::automation::ControlRequest::new(method, params);
         let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("{method} answered later") };
         assert_eq!(reply, json!({"ok": false, "error": "No download is running"}), "{method}");
         assert!(is_open::<MissingFontsDialog>(&app), "{method} leaves the dialog open");
+        assert_eq!(field(&app, "download"), false, "{method}");
+        assert_eq!(field(&app, "stopDownload"), false, "{method}");
     }
 }
 
@@ -132,7 +142,8 @@ fn a_refused_batch_restores_the_unset_download_fields() {
         let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("set answered later") };
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("chosen"), "{reply}");
-        assert_eq!(field(&app, action), false);
+        assert_eq!(field(&app, "download"), false);
+        assert_eq!(field(&app, "stopDownload"), false);
     }
 }
 
@@ -142,11 +153,14 @@ fn the_last_download_action_set_is_the_one_confirmed() {
     let mut app = app_with(&folder("last-download-action"), &store);
     dialog_on(&mut app, &["Zz Static"]);
 
-    set_field(&app, "download", json!(true)).unwrap();
-    set_field(&app, "stopDownload", json!(true)).unwrap();
-    assert_eq!(field(&app, "download"), false);
-    set_field(&app, "download", json!([{"family": "Zz Static", "style": "Regular"}])).unwrap();
-    assert_eq!(field(&app, "stopDownload"), false);
+    let fonts = json!([{"family": "Zz Static", "style": "Regular"}]);
+    for request in [json!(true), fonts.clone()] {
+        set_field(&app, "stopDownload", json!(true)).unwrap();
+        assert_eq!(field(&app, "download"), false);
+        set_field(&app, "download", request).unwrap();
+        assert_eq!(field(&app, "stopDownload"), false);
+        assert_eq!(field(&app, "download"), fonts);
+    }
     assert!(answer_ok(&mut app));
     downloaded(&mut app);
     assert_eq!(installed(&store), ["Zz Static"]);

@@ -7,7 +7,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
 use super::*;
-use crate::font_downloads::tests::Fake;
+use crate::font_downloads::{Store, tests::Fake};
 use crate::panels::retype::Found;
 use crate::tests::panel_harness::Panel;
 

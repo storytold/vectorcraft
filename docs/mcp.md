@@ -21817,11 +21817,12 @@ Copy only fonts you own or are licensed to install. `command.batch` returns befo
 `text.findFontFiles {}`. `vectorcraft-cli run` stops the search when its last step ends. The web build has no Fonts
 folder and no folder search.
 
-No command downloads a font. In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the
-missing fonts that the font list built into the app has under exactly the same family and style, or PostScript name, with
-their source and license, into the font store the Craft apps share. It makes no request before Download is pressed, and
-only the person using a Craft app turns font downloads on. `docs/control-protocol.md` lists the dialog's fields. These
-are VectorCraft's own rules. The web build downloads no fonts.
+In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
+list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
+into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
+font downloads on, with their own click. After that, a download starts when Download is pressed or when automation sets
+the dialog's `download` field and confirms it (`answer_dialog`). `docs/control-protocol.md` lists the dialog's fields.
+These are VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
 frame threaded with it) is drawn in a font that isn't available as named, as `text.missingFonts` reads them, opens a
