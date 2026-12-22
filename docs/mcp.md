@@ -23105,8 +23105,8 @@ lands where it was drawn.
   `center` or `right` and moves the object so its longest line stays where it is: a single line doesn't move at all.
 - `addon.cleanup.resetTextTransform {scale?, ids?}` takes the rotation, shear and reflection off point type, keeping its
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
-- `addon.cleanup.replaceFonts {font?}` sets every character of the document's type whose font family isn't available
-  in `font` (by default the default type font, Source Sans 3), in that family's style closest to the one it had. The
+- `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
+  from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
   type in the art of the document's symbols and pattern swatches and in opacity masks is replaced too, including
   hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
   includes any font folder problems.
