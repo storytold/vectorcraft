@@ -447,13 +447,18 @@ impl PresetTarget {
         dialog.set_presets(rows, values, Vec::new());
     }
 
+    /// Carries out `event`. A dialog keeps its entry when its last preset goes: saving the settings without the entry
+    /// would also delete the presets another window added to it.
     fn edit(&self, saved: &mut SavedPresets, event: NamedPresetEvent<String>, values: &Map<String, Value>) -> Result<(), String> {
-        let mut presets = saved.remove(&self.key).unwrap_or_default();
-        let result = self.edit_presets(&mut presets, event, values);
+        if let Some(presets) = saved.get_mut(&self.key) {
+            return self.edit_presets(presets, event, values);
+        }
+        let mut presets = BTreeMap::new();
+        self.edit_presets(&mut presets, event, values)?;
         if !presets.is_empty() {
             saved.insert(self.key.clone(), presets);
         }
-        result
+        Ok(())
     }
 
     fn edit_presets(
@@ -1551,6 +1556,22 @@ mod parameter_presets_tests {
         assert_eq!(Value::Object(target.resolved(&values).unwrap()), json!({"amount": 10.0, "mode": "current"}));
         let values = json!({"mode": "removed"}).as_object().unwrap().clone();
         assert!(target.resolved(&values).is_err());
+    }
+
+    /// The settings of two windows merge key by key, so a dialog's entry that is missing from one window's settings
+    /// takes the presets of the other window with it.
+    #[test]
+    fn deleting_the_last_preset_keeps_the_dialogs_entry_in_the_settings() {
+        let manifest = Manifest::parse(br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{"amount":{"type":"number","default":1}}}"#);
+        let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest: manifest.unwrap() };
+        let raw = json!({"ui": {"plugin_presets": {"plugin/test.preset": {"Fine": {"amount": 3}}}}});
+        let mut settings: crate::settings::AppSettings = serde_json::from_value(raw).unwrap();
+        target.edit(&mut settings.ui.plugin_presets, NamedPresetEvent::Delete("Fine".to_owned()), &Map::new()).unwrap();
+        assert_eq!(serde_json::to_value(settings).unwrap()["ui"]["plugin_presets"], json!({"plugin/test.preset": {}}));
+        // An edit that saves nothing adds no entry.
+        let mut none = SavedPresets::new();
+        target.edit(&mut none, NamedPresetEvent::Delete("Fine".to_owned()), &Map::new()).unwrap();
+        assert_eq!(none, SavedPresets::new());
     }
 
     #[test]

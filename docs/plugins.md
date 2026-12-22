@@ -159,10 +159,11 @@ too (on the web this is how plug-ins get in). A heavy filter asks before it is i
 
 VectorCraft's parameter dialogs for filters, plug-in commands, generators, importers and exporters can save the
 current values as a named preset. The Preset control also applies, renames and deletes saved presets. Presets are
-stored in local VectorCraft preferences, separately for each plug-in dialog and each plug-in command. After an
-update, new parameters take their defaults and removed parameters are ignored. A preset with incompatible values
-stays in the open Preset list, dimmed. It cannot be applied; right-click it there to rename or delete it. A dialog
-that already declares a parameter named `preset` uses that field for the plug-in.
+stored in local VectorCraft preferences, separately for each plug-in dialog and each plug-in command. The web build
+saves no preferences, so presets made there last until the page is closed or reloaded. After an update, new
+parameters take their defaults and removed parameters are ignored. A preset with incompatible values stays in the open
+Preset list, dimmed. It cannot be applied; right-click it there to rename or delete it. A dialog that already declares
+a parameter named `preset` uses that field for the plug-in.
 
 ### Generators
 
