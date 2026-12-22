@@ -390,7 +390,10 @@ fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, in
     let gamut = gamut_of(profiles.clone());
     let display = |swatch: &vectorcraft_color::Swatch| {
         let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (color, srgba(&color), OnceLock::<Srgba>::new())))
+        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| {
+            let [r, g, b] = profiles.display_rgb(&color);
+            (color, Srgba::rgb(r, g, b), OnceLock::<Srgba>::new())
+        }))
     };
     let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
     dialog.swatches_drawn(move |at| {
