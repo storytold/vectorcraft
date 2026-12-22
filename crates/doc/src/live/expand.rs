@@ -166,10 +166,11 @@ impl Warper<'_> {
     }
 }
 
-/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, transparency,
-/// opacity mask and effects.
+/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
+/// transparency, opacity mask and effects.
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
+    to.visible = from.visible;
     to.opacity = from.opacity;
     to.blend = from.blend;
     to.isolate = from.isolate;

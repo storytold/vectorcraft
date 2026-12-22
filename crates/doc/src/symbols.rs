@@ -2375,6 +2375,43 @@ mod tests {
         }
     }
 
+    /// A live object clips by its visible contents, so a clipping path whose contents are all hidden
+    /// leaves no box and no shapes, type that an envelope outlines included.
+    #[test]
+    fn a_live_clipping_path_of_hidden_contents_alone_leaves_no_box() {
+        let mut d = Document::new(400.0, 400.0);
+        let art = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 400.0, 100.0), 0.0));
+        let outlined = |n: &Node| Some(Node::path(n.id, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default()));
+        let envelope = |content: Vec<Arc<Node>>| NodeKind::Envelope {
+            content,
+            kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        type Make<'a> = &'a dyn Fn(Vec<Arc<Node>>) -> NodeKind;
+        let kinds: [(&str, Make); 4] = [
+            ("envelope", &envelope),
+            ("blend", &|children| NodeKind::Blend { children, spec: Default::default() }),
+            ("repeat", &|source| NodeKind::Repeat(crate::RepeatSpec::grid(source, 5.0, 5.0))),
+            ("intertwine", &|children| NodeKind::Intertwine { children }),
+        ];
+        let text = crate::TextObject::point(Point::new(10.0, 50.0), "Hi", Default::default());
+        for (what, kind) in kinds {
+            for content in [rect(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0), 0.0), Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())))] {
+                for visible in [true, false] {
+                    let mut content = content.clone();
+                    content.visible = visible;
+                    let mask = Node::new(d.alloc_id(), kind(vec![Arc::new(content)]));
+                    assert_eq!(!mask.clip_shapes(Some(&outlined)).is_empty(), visible, "{what} shapes, visible: {visible}");
+                    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+                    assert_eq!(clip.geometric_bounds_with(&d.symbol_boxes()).is_some(), visible, "{what} box, visible: {visible}");
+                }
+            }
+        }
+    }
+
     /// The contents of an envelope that hold type in a clip group map from the box of the shapes
     /// that clip, without a symbol instance in the clipping path.
     #[test]

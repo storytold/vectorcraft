@@ -23355,7 +23355,12 @@ envelopes, graphs, symbols), are left out.
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |
 | `emptyArtboards` | Artboards with no art (document scope only; one artboard always stays) | Deletes them |
 
-`offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw.
+`offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw. A
+clip group in it counts by the region it shows, with the effects on its clipping path, and type clips by its glyphs.
+Both leave an object alone when it holds a clip group whose clipping path has type, a blend or effects in it, inside a
+symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. `needlessClipGroups` and
+`needlessGroups` leave clipping paths and the objects in them alone, and `needlessCompounds` leaves empty compound
+paths there.
 
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the
