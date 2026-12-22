@@ -647,10 +647,11 @@ pub(crate) fn holds(old: impl Read, bytes: &[u8]) -> bool {
 }
 
 /// Write `bytes` to `dir/file`, making the folder; nothing is written when the file has them
-/// already. A failure is logged: remembering is best effort and never fails the command.
+/// already. Only a regular file is read to compare. A failure is logged: remembering is best effort
+/// and never fails the command.
 fn put(dir: &Path, file: &str, bytes: &[u8]) -> bool {
     let path = dir.join(file);
-    if std::fs::File::open(&path).is_ok_and(|old| holds(old, bytes)) {
+    if open_regular_for_read(&path).is_ok_and(|old| holds(old, bytes)) {
         return true;
     }
     #[cfg(test)]
@@ -1590,7 +1591,8 @@ impl Session {
     }
 
     /// The module the store holds for the plug-in `id`: `None` without a folder or such a file, and
-    /// an error, with a log record, when the file can't be read or is larger than the module limit.
+    /// an error, with a log record, when the file can't be read, isn't a regular file (on Unix a named
+    /// pipe there isn't waited on) or is larger than the module limit.
     pub(crate) fn stored_plugin_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
         let Some(dir) = self.plugin_dir.as_deref() else { return Ok(None) };
         let path = dir.join(format!("{}.{PLUGIN_EXT}", file_stem(id)));
@@ -1598,7 +1600,8 @@ impl Session {
             return Ok(None);
         }
         let max = vectorcraft_plugins::Limits::default().max_module_bytes as u64;
-        read_capped(&path, max).map(Some).inspect_err(|e| log::warn!("can't read the stored plug-in {}: {e}", path.display()))
+        let read = open_regular_for_read(&path).map_err(|e| e.to_string()).and_then(|f| read_opened_capped(f, max));
+        read.map(Some).inspect_err(|e| log::warn!("can't read the stored plug-in {}: {e}", path.display()))
     }
 
     /// Return the store's module for the plug-in `id` to `previous`, the bytes it held before a

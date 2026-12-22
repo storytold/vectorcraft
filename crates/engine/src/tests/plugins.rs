@@ -2766,6 +2766,32 @@ fn a_retry_opens_a_named_pipe_put_in_a_stored_files_place_without_waiting() {
     assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installs through a pipe");
 }
 
+/// The module an install reads back from the store is read only from a regular file: a link to a
+/// device in the stored file's place is refused, and a named pipe there is refused without waiting
+/// for a writer. The new module then replaces the pipe.
+#[cfg(unix)]
+#[test]
+fn an_install_reads_a_stored_module_back_only_from_a_regular_file() {
+    let id = "test.engine.storedback";
+    let folder = crate::tests_links::Folder::new("plugin-store-read-back");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    let stored = std::path::PathBuf::from(s.stored_plugin_file(id).unwrap());
+    let refused = Err("not a plain file".to_string());
+
+    std::os::unix::fs::symlink("/dev/null", &stored).unwrap();
+    assert_eq!(s.stored_plugin_bytes(id), refused, "a device, which reads as an empty file");
+    std::fs::remove_file(&stored).unwrap();
+
+    assert!(std::process::Command::new("mkfifo").arg(&stored).status().unwrap().success());
+    assert_eq!(s.stored_plugin_bytes(id), refused, "a named pipe");
+    let turn = s.plugin_store_turn().unwrap();
+    assert!(s.store_plugin(&turn, id, &module), "the module is stored");
+    assert_eq!(s.stored_plugin_bytes(id), Ok(Some(module)), "in place of the pipe");
+}
+
 /// A folder file that didn't load stays listed as failed until a retry loads it, which also moves
 /// it to the folder report's loaded ids; `plugin.reload` replaces the folder's failed files with its
 /// own and leaves the plug-in store's alone.
