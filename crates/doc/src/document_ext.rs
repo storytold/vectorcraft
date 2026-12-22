@@ -157,6 +157,23 @@ impl Document {
         std::borrow::Cow::Owned(d)
     }
 
+    /// [`Self::art_bounds`] without the art of template layers ([`Self::without_template_layers`]) and
+    /// without the instances of symbols that hold no other art, which draw nothing but have a box:
+    /// where a picture that leaves template layers out is to fit.
+    pub fn art_bounds_without_template_layers(&self) -> Option<craft_geom::Rect> {
+        let std::borrow::Cow::Owned(mut d) = self.without_template_layers() else { return self.art_bounds() };
+        let changed: Vec<Option<Arc<Node>>> = {
+            let (symbols, mut known) = (d.symbol_boxes(), std::collections::HashMap::new());
+            d.art_roots().map(|n| without_artless_members(&symbols, n, &mut known)).collect()
+        };
+        for (root, new) in d.art_roots_mut().zip(changed) {
+            if let Some(new) = new {
+                *root = new;
+            }
+        }
+        d.art_bounds()
+    }
+
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
     pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
         for layer in layers {
@@ -358,6 +375,65 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node
         *held = changed;
     }
     Some(Arc::new(new))
+}
+
+/// `n` without the members of its layers and groups that hold no art ([`crate::SymbolBoxes::holds_art`]),
+/// or `None` when nothing changes. The clipping path of a clipping layer or group stays.
+fn without_artless_members<'a>(
+    symbols: &crate::SymbolBoxes<'a>,
+    n: &'a Arc<Node>,
+    known: &mut std::collections::HashMap<&'a str, bool>,
+) -> Option<Arc<Node>> {
+    let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(children.len());
+    for (i, c) in children.iter().enumerate() {
+        if *clip && i == 0 {
+            kept.push(c.clone());
+        } else if !symbols.holds_art(c, known) {
+            changed = true;
+        } else if let Some(new) = without_artless_members(symbols, c, known) {
+            changed = true;
+            kept.push(new);
+        } else {
+            kept.push(c.clone());
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut new = Node::clone(n);
+    if let Some(held) = new.children_mut() {
+        *held = kept;
+    }
+    Some(Arc::new(new))
+}
+
+impl<'a> crate::SymbolBoxes<'a> {
+    /// Whether `n` holds art, hidden or not: whether it has bounds ([`Node::visual_bounds`]), with the
+    /// art of a symbol instance, which has bounds without any, looked for in its symbol, and that of a
+    /// blend, envelope, repeat or Intertwine object in the objects it draws. `known`: what the walk
+    /// found for each symbol it came to; an instance of a symbol in that symbol's own art holds none.
+    pub fn holds_art(&self, n: &'a Node, known: &mut std::collections::HashMap<&'a str, bool>) -> bool {
+        match &n.kind {
+            NodeKind::Layer { clip: false, .. }
+            | NodeKind::Group { clip: false, .. }
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Intertwine { .. } => n.editing_children().iter().any(|c| self.holds_art(c, known)),
+            NodeKind::Repeat(r) => r.repeated().iter().any(|c| self.holds_art(c, known)),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if let Some(held) = known.get(symbol.as_str()) {
+                    return *held;
+                }
+                known.insert(symbol, false);
+                let held = self.symbol(symbol).is_some_and(|s| self.holds_art(&s.art, known));
+                known.insert(symbol, held);
+                held
+            }
+            _ => n.visual_bounds().is_some(),
+        }
+    }
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,
