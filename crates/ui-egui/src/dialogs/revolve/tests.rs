@@ -1270,6 +1270,11 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     assert_eq!(h.json("lightColor"), json!("#ff8040"));
     assert_eq!(color_well(&h).as_deref(), Some("#ff8040"));
 
+    h.set("lightColor", json!("#FF8040"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#FF8040"));
+
     let reason = "The lights changed while the Color Picker was open. Open it again to continue.";
     let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId, reason: &str| {
         let params = json!({"dialog": picker.value().to_string()});
@@ -1299,6 +1304,12 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     let picker = press_light_color(&mut h);
     answer_light_color(&mut h, picker, "#ffffff");
     assert_eq!(h.json("lights"), implicit_white);
+
+    let uppercase = json!([{"color": "#112233"}, {"color": "#FF8040"}]);
+    h.set("lights", uppercase.clone());
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lights"), uppercase);
 
     h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
     h.set("__light", json!(1));

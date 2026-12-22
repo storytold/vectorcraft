@@ -786,12 +786,14 @@ pub(super) fn answer_light_color(
     if let Value::Array(mut list) = lights {
         let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
         let light = list.get_mut(index)?.as_object_mut()?;
-        if hex == "#ffffff" && !light.contains_key("color") {
+        if light.get("color").and_then(Value::as_str).is_some_and(|stored| stored.eq_ignore_ascii_case(&hex))
+            || (hex == "#ffffff" && !light.contains_key("color"))
+        {
             return Some(());
         }
         light.insert("color".into(), Value::String(hex));
         dialog.set_field("lights", FieldValue::Json(Value::Array(list)));
-    } else {
+    } else if dialog.fields().text("lightColor").is_none_or(|stored| !stored.eq_ignore_ascii_case(&hex)) {
         dialog.set_field("lightColor", FieldValue::Text(hex));
     }
     Some(())
