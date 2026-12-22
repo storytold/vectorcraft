@@ -46,7 +46,10 @@ fn params() -> Vec<Param> {
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let active = app.session.active().ok_or("no document open")?;
     let source = (active.uid, active.reverts, active.history_restores);
-    let query = p.get("ids").map_or_else(|| json!({ "ids": crate::panels::links::selected_rows_of_app(app) }), |ids| json!({ "ids": ids }));
+    let query = p
+        .get("ids")
+        .filter(|ids| !ids.is_null())
+        .map_or_else(|| json!({ "ids": crate::panels::links::selected_rows_of_app(app) }), |ids| json!({ "ids": ids }));
     let r = app.session.execute(CMD, &query).map_err(|e| e.to_string())?;
     // The images read: OK applies to these, whatever is selected by then.
     let ids = r["ids"].clone();

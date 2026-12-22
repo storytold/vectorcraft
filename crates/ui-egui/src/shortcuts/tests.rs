@@ -1056,6 +1056,16 @@ fn a_shortcut_on_export_selection_opens_export_for_screens() {
     assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{}", app.ui.status);
 }
 
+#[test]
+fn a_shortcut_on_dxf_or_eps_export_opens_export_as_on_that_format() {
+    for (id, format) in [("document.exportDxf", "dxf"), ("document.exportEps", "eps")] {
+        let mut app = app_with_shortcut(id, "F");
+        frame(&mut app, press_f());
+        assert_eq!(dialog_kind(&app).as_deref(), Some("exportAs"), "{id}: {}", app.ui.status);
+        assert_eq!(dialog_field(&app, "format"), Some(json!(format)), "{id}");
+    }
+}
+
 /// A key on Save Swatch Library…'s command, which saves nothing without a file, opens the Save Swatch Library dialog
 /// that Window › Swatch Libraries' item opens, and changes nothing.
 #[test]

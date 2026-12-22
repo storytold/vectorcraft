@@ -7566,8 +7566,7 @@ when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons of
 with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
 that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
 a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
-one, it takes the first of their labels. Command buttons are VectorCraft's
-own.
+one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -13845,6 +13844,9 @@ other command that these two lists name, such as `object.align`, runs nothing, a
 command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
 `edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
+
+`ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
+The array must name embedded images, each once.
 
 A command without a menu path of its own is listed when an item of the menu bar runs it with no params, or when every
 item that runs it gives it the same params. It is listed in the group named by the first part of its id. These

@@ -84,12 +84,10 @@ impl Default for Options {
 /// The rows outside the layer tree picked in the panel.
 #[derive(Clone, Debug)]
 struct NestedPicks {
-    /// The canvas selection ([`canvas_selection`]) they were picked with.
-    at: (u64, Vec<u64>),
-    /// Every picked row.
+    /// The document uid, revert count and canvas selection they were picked with.
+    at: (u64, u64, Vec<u64>),
+    /// Picked rows that still exist as images or placed documents at `revision`.
     ids: Vec<u64>,
-    /// The picked rows that are still images or placed documents at document revision `revision`.
-    live: Vec<u64>,
     revision: u64,
 }
 
@@ -244,16 +242,27 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
 pub(super) fn stored_objects(doc: &vectorcraft_doc::Document, mut want: std::collections::HashSet<u64>) -> Vec<(u64, Arc<vectorcraft_doc::Node>)> {
     let mut out = vec![];
     collect_stored(doc, &mut want, &mut out);
-    if !want.is_empty() && doc.mounted_art.is_empty() {
-        let art = vectorcraft_brush::stored_art::StoredArt::read(doc);
-        if !art.is_empty() {
-            let mut d = doc.clone();
-            art.mount(&mut d);
-            collect_stored(&d, &mut want, &mut out);
-        }
+    if !want.is_empty()
+        && let Some(d) = with_stored_brush_art(doc)
+    {
+        collect_stored(&d, &mut want, &mut out);
     }
     out.sort_by_key(|(id, _)| *id);
     out
+}
+
+/// Copies `doc` with its stored brush art mounted, when there is brush art left to mount.
+fn with_stored_brush_art(doc: &vectorcraft_doc::Document) -> Option<vectorcraft_doc::Document> {
+    if !doc.mounted_art.is_empty() {
+        return None;
+    }
+    let art = vectorcraft_brush::stored_art::StoredArt::read(doc);
+    if art.is_empty() {
+        return None;
+    }
+    let mut d = doc.clone();
+    art.mount(&mut d);
+    Some(d)
 }
 
 /// Adds the objects of `d` outside the layer tree whose ids are in `want` to `out`, taking their
@@ -283,29 +292,28 @@ fn nested_row(r: &Value) -> bool {
     r["owner"].is_object()
 }
 
-/// The active document's uid and the ids of its selected objects.
-fn canvas_selection(app: &VectorcraftApp) -> Option<(u64, Vec<u64>)> {
-    app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
+/// The active document's uid, revert count and selected object ids.
+fn canvas_selection(app: &VectorcraftApp) -> Option<(u64, u64, Vec<u64>)> {
+    app.session.active().map(|st| (st.uid, st.reverts, st.selection.objects.iter().map(|id| id.0).collect()))
 }
 
-/// The rows outside the layer tree picked in the panel that are still images or placed documents of
-/// the active document. A change of the canvas selection, or another document, drops them.
+/// Returns the live picks for the active document and canvas selection, checking them against the
+/// current revision even before [`drop_stale_picks`] runs. A revert invalidates every pick.
 fn nested_picks(app: &VectorcraftApp) -> Vec<u64> {
     let (Some(picks), Some(st)) = (&app.ui.links.nested, app.session.active()) else { return vec![] };
     if Some(&picks.at) != canvas_selection(app).as_ref() {
         return vec![];
     }
-    if picks.revision == st.revision { picks.live.clone() } else { live_links(&st.doc, picks.ids.clone()) }
+    if picks.revision == st.revision { picks.ids.clone() } else { live_links(&st.doc, picks.ids.clone()) }
 }
 
 /// Those of `ids` that are images or placed documents of `doc`, in the layer tree or outside it.
 fn live_links(doc: &vectorcraft_doc::Document, ids: Vec<u64>) -> Vec<u64> {
-    map_selected_objects(doc, ids, |id, node| is_link(node).then_some(id))
+    map_selected_objects(doc, &ids, |id, node| is_link(node).then_some(id))
 }
 
-/// Forgets the rows picked in the panel once the canvas selection or the document has changed, so a later return to
-/// the same selection does not bring them back, and looks for the picked rows again after an edit. It runs around
-/// every command and once a frame, with the panel open or closed.
+/// Clears picks when the document or selection changes or the document is reverted. After an edit,
+/// permanently forgets any picks that are no longer live. Runs around commands and once per frame.
 pub(crate) fn drop_stale_picks(app: &mut VectorcraftApp) {
     let Some(picks) = &app.ui.links.nested else { return };
     if Some(&picks.at) != canvas_selection(app).as_ref() {
@@ -313,19 +321,16 @@ pub(crate) fn drop_stale_picks(app: &mut VectorcraftApp) {
         return;
     }
     let Some(st) = app.session.active().filter(|st| st.revision != picks.revision) else { return };
-    let (live, revision) = (live_links(&st.doc, picks.ids.clone()), st.revision);
     if let Some(picks) = &mut app.ui.links.nested {
-        picks.live = live;
-        picks.revision = revision;
+        picks.ids = live_links(&st.doc, std::mem::take(&mut picks.ids));
+        picks.revision = st.revision;
     }
 }
 
-/// Keep `ids` as the rows picked in the panel, with the canvas selection as it is now.
+/// Keeps the live picks from `ids` for the current document, revert count and canvas selection.
 fn set_nested_picks(app: &mut VectorcraftApp, ids: Vec<u64>) {
-    app.ui.links.nested = canvas_selection(app).zip(app.session.active()).map(|(at, st)| {
-        let live = live_links(&st.doc, ids.clone());
-        NestedPicks { at, ids, live, revision: st.revision }
-    });
+    app.ui.links.nested =
+        canvas_selection(app).zip(app.session.active()).map(|(at, st)| NestedPicks { at, ids: live_links(&st.doc, ids), revision: st.revision });
 }
 
 /// The ids of the selected rows: the selected images and placed documents, then the rows outside
@@ -348,13 +353,14 @@ pub(crate) fn selected_rows_of_app(app: &VectorcraftApp) -> Vec<u64> {
 /// Map selected ids to their objects in the layer tree or stored art.
 fn map_selected_objects<T>(
     doc: &vectorcraft_doc::Document,
-    selected: Vec<u64>,
+    selected: &[u64],
     mut map: impl FnMut(u64, &vectorcraft_doc::Node) -> Option<T>,
 ) -> Vec<T> {
     let outside = selected.iter().copied().filter(|id| doc.node(NodeId(*id)).is_none()).collect::<std::collections::HashSet<_>>();
     let nested: HashMap<_, _> = if outside.is_empty() { HashMap::new() } else { stored_objects(doc, outside).into_iter().collect() };
     selected
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|id| {
             let node = doc.node(NodeId(id)).or_else(|| nested.get(&id).map(Arc::as_ref))?;
             map(id, node)
@@ -424,22 +430,33 @@ pub(crate) fn selected_ids(app: &VectorcraftApp) -> Vec<u64> {
 const NO_PICKER: &str = "No file picker is available.";
 
 /// Says why `r` failed in the status bar.
-pub(crate) fn say_failure(app: &mut VectorcraftApp, r: Result<(), String>) {
+pub(crate) fn say_failure<T>(app: &mut VectorcraftApp, r: Result<T, String>) {
     if let Err(e) = r {
         app.status(e);
     }
 }
 
-/// Asks for `request` for the active document and runs `then` with the path picked; a cancelled
-/// pick does nothing. Fails with [`NO_PICKER`] when the window has no file service to ask.
-fn ask(app: &mut VectorcraftApp, request: PickRequest, then: impl FnOnce(&mut VectorcraftApp, String) + 'static) -> Result<(), String> {
-    let asked = file_asks::ask(app, request, Owner::Document, move |app, picked| {
+/// Runs `then` with the path picked for the active document and reports picker failures in the
+/// status bar. Cancellation is silent. Returns the pending reply if a picker opens, or
+/// [`NO_PICKER`] if the request cannot open one.
+fn ask(app: &mut VectorcraftApp, request: PickRequest, then: impl FnOnce(&mut VectorcraftApp, String) + 'static) -> Result<Value, String> {
+    if !file_asks::can(app, request.kind) {
+        return Err(NO_PICKER.into());
+    }
+    let history_restores = app.session.active().map(|document| document.history_restores);
+    let asked = file_asks::ask_with_picker_failures(app, request, Owner::Document, move |app, picked| {
+        if let Picked::Failed(why) = picked {
+            return Err(why);
+        }
         if let Some(path) = picked.first_path() {
+            if app.session.active().map(|document| document.history_restores) != history_restores {
+                return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+            }
             then(app, path.to_string_lossy().into_owned());
         }
         Ok(Value::Null)
     });
-    if asked.is_null() { Err(NO_PICKER.into()) } else { Ok(()) }
+    if asked.is_null() { Err(NO_PICKER.into()) } else { Ok(asked) }
 }
 
 /// Replace images `ids` with a picked file (Control bar, Properties): it keeps its own aspect
@@ -499,11 +516,11 @@ pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
     }
 }
 
-/// Write embedded image `id` to a picked file (the web downloads it) and link it there. Fails when
-/// there is no picker to ask, or when the download can't start.
-pub(crate) fn unembed(app: &mut VectorcraftApp, id: u64, name: &str) -> Result<(), String> {
+/// Writes image `id` to a picked file and links it there on desktop. On the web, downloads a copy
+/// and leaves the image embedded.
+pub(crate) fn unembed(app: &mut VectorcraftApp, id: u64, name: &str) -> Result<Value, String> {
     if app.services.download.is_some() {
-        return download(app, id);
+        return download(app, id).map(|()| Value::Null);
     }
     ask_unembed(app, id, PickRequest::save("links").file_name(name))
 }
@@ -521,7 +538,7 @@ fn download(app: &mut VectorcraftApp, id: u64) -> Result<(), String> {
 /// Asks `request`'s save panel where to write embedded image `id`, and unembeds it there. In the
 /// document portal, which takes only the name answered, a name without an extension opens the panel
 /// again with the stored format's extension added, in the answer's folder.
-fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Result<(), String> {
+fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Result<Value, String> {
     ask(app, request, move |app, path| {
         let written = vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path);
         if let Some((name, folder)) = written.and_then(|written| crate::io::save::portal_ask_again(app, &path, &written)) {
@@ -547,16 +564,17 @@ pub(crate) fn can_unembed(app: &VectorcraftApp, embedded: usize) -> bool {
     }
 }
 
-/// Orders `ids` by cached row indices when the cache matches the active document and revision and
-/// contains every ID. Otherwise uses the layer tree from the top down, then objects outside it in
-/// stored order, then IDs absent from the visit in input order.
+/// Orders `ids` by cached row indices when the cache matches the document, revision, Show and Sort
+/// options and contains every ID. Otherwise uses the layer tree from the top down, then objects
+/// outside it in stored order, including brush art, then any remaining IDs in input order.
 fn links_in_row_order(app: &VectorcraftApp, mut ids: Vec<u64>) -> Vec<u64> {
     if ids.len() < 2 {
         return ids;
     }
     let Some(st) = app.session.active() else { return vec![] };
     let cache = &app.ui.links.cache;
-    if cache.key.is_some_and(|(uid, revision, ..)| uid == st.uid && revision == st.revision)
+    let o = &app.ui.links.options;
+    if cache.key.is_some_and(|(uid, revision, show, sort, _)| (uid, revision, show, sort) == (st.uid, st.revision, o.show, o.sort))
         && ids.iter().all(|id| cache.row_indices.contains_key(id))
     {
         ids.sort_unstable_by_key(|id| cache.row_indices[id]);
@@ -574,35 +592,61 @@ fn links_in_row_order(app: &VectorcraftApp, mut ids: Vec<u64>) -> Vec<u64> {
             }
         }
     });
+    if !remaining.is_empty()
+        && let Some(d) = with_stored_brush_art(&st.doc)
+    {
+        d.visit_stored_arcs(|n, _| {
+            if is_link(n) && remaining.remove(&n.id.0) {
+                stored.push(n.id.0);
+            }
+        });
+    }
     layers.reverse();
     layers.extend(stored);
     layers.extend(ids.into_iter().filter(|id| remaining.remove(id)));
     layers
 }
 
-/// Unembeds selected embedded images using [`links_in_row_order`], even while the panel is closed.
-/// The first image with a given file name keeps it.
-fn unembed_selected(app: &mut VectorcraftApp) -> Result<(), String> {
-    let selected = selected_links(app);
-    unembed_images(app, selected, true)
+/// Writes the embedded images in `ids` order. Without `ids`, the selected embedded images go in
+/// the order [`links_in_row_order`] gives. In a picked folder, the first of two images with the
+/// same file name is offered the plain name.
+fn unembed_requested(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let Some(given) = p.get("ids") else {
+        let embedded = embedded_images(app, &selected_links(app));
+        return unembed_images(app, embedded, true);
+    };
+    let ids = given
+        .as_array()
+        .and_then(|ids| ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| format!("`ids` must be an array of object ids, not {given}"))?;
+    let embedded = embedded_images(app, &ids);
+    // The filtered list preserves order, so the first mismatch identifies the first invalid object.
+    let mut found = embedded.iter().map(|(id, _)| *id);
+    let mut seen = HashSet::new();
+    for id in ids {
+        if found.next() != Some(id) {
+            return Err(format!("object {id} is not an embedded image"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("embedded image {id} is listed more than once"));
+        }
+    }
+    unembed_images(app, embedded, false)
 }
 
-/// Finds the embedded images among `selected` using their stored link fields. Uses the stored name
-/// for a single image. For several images, applies row ordering if `order_by_row` is true and
-/// otherwise preserves the caller's order.
-fn unembed_images(app: &mut VectorcraftApp, selected: Vec<u64>, order_by_row: bool) -> Result<(), String> {
-    let none = "select an embedded image to unembed";
-    let doc = &app.session.active().ok_or(none)?.doc;
-    let embedded = map_selected_objects(doc, selected, |id, node| {
+/// Finds the embedded images among `selected` in input order and pairs each ID with its name.
+fn embedded_images(app: &VectorcraftApp, selected: &[u64]) -> Vec<(u64, String)> {
+    let Some(st) = app.session.active() else { return vec![] };
+    map_selected_objects(&st.doc, selected, |id, node| {
         matches!(&node.kind, vectorcraft_doc::NodeKind::Image(im) if im.link.is_none()).then(|| (id, node.display_name()))
-    });
-    if embedded.is_empty() {
-        return Err(none.into());
-    }
-    if !can_unembed(app, embedded.len()) || (embedded.len() == 1 && app.services.download.is_none() && !file_asks::can(app, PickKind::Save)) {
-        return Err(NO_PICKER.into());
-    }
+    })
+}
+
+/// Uses the stored name for a single image. For several images, applies row ordering if
+/// `order_by_row` is true and otherwise preserves the caller's order.
+fn unembed_images(app: &mut VectorcraftApp, embedded: Vec<(u64, String)>, order_by_row: bool) -> Result<Value, String> {
     match embedded.as_slice() {
+        [] => Err("select an embedded image to unembed".into()),
         [(id, name)] => unembed(app, *id, name),
         _ => {
             let ids = embedded.into_iter().map(|(id, _)| id).collect();
@@ -615,12 +659,12 @@ fn unembed_images(app: &mut VectorcraftApp, selected: Vec<u64>, order_by_row: bo
 /// Write embedded images `ids` to new files in a picked folder and link each one to its file, in
 /// one undo step (the web downloads each one and links none). A download that fails does not stop
 /// the others: the error counts the failed ones and gives the first one's reason.
-pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result<(), String> {
+pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result<Value, String> {
     if app.services.download.is_some() {
         let all = ids.len();
         let failures: Vec<String> = ids.into_iter().filter_map(|id| download(app, id).err()).collect();
         return match failures.first() {
-            None => Ok(()),
+            None => Ok(Value::Null),
             Some(first) => Err(format!("{} of {all} images were not downloaded: {first}", failures.len())),
         };
     }
@@ -827,8 +871,8 @@ impl<'a> Facts<'a> {
         ids(&self.rows, is_modified)
     }
 
-    fn embedded(&self) -> Vec<&'a Value> {
-        self.rows.iter().copied().filter(|r| status_is(r, "embedded")).collect()
+    fn embedded(&self) -> Vec<u64> {
+        ids(&self.rows, |r| status_is(r, "embedded"))
     }
 
     /// The first linked row whose file is there, for Edit Original and Show in Folder.
@@ -905,7 +949,8 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         Act::Embed => embed_images(app, f.embeddable()),
         Act::BreakLink => break_link(app, f.embeddable()),
         Act::Unembed => {
-            let done = unembed_images(app, ids(&f.rows, |r| status_is(r, "embedded")), false);
+            let embedded = embedded_images(app, &ids(&f.rows, |r| status_is(r, "embedded")));
+            let done = unembed_images(app, embedded, false);
             say_failure(app, done);
         }
         Act::Placement => crate::menus::invoke(app, "ui.placementOptionsDialog", json!({ "ids": f.all() })),
@@ -1324,7 +1369,7 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
         ],
         vec![
             e("ui.links.embed", Value::Null, Act::Embed, "Embed Image(s)"),
-            e("ui.links.unembed", Value::Null, Act::Unembed, "Unembed…"),
+            e("ui.links.unembed", json!({ "ids": f.embedded() }), Act::Unembed, "Unembed…"),
             e("ui.placementOptionsDialog", json!({ "ids": f.all() }), Act::Placement, "Placement Options…"),
             e("links.reveal", f.file_row(), Act::Reveal, "Show in Folder"),
         ],
@@ -1387,7 +1432,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
         "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
         "ui.links.update" => acted(app, Act::Update, None),
         "ui.links.embed" => acted(app, Act::Embed, None),
-        "ui.links.unembed" => unembed_selected(app),
+        "ui.links.unembed" => return Some(unembed_requested(app, p)),
         "ui.links.show" => choose(p, "show", SHOW.iter().map(|(k, _)| *k)).map(|k| app.ui.links.options.show = k),
         // Choosing the chosen sort again clears it.
         "ui.links.sort" => choose(p, "sort", SORT.iter().map(|(k, _)| *k)).map(|k| {

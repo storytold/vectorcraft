@@ -767,13 +767,36 @@ fn app_with_a_symbol_image_picked(dir: &Folder) -> (Panel, u64, u64) {
 #[test]
 fn a_deleted_symbol_image_leaves_no_links_row_to_act_on() {
     let dir = Folder::new("deleted-pick");
-    let (panel, ..) = app_with_a_symbol_image_picked(&dir);
+    let (panel, id, _) = app_with_a_symbol_image_picked(&dir);
     let mut app = panel.app();
     let commands = ["ui.placementOptionsDialog", "links.copyInfo"];
     assert_eq!(commands.map(|id| crate::menus::enabled(&app, id)), [true, true]);
     app.run("symbol.delete", json!({"name": "Mark"})).unwrap();
     assert!(selected(&app).is_empty());
     assert_eq!(commands.map(|id| crate::menus::enabled(&app, id)), [false, false]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.run("links.info", json!({"id": id})).is_ok(), "undo restores the symbol image");
+    assert!(super::links::selected_rows_of_app(&app).is_empty(), "undo leaves the restored row unpicked");
+}
+
+/// Reverting a saved drawing clears a picked symbol image even when the same image is in the saved file.
+#[test]
+fn reverting_a_document_drops_a_picked_symbol_image() {
+    let dir = Folder::new("reverted-pick");
+    let (panel, id, embedded) = app_with_a_symbol_image_picked(&dir);
+    let mut app = panel.app();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.0.join("saved.vectorcraft")})).unwrap();
+    app.run("layer.setProps", json!({"id": embedded, "name": "Changed"})).unwrap();
+    assert_eq!(super::links::selected_rows_of_app(&app), [id]);
+    let before = app.session.active().unwrap().reverts;
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+
+    assert_ne!(app.session.active().unwrap().reverts, before);
+    assert!(app.run("links.info", json!({"id": id})).is_ok(), "the saved drawing still has the symbol image");
+    assert!(super::links::selected_rows_of_app(&app).is_empty());
 }
 
 /// A change of the canvas selection drops the picked symbol image while the panel is closed: going back to the earlier
@@ -1213,7 +1236,8 @@ fn links_panel_leaves_dcs_images_out_of_embed() {
 }
 
 /// Unembed… acts on several selected embedded images: it asks for one folder, writes a file for
-/// each image there and links each one to its file; with no folder picked, nothing changes.
+/// each image there and links each one to its file. Cancellation and picker failure leave both
+/// images embedded, and picker failure appears in the status bar.
 #[test]
 fn unembed_writes_several_images_to_one_picked_folder() {
     let dir = Folder::new("unembed-several");
@@ -1230,13 +1254,23 @@ fn unembed_writes_several_images_to_one_picked_folder() {
     let ctx = crate::testing::ui_context();
     assert!(super::links::can_unembed(&app, 2));
     // No folder picked: nothing written or linked.
-    super::links::unembed_several(&mut app, vec![embedded, other]).unwrap();
+    assert_eq!(super::links::unembed_several(&mut app, vec![embedded, other]).unwrap(), json!({"pending": "fileDialog"}));
     picker.cancel();
     poll(&mut app, &ctx);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
     assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded");
+
+    let pending = app.run("ui.links.unembed", json!({"ids": [embedded, other]})).unwrap();
+    assert_eq!(pending, json!({"pending": "fileDialog"}));
+    assert_eq!(picker.requests().last().unwrap().kind, craft::host::PickKind::Folder);
+    picker.fail("The folder dialog could not open.");
+    poll(&mut app, &ctx);
+    assert_eq!(app.ui.status, "The folder dialog could not open.");
+    assert!(is_embedded(&mut app, embedded));
+    assert!(is_embedded(&mut app, other));
+
     let picked = out.to_string_lossy().into_owned();
-    super::links::unembed_several(&mut app, vec![embedded, other]).unwrap();
+    assert_eq!(super::links::unembed_several(&mut app, vec![embedded, other]).unwrap(), json!({"pending": "fileDialog"}));
     picker.answer(&[picked.as_str()]);
     poll(&mut app, &ctx);
     for (id, name) in [(embedded, "embedded.png"), (other, "other.png")] {
@@ -1274,25 +1308,131 @@ fn a_key_on_unembed_asks_for_the_file_with_the_panel_closed() {
     assert_eq!(picker.requests().iter().map(|r| r.kind).collect::<Vec<_>>(), [PickKind::Save, PickKind::Folder]);
 }
 
-/// With no cached rows, Unembed… gives the plain file name to the image on top in the layer tree.
+#[test]
+fn unembed_rejects_a_path_after_undo() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-after-undo");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    app.run("ui.links.unembed", json!({"ids": [embedded]})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let path = dir.file("replacement.png", &png(30, 10));
+    let replacement = app.run("file.place", json!({"path": path, "at": [300, 200], "link": false})).unwrap();
+    assert_eq!(replacement["ids"][0], embedded);
+
+    let output = dir.0.join("unembedded.png");
+    picker.answer_saved(output.to_str().unwrap(), None);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert!(!output.exists());
+    assert!(is_embedded(&mut app, embedded));
+    assert_eq!(app.ui.status, "Choose the command again after Undo, Redo or a canceled edit.");
+}
+
+#[test]
+fn relink_to_folder_reports_a_picker_failure() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-picker-failure");
+    let (mut app, linked, _) = app(&dir);
+    let picker = scripted(&mut app);
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    let original = app.run("links.info", json!({"id": linked})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.fail("The folder dialog could not open.");
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.ui.status, "The folder dialog could not open.");
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap(), original);
+}
+
+/// Unembed reports a failed save picker and leaves the image embedded.
+#[test]
+fn unembed_reports_a_picker_failure() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-picker-failure");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    app.run("select.set", json!({"ids": [embedded]})).unwrap();
+    app.run("ui.links.unembed", json!({})).unwrap();
+
+    picker.fail("The save dialog could not open.");
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.ui.status, "The save dialog could not open.");
+    assert!(is_embedded(&mut app, embedded));
+}
+
+/// The menu command carries the embedded rows it was built for and acts on those IDs.
+#[test]
+fn unembed_menu_command_uses_its_ids() {
+    use crate::tests::picks::{poll, scripted};
+    use craft::ui::menu::PanelRow;
+    let dir = Folder::new("unembed-menu-ids");
+    let (mut app, linked, embedded) = app(&dir);
+    let path = dir.file("other.png", &png(30, 10));
+    let other = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [embedded]})).unwrap();
+    let panel = Panel::new(app, super::links::show);
+    let mut app = panel.app();
+    let command = super::links::menu_rows(&app)
+        .into_iter()
+        .find_map(|row| match row {
+            PanelRow::Command(c) if c.id == "ui.links.unembed" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(command.params, json!({"ids": [embedded]}));
+    let picker = scripted(&mut app);
+    app.run("select.set", json!({"ids": [embedded, other]})).unwrap();
+
+    // Show filters apply to both embedded images alike. Keep the menu command's original subset.
+    for invalid in [json!(null), json!(embedded), json!([embedded, "not an id"])] {
+        let result = app.run(&command.id, json!({"ids": invalid}));
+        assert!(result.unwrap_err().contains("`ids` must be an array of object ids"));
+    }
+    let missing = u64::MAX;
+    for (invalid, error) in [
+        (json!([]), "select an embedded image to unembed".to_string()),
+        (json!([embedded, missing, linked]), format!("object {missing} is not an embedded image")),
+        (json!([embedded, linked, missing]), format!("object {linked} is not an embedded image")),
+        (json!([embedded, embedded, missing]), format!("embedded image {embedded} is listed more than once")),
+    ] {
+        assert_eq!(app.run(&command.id, json!({"ids": invalid})).unwrap_err(), error);
+    }
+    assert!(picker.requests().is_empty());
+    app.run(&command.id, command.params).unwrap();
+    assert_eq!(picker.requests()[0].kind, craft::host::PickKind::Save);
+    let output = dir.0.join("unembedded.png");
+    picker.answer_saved(output.to_str().unwrap(), None);
+    poll(&mut app, panel.ctx());
+
+    assert!(!is_embedded(&mut app, embedded));
+    assert!(is_embedded(&mut app, other));
+}
+
+/// With no cached rows, Unembed… uses layer order by default and preserves explicit ID order.
 #[test]
 fn unembed_names_files_in_the_panels_row_order() {
     use crate::tests::picks::{poll, scripted};
-    let dir = Folder::new("unembed-order");
-    let (mut app, _, below) = app(&dir);
-    let path = dir.0.join("embedded.png");
-    let above = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
-    let out = dir.0.join("out");
-    std::fs::create_dir_all(&out).unwrap();
-    let picker = scripted(&mut app);
-    app.run("select.set", json!({"ids": [below, above]})).unwrap();
-    super::links::run(&mut app, "ui.links.unembed", &json!({})).unwrap().unwrap();
-    picker.answer(&[out.to_string_lossy().as_ref()]);
-    poll(&mut app, &crate::testing::ui_context());
-    let plain = out.join("embedded.png");
-    let paths = [above, below].map(|id| app.run("links.info", json!({"id": id})).unwrap()["path"].as_str().map(std::path::PathBuf::from));
-    assert_eq!(paths[0].as_ref(), Some(&plain), "the row on top keeps the name: {paths:?}");
-    assert!(paths[1].as_ref().is_some_and(|path| *path != plain && path.starts_with(&out)), "{paths:?}");
+    for explicit_ids in [false, true] {
+        let dir = Folder::new("unembed-order");
+        let (mut app, _, below) = app(&dir);
+        let path = dir.0.join("embedded.png");
+        let above = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
+        let out = dir.0.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let picker = scripted(&mut app);
+        app.run("select.set", json!({"ids": [below, above]})).unwrap();
+        let (params, expected_order) = if explicit_ids { (json!({"ids": [below, above]}), [below, above]) } else { (json!({}), [above, below]) };
+        super::links::run(&mut app, "ui.links.unembed", &params).unwrap().unwrap();
+        picker.answer(&[out.to_string_lossy().as_ref()]);
+        poll(&mut app, &crate::testing::ui_context());
+        let plain = out.join("embedded.png");
+        let paths = expected_order.map(|id| app.run("links.info", json!({"id": id})).unwrap()["path"].as_str().map(std::path::PathBuf::from));
+        assert_eq!(paths[0].as_ref(), Some(&plain), "{params}: {paths:?}");
+        assert!(paths[1].as_ref().is_some_and(|path| *path != plain && path.starts_with(&out)), "{params}: {paths:?}");
+    }
 }
 
 /// Unembed… gives the plain file name to the first image in the panel's displayed sort order
@@ -1359,6 +1499,10 @@ fn unembed_fails_when_a_download_cannot_start() {
         names.borrow_mut().push(name.to_string());
         if name == "other.png" { Err("downloads are blocked".to_string()) } else { Ok(()) }
     }));
+    let duplicate = super::links::run(&mut app, "ui.links.unembed", &json!({"ids": [embedded, embedded]})).unwrap();
+    assert_eq!(duplicate.unwrap_err(), format!("embedded image {embedded} is listed more than once"));
+    assert!(asked.borrow().is_empty());
+
     let mut unembed = |ids: &[u64]| {
         app.run("select.set", json!({"ids": ids})).unwrap();
         super::links::run(&mut app, "ui.links.unembed", &json!({})).unwrap()
@@ -1366,7 +1510,7 @@ fn unembed_fails_when_a_download_cannot_start() {
     assert_eq!(unembed(&[other]).unwrap_err(), "downloads are blocked");
     assert_eq!(unembed(&[other, embedded]).unwrap_err(), "1 of 2 images were not downloaded: downloads are blocked");
     assert_eq!(*asked.borrow(), ["other.png", "other.png", "embedded.png"]);
-    assert!(unembed(&[embedded]).is_ok());
+    assert!(unembed(&[embedded]).unwrap().is_null());
 }
 
 /// Unembed says that it can't ask when the app's own file service has a picker but the window has none.
@@ -1396,6 +1540,21 @@ fn unembed_requires_a_picker_for_one_or_several_embedded_images() {
     }
 }
 
+/// The single-image action shared by Properties and the Control bar reports a missing picker.
+#[test]
+fn image_unembed_action_requires_a_picker() {
+    let dir = Folder::new("unembed-action-no-picker");
+    let (app, _, embedded) = app(&dir);
+    let mut app = crate::testing::windowed(app);
+    craft::host::Host::clone(&app.host).install(app.ui_ctx.as_ref().unwrap());
+    assert!(!app.files_host().files().can_pick());
+
+    crate::place::LinkAction::Unembed.run(&mut app, embedded, "embedded.png");
+
+    assert_eq!(app.ui.status, "No file picker is available.");
+    assert!(is_embedded(&mut app, embedded));
+}
+
 /// In the document portal, which takes only the name its save panel answered, Unembed… writes
 /// nothing under a name it had to complete (`photo` for a PNG): the panel opens again in the answer's
 /// folder suggesting `photo.png`, and its answer is written and linked.
@@ -1407,7 +1566,7 @@ fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
     let picker = scripted(&mut app);
     let ctx = crate::testing::ui_context();
     let portal = "/run/user/1000/doc/a1b2c3d4";
-    super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+    assert_eq!(super::links::unembed(&mut app, embedded, "embedded.png").unwrap(), json!({"pending": "fileDialog"}));
     picker.answer_saved(&format!("{portal}/photo"), None);
     poll(&mut app, &ctx);
     assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded", "nothing is written or linked");

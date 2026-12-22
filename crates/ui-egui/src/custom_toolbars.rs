@@ -318,7 +318,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             if now.trim().is_empty() || now.starts_with("tool:") {
                 return false;
             }
-            if let Some(label) = label(id).or_else(|| label(&now)) {
+            if let Some(label) = label(id) {
                 b.labels.entry(now.clone()).or_insert_with(|| label.to_string());
             }
             if !commands.insert(now.clone()) {
@@ -330,6 +330,12 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
         b.labels.retain(|id, _| held.contains(id));
+        // A canonical label left over from an older save is a fallback.
+        for id in held {
+            if let Some(label) = label(id) {
+                b.labels.entry(id.clone()).or_insert_with(|| label.to_string());
+            }
+        }
         let old = std::mem::take(&mut b.last_used);
         for (first, slot) in b.slots.iter().filter_map(|s| Some((s.first()?, s))) {
             let at = crate::toolbar::slot_id(first);
@@ -1796,6 +1802,17 @@ mod tests {
             assert_eq!(bars[0].commands, [current.0]);
             assert_eq!(bars[0].labels.get(current.0).map(String::as_str), Some(labeled.1));
         }
+
+        let canonical = "file.exportForScreens";
+        let menu_alias = "menu:File › Export › Export for Screens…";
+        let mut bars = vec![CustomToolbar {
+            commands: ["document.exportForScreens", menu_alias, canonical].map(String::from).to_vec(),
+            labels: [(menu_alias.into(), "Export Assets".into()), (canonical.into(), "Export Screens".into())].into(),
+            ..blank(1, "Mine".into())
+        }];
+        sanitize(&mut bars);
+        assert_eq!(bars[0].commands, [canonical]);
+        assert_eq!(bars[0].labels.get(canonical).map(String::as_str), Some("Export Assets"));
     }
 
     /// A hidden toolbar that `window.toolbar.dock` or `window.toolbar.float` shows brings back the
