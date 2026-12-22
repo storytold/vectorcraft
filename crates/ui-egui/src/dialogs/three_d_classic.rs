@@ -43,7 +43,7 @@ const MAP_SURFACE: &str = "__mapSurface";
 const PAGE: &str = "__page";
 const MAP_PAGE: &str = "mapArt";
 /// The field of the custom shading colour, `#rrggbb` text.
-const SHADING_CUSTOM: &str = "shadingCustom";
+pub(crate) const SHADING_CUSTOM: &str = "shadingCustom";
 /// Keys of the map rows; they hold no value of their own: `set_map_value` writes the number into `mapArt`.
 const MAP_KEYS: [&str; 5] = ["mapX", "mapY", "mapScaleX", "mapScaleY", "mapRotation"];
 const MAP_SYMBOL: &str = "mapSymbol";
@@ -186,9 +186,14 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, effect: &str) -
     rows
 }
 
-/// The custom shading colour as the `#rrggbb` text it is stored in; black when missing or malformed.
+/// The custom shading color of `fields` as its swatch draws it.
 fn shading_color(fields: &DialogFields) -> Srgba {
-    fields.text(SHADING_CUSTOM).filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
+    parse_shading_color(fields.text(SHADING_CUSTOM))
+}
+
+/// Reads the stored custom shading color, defaulting to black when missing or malformed.
+pub(crate) fn parse_shading_color(stored: Option<&str>) -> Srgba {
+    stored.filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
 }
 
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.

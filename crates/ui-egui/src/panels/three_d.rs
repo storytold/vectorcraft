@@ -32,6 +32,7 @@ use crate::VectorcraftApp;
 use crate::dialogs::form;
 use crate::dialogs::revolve::{self, Place};
 use crate::dialogs::three_d as host;
+use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color};
 use crate::dialogs::three_d_materials as materials;
 
 pub(crate) mod handles;
@@ -394,7 +395,8 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
         }
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
-        request.color = settings.get(&request.key).and_then(Value::as_str).and_then(Srgba::from_hex);
+        let stored = settings.get(&request.key).and_then(Value::as_str);
+        request.color = if request.key == SHADING_CUSTOM { Some(parse_shading_color(stored)) } else { stored.and_then(Srgba::from_hex) };
         ColorRow::Setting { targets, key: request.key.clone() }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);

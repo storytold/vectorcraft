@@ -1583,8 +1583,14 @@ fn the_custom_shading_color_swatch_opens_the_color_picker() {
     let mut app = app();
     let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#336699"});
     app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["shadingCustom"] = json!("ff0000");
     let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#000000"));
     let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#000000");
     close_picker(&mut panel, picker, "#ff8040", true);
     assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
 
