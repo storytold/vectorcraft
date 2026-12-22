@@ -1008,15 +1008,33 @@ fn samples(p: &Value, cmd: &str) -> Result<Vec<(Point, f64)>> {
     Ok(v)
 }
 
-/// The fill of the graphic style `p` names with `style`, else (no name, or one the document has no
-/// style for, such as the Symbol Styler's style from another document) of the document's first
-/// style after the default one.
+/// The fill of the graphic style `p` names with `style`. None with no name, or with one the
+/// document has no style for: no style is applied then.
 fn style_paint(d: &Document, p: &Value) -> Option<Paint> {
-    str_param(p, "style")
-        .and_then(|n| d.graphic_styles.iter().find(|g| g.name == n))
-        .or(d.graphic_styles.get(1))
-        .or(d.graphic_styles.first())
-        .map(|g| g.appearance.fill_paint())
+    str_param(p, "style").and_then(|n| d.graphic_styles.iter().find(|g| g.name == n)).map(|g| g.appearance.fill_paint())
+}
+
+/// The fill of the graphic style the Symbol Styler applies: the style `style` names, which the
+/// Graphic Styles panel's selection sets. A name the document has no style for, or a value that is
+/// neither a name nor null, is an error. With `optional` (Average, which moves the amount each
+/// instance already has) no name (left out or null), or a style without a fill, gives None;
+/// otherwise both are errors, since the instance's fill is the only part of a style an instance
+/// draws.
+fn chosen_style_fill(d: &Document, p: &Value, optional: bool, cmd: &str) -> Result<Option<Paint>> {
+    let fill = match p.get("style") {
+        None | Some(Value::Null) if optional => return Ok(None),
+        None | Some(Value::Null) => return Err(bad(cmd, "no graphic style chosen: select one in the Graphic Styles panel")),
+        Some(Value::String(n)) => {
+            let style = d.graphic_styles.iter().find(|g| g.name == *n).ok_or_else(|| bad(cmd, format!("unknown graphic style `{n}`")))?;
+            (style.appearance.fill_paint(), n)
+        }
+        Some(v) => return Err(bad(cmd, format!("`style` must be a graphic style's name, not {v}"))),
+    };
+    match fill {
+        (Paint::None, _) if optional => Ok(None),
+        (Paint::None, n) => Err(bad(cmd, format!("graphic style `{n}` has no fill to apply"))),
+        (paint, _) => Ok(Some(paint)),
+    }
 }
 
 /// Deterministic per-point jitter in [-1, 1]² (so previews re-applied on the snapshot agree).
@@ -1220,7 +1238,9 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         Some(c) => crate::cmd::paint::new_color(s, p, c),
         None => s.paint.fill.color().unwrap_or(Color::BLACK),
     };
-    let style_paint = style_paint(&st.doc, p);
+    // The Symbol Styler applies the fill of the style chosen in the Graphic Styles panel, and
+    // applies nothing without one.
+    let style_fill = if tool == "style" { chosen_style_fill(&st.doc, p, method == Method::Average && !shift, C)? } else { None };
     let candidates: Vec<NodeId> = {
         let d = &st.doc;
         let mut v =
@@ -1267,13 +1287,15 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     // keeps the instances where they are, Resizing Affects Density included.
     let recolor = match tool.as_str() {
         "stain" if shift => Some((Paint::solid(color), 0.15)),
-        "style" if shift => Some((style_paint.clone().unwrap_or(Paint::solid(color)), 1.0)),
+        "style" if shift => style_fill.clone().map(|f| (f, 1.0)),
         _ => None,
     };
     let spread = affects_density && !shift;
     // No undo step when no instance changes (none under the brush, or Average with each at the mean).
     let count = crate::cmd::colorcmds::edit_if_changed(s, label, |orig, d| {
         let mut touched = std::collections::BTreeSet::new();
+        // The instances whose top fill this stroke took off: Alt leaves the fills under it alone.
+        let mut taken_off = std::collections::BTreeSet::new();
         let mut sides = Sides::new();
         for (j, (q, pressure)) in pts.iter().enumerate() {
             let delta = j.checked_sub(1).and_then(|i| pts.get(i)).map_or(Vec2::ZERO, |(prev, _)| *q - *prev);
@@ -1386,23 +1408,32 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                         n.transform(about(Affine::rotate(if alt && avg.is_none() { -a } else { a })), false);
                     }
                     "stain" | "style" => {
-                        let paint = if tool == "style" { style_paint.clone().unwrap_or(Paint::solid(color)) } else { Paint::solid(color) };
+                        // The Styler's paint is the chosen style's fill; Average, which may have
+                        // none, takes the paint the instances already have.
+                        let paint = if tool == "style" { style_fill.clone() } else { Some(Paint::solid(color)) };
                         let (paint, o) = match &avg {
                             // Toward the mean amount, keeping the stain or style the instance has
                             // (one at no opacity is none).
                             Some((t, look)) => {
                                 let (own, cur) = look.fill.clone().filter(|(_, o)| *o > 0.0).map_or((None, 0.0), |(p, o)| (Some(p), o));
-                                (own.or(t.paint.clone()).unwrap_or(paint), (cur + (t.amount - cur) * w.min(1.0)) as f32)
-                            }
-                            // Alt with the Symbol Styler removes the instance's appearance.
-                            None if tool == "style" && alt => {
-                                n.appearance.items.clear();
-                                (paint, 0.0)
+                                let Some(paint) = own.or(t.paint.clone()).or(paint) else { continue };
+                                (paint, (cur + (t.amount - cur) * w.min(1.0)) as f32)
                             }
                             None => {
-                                let cur = n.appearance.fill().filter(|f| f.paint == paint).map(|f| f.opacity).unwrap_or(0.0);
+                                let Some(paint) = paint else { continue };
+                                if alt && taken_off.contains(id) {
+                                    continue;
+                                }
+                                let top = n.appearance.fill().filter(|f| f.visible && f.paint == paint).map(|f| f.opacity);
+                                // Alt with the Styler takes off only the style: an instance whose fill
+                                // is another paint (a stain) keeps it.
+                                if tool == "style" && alt && top.is_none() {
+                                    continue;
+                                }
+                                let cur = top.unwrap_or(0.0);
                                 // The style goes on gradually, by the brush's strength there: in
-                                // full at the center at full intensity or pressure.
+                                // full at the center at full intensity or pressure. Alt takes it off
+                                // the same way.
                                 let step = match (tool.as_str(), method) {
                                     ("style", Method::Random) => (w * share / 2.0) as f32,
                                     ("style", _) => w as f32,
@@ -1411,12 +1442,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                                 (paint, if alt { cur - step } else { cur + step })
                             }
                         };
-                        n.appearance.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
-                        if o > 0.0 {
-                            let mut f = FillLayer::new(paint);
-                            f.opacity = o.min(1.0);
-                            n.appearance.items.insert(0, AppearanceItem::Fill(f));
-                        }
+                        taken_off.extend(set_fill_amount(&mut n.appearance, paint, o).then_some(*id));
                     }
                     _ => {
                         let step = (0.1 * w * share) as f32;
@@ -1439,6 +1465,30 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((touched.len(), !touched.is_empty()))
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// Give an instance's stain or style the paint `paint` at `amount`. A visible top fill that already
+/// has the paint only changes its amount, and is taken off alone at 0. Otherwise the paint replaces
+/// every fill. Returns whether the top fill was taken off alone.
+fn set_fill_amount(look: &mut vectorcraft_doc::Appearance, paint: Paint, amount: f32) -> bool {
+    let top = look.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    if let Some(at) = top.filter(|_| look.fill().is_some_and(|f| f.visible && f.paint == paint)) {
+        if amount <= 0.0 {
+            look.items.remove(at);
+            return true;
+        }
+        if let Some(AppearanceItem::Fill(f)) = look.items.get_mut(at) {
+            f.opacity = amount.min(1.0);
+        }
+        return false;
+    }
+    look.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
+    if amount > 0.0 {
+        let mut f = FillLayer::new(paint);
+        f.opacity = amount.min(1.0);
+        look.items.insert(0, AppearanceItem::Fill(f));
+    }
+    false
 }
 
 /// Move the paint of instance `id`'s stain or style (`fill`, its topmost fill with the amount)
