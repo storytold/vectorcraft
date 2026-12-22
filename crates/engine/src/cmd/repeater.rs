@@ -1116,6 +1116,15 @@ fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
     }
 }
 
+/// Save the outline that the effects of the boundary of `spec` give it now, as
+/// [`refresh_backdrops`] does after an edit. A transform moves the saved outline with the boundary.
+pub(crate) fn rebuild_boundary_outline(spec: &mut RepeatSpec) {
+    let outline = spec.boundary().and_then(|boundary| boundary_distortion(boundary));
+    if let RepeatKind::Repeater(grid) = &mut spec.kind {
+        grid.boundary_distortion = outline;
+    }
+}
+
 /// Whether the Repeaters `changed` in `staged`, and each Repeater that holds one of them, produce
 /// finite copy transforms within the layout work limit.
 fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {

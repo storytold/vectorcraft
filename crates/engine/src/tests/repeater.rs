@@ -1159,7 +1159,7 @@ fn resizing_a_grid_repeater_past_the_layout_work_limit_is_refused() {
 
         // At a one point row step the stretch adds more rows than the work limit allows.
         let error = s.execute(command, &params).unwrap_err();
-        assert!(error.to_string().contains("layout work limit"), "{command}: {error}");
+        assert!(error.to_string().contains("boundary has no usable area or its layout exceeds the work limit"), "{command}: {error}");
         assert_eq!(undo_steps(&s), undo);
         assert_eq!(bounds(&s), before);
         assert_eq!(cells_and_copies(&mut s), (w, h, copies));
@@ -1225,7 +1225,7 @@ fn resizing_a_grid_repeater_in_a_linked_opacity_mask_past_the_layout_work_limit_
     let undo = undo_steps(&s);
     let mut scale = json!({"sx": 100, "sy": 60000, "basis": "page", "repeaterExtent": true});
     let error = s.execute("object.scale", &scale).unwrap_err();
-    assert!(error.to_string().contains("layout work limit"), "{error}");
+    assert!(error.to_string().contains("boundary has no usable area or its layout exceeds the work limit"), "{error}");
     assert_eq!(undo_steps(&s), undo);
     assert_eq!(mask_cells_and_copies(&s), (w, h, copies));
 
@@ -1234,6 +1234,147 @@ fn resizing_a_grid_repeater_in_a_linked_opacity_mask_past_the_layout_work_limit_
     let (scaled_w, scaled_h, scaled_copies) = mask_cells_and_copies(&s);
     assert!(scaled_h > h);
     assert_eq!((scaled_w, scaled_copies), (w, copies));
+}
+
+#[test]
+fn repeater_extent_refuses_a_boundary_emptied_by_its_offset_effect() {
+    let scale = json!({"sx": 25, "sy": 25, "basis": "page", "strokes": false, "repeaterExtent": true});
+    let each = json!({"scaleH": 25, "scaleV": 25, "strokes": false, "repeaterExtent": true});
+    for (command, params, anchor) in [("object.scale", &scale, false), ("object.transformEach", &each, false), ("object.scale", &scale, true)] {
+        let mut s = session();
+        let other = rect(&mut s, 10.0, 10.0, 1.0, 1.0);
+        let (boundary, _) = shapes(&mut s);
+        s.execute("effect.apply", &json!({"ids": [boundary.0], "effect": "path.offsetPath", "params": {"offset": -20}, "item": null})).unwrap();
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap());
+        let before = cells_and_copies(&mut s);
+        assert!(before.2 > 0);
+        if anchor {
+            s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+        }
+        let undo = undo_steps(&s);
+
+        // The saved 60 point outline scales to 15 points. Rebuilding offsets a 25 point boundary by 20 points inward.
+        let error = s.execute(command, params).unwrap_err();
+        assert!(error.to_string().contains("boundary has no usable area or its layout exceeds the work limit"), "{command}: {error}");
+        assert_eq!(undo_steps(&s), undo);
+        select(&mut s, &[repeater]);
+        assert_eq!(cells_and_copies(&mut s), before);
+    }
+}
+
+#[test]
+fn set_bounds_fits_the_outline_that_an_offset_effect_gives_the_resized_boundary() {
+    for proportional in [true, false] {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("effect.apply", &json!({"ids": [boundary.0], "effect": "path.offsetPath", "params": {"offset": -20}, "item": null})).unwrap();
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap();
+
+        // The effect takes 20 points off each side, so a boundary must stay wider than 40 points to draw
+        // copies. The saved outline alone would draw 5 points from a boundary about 8 points wide.
+        let params = json!({"width": 5, "basis": "page", "proportional": proportional, "strokes": false, "repeaterExtent": true});
+        s.execute("object.setBounds", &params).unwrap();
+
+        let width = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        assert!((40.0..100.0).contains(&width), "proportional {proportional}: {width}");
+        assert!(cells_and_copies(&mut s).2 > 0);
+    }
+}
+
+#[test]
+fn a_snap_after_a_whole_scale_scales_the_mask_repeater_whole_too() {
+    // Each case scales the rectangle to 12.3 points, and it snaps to 12. The source art of a Repeat scales
+    // whole, and so does an object that Transform Each reflects.
+    let cases = [
+        (true, "object.transform", json!({"matrix": [1.23, 0, 0, 1.23, 0, 0]})),
+        (false, "object.transformEach", json!({"scaleH": 123, "reflectX": true})),
+    ];
+    let mask_cells = |in_repeat: bool, command: &str, params: &Value, extent: bool| {
+        let mut s = session();
+        let object = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        s.execute("paint.setStroke", &json!({"ids": [object.0], "none": true})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [object.0], "on": true})).unwrap();
+        let (_, repeater) = thin_strip_repeater(&mut s);
+        select(&mut s, &[object, repeater]);
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        select(&mut s, &[object]);
+        if in_repeat {
+            s.execute("object.repeat.radial", &json!({})).unwrap();
+        }
+        let mut params = params.clone();
+        params["repeaterExtent"] = json!(extent);
+        s.execute(command, &params).unwrap();
+
+        let node = s.doc().unwrap().doc.node(object).unwrap();
+        let NodeKind::Repeat(spec) = &node.extras().mask.as_deref().unwrap().art.kind else { panic!("The mask art must be a Repeat.") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("The mask art must be a Repeater.") };
+        (grid.extent_w, grid.extent_h)
+    };
+    for (in_repeat, command, params) in cases {
+        let whole = mask_cells(in_repeat, command, &params, false);
+        assert!(whole.0 > 0.5, "{command}: {whole:?}");
+        assert_eq!(mask_cells(in_repeat, command, &params, true), whole, "{command}");
+    }
+}
+
+#[test]
+fn snapping_a_live_rectangle_preserves_its_linked_mask_repeater_cells() {
+    let mut s = session();
+    let object = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setStroke", &json!({"ids": [object.0], "none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [object.0], "on": true})).unwrap();
+    let (_, repeater) = thin_strip_repeater(&mut s);
+    select(&mut s, &[object, repeater]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    select(&mut s, &[object]);
+    let mask_cells = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(object).unwrap();
+        assert!(matches!(node.live_shape(), Some(vectorcraft_doc::LiveShape::Rectangle { .. })));
+        let mask = node.extras().mask.as_deref().unwrap();
+        assert!(mask.linked);
+        let NodeKind::Repeat(spec) = &mask.art.kind else { panic!("The mask art must be a Repeat.") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("The mask art must be a Repeater.") };
+        (grid.extent_w, grid.extent_h)
+    };
+    let before = mask_cells(&s);
+
+    s.execute("object.transform", &json!({"matrix": [1.23, 0, 0, 1, 0, 0], "repeaterExtent": true})).unwrap();
+
+    assert_eq!(mask_cells(&s), before);
+}
+
+#[test]
+fn stretching_a_turned_blend_key_only_translates_its_repeater_source_pattern() {
+    let mut s = session();
+    let tile = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+    select(&mut s, &[tile]);
+    s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 20, "height": 20})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    let first = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let (boundary, square) = shapes(&mut s);
+    s.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [square.0]})).unwrap();
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap());
+    select(&mut s, &[first, repeater]);
+    let blend = id_of(&s.execute("object.blend.make", &json!({"orientation": "path"})).unwrap());
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L100 100"})).unwrap());
+    select(&mut s, &[blend, spine]);
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let rotation = vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, repeater);
+    assert!(rotation.as_coeffs()[1].abs() > 0.9, "{rotation:?}");
+    let placement = |s: &Session| {
+        let items = &s.doc().unwrap().doc.node(square).unwrap().appearance.items;
+        items.iter().find_map(|item| if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint() { Some(*xf) } else { None }).unwrap()
+    };
+    let before = placement(&s);
+
+    s.execute(
+        "object.transform",
+        &json!({"ids": [repeater.0], "matrix": [2, 0, 0, 1, 0, 0], "drawn": true, "patterns": true, "repeaterExtent": true}),
+    )
+    .unwrap();
+
+    let after = placement(&s);
+    assert!(after.as_coeffs()[..4].iter().zip(&before.as_coeffs()[..4]).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} changed to {after:?}");
 }
 
 #[test]
@@ -1250,17 +1391,30 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     assert!(s.journal.last().unwrap().1.get("repeaterExtent").is_none(), "{:?}", s.journal.last());
     s.execute("edit.undo", &json!({})).unwrap();
 
-    // On: the cells keep their size and more copies fit; one step undoes it.
+    // With the preference on, the cells keep their size and more copies fit.
     s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
     let before = undo_steps(&s);
     s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    let (direct_w, direct_h, direct_count) = cells_and_copies(&mut s);
+    assert_eq!((direct_w, direct_h), (w, h));
+    assert!(direct_count > copies);
+    assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Committing the preview records one step and keeps the explicit resize option.
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": false})).unwrap();
+    let before = undo_steps(&s);
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.transform", &json!({"matrix": [2, 0, 0, 1, 0, 0], "repeaterExtent": true})).unwrap();
+    s.commit_interaction().unwrap();
     let (wider_w, wider_h, wider) = cells_and_copies(&mut s);
     assert_eq!((wider_w, wider_h), (w, h));
     assert!(wider > copies, "{wider} copies from {copies}");
     assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true), "the journal keeps the choice");
     assert_eq!(undo_steps(&s), before + 1);
 
-    // Transform Again repeats it the same way.
+    // Transform Again uses the committed resize option with the preference off.
     s.execute("object.transformAgain", &json!({})).unwrap();
     let (again_w, _, again) = cells_and_copies(&mut s);
     assert!(again_w == w && again > wider, "{again} copies of {again_w}");
@@ -1268,7 +1422,8 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(cells_and_copies(&mut s), (w, h, copies));
 
-    // Transform Each takes the choice too, and Transform Again with the param false scales whole.
+    // Transform Each uses the preference, and Transform Again with the parameter set to false scales the whole Repeater.
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
     s.execute("object.transformEach", &json!({"scaleH": 200, "scaleV": 100})).unwrap();
     let (each_w, _, each) = cells_and_copies(&mut s);
     assert!(each_w == w && each > copies, "{each} copies of {each_w}");
@@ -1387,8 +1542,8 @@ fn set_bounds_keeps_one_repeater_column_after_pixel_snapping() {
     .unwrap();
     assert_eq!(cells_and_copies(&mut s).2, 9);
 
-    // The 12.45 point pitch adds two columns at 24.9 points. A width of about 24.85
-    // points centered at 50.5 snaps to 25 points, putting both centers inside.
+    // The fit keeps a boundary about 12.43 points wide. The next probe is 24.85 points wide
+    // and snaps to 25 points, drawing the center column and its two neighbors.
     s.execute("object.setBounds", &json!({"width": 14.0, "basis": "page", "repeaterExtent": true})).unwrap();
 
     let bounds = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
@@ -1520,6 +1675,45 @@ fn preview_bounds_retry_at_unchanged_size_when_the_repeater_seed_has_no_copies()
             width > 1.0 && copies > 0 && (cell_w, cell_h) == (w, h),
             "{params}: boundary width {width}, cells {cell_w} by {cell_h}, copies {copies}"
         );
+    }
+}
+
+#[test]
+fn clipped_repeater_bounds_shrink_when_the_first_size_draws_nothing() {
+    for proportional in [true, false] {
+        let mut s = session();
+        let d = "M8 48 L12 48 L12 52 L8 52 Z M88 48 L92 48 L92 52 L88 52 Z";
+        let boundary = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        let tile = rect(&mut s, 49.0, 49.0, 2.0, 2.0);
+        s.execute("effect.apply", &json!({"ids": [tile.0], "effect": "path.offsetPath", "params": {"offset": 0.1}, "item": null})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        select(&mut s, &[boundary, tile]);
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": true, "extentW": 2, "extentH": 2, "spaceX": 38, "spaceY": 38}))
+            .unwrap();
+        assert!(cells_and_copies(&mut s).2 > 0);
+
+        // A width near eight points puts both boundary pieces between columns. At the original size, each piece overlaps a cell.
+        let params = json!({"width": 8.4, "basis": "page", "proportional": proportional, "strokes": true, "repeaterExtent": true});
+        s.execute("object.setBounds", &params).unwrap();
+
+        // The pieces start 84 points apart at their outer edges and must span about 78 points to reach both cells.
+        let width = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        assert!(width < 82.0, "proportional {proportional}: {width}");
+        assert!(cells_and_copies(&mut s).2 > 0);
+    }
+}
+
+#[test]
+fn a_zero_width_collapses_a_grid_repeater_boundary_instead_of_keeping_its_copies() {
+    for (clipped, proportional) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = session();
+        let (boundary, _) = shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"boundary": boundary.0, "clipped": clipped})).unwrap();
+
+        s.execute("object.setBounds", &json!({"width": 0, "basis": "page", "proportional": proportional, "repeaterExtent": true})).unwrap();
+
+        let width = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        assert!(width < 1.0, "clipped {clipped}, proportional {proportional}: {width}");
     }
 }
 

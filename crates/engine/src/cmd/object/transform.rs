@@ -135,13 +135,29 @@ pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
     transforms_objects(p) && bool_or(p, "repeaterExtent", s.prefs.repeater_resize_changes_count && !s.replaying())
 }
 
-/// An error when a transform left a Repeater among `ids`, inside them or in their linked opacity
-/// masks, that it resizes by its boundary alone ([`vectorcraft_doc::RepeatSpec::is_extent_grid`])
-/// without finite copy transforms within the layout work limit, as `object.repeater.options`
-/// refuses such options. `before` is the document before the transform, with any copies already
-/// made: a Repeater whose layout was refused there already does not stop the transform. A
-/// Repeater in the source art of another Repeat scales whole and is not checked.
-pub(crate) fn check_repeater_extent(after: &Document, before: &Document, ids: &[NodeId], label: &str) -> Result<()> {
+/// Holds the document and targets for checking the transformed layout after refresh.
+#[derive(Default)]
+pub(crate) struct RepeaterExtentCheck(std::cell::Cell<Option<(Document, Vec<NodeId>)>>);
+
+impl RepeaterExtentCheck {
+    pub(crate) fn record(&self, before: Document, ids: Vec<NodeId>) {
+        self.0.set(Some((before, ids)));
+    }
+
+    pub(crate) fn validate(&self, stage: crate::session::EditValidation<'_>, label: &str) -> Result<()> {
+        if let crate::session::EditValidation::BeforeCommit { doc, .. } = stage
+            && let Some((before, ids)) = self.0.take()
+        {
+            check_repeater_extent(doc, &before, &ids, label)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject a newly invalid layout in a Repeater that resizes by its boundary alone.
+/// Check the targets, their descendants, and linked opacity masks. The earlier document includes
+/// any copies made before the transform. Repeaters in the source art of another Repeat scale whole.
+fn check_repeater_extent(after: &Document, before: &Document, ids: &[NodeId], label: &str) -> Result<()> {
     // Each Repeater is matched with the one at the same place in the walk of `before`: a transform
     // keeps the tree, and ids inside mask art can repeat across copies.
     let mut earlier = None;
@@ -151,7 +167,7 @@ pub(crate) fn check_repeater_extent(after: &Document, before: &Document, ids: &[
         }
         let earlier = earlier.get_or_insert_with(|| extent_repeaters(before, ids).collect::<Vec<_>>());
         if earlier.get(place).filter(|(was, _)| *was == id).is_none_or(|(_, spec)| spec.repeater_fit_valid_with_doc(before)) {
-            return Err(bad(label, "the resized Repeater must produce finite copy transforms within the layout work limit"));
+            return Err(bad(label, "the resized Repeater boundary has no usable area or its layout exceeds the work limit"));
         }
     }
     Ok(())
@@ -167,6 +183,30 @@ fn extent_repeaters<'a>(doc: &'a Document, ids: &[NodeId]) -> impl Iterator<Item
 /// Walk the Repeaters that resize by their boundary alone in a single root and its linked masks.
 pub(super) fn extent_repeaters_in(root: &Node) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
     walk_extent_repeaters(vec![root])
+}
+
+/// Rebuild the saved boundary outlines of the Repeaters [`extent_repeaters_in`] finds in the trial
+/// `root`, so that a fit measures and checks the outlines a committed edit ends with.
+pub(super) fn rebuild_extent_outlines(root: &mut Node) {
+    let saved =
+        |spec: &vectorcraft_doc::RepeatSpec| matches!(&spec.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.boundary_distortion.is_some());
+    if !extent_repeaters_in(root).any(|(_, spec)| saved(spec)) {
+        return;
+    }
+    if let Some(mask) = root.extras_if_any().and_then(|extras| extras.mask.as_mut())
+        && mask.linked
+    {
+        rebuild_extent_outlines(Arc::make_mut(&mut mask.art));
+    }
+    if let NodeKind::Repeat(spec) = &mut root.kind {
+        if spec.is_extent_grid() {
+            crate::cmd::repeater::rebuild_boundary_outline(spec);
+        }
+        return;
+    }
+    for child in root.children_mut().into_iter().flatten() {
+        rebuild_extent_outlines(Arc::make_mut(child));
+    }
 }
 
 fn walk_extent_repeaters(mut pending: Vec<&Node>) -> impl Iterator<Item = (NodeId, &vectorcraft_doc::RepeatSpec)> {
@@ -257,9 +297,13 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
-    n.transform(stored, Scaling { patterns: false, ..sc });
-    if sc.patterns {
-        vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+    if sc.repeater_extent && sc.patterns {
+        n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
+    } else {
+        n.transform(stored, Scaling { patterns: false, ..sc });
+        if sc.patterns {
+            vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+        }
     }
     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
 }
@@ -399,6 +443,7 @@ fn apply_transform_moving_guides(
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
         s.suppress_step_subject |= !objects;
+        let extent_check = RepeaterExtentCheck::default();
         let edit = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
@@ -423,7 +468,7 @@ fn apply_transform_moving_guides(
                 }
                 None => ids.clone(),
             };
-            // The document before the transform, copies included, for the Repeater layout check below.
+            // The layout check compares the refreshed document with the document before the transform, including copies.
             let before_extent = (objects && sc.repeater_extent).then(|| Document::clone(d));
             // Pattern editing with Move Tile with Art: the tile art's bounds before a move.
             let moves_only = c[0] == 1.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 1.0;
@@ -478,13 +523,13 @@ fn apply_transform_moving_guides(
                 // loop above.
                 targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
-            if let Some(before) = &before_extent {
-                check_repeater_extent(d, before, &extent_targets, label)?;
+            if let Some(before) = before_extent {
+                extent_check.record(before, extent_targets);
             }
             Ok(targets)
         };
         let keeping = if drawn && objects { ids.clone() } else { vec![] };
-        let edited = holding(s, keeping, |s| s.edit_reporting_snap(label, mesh_effect, edit));
+        let edited = holding(s, keeping, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, |stage| extent_check.validate(stage, label)));
         s.suppress_step_subject = outer_suppression;
         let (targets, refreshed) = edited?;
         snapped |= refreshed;

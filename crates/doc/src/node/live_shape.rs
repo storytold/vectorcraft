@@ -624,6 +624,8 @@ pub struct Scaling {
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
     /// Pattern Tiles is its default): their tiles transform too, instead of staying put.
     pub patterns: bool,
+    /// The frame that maps stored geometry to the canvas for pattern transforms.
+    pub pattern_frame: Option<Affine>,
     /// Gradients fitted to the object stay fitted under a transform that flattens it to a line or
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
@@ -639,6 +641,11 @@ pub struct Scaling {
 }
 
 impl Scaling {
+    /// Map a stored geometry transform to the canvas for its pattern tiles.
+    pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
+        self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())
+    }
+
     /// The mean scale of `a` when it scales (isn't 1): what strokes, effects and corners scale by.
     pub fn factor(a: Affine) -> Option<f64> {
         let k = a.determinant().abs().sqrt();

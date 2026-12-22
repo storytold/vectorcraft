@@ -9,8 +9,8 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in, repeater_extent,
-    resize_type_area, scaling, scaling_options, transform_node, transforms_objects, trial_scaling,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in, rebuild_extent_outlines,
+    repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects, trial_scaling,
 };
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
@@ -436,7 +436,8 @@ fn fitted_size(
     // An unclipped Grid Repeater that resizes only its boundary changes drawn size in whole-copy
     // steps. Both fits can keep a larger boundary that draws the same oversized box. Only a
     // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
-    let whole_copies = options.repeater_extent && roots().any(holds_unclipped_extent_grid);
+    let whole_copies = options.repeater_extent && roots().any(|n| holds_extent_grid(n, true));
+    let extent_grids = whole_copies || options.repeater_extent && roots().any(|n| holds_extent_grid(n, false));
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -503,8 +504,8 @@ fn fitted_size(
     let trial_transform = |sx, sy| {
         let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
         // A scale that keeps the area resizes a Grid Repeater's boundary alone too, as the edit does.
-        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling { repeater_extent: options.repeater_extent, ..Scaling::default() } };
-        Some((xf, sc))
+        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
+        Some((xf, Scaling { repeater_extent: options.repeater_extent && can_resize_repeater_extent(xf), ..sc }))
     };
     let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
         let mut n = root.clone();
@@ -513,6 +514,9 @@ fn fitted_size(
                 return None;
             }
             n.transform(xf, sc);
+        }
+        if sc.repeater_extent {
+            rebuild_extent_outlines(&mut n);
         }
         Some(n)
     };
@@ -541,7 +545,6 @@ fn fitted_size(
     let validate = |sx, sy| {
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
         !sc.repeater_extent
-            || !can_resize_repeater_extent(xf)
             || roots().all(|root| {
                 transform_root(root, xf, sc).is_some_and(|n| extent_repeaters_in(&n).all(|(_, spec)| spec.repeater_fit_valid_with_doc(d)))
             })
@@ -651,7 +654,10 @@ fn fitted_size(
             if measure_art || uniform_spans.is_some() {
                 let target = drawn_target[axis].abs();
                 let sign = size.signum();
-                let step_fit = whole_copies && sign > 0.0;
+                // A size of 0 collapses the art, so it takes neither the whole-copy fit nor the retry.
+                let keeps_copies = sign > 0.0 && target > 0.0;
+                let step_fit = whole_copies && keeps_copies;
+                let retry_empty = extent_grids && keeps_copies;
                 let start = if (auto_height || step_fit) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
                 let sample_with = |magnitude, measure: BoundsMeasure<'_>| {
                     let [sx, sy] = scales(sign * magnitude);
@@ -660,8 +666,12 @@ fn fitted_size(
                 let sample = &|magnitude| sample_with(magnitude, &measure);
                 refit_uniform(sample, axis, target, start, step_fit)
                     .or_else(|| {
-                        // Retry an empty whole-copy fit at the unchanged size.
-                        if step_fit && start != 1.0 { refit_uniform(sample, axis, target, 1.0, step_fit) } else { None }
+                        if !retry_empty || start == 1.0 {
+                            return None;
+                        }
+                        let at = |t| start + t * (1.0 - start);
+                        let retry = if step_fit { 1.0 } else { at(nearest_drawn_step(&|t| sample(at(t)).is_some())?) };
+                        refit_uniform(sample, axis, target, retry, step_fit)
                     })
                     .map(|(mut magnitude, mut b)| {
                         let side = |b: Rect| [b.width(), b.height()][axis];
@@ -696,7 +706,9 @@ fn fitted_size(
             // when the drawn geometry or the stroke margins can change.
             let preview_fit = s.prefs.use_preview_bounds;
             let mirrors = std::array::from_fn::<_, 2, _>(|axis| requested[axis] < 0.0 && scalable_axis(axis));
-            let step_fit = whole_copies && !mirrors.contains(&true);
+            // A size of 0 collapses the art, so it takes neither the whole-copy fit nor the retry.
+            let keeps_copies = !mirrors.contains(&true) && (0..2).all(|axis| drawn_target[axis] != 0.0 || !scalable_axis(axis));
+            let step_fit = whole_copies && keeps_copies;
             // An axis with nothing to scale has nothing to turn over.
             let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
@@ -718,8 +730,11 @@ fn fitted_size(
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
                 let free = std::array::from_fn(scalable_axis);
-                let oversized =
-                    if step_fit { OversizedSide::ProbeLarger { measure: &probe, validate: &validate } } else { OversizedSide::TryMinimum(least) };
+                let oversized = if step_fit {
+                    OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
+                } else {
+                    OversizedSide::TryMinimum { scale: least, retry_empty: extent_grids && keeps_copies }
+                };
                 fit_drawn_size(measure, refi, size, v, free, oversized, closed)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
@@ -805,19 +820,16 @@ fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
 }
 
-/// Does `n` hold a Repeater with Clipped Content off that a stretch with `repeaterExtent` resizes by
-/// its boundary alone ([`vectorcraft_doc::RepeatSpec::is_extent_grid`]), so that its drawn size
-/// changes in steps? The source art of a Repeat scales whole, so a Repeater in it does not count,
-/// and a hidden Repeater, or one in a hidden group, draws nothing and does not count either.
-fn holds_unclipped_extent_grid(n: &vectorcraft_doc::Node) -> bool {
+/// Whether visible art in `n` contains a Grid Repeater that resizes by its boundary alone.
+fn holds_extent_grid(n: &vectorcraft_doc::Node, unclipped_only: bool) -> bool {
     use vectorcraft_doc::{NodeKind, RepeatKind};
 
     if !n.visible {
         return false;
     }
     match &n.kind {
-        NodeKind::Repeat(spec) => spec.is_extent_grid() && matches!(&spec.kind, RepeatKind::Repeater(grid) if !grid.clipped),
-        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_unclipped_extent_grid(child))),
+        NodeKind::Repeat(spec) => spec.is_extent_grid() && matches!(&spec.kind, RepeatKind::Repeater(grid) if !unclipped_only || !grid.clipped),
+        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child, unclipped_only))),
     }
 }
 
@@ -920,18 +932,42 @@ type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
 
 /// Choose how to fit a side that stays too large.
 enum OversizedSide<'a> {
-    TryMinimum(f64),
+    TryMinimum { scale: f64, retry_empty: bool },
     ProbeLarger { measure: BoundsMeasure<'a>, validate: &'a dyn Fn(f64, f64) -> bool },
+}
+
+/// Starting from an empty sample at zero, bracket the first drawing sample by doubling the
+/// step from 1/256 through one, then bisect that bracket eight times.
+fn nearest_drawn_step(draws: &dyn Fn(f64) -> bool) -> Option<f64> {
+    let mut lower = 0.0;
+    let mut upper = 1.0 / 256.0;
+    while !draws(upper) {
+        if upper == 1.0 {
+            return None;
+        }
+        lower = upper;
+        upper *= 2.0;
+    }
+    for _ in 0..8 {
+        let mid = (lower + upper) / 2.0;
+        if draws(mid) {
+            upper = mid;
+        } else {
+            lower = mid;
+        }
+    }
+    Some(upper)
 }
 
 /// Fit magnitudes while measuring the signed transform. Try a positive seed when the starting
 /// scale collapses a side with a positive target and nonzero visual size.
-/// With `TryMinimum`, try the given minimum scale when a side stays too large.
-/// With `ProbeLarger`, sample once at half the current scale when a side is too large and locally
-/// flat, and retry from the unchanged size when the starting scales draw nothing. After the
-/// search, probe each free axis for a larger scale that still draws the same oversized box
-/// when doubled, up to the unchanged size. Validate the final scale pair for that axis only
-/// if the scale grew. Keep the prior fit on refusal.
+/// With `TryMinimum`, try the given minimum scale when a side stays too large. If a retry is
+/// requested and the starting scales draw nothing, search toward the unchanged size for a drawing sample.
+/// With `ProbeLarger`, retry an empty start at the unchanged size and sample once at half the
+/// current scale when a side is too large and locally flat. After the search, probe each free
+/// axis for a larger scale that still draws the same oversized box when doubled, up to the
+/// unchanged size. Validate the final scale pair for that axis only if the scale grew.
+/// Keep the prior fit on refusal.
 fn fit_drawn_size(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
@@ -948,11 +984,24 @@ fn fit_drawn_size(
     let measure = |x, y| measure(signs[0] * x, signs[1] * y);
     let step_fit = matches!(oversized, OversizedSide::ProbeLarger { .. });
     let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None, step_fit).or_else(|| {
-        // Retry an empty whole-copy fit at the unchanged size.
-        if step_fit && start != (1.0, 1.0) { refit_drawn_box(&measure, size, (1.0, 1.0), free, None, step_fit) } else { None }
+        if start == (1.0, 1.0) {
+            return None;
+        }
+        let retry = match oversized {
+            OversizedSide::ProbeLarger { .. } => (1.0, 1.0),
+            OversizedSide::TryMinimum { retry_empty: true, .. } => {
+                let at = |t| (start.0 + t * (1.0 - start.0), start.1 + t * (1.0 - start.1));
+                at(nearest_drawn_step(&|t| {
+                    let (x, y) = at(t);
+                    measure(x, y).is_some()
+                })?)
+            }
+            OversizedSide::TryMinimum { .. } => return None,
+        };
+        refit_drawn_box(&measure, size, retry, free, None, step_fit)
     })?;
     let mut scales = [x, y];
-    if let OversizedSide::TryMinimum(least) = oversized {
+    if let OversizedSide::TryMinimum { scale: least, .. } = oversized {
         let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
         let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
         for axis in 0..2 {
@@ -1304,9 +1353,18 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, holds_unclipped_extent_grid,
-        json, larger_scale_on_plateau, nearer_sample, refit_drawn, refit_uniform,
+        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, holds_extent_grid, json,
+        larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
+
+    #[test]
+    fn retry_step_finds_the_edge_of_a_drawing_interval() {
+        let draws = |t| (0.4..=0.6).contains(&t);
+        let step = nearest_drawn_step(&draws).unwrap();
+        assert!(draws(step));
+        assert!(step - 0.4 <= (0.5 - 0.25) / 256.0, "{step}");
+        assert_eq!(nearest_drawn_step(&|_| false), None);
+    }
 
     #[test]
     fn hidden_repeater_does_not_trigger_step_fit_for_its_group() {
@@ -1319,10 +1377,10 @@ mod tests {
         let rect = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap()["id"].clone();
         s.execute("object.group", &json!({"ids": [repeater, rect]})).unwrap();
         let group = s.doc().unwrap().selection.objects[0];
-        assert!(holds_unclipped_extent_grid(s.doc().unwrap().doc.node(group).unwrap()));
+        assert!(holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
 
         s.execute("object.hide", &json!({"ids": [repeater]})).unwrap();
-        assert!(!holds_unclipped_extent_grid(s.doc().unwrap().doc.node(group).unwrap()));
+        assert!(!holds_extent_grid(s.doc().unwrap().doc.node(group).unwrap(), true));
     }
 
     #[test]
@@ -1477,11 +1535,22 @@ mod tests {
     #[test]
     fn a_signed_drawn_fit_returns_no_result_when_the_art_has_no_bounds() {
         let rect = Rect::new(0.0, 0.0, 10.0, 20.0);
-        assert_eq!(fit_drawn_size(|_, _| None, 0, [-20.0, 20.0], rect, [true; 2], OversizedSide::TryMinimum(0.0), (-2.0, 1.0, Point::ORIGIN)), None);
+        assert_eq!(
+            fit_drawn_size(
+                |_, _| None,
+                0,
+                [-20.0, 20.0],
+                rect,
+                [true; 2],
+                OversizedSide::TryMinimum { scale: 0.0, retry_empty: false },
+                (-2.0, 1.0, Point::ORIGIN),
+            ),
+            None
+        );
     }
 
     #[test]
-    fn unlinked_drawn_fit_keeps_its_scale_on_a_whole_copy_plateau() {
+    fn unlinked_drawn_fit_returns_to_unchanged_scale_on_a_whole_copy_plateau() {
         let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
         let start = (0.05, 1.0, Point::ORIGIN);
         let measure = |_, _| Some(copy);
@@ -1495,7 +1564,7 @@ mod tests {
             start,
         )
         .unwrap();
-        assert!(sx > 0.01, "the fit kept scale {sx}");
+        assert_eq!(sx, 1.0);
     }
 
     #[test]

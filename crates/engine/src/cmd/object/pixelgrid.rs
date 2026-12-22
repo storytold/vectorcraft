@@ -91,11 +91,28 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     aligned_within(n, &mut vec![], &mut found);
     let mut snapped = false;
     for at in found {
+        // The source art of a Repeat scales whole, so a snap in it does too.
+        let repeater_extent = sc.repeater_extent && !in_repeat_source(n, &at);
         if let Some(a) = node_at(n, &at) {
-            snapped |= snap_object_in(a, sc, frame);
+            snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
         }
     }
     snapped
+}
+
+/// Whether `steps` from `n` go into the source art of a Repeat.
+fn in_repeat_source(n: &Node, steps: &[Step]) -> bool {
+    let mut cur = n;
+    for step in steps {
+        let next = match step {
+            Step::Child(_) if matches!(cur.kind, NodeKind::Repeat(_)) => return true,
+            Step::Child(i) => cur.children().and_then(|children| children.get(*i)),
+            Step::Mask => cur.extras().mask.as_ref().map(|mask| &mask.art),
+        };
+        let Some(next) = next else { return false };
+        cur = next;
+    }
+    false
 }
 
 /// The move on the canvas of art that `frame` draws when its stored art moves by `m`.
@@ -107,6 +124,8 @@ fn framed(frame: Affine, m: Affine) -> Affine {
 fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
     if frame == Affine::IDENTITY || !sc.patterns {
         n.transform(m, sc);
+    } else if sc.repeater_extent {
+        n.transform(m, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
         n.transform(m, Scaling { patterns: false, ..sc });
         vectorcraft_doc::pattern::transform_patterns_only(n, framed(frame, m));
@@ -714,7 +733,8 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling, frame: Affine) -> bool 
     if xf == Affine::IDENTITY {
         return false;
     }
-    transform_framed(n, xf, Scaling { keep_corners: true, patterns: sc.patterns, ..Scaling::default() }, frame);
+    let snap = Scaling { keep_corners: true, patterns: sc.patterns, repeater_extent: sc.repeater_extent, ..Scaling::default() };
+    transform_framed(n, xf, snap, frame);
     true
 }
 

@@ -687,7 +687,8 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
+    let extent_check = super::object::RepeaterExtentCheck::default();
+    let edit = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // The document before the transform, copies included, for the Repeater layout check below.
         let before_extent = (objects && sc.repeater_extent && scales_change).then(|| vectorcraft_doc::Document::clone(d));
@@ -731,9 +732,10 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let refl = Affine::scale_non_uniform(if rx { -1.0 } else { 1.0 }, if ry { -1.0 } else { 1.0 });
             let scale = Affine::rotate(-k_rot.to_radians()) * refl * Affine::scale_non_uniform(k_sh.unwrap_or(1.0), k_sv.unwrap_or(1.0));
             let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
+            let sc = Scaling { repeater_extent: sc.repeater_extent && super::object::can_resize_repeater_extent(m), ..sc };
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
-                if before_extent.is_some() && super::object::can_resize_repeater_extent(m) {
+                if before_extent.is_some() && sc.repeater_extent {
                     extent_targets.push(*id);
                 }
                 if objects && !copy {
@@ -744,11 +746,12 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 super::object::keep_compound_aligned(d, *id, sc);
             }
         }
-        if let Some(before) = &before_extent {
-            super::object::check_repeater_extent(d, before, &extent_targets, label)?;
+        if let Some(before) = before_extent {
+            extent_check.record(before, extent_targets);
         }
         Ok(targets)
-    })?;
+    };
+    let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut params = p.clone();

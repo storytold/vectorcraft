@@ -10899,17 +10899,18 @@ stretch scales along two perpendicular axes, the page's or a turned bounding box
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch that would take such a
-Repeater past the layout work limit is refused and changes nothing. Turns, skews and reflections
-transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
+Repeater past the layout work limit, or leave its boundary no usable area, is refused and changes nothing. Turns,
+skews and reflections transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
 `artboard.setProps {scaleArt}` and the arrange commands that resize art. With `objects: false` no boundary resizes,
 so `repeaterExtent` does not apply. The journal and Transform Again keep
 `repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
 off, the drawn size changes as whole copies come and go. When a smaller boundary still draws the same oversized
 box, `object.setBounds` doubles the boundary scale up to the original size. It keeps a larger sample only if
 both it and the next sample draw the same width and height. If the original size matches, it keeps that size.
-If the chosen layout exceeds the work limit, it keeps the initial fit.
-Transform Each's Absolute sizes apply one resize ratio per axis per object
-and can leave a drawn size that differs from the one asked for.
+A proportional resize checks the larger boundary against the layout work limit once, and another resize checks each
+axis in turn. A larger boundary past the limit is not used, and the fit found before that check stays. Transform
+Each's Absolute sizes apply one resize ratio per axis per object and can leave a drawn size that differs from the
+one asked for.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.

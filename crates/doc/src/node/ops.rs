@@ -867,7 +867,7 @@ impl Node {
             self.appearance.transform_svg_filters(a);
         }
         if sc.patterns {
-            crate::pattern::transform_pattern_paints(self, a);
+            crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
         }
         match &mut self.kind {
             NodeKind::Path { path, live, .. } => {

@@ -583,17 +583,19 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, bool)> {
-        self.revealing(|s| {
-            s.edit_unwatched(
-                label,
-                None,
-                None,
-                effect,
-                |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
-            )
-        })
-        .map(|(value, _, snapped)| (value, snapped))
+        self.edit_reporting_snap_validated(label, effect, f, |_| Ok(()))
+    }
+
+    /// Report refreshed snapping and validate the edit before it enters history.
+    pub(crate) fn edit_reporting_snap_validated<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<(T, bool)> {
+        self.revealing(|s| s.edit_unwatched(label, None, None, effect, |d, sel, _| f(d, sel), EditChecks { unselected: |_: &T| None, validate }))
+            .map(|(value, _, snapped)| (value, snapped))
     }
 
     /// Create meshes and use the same conversion settings for Global Edit peers.
@@ -634,6 +636,16 @@ impl Session {
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
     ) -> Result<T> {
+        self.edit_with_mesh_transforms_validated(label, f, |_| Ok(()))
+    }
+
+    /// Record whole-object transforms and validate the refreshed document.
+    pub(crate) fn edit_with_mesh_transforms_validated<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<T> {
         let transforms = RefCell::new(BTreeMap::new());
         let track = self.doc()?.global_edit.is_some();
         let transform = |doc: &Document, id| {
@@ -643,13 +655,19 @@ impl Session {
             }
             doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
         };
-        self.edit_with_mesh_effect(label, MeshEffect::RecordedTransforms(&transform), |d, sel| {
-            f(d, sel, &mut |id, xf, scaling| {
-                if track {
-                    transforms.borrow_mut().insert(id, (xf, scaling));
-                }
-            })
-        })
+        self.edit_reporting_snap_validated(
+            label,
+            MeshEffect::RecordedTransforms(&transform),
+            |d, sel| {
+                f(d, sel, &mut |id, xf, scaling| {
+                    if track {
+                        transforms.borrow_mut().insert(id, (xf, scaling));
+                    }
+                })
+            },
+            validate,
+        )
+        .map(|(value, _)| value)
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
