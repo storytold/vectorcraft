@@ -1465,6 +1465,27 @@ fn pattern_transform_moves_the_tiles_in_linked_masks() {
     }
 }
 
+/// `object.transform` of an object listed twice in `ids` moves it, or with `objects` off its tiles,
+/// once, as a fill and on characters.
+#[test]
+fn an_object_listed_twice_transforms_its_tiles_once() {
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let big = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [big.0], "swatch": "Dots"})).unwrap();
+    let m = Affine::translate((5.0, 7.0));
+    let ids = json!([text.0, big.0, text.0, big.0]);
+    let (type_before, big_before) = (node(&s, text), node(&s, big));
+    let r = s.execute("object.transform", &json!({"ids": ids, "matrix": m.as_coeffs(), "objects": false, "patterns": true})).unwrap();
+    assert_eq!(r["ids"], json!([text.0, big.0]));
+    assert_only_tiles_moved(&node(&s, text), &type_before, m, "on characters");
+    assert_eq!(fill_tiles(&node(&s, big)), m * fill_tiles(&big_before), "the fill's tiles");
+    assert_eq!(node(&s, big).geometric_bounds(), big_before.geometric_bounds(), "the object stays");
+    s.execute("object.transform", &json!({"ids": ids, "matrix": m.as_coeffs(), "patterns": true})).unwrap();
+    assert_eq!(node(&s, big).geometric_bounds(), Some(Rect::new(105.0, 107.0, 155.0, 157.0)), "the object moves once");
+}
+
 /// A script's `translate` with only its pattern arguments on moves the tiles in the art of a linked
 /// opacity mask of an object without a pattern of its own.
 #[test]
