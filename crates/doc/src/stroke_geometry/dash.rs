@@ -7,8 +7,8 @@
 //! whole number of periods, stretched or squeezed to fit, starting and ending in the middle of the
 //! first dash, so a dash is centred on every corner and on both ends of an open path.
 
+use crate::{Dash, LineCap};
 use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
-use vectorcraft_doc::{Dash, LineCap};
 
 use super::{ARCLEN_ACCURACY, kink, push_seg, segments, subpaths, tangent};
 
@@ -20,7 +20,7 @@ const MAX_DASHES: f64 = 200_000.0;
 const MAX_STEPS: f64 = 20_000_000.0;
 /// A pattern whose longest entry is shorter than this can't advance along the path (each entry
 /// ends within the generator's tolerance of where it starts), so it draws the line solid.
-pub(crate) const MIN_ENTRY: f64 = 1e-6;
+pub const MIN_ENTRY: f64 = 1e-6;
 /// A run between corners shorter than this keeps the pattern's own lengths (too short to fit).
 const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
