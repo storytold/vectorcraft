@@ -23520,6 +23520,13 @@ Commands:
 - `addon.pathtools.shape.convert {ids?}` makes the selected plain closed paths that are rectangles, ellipses or
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
+- `addon.pathtools.shape.reverseSlice {ids?}` swaps `sliceStart` and `sliceEnd` of each selected parametric shape that
+  is cut as a slice, so it keeps the part the slice left out, as one undo step. Other objects are skipped; with no
+  sliced shape among them the command is refused. → `{ids}` (those reversed).
+- `addon.pathtools.shape.duplicateReverseSlice {ids?}` copies each selected parametric shape that is cut as a slice
+  directly above itself and swaps the copy's `sliceStart` and `sliceEnd`, so the shape and its copy make up the whole
+  shape. The copies are selected, as one undo step. Other objects are skipped; with no sliced shape among them the
+  command is refused. → `{ids}` (the copies).
 - `addon.pathtools.commonTangents {tangents?, centerline?, connect?, curved?, radius?, gap?, reach?, keepOriginals?, ids?}` adds the common tangent lines of two convex closed
   paths (`ids`, or the two selected objects) as separate open paths: lines that touch both paths without crossing into
   either. `tangents`: `external` (both paths on the same side of the line), `internal` (lines that run between them)
