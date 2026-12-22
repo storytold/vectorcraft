@@ -435,6 +435,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
     ),
     (
+        "hideStatusBarSnapping",
+        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "hidePropertiesSnapOptions",
+        "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
+    ),
+    (
         "swatchGroupFolders",
         "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
     ),

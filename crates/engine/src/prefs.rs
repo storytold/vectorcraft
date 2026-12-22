@@ -411,6 +411,12 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
+    /// panel leaves out the Snap Options section it shows with nothing selected.
+    pub hide_properties_snap_options: bool,
     /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
@@ -996,6 +1002,8 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            hide_status_bar_snapping: false,
+            hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,

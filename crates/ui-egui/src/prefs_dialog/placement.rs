@@ -269,6 +269,8 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "uiToolIcons",
                     "__taskBar",
                     "taskBarPaintPopover",
+                    "hideStatusBarSnapping",
+                    "hidePropertiesSnapOptions",
                     "swatchGroupFolders",
                 ],
             ),

@@ -22,6 +22,21 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
 }
 
+/// The two settings that hide snapping controls are off in new and older saved preferences. Each is set on its own,
+/// and saved preferences keep it.
+#[test]
+fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
+    let (bar, properties) = ("hideStatusBarSnapping", "hidePropertiesSnapOptions");
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!((&legacy.to_json()[bar], &legacy.to_json()[properties]), (&json!(false), &json!(false)));
+    for (on, off) in [(bar, properties), (properties, bar)] {
+        let mut s = Session::new();
+        set_pref(&mut s, on, json!(true));
+        let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+        assert_eq!((&saved.to_json()[on], &saved.to_json()[off]), (&json!(true), &json!(false)), "only {on} is saved as on");
+    }
+}
+
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();
