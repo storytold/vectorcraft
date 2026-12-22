@@ -331,6 +331,54 @@ entries. They measure current catalog coverage. Matching the corresponding
 reference workflows and validating their interactions and output requires a
 separate assessment.
 
+### Release-candidate behavior review (0.28.0 RC20, 2026-12-22)
+
+[VectorCraft 0.28.0 RC20](https://github.com/blamejs/next.vectorcraft.cloud/releases/tag/v0.28.0-rc.20)
+exposes **1,772 built-in command entries**. The effect catalog reports 134
+entries, of which 63 carry its runtime raster flag. This flag counts a different
+property from the 56 pixel-classified definitions in the source inventory above.
+These inventories measure availability. The following representative workflows
+record behavior observed in the candidate, independently of newer changes on main
+and pending pull requests.
+
+Twenty-one of the 23 feature-area rows below have at least one observed
+command or output result. Two rows have no runtime sample. The coverage is
+uneven across areas and does not establish a comparative depth score.
+
+| Feature area | Observed behavior in RC20 | Coverage still required |
+|---|---|---|
+| Selection, transform and align | Moving a rectangle 40 pt right and 10 pt up preserves its 100 × 60 pt size and places it at (50, 10). | Selection hits, modifiers, align and distribute interactions. |
+| Drawing tools | Polygon and Star accept edge lengths of 30 and 24 pt respectively, with the expected six and ten edges. A cubic path translates with all points preserved. | Pen handle gestures, freehand drawing, Shaper and tool modifiers. |
+| Path operations | Unite combines overlapping rectangles into one 120 × 60 pt outline. Joining open paths retains the first path and its paint. | Shape Builder, Live Paint, complex Pathfinder inputs and native gestures. |
+| Color, swatches, gradients, patterns and mesh | A linear fill retains three gradient stops and the specified gradient vector. | Color management, patterns, mesh and Recolor Artwork. |
+| Strokes, brushes and width profiles | Variable width retains the requested asymmetric factors on a 4 pt stroke and its closed-path start. Outline export succeeds. | Brush behavior, stroke caps and joins, Width tool gestures and complex paths. |
+| Appearance, transparency, graphic styles and masks | A named style captures a blue fill and applies it to a second rectangle. Both exported SVG rectangles have the same fill. | Mixed appearance stacks, transparency, masking and Properties interactions. |
+| Type core | A text object changes from 18 to 24 pt, with its bounds increasing in proportion. The SVG preserves the text, size, underline and chosen fill. | Shaping, bidirectional text, threaded stories and native text interactions. |
+| Advanced type | English spelling flags a misspelled word and accepts its correction. Arial exposes populated glyph categories and two alternates for a selected letter. Applying an alternate preserves the text, undo restores the default, and redo and reopen retain the choice. Ruby text, vertical orientation and custom Kinsoku settings persist through native reopen with identical PNG output. | Native Glyphs, spelling and East Asian controls, visual CJK typography, font variation and broader language coverage. |
+| Symbols, blends, envelopes, Repeat and perspective | A static symbol has two placed instances and retains its centered registration. A two-object blend reports four specified steps and page orientation. | The combined Blend dialog, symbol marks, envelope editing, Repeat, and perspective interactions. |
+| Image Trace, graphs and image tools | A column graph accepts new data on the existing object and exports SVG. A three-color trace ignoring white yields two colored paths with eight anchors. Expand retains two paths and Release restores the source image. | Graph geometry, labels, advanced tracing, and image fidelity. |
+| Live vector effects | Arc Warp can be applied and removed from a rectangle. Its effect entry exists until removal. | Effect settings, appearance-stack ordering and visual fidelity. |
+| 3D and Materials | Extrude & Bevel can be added as a visible live effect. | Render geometry, materials, lighting, ray tracing and Turntable. |
+| Raster effects | Gaussian Blur can be applied and removed from a rectangle. Its effect entry exists until removal. | Pixel output, parameter ranges, resolution-dependent behavior and the Effect Gallery. |
+| Layers, artboards and document setup | A nested layer retains its ellipse and the default layer retains its rectangle. Two different-size artboards retain their names and positions. | Layer selection, isolation, artboard interactions and document setup combinations. |
+| View and navigation | Draw Behind places the new ellipse behind the existing rectangle; Draw Normal places the next rectangle on top. SVG paint order matches this order. | Native zoom, pan, fit, display modes, and navigation interaction fidelity. |
+| File formats | A simple SVG rectangle retains its coordinates and size through import and re-export. Native reopen preserves the sample's object order; PDF and PNG export succeed. | Real-file corpus, editable PDF and AI fidelity, color and round-trip appearance. |
+| Guides, grids, smart guides, snapping and rulers | A vertical guide created at 72 pt is listed at 72 pt. | Interactive rulers, guide edits, snapping thresholds and grid display. |
+| Export for Screens, Asset Export, slices and Save for Web | A 120 × 80 pt sample exports to native, SVG, PDF and PNG. The PNG is 120 × 80 pixels. | Multiple assets, preset and scale combinations, slices and Save for Web interactions. |
+| Print, color management and separations | Turning on Separations Preview for Cyan alone reports just that plate visible and single-plate ink color enabled. | Visual ink color, proofing, overprint, flattening and printer output. |
+| Automation | A sequence of document edits and exports completes successfully. | Actions recording and playback, Variables data sets, and batch interaction workflows. |
+| User interface chrome | No native panel interaction assessment in this candidate pass. | Panels, menus, workspaces, accessibility and preferences. |
+| Libraries, Links and Package | A symbol library saved from one document opens in another. Its placed symbol retains the static type and original registration. | Linked resources, packaging, panel interactions and libraries containing complex resources. |
+| Generative AI | No generation workflow measured in this candidate pass. | Shared provider capabilities and verified generation workflows. |
+
+The corresponding product workflows for [symbol creation and placement](https://helpx.adobe.com/in/illustrator/desktop/manage-objects/traces-mockups-symbols/create-and-place-symbols.html),
+[graph creation](https://helpx.adobe.com/in/illustrator/desktop/automate-visualize-data/visualize-data/create-graphs.html),
+and [editable effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)
+provide useful behavioral expectations. These sample results establish individual
+command and output behavior. The weighted depth, interaction-fidelity and
+readiness estimates below retain their historical assessment date until the
+remaining workflows receive comparable coverage.
+
 ### Other changes now on main
 
 - The object context menu includes Expand and Expand Appearance
