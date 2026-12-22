@@ -1228,7 +1228,9 @@ server then writes nothing itself: `screenshot {path}` asks the app to write the
 
 The checks hold for every thread of the server process. A path is checked, then opened: another program
 that swaps a link in between can still win that race, so the roots keep an agent to the files it was
-given rather than guarding against other software on the computer.
+given rather than guarding against other software on the computer. `text.findFontFiles` and
+`text.addFontFiles` open each font file once, refuse a link or named pipe put at its path, and read the
+open file. On Linux, macOS and Windows they first check that file's real path against the read roots.
 
 ## Protocol
 
@@ -22114,6 +22116,10 @@ scans the fonts again, and type set in them redraws. It copies only regular `.tt
 and `.woff2` files and suitcase fonts (with their resource fork), at most 256 MB a file and 1 GB in all, and lists any
 other file in `skipped`. It never replaces a file: the names `Name.otf`, `Name 2.otf` up to `Name 99.otf` are tried in
 turn until one is free, which gets the copy, or is a file with the same contents, which is kept (`kept`).
+A link or a named pipe in a file's place is skipped. With automation read roots, the command fails and copies nothing
+when a path leads outside them as it starts, and it skips a file that is outside them once it is open, for example
+because its folder was replaced by a link while the command ran (on Linux, macOS and Windows). Once a file, and a
+suitcase font's resource fork, are open and checked, a folder replaced later does not change what is copied.
 Copy only fonts you own or are licensed to install. `command.batch` returns before a search ends; later requests over MCP or the control channel poll
 `text.findFontFiles {}`. `vectorcraft-cli run` stops the search when its last step ends. The web build has no Fonts
 folder and no folder search.

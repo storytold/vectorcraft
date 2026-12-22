@@ -71,6 +71,7 @@ mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
 mod opacitymask;
+pub(crate) mod openfont;
 mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
