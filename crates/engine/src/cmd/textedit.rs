@@ -3,6 +3,7 @@
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontFace, edit};
@@ -1237,12 +1238,22 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
     let is_composite = |(st, carried): RunFont<'_>| carried.is_none() && st.file_font_id.is_none() && db.composite_font(&st.font_family).is_some();
     let mut keep: Vec<(usize, usize, RunFont<'_>)> = vec![];
     for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
+        let earlier = text.get(..text.len() - rest.len()).unwrap_or_default();
         let (cluster, after) = rest.split_at(len.min(rest.len()));
         rest = after;
         let Some(&(cluster_at, first, first_old, first_new)) = cluster.first() else { continue };
         if cluster.iter().all(|(_, c, old, new)| c.is_whitespace() || c.is_control() || same_face(*old, *new)) {
             continue;
         }
+        // A mark changed on its own joins its letter again when its old font makes their styles
+        // equal, and the letter then chooses the part of a composite font.
+        let letter = (is_combining_mark(first) && is_composite(first_old)).then(|| {
+            let mut restored = first_new.0.clone();
+            restore_font(&mut restored, first_old.0);
+            let mut joined = earlier.iter().rev().take_while(|(.., old, new)| std::ptr::eq(old.0, first_old.0) && *new.0 == restored);
+            joined.find(|(_, c, ..)| !is_combining_mark(*c)).map(|(_, c, ..)| *c)
+        });
+        let old_first = letter.flatten().unwrap_or(first);
         // Both fonts are checked for the characters drawn after the change: the digit of the
         // numeral system, and the capitals in All Caps and Small Caps.
         let drawn = |piece: &[(usize, char, RunFont<'_>, RunFont<'_>)]| -> Vec<char> {
@@ -1254,9 +1265,9 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
         // A composite font can select a different part at the start of each run.
         let can_join = |first: RunFont<'_>, font: RunFont<'_>| std::ptr::eq(first.0, font.0) || (same_font(first, font) && !is_composite(font));
         let keep_together = cluster.iter().all(|(_, _, old, new)| can_join(first_old, *old) && can_join(first_new, *new))
-            && covers(first_old, first, &drawn(cluster)) == Some(true);
+            && covers(first_old, old_first, &drawn(cluster)) == Some(true);
         // Composite layout splits each run into graphemes independently.
-        let (mut old_start, mut new_start) = ((first_old.0, first, cluster_at), (first_new.0, first));
+        let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
         for piece in cluster.chunks(if keep_together { len.max(1) } else { 1 }) {
             let ([(at, c, old, new), ..], [.., (last_at, last, ..)]) = (piece, piece) else { continue };
             if !std::ptr::eq(old_start.0, old.0) {
@@ -1283,16 +1294,19 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
     }
     let kept = keep.iter().map(|(a, b, _)| (*a, *b)).collect();
     for (a, b, (old, _)) in keep {
-        edit::style_range(runs, a, b, |st| {
-            st.font_family.clone_from(&old.font_family);
-            st.font_style.clone_from(&old.font_style);
-            st.file_font_id = old.file_font_id;
-            st.font_version.clone_from(&old.font_version);
-            st.font_postscript.clone_from(&old.font_postscript);
-            st.font_axes.clone_from(&old.font_axes);
-        });
+        edit::style_range(runs, a, b, |st| restore_font(st, old));
     }
     kept
+}
+
+/// Gives `st` the font of `old`, and keeps the rest of its style.
+fn restore_font(st: &mut CharStyle, old: &CharStyle) {
+    st.font_family.clone_from(&old.font_family);
+    st.font_style.clone_from(&old.font_style);
+    st.file_font_id = old.file_font_id;
+    st.font_version.clone_from(&old.font_version);
+    st.font_postscript.clone_from(&old.font_postscript);
+    st.font_axes.clone_from(&old.font_axes);
 }
 
 /// The runs of `runs` from byte `a` to `b`, leaving out the ranges `kept` (in order) that Missing

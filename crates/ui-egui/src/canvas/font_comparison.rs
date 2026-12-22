@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{Metrics, Proposal, Sense};
+use craft::color_ui::display::DisplayTransform;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::Button;
 use craft::ui::canvas::{CanvasSpace, ViewCommands, ViewRequest};
@@ -47,6 +48,7 @@ use vectorcraft_text::FontDb;
 use vectorcraft_tools::{Mods, ToolKey};
 
 use crate::VectorcraftApp;
+use crate::display_profile::{Backdrop, DisplayProfile, color32, convert_over};
 
 /// The longest side of a copy's picture, in pixels: a copy larger than this on the screen is scaled up.
 const MAX_PICTURE: u32 = 2048;
@@ -319,6 +321,9 @@ struct Pictures<'a> {
     linear: Affine,
     cms: Arc<Cms>,
     trim: u64,
+    /// The conversion into the monitor's profile the canvas draws through, and its key.
+    display: Option<Arc<DisplayTransform>>,
+    display_key: u64,
 }
 
 impl<'a> Pictures<'a> {
@@ -330,7 +335,16 @@ impl<'a> Pictures<'a> {
             linear: Affine::new([a, b, c, d, 0.0, 0.0]),
             cms: vectorcraft_color::cms::for_document(profiles.rgb.as_deref(), profiles.cmyk.as_deref()),
             trim: trim_key(),
+            display: None,
+            display_key: 0,
         }
+    }
+
+    /// Converts the pictures as the canvas converts the art.
+    fn shown_through(mut self, profile: &DisplayProfile, enabled: bool) -> Self {
+        self.display = profile.transform(enabled);
+        self.display_key = profile.key(enabled);
+        self
     }
 
     /// The box of copy `i` as the view shows it, about the document's origin; `None` when it paints
@@ -352,17 +366,18 @@ impl<'a> Pictures<'a> {
 }
 
 impl ThumbSource<PictureKey> for Pictures<'_> {
-    /// A copy never changes: its picture does with the view, the color settings, stroke trimming and
-    /// the text layout inputs.
+    /// A copy never changes: its picture does with the view, the color settings, the monitor's profile,
+    /// stroke trimming and the text layout inputs.
     fn revision(&self, _: &PictureKey, _: &ThumbRequest) -> Revision {
         let view = self.linear.as_coeffs().map(f64::to_bits);
-        Revision::of(&(view, vectorcraft_render::color_settings_key(&self.cms), self.trim, vectorcraft_text::layout_inputs()))
+        let color = (vectorcraft_render::color_settings_key(&self.cms), self.display_key);
+        Revision::of(&(view, color, self.trim, vectorcraft_text::layout_inputs()))
     }
 
     fn render(&self, key: &PictureKey, request: &ThumbRequest) -> ThumbRender {
         let (Some(shown), Some(copy)) = (self.shown_box(key.copy), self.comparison.copies.get(key.copy)) else { return ThumbRender::Blank };
         let (side, linear, cms, trim) = (request.side, self.linear, self.cms.clone(), self.trim & 1 != 0);
-        let (doc, node) = (self.comparison.doc.clone(), copy.node.clone());
+        let (doc, node, display) = (self.comparison.doc.clone(), copy.node.clone(), self.display.clone());
         let canceled = tl!("Canceled");
         let failed = tl!("The text could not be drawn in this font");
         #[cfg(test)]
@@ -378,7 +393,10 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
             let _fonts = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
             let draw = || draw_copy(&doc, &node, shown, linear, side);
             let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
-            let picture = picture.ok_or_else(|| LoadFailure::Message(failed.to_owned()))?;
+            let mut picture = picture.ok_or_else(|| LoadFailure::Message(failed.to_owned()))?;
+            let (width, paper) = (picture.width, paper(&node));
+            let paper = Backdrop { everywhere: Some([paper.r(), paper.g(), paper.b()]), artboards: Vec::new(), grid: None };
+            convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut picture.pixels), width, Affine::IDENTITY, Some((&paper, 1.0)));
             Ok(LoadedPicture::Image(super::color_image_owned(picture)))
         }))
     }
@@ -391,7 +409,8 @@ fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, s
         static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
     }
     let scale = f64::from(side) / shown.width().max(shown.height());
-    let pixels = |length: f64| (length * scale).round().clamp(1.0, f64::from(u16::MAX)) as u16;
+    // Rounded up, so that no ink at the far edge is cut off; the longest side can come out a hair over `side`.
+    let pixels = |length: f64| (length * scale - 1e-6).ceil().clamp(1.0, f64::from(u16::MAX)) as u16;
     let view = Affine::scale(scale) * Affine::translate((-shown.x0, -shown.y0)) * linear;
     RENDERER.with(|r| r.borrow_mut().render_node_words(doc, node, pixels(shown.width()), pixels(shown.height()), view))
 }
@@ -648,6 +667,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
         let message = crate::i18n::fmt(tl!("Setting the text in font {n} of {total}…"), &[("n", &n), ("total", &total)]);
         (original_box(&comparison, space), None, message)
     };
+    // A press while the pictures are drawn again, the pass that starts it included, is the user's own
+    // move of the focus.
+    if comparison.focus_due && ui.input(|i| i.pointer.any_pressed()) {
+        comparison.restore_focus = None;
+    }
     let act = bar(app, ui, space, over, &message).then_some(Act::Cancel).or(picked);
     let font = match act {
         Some(Act::Keep(i)) => comparison.comparison.fonts.get(i).cloned(),
@@ -694,7 +718,7 @@ fn copies(
     let ctx = ui.ctx().clone();
     let original = original_box(comparison, space);
     let store = pictures(&ctx);
-    let source = Pictures::new(comparison, space.view.affine());
+    let source = Pictures::new(comparison, space.view.affine()).shown_through(&app.display_profile, app.session.prefs.monitor_profile_display);
     let failure = tl!("The text could not be drawn in this font");
     let shown: Vec<(String, Option<String>, TextureState)> = comparison
         .comparison
@@ -717,7 +741,8 @@ fn copies(
         .zip(&comparison.copies)
         .enumerate()
         .map(|(i, ((name, note, picture), copy))| {
-            let (note, picture, size, paper) = (note.as_deref(), picture.clone(), source.size(i), paper(&copy.node));
+            let paper = color32(source.display.as_deref(), paper(&copy.node));
+            let (note, picture, size) = (note.as_deref(), picture.clone(), source.size(i));
             let empty = matches!(picture, TextureState::Empty).then(|| tl!("This frame shows no text in this font"));
             let notes = [empty, note];
             let card = FontCopy { common: Common::new(), name, notes, pictures: &store, picture, size, paper, kept: false };
@@ -742,11 +767,8 @@ fn copies(
     let places = place(original, artboard.map(|a| Rect::from_points(&space.view.quad(a.rect))), &sizes, gap);
     let card_bounds = places.iter().copied().fold(Rect::NOTHING, Rect::union);
     let around = original.union(card_bounds);
-    // Showing a disabled card can drop its focus.
-    let focused = ctx.memory(|m| m.focused());
-    if focused.is_some() && focused != comparison.restore_focus {
-        comparison.restore_focus = None;
-    }
+    // The canvas holds egui's focus for the cards in it, so the focus runtime is asked which one has it.
+    let mut on_card = false;
     let mut act = None;
     let mut first = None;
     let mut preferred = None;
@@ -762,7 +784,8 @@ fn copies(
         }
         let out = card.show_at(ui, rect);
         let id = out.response.id;
-        if focused == Some(id) || out.response.has_focus() {
+        if focus::has(&ctx, id) {
+            on_card = true;
             comparison.restore_focus = Some(id);
         }
         if ready {
@@ -774,6 +797,12 @@ fn copies(
         if out.kept {
             act = Some(Act::Keep(i));
         }
+    }
+    // A card that is disabled or gone while it is drawn again hands its focus to the canvas; any other
+    // move of the focus is the user's.
+    if !on_card && focus::has_any(&ctx) && !(comparison.focus_due && focus::document_focused(&ctx)) {
+        comparison.restore_focus = None;
+        preferred = None;
     }
     comparison.focus_due |= loading;
     let outcome = (!loading).then_some(match (first, failed) {
@@ -823,7 +852,8 @@ fn settle_focus(ui: &Ui, comparison: &mut FontComparison, card: Option<Id>) {
     }
     let opening = if comparison.focused { None } else { comparison.opening_focus };
     let wanted = card.filter(|_| !comparison.focused || comparison.restore_focus.is_some());
-    if current.is_some() && current != opening {
+    let handed_back = comparison.restore_focus.is_some() && focus::document_focused(ctx);
+    if current.is_some() && current != opening && !handed_back {
         comparison.focused = true;
     } else if let Some(card) = wanted {
         if !focus::request(ctx, FocusTarget::Id(card)) {

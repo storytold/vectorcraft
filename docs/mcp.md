@@ -21828,8 +21828,8 @@ other `limit` with `` `limit` must be a whole number from 1 to 100000 ``.
 
 `text.compareFonts {id?, fonts: [{font, style?}]}` tells how one text object comes out in 2 to 6 fonts, without
 changing the document. It returns `{id, fonts: [{font, style?, bounds, missing}]}`. `bounds` is a box that holds all
-the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` when it has
-no paint or draws no glyphs). `missing` lists characters the font has no glyph for, excluding whitespace and controls.
+the frame named by `id` paints before its opacity mask, and can take in letters without paint (`null` only when
+nothing of it is drawn). `missing` lists characters the font has no glyph for, excluding whitespace and controls.
 `id` defaults to the one selected object. With `style` every character takes that style; without it each character keeps
 its own style, or the closest one the family has. A run that already draws with the chosen face keeps its stored font
 name, its variation axes and its font version, unless its own family is missing or `style` replaces a style its family
@@ -21842,7 +21842,8 @@ takes the font in all its frames. Both commands fail when the object is not a te
 of its thread holds text, when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is
 new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable, or
 when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the copies beside the text
-on the canvas until one is clicked or the comparison is canceled, and without parameters it opens Type › Compare Fonts….
+on the canvas until one is clicked, or kept with Enter while it has the focus, or the comparison is canceled. Without
+parameters it opens Type › Compare Fonts….
 
 ```json
 {"name":"run_command","arguments":{"command":"text.fontList","params":{}}}

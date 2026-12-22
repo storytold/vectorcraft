@@ -116,15 +116,15 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(json!({"dialog": CMD}))
 }
 
-/// Adds the first family of `offered` that `v` does not hold, or, once it holds them all, their first
-/// style it does not hold.
+/// Adds the first family of `offered` still available that `v` does not hold, or, once it holds them
+/// all, their first style it does not hold.
 fn add_font(v: &mut CompareValues, offered: &[String]) {
     let added = next_font(v, offered);
     v.fonts.extend(added);
 }
 
 fn next_font(v: &CompareValues, offered: &[String]) -> Option<FontChoice> {
-    let family = offered.iter().find(|f| v.fonts.iter().all(|held| held.font != **f));
+    let family = offered.iter().find(|f| v.fonts.iter().all(|held| held.font != **f) && FontDb::global().has_family(f));
     match family {
         Some(font) => Some(FontChoice { font: font.clone(), style: None }),
         None => offered

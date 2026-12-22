@@ -507,6 +507,23 @@ fn missing_characters_are_listed_with_protection_on_or_off() {
                 let kept = super::super::textedit::protect_missing_glyphs(&before, &mut after);
                 assert_eq!(kept, [(base.len_utf8(), marked.len())]);
                 assert_eq!(after.runs[1].style.font_family, MARK_MIX);
+
+                // A mark changed on its own joins its letter again, and takes the letter's part.
+                let old = TextObject::point(Point::ZERO, &marked, style(MIX));
+                let mut after = old.clone();
+                vectorcraft_text::edit::style_range(&mut after.runs, base.len_utf8(), marked.len(), |st| st.font_family = SHORT.into());
+                assert_eq!(after.runs.len(), 2);
+                let kept = super::super::textedit::protect_missing_glyphs(&old, &mut after);
+                assert_eq!(kept, [(base.len_utf8(), marked.len())]);
+                assert_eq!(after.runs, old.runs);
+
+                // With another size it stays a run of its own, and the old font would draw it with the Roman part.
+                let mut after = old.clone();
+                vectorcraft_text::edit::style_range(&mut after.runs, base.len_utf8(), marked.len(), |st| {
+                    st.font_family = SHORT.into();
+                    st.size += 1.0;
+                });
+                assert!(super::super::textedit::protect_missing_glyphs(&old, &mut after).is_empty());
             }
         }
     }

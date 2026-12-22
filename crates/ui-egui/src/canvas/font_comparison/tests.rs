@@ -2,7 +2,7 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use craft::ui::testing::Fixture;
-use craft::ui::testing::focus::AccessActionKind;
+use craft::ui::testing::focus::{AccessActionKind, primary_button};
 use egui::{Key, Modifiers};
 use vectorcraft_engine::Session;
 use vectorcraft_text::test_fonts::{SteadyFonts, steady_fonts};
@@ -240,6 +240,29 @@ fn zoom_and_input_changes_restore_focus_to_the_second_card() {
     assert_eq!(window.fx.tree().focused_key(), card.node);
     window.key(Key::Enter);
     assert_eq!(style(&window.app(), id).0, "JetBrains Mono");
+}
+
+/// A press on the canvas in the frame that starts drawing the pictures again keeps the focus off the card.
+#[test]
+fn a_press_as_the_zoom_changes_drops_the_card_focus() {
+    let (app, _) = app("Compare");
+    let mut window = Window::comparing(app, two());
+    let card = window.fx.by_label("JetBrains Mono").unwrap();
+    window.fx.access(AccessActionKind::Focus, &card);
+    assert_eq!(window.fx.tree().focused_key(), card.node);
+    let store = pictures(window.fx.ctx());
+    store.hold(true);
+    window.app().view_mut().unwrap().zoom *= 1.25;
+    let blank = card.rect.center_bottom() + vec2(0.0, 80.0);
+    window.fx.frame(vec![primary_button(blank, true)]);
+    window.fx.frame(vec![primary_button(blank, false)]);
+    window.settle();
+    assert!(window.comparing_now());
+    assert!(window.fx.tree().is_disabled_key(card.node));
+    store.hold(false);
+    window.settle();
+    assert!(!window.fx.tree().is_disabled_key(card.node));
+    assert_ne!(window.fx.tree().focused_key(), card.node);
 }
 
 #[test]
@@ -569,6 +592,41 @@ fn a_pan_keeps_the_pictures() {
     assert_eq!(revision(Affine::translate((40.0, 7.0))), still);
     assert_ne!(revision(Affine::scale(2.0)), still);
     assert_ne!(revision(Affine::rotate(0.5)), still);
+}
+
+/// The pictures are converted into the monitor's profile as the canvas is.
+#[test]
+fn the_pictures_follow_the_monitor_profile() {
+    // A round letter has edge pixels of every coverage.
+    let (mut app, _) = app("O");
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let mut comparison = FontComparison::new(&app, &json!({"fonts": two()})).unwrap();
+    assert!(comparison.set_next());
+    let key = PictureKey { serial: comparison.serial, copy: 0 };
+    let request = ThumbRequest::exact(64.0, 1.0);
+    let picture = |source: &Pictures<'_>| {
+        let ThumbRender::Later(draw) = source.render(&key, &request) else { panic!("the copy has a picture") };
+        let Ok(LoadedPicture::Image(image)) = draw(&Default::default()) else { panic!("the copy is drawn") };
+        image.pixels
+    };
+    let plain = Pictures::new(&comparison, Affine::IDENTITY);
+    let mut converted = Pictures::new(&comparison, Affine::IDENTITY);
+    converted.display = Some(Arc::new(crate::display_profile::tests::transform()));
+    converted.display_key = 1;
+    assert_ne!(plain.revision(&key, &request), converted.revision(&key, &request));
+    let display = converted.display.as_deref();
+    let (before, after) = (picture(&plain), picture(&converted));
+    let inside = before.iter().position(|p| p.a() == 255).unwrap();
+    assert_ne!(before[inside], after[inside]);
+    assert_eq!(after[inside], color32(display, before[inside]));
+
+    // An edge is blended with the paper before the conversion.
+    let edge = before.iter().position(|p| (100..=155).contains(&p.a())).unwrap();
+    let paper = paper(&comparison.copies[0].node);
+    let want = color32(display, paper.blend(before[edge])).to_array();
+    let shown = color32(display, paper).blend(after[edge]).to_array();
+    assert!((0..3).all(|c| want[c].abs_diff(shown[c]) <= 3), "{shown:?} against {want:?}");
 }
 
 /// Changing Enable Missing Glyph Protection sets the text again, and leaving it does not.

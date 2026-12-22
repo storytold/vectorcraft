@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Compare Fonts",
             [],
             None,
-            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null when it has no paint or draws no glyphs). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
+            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null only when nothing of it is drawn). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
             has_doc,
             compare
         ),
@@ -217,7 +217,7 @@ pub fn check_frame_access(d: &Document, frames: impl IntoIterator<Item = NodeId>
 pub struct ComparedText {
     pub node: Arc<Node>,
     /// A box in document points that holds all the frame paints before its opacity mask, and can
-    /// take in letters without paint; `None` when it has no paint or draws no glyphs.
+    /// take in letters without paint; `None` only when nothing of it is drawn.
     pub bounds: Option<Rect>,
     /// Characters the font lacks, listed once each.
     pub missing: Vec<char>,
@@ -427,11 +427,19 @@ fn add_missing(text: &TextObject, missing: &mut Vec<char>, listed: &mut HashSet<
     let text = file.as_ref().map_or(text, |(text, _)| text);
     add_missing_in_text(db, text, missing, listed);
     if !matches!(text.kind, TextKind::OnPath { .. }) {
-        let len = vectorcraft_text::edit::runs_len(&text.runs);
-        for span in text.ruby.iter().filter(|span| span.start < span.end.min(len)) {
-            // Look one byte past the base start: style_at favors the run ending at a boundary.
-            let style = vectorcraft_text::edit::style_at(&text.runs, span.start + 1);
-            add_missing_in_text(db, &TextObject::point(Point::ZERO, &span.text, style), missing, listed);
+        // Where each run ends, so that long text with many readings does not walk its runs for each one.
+        let ends: Vec<usize> = text
+            .runs
+            .iter()
+            .scan(0, |end, run| {
+                *end += run.text.len();
+                Some(*end)
+            })
+            .collect();
+        for span in text.ruby.iter().filter(|span| span.start < span.end) {
+            // A reading takes the style of the run that holds the start of its base.
+            let Some(run) = text.runs.get(ends.partition_point(|end| *end <= span.start)) else { continue };
+            add_missing_in_text(db, &TextObject::point(Point::ZERO, &span.text, run.style.clone()), missing, listed);
         }
     }
 }

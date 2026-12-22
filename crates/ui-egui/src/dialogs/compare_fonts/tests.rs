@@ -122,6 +122,14 @@ fn the_menu_item_needs_one_text_object() {
     assert!(app.run(CMD, json!({})).is_err());
 }
 
+/// Add Font passes over a family that is no longer available.
+#[test]
+fn add_font_skips_a_removed_family() {
+    let offered = ["No Such Family".to_owned(), "Inter".to_owned()];
+    let next = next_font(&CompareValues::default(), &offered).unwrap();
+    assert_eq!(next.font, "Inter");
+}
+
 /// Text that can't be compared is refused before the user chooses fonts.
 #[test]
 fn the_dialog_does_not_open_on_empty_text() {
