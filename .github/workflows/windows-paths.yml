@@ -54,4 +54,7 @@ jobs:
       tools: ""
       targets: ""
       command: |
-        cargo test --locked -p vectorcraft-engine -p vectorcraft-plugins --lib --no-fail-fast
+        status=0
+        cargo test --locked -p vectorcraft-plugins --lib --no-fail-fast || status=$?
+        cargo test --locked -p vectorcraft-engine --lib --no-fail-fast || status=$?
+        exit "$status"
