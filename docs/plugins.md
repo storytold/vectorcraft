@@ -1148,25 +1148,38 @@ or the document's contents.
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
   numbers differ from the hex). Hosts from before `color` refuse a manifest that uses it. A plug-in declares up to 256
-  parameters, at most 64 of them outside groups.
+  parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
+  ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.
+  The 64 KiB manifest limit also applies.
 
-Each parameter may also say how dialogs show it. Hosts from before these keys ignore them, so a plug-in that
-declares them still installs there:
+Each parameter may also say how dialogs show it:
 
 | Key | What the dialog does with it |
 |---|---|
 | `label` | Labels the field (1–64 characters). Without one, the label is the name spaced out (`rowSpacing` → Row Spacing). |
 | `unit` | Shows the unit the value is in after it (1–16 characters, such as `mm` or `°`). Nothing is converted: the plug-in gets the number as typed. |
-| `group` | Puts the parameter in a section that folds (1–64 characters). Parameters outside any group come first, then each group in the order it first appears. |
+| `group` | Puts the parameter in a section that folds (1–64 printable characters). Within shared rows or each tab, parameters outside any group come first, then each group in the order it first appears. |
+| `tab` | Optional title of a tab (1–64 printable characters). Parameters without a tab are shared above the tab strip. Tabs follow the order in which their original titles first appear, starting on the first tab. |
+| `besideNext` | Optional boolean (default false). When true, pairs the field with the next declared field in the same original tab (or shared rows) and group (or ungrouped rows). The partner must exist and must not itself declare `besideNext: true`. |
 | `help` | Shows what the parameter does when the pointer rests on its label (1–1,000 characters; line breaks allowed). |
 | `helpUrl` | Opens this `https://` page (at most 512 bytes) from a button after the field. |
 | `visibleWhen` | `{"pattern": ["lines", "crosshatch"], "outline": [true]}` shows the parameter only while each parameter it names (a checkbox or a choice declared before it) has one of the values listed and is shown itself. |
 | `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install. |
 
-A hidden parameter still goes to the plug-in with its value: what the dialog showed never changes a run. The
-filter, live-effect and exporter dialogs use all of these keys. The Appearance panel's editor of a plug-in effect's
-parameters uses `label`, `unit`, `help`, `visibleWhen` and `widget`, and lists the parameters without sections or
-help buttons.
+Within each section, fields keep their declaration order. A pair uses at most two columns when both controls fit,
+and wraps to successive rows in a narrow dialog. If a condition hides one member, the visible member uses its own
+row and retains its original partner. Only the active tab's controls and shared controls appear at once.
+Tab changes and conditional hiding preserve values. Preview, Reset and confirmation operate on the entire parameter
+record, including inactive tabs, and automation may set fields on any tab subject to their existing visibility and
+value validation. A hidden parameter still goes to the plug-in with its value.
+
+The presentation keys `tab` and `besideNext` do not change API level 5. Older hosts ignore these parameter keys
+and display the original flat list of parameters using their existing group layout and individual rows.
+For compatibility with those hosts, keep the older aggregate limit of 64 ungrouped parameters and omit
+`translations.tabs` on hosts whose translation validator predates it.
+
+The filter, live-effect and exporter dialogs use all of these keys. The Appearance panel lists the parameters of a
+plug-in effect one per row and places ungrouped fields before the grouped sections.
 Dialogs and menus show plug-in text with control and bidirectional characters escaped (`\u{202E}`).
 
 #### Translations
@@ -1194,6 +1207,7 @@ match without regard to case.
 | `name` | The plug-in's name in Object › Plug-ins, Effect › Plug-ins, File › Open With, Edit › Keyboard Shortcuts, the command palette, the Appearance panel and dialog headings (1–64 characters). |
 | `params` | By parameter name: its `label` (also for a parameter that gives none), `help` (only where the parameter gives one; line breaks allowed) and `options`, the label of each choice by the value it passes (1–64 characters each). |
 | `groups` | By the `group` the parameters give: the section's heading. The section stays the same section in every language. |
+| `tabs` | By the original `tab` title declared by a parameter, including command parameters: the displayed tab title (1–64 printable characters). Tab identity, order and selection use the original title and survive language changes. Missing titles use the language fallback above. |
 | `commands` | By command id: its `label` and its parameters' text, as `params` gives it. |
 
 The text is only shown. Command ids, parameter names and choice values are the same in every language, the plug-in
@@ -1210,10 +1224,12 @@ names the key (such as `translations.de.params.mode.label`):
 - text longer than the field it translates allows, empty text, or text with a control character (a line break
   outside `help`), a character that changes the direction text runs in (`U+202A`–`U+202E`, `U+2066`–`U+2069`,
   `U+200E`, `U+200F`, `U+061C`) or a line or paragraph separator;
-- a parameter, choice value, group or command the manifest doesn't declare, `options` on a parameter that isn't a
+- a parameter, choice value, group, tab or command the manifest doesn't declare, `options` on a parameter that isn't a
   choice, two options of a choice with the same label, or a key not listed above.
 
-Hosts from before `translations` ignore it and show the manifest's own text.
+Hosts from before `translations` ignore it and show the manifest's own text. The optional newer-schema
+`translations.tabs` key is rejected by older hosts that validate translations but do not recognize tab titles.
+Omit that key for those hosts. They display the parameters in their existing flat-list layout.
 
 ### Input
 

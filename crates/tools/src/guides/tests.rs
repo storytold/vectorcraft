@@ -1579,6 +1579,31 @@ fn angle_guides_include_the_stationary_original_only_while_copying() {
     assert!(RotationEdges::begin(&disabled).is_none());
 }
 
+/// While a key that its blend turns is rotated, the angle guides match its edge as drawn: an edge
+/// stored at (80, 90)–(120, 110) is drawn at a right angle to that.
+#[test]
+fn rotation_angle_guides_match_the_drawn_edge_of_a_turned_blend_key() {
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let mut path = BezPath::new();
+        path.move_to(a);
+        path.line_to(b);
+        path
+    };
+    for (fixed, matches) in [(line((320.0, 300.0), (300.0, 340.0)), true), (line((300.0, 300.0), (340.0, 320.0)), false)] {
+        let mut doc = Document::new(500.0, 500.0);
+        angle_guide_path(&mut doc, &fixed, false);
+        let key = doc.alloc_id();
+        let edge = craft_geom::PathData::from_bezpath(&line((80.0, 90.0), (120.0, 110.0)));
+        add_turned_blend_key(&mut doc, Node::path(key, edge, vectorcraft_doc::Appearance::default_art()));
+        let mut selection = Selection::default();
+        selection.objects.push(key);
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut edges = RotationEdges::begin(&context).unwrap();
+        assert_eq!(edges.overlays(&context, Affine::IDENTITY, false).is_some(), matches, "{fixed:?}");
+    }
+}
+
 #[test]
 fn rotation_angle_guides_match_edges_revealed_by_zooming_out() {
     let (mut doc, _) = doc_with_rect();

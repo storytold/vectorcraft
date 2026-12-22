@@ -23,8 +23,8 @@ use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::contract::{Bind, Gap, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, announce};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
@@ -39,21 +39,22 @@ use craft_geom::{Point, Rect};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
+use vectorcraft_doc::{ColorMode, LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::newdoc::DocSettings;
 
 use crate::VectorcraftApp;
-use crate::panels::artboards::{FILLS, fill_colors};
+use crate::panels::artboards::{FILLS, fill_colors_for_mode};
+use crate::panels::color::gamut_of;
 // PLAN: op.A10 must derive `Debug, PartialEq` on `ArtboardSizeChoice` (the value is compared by the form).
 use crate::panels::properties::{ArtboardSizeChoice, artboard_presets, artboard_size_controls};
 use crate::panels::transform::artboard_rect;
 
 /// The field of the guide label, as `artboard.setProps` and `artboard.new` take it: a layer
 /// color's name, `#rrggbb`, or null for none.
-const GUIDE_LABEL: &str = "guideLabel";
+pub(super) const GUIDE_LABEL: &str = "guideLabel";
 /// The key of the Background Color row's custom-color request.
-const BACKGROUND: &str = "background";
+pub(super) const BACKGROUND: &str = "background";
 /// The preference and field of Fade Region Outside Artboard: while the Artboard tool is active,
 /// the canvas draws everything outside the artboards darker.
 const FADE: &str = "fadeRegionOutsideArtboard";
@@ -119,8 +120,8 @@ impl ArtboardOptionsValue {
 
     /// Remembers the artboard's own custom colors for the lists' Custom rows: a background that is no
     /// entry of `fills` and a guide label that is a `#rrggbb` color.
-    fn seed_customs(&mut self, fills: &[Option<Color>; 3]) {
-        self.custom_background = color_value(&self.color).filter(|_| fill_index(fills, &self.color).is_none()).map(|c| swatch(&c));
+    fn seed_customs(&mut self, fills: &[Option<Color>; 3], profiles: &vectorcraft_color::cms::Cms) {
+        self.custom_background = color_value(&self.color).filter(|_| fill_index(fills, &self.color).is_none()).map(|c| swatch(&c, profiles));
         self.custom_guide = match self.guide_label.as_deref().and_then(LayerColor::from_label_text) {
             Some(LayerColor::Custom(rgb)) => Some(srgba(rgb)),
             _ => None,
@@ -138,8 +139,9 @@ impl ArtboardOptionsValue {
     }
 }
 
-/// What the dialog shows but does not edit, read from the app when it opens.
+/// What the dialog shows but does not edit.
 struct Setup {
+    display_context: super::color_context::ColorContext,
     /// The owning document's profiles, retained for delayed picker answers and Custom selections.
     color_context: super::color_context::ColorContext,
     /// The lengths the fields keep and show.
@@ -150,6 +152,8 @@ struct Setup {
     presets: Vec<(&'static str, Vec<DocSettings>)>,
     /// The background colors [`FILLS`] stand for, in the document's color mode.
     fills: [Option<Color>; 3],
+    /// The nearest printable color for Background Color swatches while the owning document is in CMYK.
+    drawn: Option<DrawnColors>,
     /// The bounds Fit to Artwork Bounds and Fit to Selected Art fit to; `None` without art or selection.
     fit_bounds: [Option<Rect>; 2],
 }
@@ -169,12 +173,16 @@ pub struct ArtboardOptionsDialog {
     value: ArtboardOptionsValue,
     setup: Setup,
     held: HeldAnswer<ArtboardOptionsValue>,
-    requests: HostRequests,
+    pub(super) requests: HostRequests,
 }
 
 impl ArtboardOptionsDialog {
     fn new(target: Target, value: ArtboardOptionsValue, setup: Setup) -> Self {
         ArtboardOptionsDialog { id: dialog_id(KIND), target, value, setup, held: HeldAnswer::new(), requests: HostRequests::new() }
+    }
+
+    pub(super) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.target.document)
     }
 }
 
@@ -204,6 +212,9 @@ impl StackDialog for ArtboardOptionsDialog {
                     cx.request_close_as(CloseReason::Activated);
                 }
                 body(ui, cx, v, setup);
+                if !std::sync::Arc::ptr_eq(&setup.display_context.profiles, &setup.color_context.profiles) {
+                    Text::new(tl!("The color settings changed. Reopen this dialog to continue.")).tone(Tone::Bad).show(ui);
+                }
                 if let Some((reason, at)) = refusal.as_ref().filter(|(_, at)| at == v) {
                     let _ = at;
                     Text::new(reason.clone()).tone(Tone::Bad).show(ui);
@@ -243,7 +254,20 @@ impl StackDialog for ArtboardOptionsDialog {
     }
 
     fn take_color_request(&mut self) -> Option<ColorRequest> {
-        self.requests.take_color()
+        let mut request = self.requests.take_color()?;
+        if request.key == BACKGROUND {
+            if !std::sync::Arc::ptr_eq(&self.setup.display_context.profiles, &self.setup.color_context.profiles) {
+                return None;
+            }
+            let profiles = &self.setup.color_context.profiles;
+            let value = &self.value;
+            request.color = value
+                .custom_background
+                .filter(|&pick| fill_index(&self.setup.fills, &value.color).is_some() || custom_background_json(pick, profiles) == value.color)
+                .or_else(|| color_value(&value.color).map(|color| swatch(&color, profiles)))
+                .or(request.color);
+        }
+        Some(request)
     }
 
     /// A custom color is RGB, and becomes the row's choice.
@@ -327,10 +351,19 @@ fn rgb8(c: Srgba) -> [u8; 3] {
     [c.r, c.g, c.b].map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-/// The swatch a color shows in a list.
-fn swatch(c: &Color) -> Srgba {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    srgba([r, g, b])
+/// The swatch a color shows through the owning document's profiles.
+fn swatch(c: &Color, profiles: &vectorcraft_color::cms::Cms) -> Srgba {
+    let [r, g, b] = profiles.display_rgb(c);
+    srgba(rgb8(Srgba::rgb(r, g, b)))
+}
+
+/// The Background Color swatches' printable mapping, bound to the dialog's document.
+fn background_drawn(cmyk: bool, context: &super::color_context::ColorContext) -> Option<DrawnColors> {
+    if !cmyk {
+        return None;
+    }
+    let gamut = gamut_of(context.profiles.clone());
+    Some(std::sync::Arc::new(move |shown| gamut.nearest(shown).unwrap_or(shown)))
 }
 
 /// A picked custom color as the background field keeps it: the RGB color that shows as the picked display sRGB in the
@@ -375,21 +408,33 @@ fn check(ui: &mut Ui, label: impl Into<Label>, salt: &str, on: &mut bool) {
     }
 }
 
-/// A color list row: `named` entries and the custom color; returns the row chosen this pass. "Select
-/// Custom Color…" files a request under `key` for the app's color picker.
+/// The colors a [`color_row`] lists: the named entries, the custom color, and the color each swatch
+/// draws in place of its own while the row keeps its own colors.
+struct ColorList<'n> {
+    named: &'n [NamedColor],
+    custom: Option<Srgba>,
+    drawn: Option<&'n DrawnColors>,
+    enabled: bool,
+}
+
+/// A color list row: the entries of `list`; returns the row chosen this pass. "Select Custom
+/// Color…" files a request under `key` for the app's color picker.
 fn color_row(
     ui: &mut Ui,
     cx: &mut FormCx<'_, '_>,
     label: impl Into<Label>,
     key: &'static str,
     chosen: &ChosenColor,
-    named: &[NamedColor],
-    custom: Option<Srgba>,
+    list: ColorList<'_>,
 ) -> Option<ChosenColor> {
     let label = label.into();
     let mut picked = None;
     Field::new(label.clone()).id_salt(key).show(ui, |ui, _| {
-        let out = ColorChoice::new(label.clone(), chosen).named(named.iter().cloned()).custom(custom).show(ui);
+        let mut choice = ColorChoice::new(label.clone(), chosen).named(list.named.iter().cloned()).custom(list.custom).enabled(list.enabled);
+        if let Some(drawn) = list.drawn {
+            choice = choice.drawn(|shown| drawn(shown));
+        }
+        let out = choice.show(ui);
         picked = out.chosen;
         if let Some(mut request) = out.pick_color {
             request.key = key.into();
@@ -508,23 +553,45 @@ fn mark_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue) {
 }
 
 /// Background Color: None, White and Black (in the document's color mode), Custom and Select Custom Color….
+/// Over a CMYK document the swatches draw the nearest color it prints.
 fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsValue, s: &Setup) {
+    let profiles = &s.display_context.profiles;
+    let opening_profiles = &s.color_context.profiles;
+    let show_pick = |c: Srgba| {
+        if std::sync::Arc::ptr_eq(profiles, opening_profiles) {
+            c
+        } else {
+            swatch(&crate::screen_color::sampled(opening_profiles, [c.r, c.g, c.b]), profiles)
+        }
+    };
     let named: Vec<NamedColor> = FILLS
         .iter()
         .zip(&s.fills)
         .enumerate()
-        .map(|(k, (name, fill))| NamedColor::new(k.to_string(), tl!(*name), fill.as_ref().map(swatch)))
+        .map(|(k, (name, fill))| NamedColor::new(k.to_string(), tl!(*name), fill.as_ref().map(|c| swatch(c, profiles))))
         .collect();
-    let chosen = fill_index(&s.fills, &v.color).map_or(ChosenColor::Custom, |k| ChosenColor::Named(k.to_string()));
-    match color_row(ui, cx, tl!("Background Color:"), BACKGROUND, &chosen, &named, v.custom_background) {
+    // When the draft is Custom, show its own color. A named draft offers the remembered pick.
+    let (chosen, custom) = match fill_index(&s.fills, &v.color) {
+        Some(k) => (ChosenColor::Named(k.to_string()), v.custom_background.map(show_pick)),
+        None => {
+            let custom = v
+                .custom_background
+                .filter(|&c| custom_background_json(c, opening_profiles) == v.color)
+                .map(show_pick)
+                .or_else(|| color_value(&v.color).map(|c| swatch(&c, profiles)));
+            (ChosenColor::Custom, custom)
+        }
+    };
+    let list = ColorList { named: &named, custom, drawn: s.drawn.as_ref(), enabled: std::sync::Arc::ptr_eq(profiles, opening_profiles) };
+    match color_row(ui, cx, tl!("Background Color:"), BACKGROUND, &chosen, list) {
         Some(ChosenColor::Named(id)) => {
             if let Some(fill) = id.parse::<usize>().ok().and_then(|k| s.fills.get(k)) {
                 v.color = fill_json(fill);
             }
         }
-        Some(ChosenColor::Custom) => {
+        Some(ChosenColor::Custom) if matches!(chosen, ChosenColor::Named(_)) => {
             if let Some(c) = v.custom_background {
-                v.color = custom_background_json(c, &s.color_context.profiles);
+                v.color = custom_background_json(c, opening_profiles);
             }
         }
         _ => {}
@@ -536,14 +603,17 @@ fn guide_label_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptions
     let named: Vec<NamedColor> = std::iter::once(NamedColor::new("none", tl!("None"), None))
         .chain(LAYER_COLORS.iter().enumerate().map(|(i, (name, rgb))| NamedColor::new(i.to_string(), tl!(*name), Some(srgba(*rgb)))))
         .collect();
-    let chosen = match v.guide_label.as_deref().and_then(LayerColor::from_label_text) {
-        None => ChosenColor::Named("none".into()),
-        Some(LayerColor::Preset(i)) => ChosenColor::Named(i.to_string()),
-        Some(LayerColor::Custom(_)) => ChosenColor::Custom,
+    // When the draft is Custom, show its own color. A named draft offers the remembered pick.
+    let (chosen, custom) = match v.guide_label.as_deref().and_then(LayerColor::from_label_text) {
+        None => (ChosenColor::Named("none".into()), v.custom_guide),
+        Some(LayerColor::Preset(i)) => (ChosenColor::Named(i.to_string()), v.custom_guide),
+        Some(LayerColor::Custom(rgb)) => (ChosenColor::Custom, Some(srgba(rgb))),
     };
-    match color_row(ui, cx, tl!("Guide Label:"), GUIDE_LABEL, &chosen, &named, v.custom_guide) {
+    // Guide labels are screen colors: their swatches draw raw in every color mode.
+    let list = ColorList { named: &named, custom, drawn: None, enabled: true };
+    match color_row(ui, cx, tl!("Guide Label:"), GUIDE_LABEL, &chosen, list) {
         Some(ChosenColor::Named(id)) => v.guide_label = id.parse::<u8>().ok().map(|i| LayerColor::Preset(i).label_text()),
-        Some(ChosenColor::Custom) => {
+        Some(ChosenColor::Custom) if matches!(chosen, ChosenColor::Named(_)) => {
             if let Some(c) = v.custom_guide {
                 v.guide_label = Some(LayerColor::Custom(rgb8(c)).label_text());
             }
@@ -591,10 +661,13 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let artwork = vectorcraft_render::encode::art_bounds(&st.doc);
     let [(_, fade), (_, update_while_dragging)] = global_fields(app);
     (value.fade, value.update_while_dragging, value.reference) = (fade, update_while_dragging, app.ui.transform_panel.reference_point);
-    let fills = fill_colors(app);
-    value.seed_customs(&fills);
+    let fills = fill_colors_for_mode(st.doc.color_mode);
+    let color_context = super::color_context::ColorContext::new(&st.doc);
+    value.seed_customs(&fills, &color_context.profiles);
     let setup = Setup {
-        color_context: super::color_context::ColorContext::new(&st.doc),
+        drawn: background_drawn(st.doc.color_mode == ColorMode::Cmyk, &color_context),
+        display_context: color_context.clone(),
+        color_context,
         lengths: crate::canvas::rulers::general_lengths(app),
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
@@ -652,12 +725,31 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once per frame after the shell pass: runs the artboard command of a filed OK and answers it
 /// (a refusal keeps the dialog open with its reason), and gives the Transform panel the reference
-/// point picked in the dialog.
-pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+/// point picked in the dialog. Refreshes the background choices when the owning document changes color mode.
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
-    let Some((target, color_context, held, reference)) =
-        host.with(|h| h.get_mut::<ArtboardOptionsDialog>().map(|d| (d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference)))
-    else {
+    let Some((target, color_context, held, reference)) = host.with(|h| {
+        let d = h.get_mut::<ArtboardOptionsDialog>()?;
+        if let Some(st) = app.session.documents().iter().find(|st| st.uid == d.target.document) {
+            let mode = st.doc.color_mode;
+            let cmyk = mode == ColorMode::Cmyk;
+            if d.setup.drawn.is_some() != cmyk || d.setup.display_context.validate(&st.doc).is_err() {
+                let was_current = std::sync::Arc::ptr_eq(&d.setup.display_context.profiles, &d.setup.color_context.profiles);
+                d.setup.fills = fill_colors_for_mode(mode);
+                d.setup.display_context = if d.setup.color_context.validate(&st.doc).is_ok() {
+                    d.setup.color_context.clone()
+                } else {
+                    super::color_context::ColorContext::new(&st.doc)
+                };
+                d.setup.drawn = background_drawn(cmyk, &d.setup.display_context);
+                if was_current && !std::sync::Arc::ptr_eq(&d.setup.display_context.profiles, &d.setup.color_context.profiles) {
+                    announce(ctx, tl!("The color settings changed. Reopen this dialog to continue."), Politeness::Polite);
+                }
+                ctx.request_repaint();
+            }
+        }
+        Some((d.target, d.setup.color_context.clone(), d.held.take(), d.value.reference))
+    }) else {
         return;
     };
     if app.ui.transform_panel.reference_point != reference {
@@ -1068,6 +1160,130 @@ mod tests {
         assert_eq!((ab.show_center_mark, ab.show_cross_hairs), (true, true));
     }
 
+    /// Over a CMYK document the Background Color list draws an out-of-gamut custom color as its nearest CMYK color and
+    /// keeps the picked color, while the Guide Label list, a screen color, draws its custom color as picked. Over an
+    /// RGB document the background draws as picked.
+    #[test]
+    fn a_cmyk_documents_custom_background_draws_as_it_prints() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+        use vectorcraft_color::Color;
+
+        let (vivid, guide) = (Color::rgb8(3, 7, 250), Color::rgb8(250, 7, 3));
+        let picked = srgba([3, 7, 250]);
+        for mode in ["cmyk", "rgb"] {
+            let mut app = app();
+            app.run("file.new", json!({"width": 200, "height": 150, "colorMode": mode})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1100.0, 1100.0));
+            open(&mut panel.app()).unwrap();
+            let dialogs = panel.app().dialogs().unwrap();
+            dialogs.with(|h| h.answer_color(id(), BACKGROUND, picked));
+            dialogs.with(|h| h.answer_color(id(), GUIDE_LABEL, srgba([250, 7, 3])));
+            panel.frame();
+            panel.frame();
+            if mode == "cmyk" {
+                assert_shown_printable(&mut panel, vivid, 1);
+            } else {
+                assert_eq!(previews_of(&mut panel, vivid), 1, "an RGB document's background draws as picked");
+            }
+            assert_eq!(previews_of(&mut panel, guide), 1, "the guide label draws as picked in {mode}");
+            let custom = dialogs.with(|h| h.get::<ArtboardOptionsDialog>().unwrap().value.custom_background);
+            assert_eq!(custom, Some(picked), "the dialog keeps the picked color in {mode}");
+        }
+    }
+
+    #[test]
+    fn reopening_the_custom_background_picker_preserves_precision() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app(), |app, ui| app.dialogs().unwrap().with(|h| h.run(ui)));
+        panel.room(egui::vec2(1100.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let dialogs = panel.app().dialogs().unwrap();
+        let picked = Srgba::rgb(0.5012, 0.2, 0.3);
+        dialogs.with(|h| h.answer_color(id(), BACKGROUND, picked));
+        panel.frame();
+        panel.click_role("Background Color:", Role::COMBO_BOX);
+        panel.click("Select Custom Color…");
+
+        let (parent, request) = dialogs.with(|h| h.take_color_request()).unwrap();
+        assert_eq!(parent, id());
+        assert_eq!(request.key, BACKGROUND);
+        assert_eq!(request.color, Some(picked));
+        assert_eq!(actual_value(&panel).custom_background, Some(picked));
+    }
+
+    /// When its document turns CMYK, an open dialog draws the custom background as it prints and offers the Black a
+    /// dialog opened in CMYK offers.
+    #[test]
+    fn an_open_dialog_refreshes_its_background_when_the_document_turns_cmyk() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+
+        let black_fill = |app: &VectorcraftApp| app.dialogs().unwrap().with(|h| fill_json(&h.get::<ArtboardOptionsDialog>().unwrap().setup.fills[2]));
+        let vivid = Color::rgb8(3, 7, 250);
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let rgb_black = black_fill(&panel.app());
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|h| h.answer_color(id(), BACKGROUND, srgba([3, 7, 250])));
+
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_shown_printable(&mut panel, vivid, 1);
+
+        let mut cmyk = app();
+        cmyk.run("file.new", json!({"width": 200, "height": 150, "colorMode": "cmyk"})).unwrap();
+        open(&mut cmyk).unwrap();
+        let cmyk_black = black_fill(&cmyk);
+        assert_ne!(rgb_black, cmyk_black);
+        assert_eq!(black_fill(&panel.app()), cmyk_black);
+    }
+
+    #[test]
+    fn a_mode_change_keeps_the_custom_pick_after_choosing_black() {
+        let mut app = app();
+        open(&mut app).unwrap();
+        let picked = srgba([3, 7, 250]);
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|h| h.answer_color(id(), BACKGROUND, picked));
+        let black = fill_json(&fill_colors_for_mode(ColorMode::Rgb)[2]);
+        edit(&app, |v| v.color = black.clone());
+
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        pump(&mut app, &crate::testing::ui_context());
+
+        dialogs.with(|h| {
+            let d = h.get::<ArtboardOptionsDialog>().unwrap();
+            assert_eq!(fill_index(&d.setup.fills, &d.value.color), None, "the RGB Black draft is now Custom");
+            assert_eq!(d.value.color, black, "changing the list keeps the draft color");
+            assert_eq!(d.value.custom_background, Some(picked), "Custom still remembers the earlier pick");
+        });
+    }
+
+    /// A custom color set as `ui.dialog.set` sets it shows in its list: the Background Color and Guide Label lists draw
+    /// the set color, not a color picked earlier.
+    #[test]
+    fn set_custom_colors_show_in_their_lists() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|h| h.answer_color(id(), BACKGROUND, srgba([20, 120, 60])));
+        dialogs.with(|h| h.answer_color(id(), GUIDE_LABEL, srgba([200, 30, 90])));
+        set(&panel.app(), &[("color", json!("#3366cc")), (GUIDE_LABEL, json!("#fa7a03"))]).unwrap();
+        panel.frame();
+        for (shown, earlier) in [(Color::rgb8(0x33, 0x66, 0xcc), Color::rgb8(20, 120, 60)), (Color::rgb8(0xfa, 0x7a, 0x03), Color::rgb8(200, 30, 90))]
+        {
+            assert_eq!(previews_of(&mut panel, shown), 1, "{shown:?} shows");
+            assert_eq!(previews_of(&mut panel, earlier), 0, "the earlier pick {earlier:?} does not");
+        }
+    }
+
     /// A picked custom background shows as the picked colour when the working RGB space is wide, and the list's Custom
     /// row shows it again when the dialog reopens. It changes Color Settings, so it runs in its own process.
     #[test]
@@ -1083,7 +1299,7 @@ mod tests {
         app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
         ok(&mut app).unwrap();
         let color = app.session.doc().unwrap().doc.artboards[0].color.unwrap();
-        assert_eq!(rgb8(swatch(&color)), rgb8(picked), "the stored color displays as the picked color");
+        assert_eq!(rgb8(swatch(&color, &cms::active())), rgb8(picked), "the stored color displays as the picked color");
         let [r, g, b] = color.to_rgb_uncalibrated();
         assert_ne!(rgb8(Srgba::rgb(r, g, b)), rgb8(picked), "Display P3 stores other numbers than sRGB");
         open(&mut app).unwrap();
@@ -1119,7 +1335,7 @@ mod tests {
                 app.run("document.activate", json!({"index": 0})).unwrap();
                 ok(&mut app).unwrap();
                 let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
-                assert_eq!(rgb8(swatch(&color)), rgb8(picked), "{owner}, create={create}");
+                assert_eq!(rgb8(swatch(&color, &cms::active())), rgb8(picked), "{owner}, create={create}");
             }
         }
     }
@@ -1128,6 +1344,7 @@ mod tests {
     /// Document profile assignment changes global profiles, so these dialog lifecycles run in isolation.
     #[test]
     fn changed_color_context_refuses_artboard_drafts() {
+        use crate::tests::panel_harness::Panel;
         use vectorcraft_color::cms;
         if !crate::testing::in_own_process("dialogs::artboard_options::tests::changed_color_context_refuses_artboard_drafts") {
             return;
@@ -1141,6 +1358,13 @@ mod tests {
                 open(&mut app).unwrap();
             }
             app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+            pump(&mut app, &crate::testing::ui_context());
+            let current = &app.session.active().unwrap().doc;
+            app.dialogs().unwrap().with(|h| {
+                let dialog = h.get::<ArtboardOptionsDialog>().unwrap();
+                assert!(dialog.setup.display_context.validate(current).is_ok());
+                assert!(dialog.setup.color_context.validate(current).is_err());
+            });
             let picked = Srgba::from_hex("#336699").unwrap();
             app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
             let before = app.session.active().unwrap().doc.clone();
@@ -1156,8 +1380,31 @@ mod tests {
             app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
             ok(&mut app).unwrap();
             let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
-            assert_eq!(rgb8(swatch(&color)), rgb8(picked), "reopening uses the new profile");
+            assert_eq!(rgb8(swatch(&color, &cms::active())), rgb8(picked), "reopening uses the new profile");
         }
+
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1100.0));
+        let color = Color::rgb8(180, 81, 110);
+        let expected = |app: &VectorcraftApp| {
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&app.session.active().unwrap().doc);
+            let [r, g, b] = rgb8(swatch(&color, &profiles));
+            egui::Color32::from_rgb(r, g, b)
+        };
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        open(&mut panel.app()).unwrap();
+        set(&panel.app(), &[("color", crate::panels::color_json(&color))]).unwrap();
+        let old = expected(&panel.app());
+        let painted =
+            |panel: &mut Panel, fill| panel.paint_at(1.0).0.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill));
+        assert!(painted(&mut panel, old));
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        pump(&mut panel.app(), &crate::testing::ui_context());
+        let current = expected(&panel.app());
+        assert_ne!(old, current);
+        let disabled_alpha = panel.ctx().global_style().visuals.disabled_alpha();
+        assert!(painted(&mut panel, current.gamma_multiply(disabled_alpha)));
+        assert!(ok(&mut panel.app()).is_err());
     }
 
     /// A name that is no field, and a value of the wrong type, are refused and change nothing.
