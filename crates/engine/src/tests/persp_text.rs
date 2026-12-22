@@ -488,11 +488,18 @@ fn outlining_perspective_text_refuses_an_incomplete_character_stroke() {
         let n = doc.node_mut(id).unwrap();
         let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
         t.xf *= craft_geom::Affine::scale_non_uniform(1.1, 0.9);
-        for run in &mut t.runs {
-            run.style.stroke = Paint::solid(Color::BLACK);
-            run.style.stroke_width = 2.0;
-            run.style.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![0.012, 0.012], offset: 0.0, align_corners: false });
-        }
+        // Stack identical glyphs so the inside-alignment Boolean hits the overlap budget.
+        // Even if the stroke body cleans successfully, clipping it uses the original contours.
+        let run = &mut t.runs[0];
+        run.text = "H".into();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let advance = layout.glyphs[0].advance;
+        let run = &mut t.runs[0];
+        run.style.tracking = -1000.0 * advance / run.style.size;
+        run.text = "H".repeat(4096);
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 2.0;
+        run.style.stroke_align = vectorcraft_doc::StrokeAlign::Inside;
         n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: json!({"bend": 20}), visible: true });
         let before = (node(&s, id), undo_len(&s));
         use vectorcraft_render::effects;
