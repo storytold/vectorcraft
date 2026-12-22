@@ -195,7 +195,7 @@ pub(super) struct StyleAsked<'a> {
 }
 
 /// How far a face is from a [`StyleAsked`]; the lower, the nearer ([`rank_order`]).
-pub(super) type StyleRank = (f32, f32, bool);
+pub(super) type StyleRank = (bool, f32, f32, bool);
 
 impl<'a> StyleAsked<'a> {
     pub(super) fn new(style: &'a str) -> Self {
@@ -209,14 +209,16 @@ impl<'a> StyleAsked<'a> {
     }
 
     /// How far a face of width `width` (percent of normal), `weight` and slant `italic`, named
-    /// `name`, is from the style. A regular face is asked for by width first, so a condensed face
-    /// doesn't stand in for the family's face of normal width whatever its weight; other styles
-    /// by [`weight_distance`] first, width breaking ties. Last, a face named for the style
+    /// `name`, is from the style. A regular face is asked for by slant first, then width, so an
+    /// italic doesn't stand in for an upright face and a condensed face doesn't stand in for the
+    /// family's face of normal width whatever its weight; other styles by [`weight_distance`]
+    /// (which weighs slant too) first, width breaking ties. Last, a face named for the style
     /// ([`answers_style`]: Book for Regular) before one that isn't.
     pub(super) fn rank(&self, width: f32, weight: f32, italic: bool, name: &str) -> StyleRank {
+        let slant = self.regular && italic != self.italic;
         let (width, weight) = ((width - self.width).abs(), weight_distance(weight, italic, self.weight, self.italic));
         let (first, second) = if self.regular { (width, weight) } else { (weight, width) };
-        (first, second, !answers_style(name, self.style))
+        (slant, first, second, !answers_style(name, self.style))
     }
 
     /// [`Self::rank`] for a loaded face.
@@ -227,5 +229,5 @@ impl<'a> StyleAsked<'a> {
 
 /// The order of two [`StyleRank`]s, the nearer first.
 pub(super) fn rank_order(a: &StyleRank, b: &StyleRank) -> std::cmp::Ordering {
-    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3))
 }

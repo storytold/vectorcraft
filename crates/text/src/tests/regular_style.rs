@@ -13,6 +13,11 @@ pub(crate) const FAMILY: &str = "Widthtest Sans";
 /// The bundled Source Sans 3 Regular with the name records `records` (name ID, text) and the OS/2
 /// weight class `weight` and width class `width` (5 is normal, 4 semi-condensed).
 pub(crate) fn face(records: &[(u16, &str)], weight: u16, width: u16) -> Vec<u8> {
+    face_slanted(records, weight, width, false)
+}
+
+/// [`face`], marked italic by its OS/2 selection flags when `italic`.
+fn face_slanted(records: &[(u16, &str)], weight: u16, width: u16, italic: bool) -> Vec<u8> {
     const BASE: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).expect("the bundled font parses");
     let mut builder = FontBuilder::new();
@@ -27,6 +32,11 @@ pub(crate) fn face(records: &[(u16, &str)], weight: u16, width: u16) -> Vec<u8> 
             // usWeightClass at byte 4, usWidthClass at byte 6.
             data[4..6].copy_from_slice(&weight.to_be_bytes());
             data[6..8].copy_from_slice(&width.to_be_bytes());
+            if italic {
+                // fsSelection at byte 62: ITALIC (bit 0) set, REGULAR (bit 6) cleared.
+                let flags = (u16::from_be_bytes([data[62], data[63]]) | 0x0001) & !0x0040;
+                data[62..64].copy_from_slice(&flags.to_be_bytes());
+            }
         }
         builder.add_raw(tag, data);
     }
@@ -216,4 +226,24 @@ fn the_nearest_installed_face_whose_style_isnt_loaded_is_drawn() {
     assert_eq!(db.closest_style(FAMILY), drawn, "and still does once the family is loaded");
     assert_eq!(drawn.as_deref(), Some("Light"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A regular request takes an upright face before an italic of normal width: slant counts before
+/// width.
+#[test]
+fn regular_type_takes_an_upright_face_before_an_italic_of_normal_width() {
+    fn condensed_upright() -> Vec<u8> {
+        face(&[(1, FAMILY), (2, "Condensed"), (4, "Widthtest Sans Condensed"), (6, "WidthtestSans-Condensed")], 400, 3)
+    }
+    fn italic() -> Vec<u8> {
+        face_slanted(&[(1, FAMILY), (2, "Italic"), (4, "Widthtest Sans Italic"), (6, "WidthtestSans-Italic")], 400, 5, true)
+    }
+    for order in [[condensed_upright as fn() -> Vec<u8>, italic], [italic, condensed_upright]] {
+        let db = db(&order);
+        assert!(db.face(FAMILY, "Italic").is_some_and(|f| f.italic), "the italic test face reads as italic");
+        for style in ["Regular", ""] {
+            assert_eq!(drawn(&db, style), ("Condensed".to_string(), FontMatch::Style), "{style:?}");
+        }
+        assert_eq!(db.closest_style(FAMILY).as_deref(), Some("Condensed"));
+    }
 }
