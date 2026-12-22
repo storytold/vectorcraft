@@ -110,6 +110,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
+    (
+        "repeaterLastSettings",
+        "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
+    ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "holdToolKeys",
@@ -388,6 +392,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
+    (
+        "snapActiveArtboardOnly",
+        "Points and moved art snap only to art whose bounds touch the active artboard, and to no other artboard; ruler guides and the grid still snap.",
+    ),
+    (
+        "snapIsolatedGroupOnly",
+        "In isolation mode, points and moved art snap only to art inside the isolated group; ruler guides and the grid still snap.",
+    ),
     // Slices
     ("showSliceNumbers", "Shows each slice's number in a box at its top left on the canvas; off, the slice outlines still show."),
     ("sliceLineColor", "The color of user and object slice outlines and their number boxes; auto slices use a dimmer shade of it."),
@@ -408,6 +420,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "pluginInstructionBudget",
         "The larger budget raises each object filter run's base instructions fivefold and keeps the same allowance per input byte; heavy filters, live effects, exporters and importers keep their own limits.",
+    ),
+    (
+        "pluginZipArchives",
+        "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
     ),
     ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
@@ -509,6 +525,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "backgroundExport",
         "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
     ),
+    ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",

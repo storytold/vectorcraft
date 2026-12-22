@@ -906,12 +906,9 @@ impl Cms {
     /// options. Inks already in that space stay as they are. `None` when the profile has no
     /// transform for the rendering intent.
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
-        let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
         let matches_destination = match &self.cmyk {
-            CmykSpace::Icc(_) => source.same_source_profile(self, ProfileKind::Cmyk),
-            CmykSpace::Device | CmykSpace::Generic(_) => {
-                builtin_icc_bytes(&self.settings.cmyk).is_ok_and(|destination| profile.matches_source_bytes(&destination))
-            }
+            CmykSpace::Icc(own) => Arc::ptr_eq(own, profile) || own.identity() == profile.identity(),
+            CmykSpace::Device | CmykSpace::Generic(_) => profile.is_builtin_cmyk(&self.settings.cmyk),
         };
         if matches_destination {
             let [c, m, y, k] = values;
