@@ -160,12 +160,17 @@ impl<'a> Writer<'a> {
         if self.clip.text_threads.is_empty() {
             return;
         }
+        let mut supported = std::collections::HashSet::new();
+        editable_text_nodes(roots, &mut supported);
         let mut joined = HashMap::new();
         for thread in &self.clip.text_threads {
             if thread.len() < 2 {
                 continue;
             }
             let Some(frames) = thread.iter().map(|id| self.text_frames.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if frames.iter().any(|(id, _)| !supported.contains(id)) {
+                continue;
+            }
             let Some(story) = text::thread_story(self, thread) else { continue };
             let first = frames[0].1;
             self.payload.stories[first.0 as usize] = co::Story { frames: frames.iter().map(|(id, _)| *id).collect(), ..story };
@@ -715,6 +720,19 @@ impl<'a> Writer<'a> {
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.payload.add_asset("image/png", png);
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+/// Collect text that survives resolving every container's requirements in a core reader.
+fn editable_text_nodes(nodes: &[co::Node], supported: &mut std::collections::HashSet<CoId>) {
+    for node in nodes.iter().filter(|node| node.requires.is_empty()) {
+        match &node.kind {
+            CoKind::Text(_) => {
+                supported.insert(node.id);
+            }
+            CoKind::Group(group) => editable_text_nodes(&group.children, supported),
+            _ => {}
+        }
     }
 }
 
