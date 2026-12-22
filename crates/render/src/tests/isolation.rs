@@ -434,6 +434,61 @@ fn character_strokes_in_a_stretched_slice_follow_the_cell() {
     assert_eq!(crate::changed::widened_past_bounds(&symbols, &instance, 1.0).0, expected);
 }
 
+/// 9-slice art too large to place still measures a character stroke at the scales of the cells,
+/// not at the scale of the whole instance.
+#[test]
+fn character_strokes_in_large_sliced_art_follow_the_cells() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    // In a corner cell, which keeps its size, a 0.4 pt stroke is drawn wider. At the instance's
+    // scale it would not be. The middle cell stretches more than the instance, and is squeezed to
+    // nothing at half the width, where it draws no stroke.
+    for (x, stroke_width, scale) in [(5.0, 0.4, 4.0), (45.0, 0.01, 4.0), (5.0, 0.4, 0.5)] {
+        let mut d = Document::new(100.0, 100.0);
+        let style = CharStyle { size: 10.0, stroke: Paint::solid(Color::BLACK), stroke_width, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(x, 20.0), "A", style);
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+        let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY }));
+        let frame = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), B));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Letter".into(), art: text.clone() });
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+        d.set_symbol_nine_slice("Type", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::scale_non_uniform(scale, 1.0) });
+        // Hidden objects count toward the copy that placing makes, and here they exceed the limit.
+        let mut hidden = Node::group(d.alloc_id(), vec![]);
+        hidden.visible = false;
+        let hidden = Arc::new(hidden);
+        let past = |d: &mut Document, typed: &Arc<Node>, hidden_nodes: usize| {
+            let mut children = vec![frame.clone(), typed.clone()];
+            children.extend((0..hidden_nodes).map(|_| hidden.clone()));
+            d.symbols[1].art = Arc::new(Node::group(NodeId(900), children));
+            crate::changed::widened_past_bounds(&d.symbol_boxes(), &instance, 1.0).0
+        };
+        let placed = past(&mut d, &text, 0);
+        assert!(placed > 0.0, "the stroke at {x} is drawn wider in its cell");
+        for typed in [&text, &nested] {
+            assert_eq!(past(&mut d, typed, 65_537), placed, "the stroke at {x} keeps its reach at {scale}");
+        }
+
+        // A nested symbol, with guides or without, is walked once for all the cells: two walks would
+        // pass the limit before the last one reaches the letter.
+        let empty = Arc::new(Node::group(d.alloc_id(), vec![]));
+        let mut children = vec![empty; 40_000];
+        let mut guided = children.clone();
+        guided.push(frame.clone());
+        let art = Arc::new(Node::group(d.alloc_id(), guided));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Guided".into(), art });
+        d.set_symbol_nine_slice("Guided", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let guided = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Guided".into(), xf: Affine::IDENTITY }));
+        let before = Arc::new(Node::group(d.alloc_id(), vec![guided, nested.clone()]));
+        assert_eq!(past(&mut d, &before, 65_537), placed, "the stroke at {x} after a large symbol with guides keeps its reach at {scale}");
+
+        children.push(text.clone());
+        d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), children));
+        assert_eq!(past(&mut d, &nested, 65_537), placed, "the stroke at {x} in a large nested symbol keeps its reach at {scale}");
+    }
+}
+
 #[test]
 fn a_clip_group_does_not_isolate_its_children() {
     let d = doc(|d| {
