@@ -26,7 +26,7 @@
 //! runs `brush.objectOptions` with the values changed since it opened: the paths change and the
 //! brush stays as it is. OK after another document has become the active one changes nothing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize};
@@ -41,7 +41,7 @@ use craft::ui::text::NumberField;
 use egui::{Color32, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, Document, NodeId};
+use vectorcraft_doc::{AppearanceItem, ColorProfiles, Document, NodeId};
 
 use super::color_context::OwnerProfiles;
 use super::{brush_art_options, form, host};
@@ -171,7 +171,8 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let object = object_keys.is_some();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let profiles = OwnerProfiles::of_active(app);
-    // Modal: no edit changes the document while the dialog is open, so the previews read this snapshot.
+    // Modal: no edit changes the art while the dialog is open, so the previews read this snapshot. A command can still
+    // assign the drawing other profiles, which they follow through `profiles`.
     let rows = rows(ty, object, Some(source.doc.clone()), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
     let title = Label::from(title(ty, object));
     let mut initial = form::fields_of(&rows, f);
@@ -599,11 +600,44 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     .full_width()
 }
 
-/// Preview the stroke painted with the current brush settings and the resources of `doc`.
-/// A Calligraphic brush also shows its nib.
+/// The names of the RGB and CMYK profiles a drawing's colors show through.
+fn profile_names(profiles: &OwnerProfiles) -> Option<ColorProfiles> {
+    let profiles = profiles.last_known()?;
+    let settings = profiles.settings();
+    Some(ColorProfiles { rgb: Some(settings.rgb.clone()), cmyk: Some(settings.cmyk.clone()) })
+}
+
+/// The drawing whose resources the stroke preview paints with, as it was when the dialog opened, in the profiles the
+/// drawing has now.
+struct PreviewDrawing {
+    /// The profiles that `doc` shows its colors through.
+    names: Option<ColorProfiles>,
+    doc: Arc<Document>,
+}
+
+impl PreviewDrawing {
+    /// The drawing to paint with while its profiles are `profiles`: a new copy only once they changed.
+    fn through(&mut self, profiles: &OwnerProfiles) -> Arc<Document> {
+        let names = profile_names(profiles);
+        if names != self.names
+            && let Some(assigned) = &names
+        {
+            let mut doc = Document::clone(&self.doc);
+            doc.color_profiles.clone_from(assigned);
+            self.doc = Arc::new(doc);
+            self.names = names;
+        }
+        self.doc.clone()
+    }
+}
+
+/// Preview the stroke painted with the current brush settings and the resources of `doc`, in the colors that `profiles`
+/// show them in. A Calligraphic brush also shows its nib.
 fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -> Param {
     let (ty, profiles) = (ty.to_owned(), profiles.clone());
+    let drawing = doc.map(|doc| Mutex::new(PreviewDrawing { names: profile_names(&profiles), doc }));
     Param::custom("preview", "", move |ui, d, _| {
+        let doc = drawing.as_ref().map(|drawing| drawing.lock().unwrap_or_else(PoisonError::into_inner).through(&profiles));
         let nib = (ty == "calligraphic").then(|| calligraphic(d));
         let mut def = match &nib {
             Some(c) => serde_json::to_value(c).unwrap_or_default(),
