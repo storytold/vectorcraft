@@ -444,6 +444,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
+    p!("toolIconSize", "User Interface", "", "Tool Icon Size", choice(&[("regular", "Regular"), ("large", "Large"), ("extraLarge", "Extra Large")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),

@@ -35,8 +35,17 @@ pub(super) fn int_unit(key: &str) -> Option<UnitKind> {
 }
 
 /// The choices drawn as segments while their labels fit ([`SEGMENT_WIDTH`]).
-const SEGMENTED: &[&str] =
-    &["uiColorScheme", "uiToolIcons", "fontPreviewSize", "guideStyle", "gridStyle", "transparencyGridSize", "pdfTextAs", "pluginInstructionBudget"];
+const SEGMENTED: &[&str] = &[
+    "uiColorScheme",
+    "uiToolIcons",
+    "toolIconSize",
+    "fontPreviewSize",
+    "guideStyle",
+    "gridStyle",
+    "transparencyGridSize",
+    "pdfTextAs",
+    "pluginInstructionBudget",
+];
 
 /// The most character widths the labels of a segmented choice take together, a wide (East Asian) character counting
 /// as two: they then fit beside each other in the window at its least width. A longer choice is a drop-down.
