@@ -4,14 +4,15 @@
 //! as the document's own ([`cms::register_document_icc`]) and owned by the document
 //! ([`vectorcraft_doc::Document::profile_owners`]), so a native save carries them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
 use craft::pdf::interpret::font::Glyph;
 use craft::pdf::interpret::pattern::Pattern;
 use craft::pdf::interpret::{
-    BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+    BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, MaskType, Paint, PathDrawMode,
+    SoftMask,
 };
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
@@ -28,6 +29,8 @@ const MAX_DEPTH: u32 = 64;
 /// The deepest soft masks, patterns and type 3 glyphs are looked into within each other, as an
 /// import reads them.
 const MAX_NESTED: u32 = 8;
+/// The most times one uncoloured cell is read for the colours it is used with.
+const MAX_SETTINGS: u32 = 64;
 /// The most `ICCBased` CMYK profile streams read.
 const MAX_STREAMS: usize = 64;
 
@@ -154,7 +157,7 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
 /// [`paints_in_icc_cmyk`] of the art the interpreter draws with `settings`.
 fn pages_paint_in_icc_cmyk(pdf: &Pdf, settings: &InterpreterSettings) -> bool {
     let cache = InterpreterCache::new();
-    let mut probe = Probe { seen: HashSet::new(), nested: 0, found: false };
+    let mut probe = Probe::default();
     for page in pdf.pages().iter() {
         if vectorcraft_doc::cancel::is_cancelled() {
             return false;
@@ -170,20 +173,51 @@ fn pages_paint_in_icc_cmyk(pdf: &Pdf, settings: &InterpreterSettings) -> bool {
     false
 }
 
+/// A mask, pattern cell or type 3 glyph as it is used: uses that are equal paint the same.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Nested {
+    /// The mask, cell or glyph.
+    art: u128,
+    /// The paint a type 3 glyph is drawn in, and whether it is an `ICCBased` CMYK colour.
+    paint: (u128, bool),
+    /// For an uncoloured cell, which setting of the pattern (`scn` or `SCN`) gives its colour.
+    setting: Option<u64>,
+    /// Whether an uncoloured cell takes the stroke's colour.
+    stroke: bool,
+    /// Whether stencils in it paint no colour ([`Probe::white_images`]).
+    white_images: bool,
+}
+
 /// Looks for a colour painted in an `ICCBased` CMYK space, where [`crate::import`] takes colours.
+#[derive(Default)]
 struct Probe {
-    /// The masks, pattern cells and type 3 glyphs looked into.
-    seen: HashSet<u128>,
+    /// The shallowest nesting each mask, pattern cell and type 3 glyph was looked into at: art
+    /// nested in it may have been too deep to read there.
+    read: HashMap<Nested, u32>,
+    /// How many times each art was read for the setting that colours it.
+    settings: HashMap<u128, u32>,
     nested: u32,
+    /// Inside an alpha soft mask, where an import reads stencils as white.
+    white_images: bool,
     found: bool,
 }
 
 impl Probe {
-    /// Look into the art of a mask, pattern cell or type 3 glyph (`read`), once each.
-    fn nested(&mut self, key: u128, read: impl FnOnce(&mut Self)) {
-        if self.found || self.nested >= MAX_NESTED || !self.seen.insert(key) {
+    /// Look into the art of a mask, pattern cell or type 3 glyph (`read`), again only where it is
+    /// nested less deeply than before. So each is read at most [`MAX_NESTED`] times, and for the
+    /// settings that colour it at most [`MAX_SETTINGS`] times, however often the file uses it.
+    fn nested(&mut self, key: Nested, read: impl FnOnce(&mut Self)) {
+        if self.found || self.nested >= MAX_NESTED || self.read.get(&key).is_some_and(|depth| *depth <= self.nested) {
             return;
         }
+        if key.setting.is_some() {
+            let reads = self.settings.entry(key.art).or_default();
+            if *reads >= MAX_SETTINGS {
+                return;
+            }
+            *reads += 1;
+        }
+        self.read.insert(key, self.nested);
         self.nested += 1;
         read(self);
         self.nested -= 1;
@@ -191,7 +225,10 @@ impl Probe {
 
     fn mask(&mut self, mask: Option<SoftMask<'_>>) {
         if let Some(m) = mask {
-            self.nested(m.cache_key(), |p| m.interpret(p));
+            let outer = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
+            let key = Nested { art: m.cache_key(), paint: (0, false), setting: None, stroke: false, white_images: self.white_images };
+            self.nested(key, |p| m.interpret(p));
+            self.white_images = outer;
         }
     }
 
@@ -203,12 +240,30 @@ impl Probe {
             Paint::Color(c) => self.found = paints_icc_cmyk(c),
             Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => self.found = is_icc_cmyk(&sp.shading.color_space),
-                // A cell whose content can't be decoded is empty.
-                Pattern::Tiling(t) => self.nested(t.cache_key(), |p| {
-                    let _ = t.interpret(p, Affine::IDENTITY, stroke);
-                }),
+                Pattern::Tiling(t) => {
+                    // A cell keeps its colours in an alpha mask too, as in an import.
+                    let outer = std::mem::take(&mut self.white_images);
+                    let setting = setting(paint);
+                    let key = Nested { art: t.cache_key(), paint: (0, false), setting, stroke: stroke && setting.is_some(), white_images: false };
+                    // A cell whose content can't be decoded is empty.
+                    self.nested(key, |p| {
+                        let _ = t.interpret(p, Affine::IDENTITY, stroke);
+                    });
+                    self.white_images = outer;
+                }
             },
         }
+    }
+}
+
+/// Which setting of an uncoloured tiling pattern `paint` is; `None` for other paints.
+fn setting(paint: &Paint<'_>) -> Option<u64> {
+    match paint {
+        Paint::Pattern(p) => match p.as_ref() {
+            Pattern::Tiling(t) if !t.is_coloured() => Some(t.instance()),
+            _ => None,
+        },
+        Paint::Color(_) => None,
     }
 }
 
@@ -236,12 +291,22 @@ impl<'a> Device<'a> for Probe {
             Glyph::Outline(_) => self.paint(paint, stroke),
             // Its art is in the text's paint or in colours of its own.
             Glyph::Type3(t3) => {
-                self.nested(t3.cache_key() ^ paint.cache_key(), |p| t3.interpret(p, transform, glyph_transform, paint));
+                let icc_cmyk = matches!(paint, Paint::Color(c) if paints_icc_cmyk(c));
+                let key = Nested {
+                    art: t3.cache_key(),
+                    paint: (paint.cache_key(), icc_cmyk),
+                    setting: setting(paint),
+                    stroke,
+                    white_images: self.white_images,
+                };
+                self.nested(key, |p| t3.interpret(p, transform, glyph_transform, paint));
             }
         }
     }
     fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
-        if let Image::Stencil(s) = image {
+        if let Image::Stencil(s) = image
+            && !self.white_images
+        {
             s.with_stencil(|_, paint| self.found |= matches!(paint, Paint::Color(c) if paints_icc_cmyk(c)), Some((1, 1)));
         }
     }

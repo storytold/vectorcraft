@@ -1205,8 +1205,8 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
     let f = first_extra(1);
     let space = format!("[/ICCBased {f} 0 R]");
     let device = "0.15 0.85 0.35 0.05 k 0 0 10 10 re f";
-    let cell_dict = |resources: &str| {
-        format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << {resources} >>")
+    let cell_dict = |paint_type: u8, resources: &str| {
+        format!("/Type /Pattern /PatternType 1 /PaintType {paint_type} /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << {resources} >>")
     };
     let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /Filter /ASCIIHexDecode /ColorSpace";
     let group = "<< /Type /OCG /Name (Off) >>".to_string();
@@ -1214,9 +1214,32 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
     let shading = format!(
         "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >> >> >>"
     );
+    let icc_fill = "/CS0 cs 0 1 1 0 scn 0 0 3 3 re f";
+    let icc_cell = stream(&cell_dict(1, &format!("/ColorSpace << /CS0 {space} >>")), icc_fill);
+    // A stencil (an image mask), and DeviceCMYK art under a soft mask whose group draws `art`.
+    let stencil = "/CS0 cs 0 1 1 0 scn q 10 0 0 10 0 0 cm BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI Q";
+    let masked = |kind: &str, art: &str| {
+        let (g, p) = (f + 1, f + 2);
+        let group = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /ColorSpace << /CS0 {space} >> /Pattern << /P0 {p} 0 R >> >>"
+        );
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /{kind} /G {g} 0 R >> >> >>");
+        (format!("/GS0 gs {device}"), resources, stream(&group, art))
+    };
+    let stencil_cell = stream(&cell_dict(1, &format!("/ColorSpace << /CS0 {space} >>")), stencil);
+    let (mask_art, alpha_mask, alpha_stencil) = masked("Alpha", stencil);
+    let (_, luminosity_mask, luminosity_stencil) = masked("Luminosity", stencil);
+    let (_, _, alpha_path) = masked("Alpha", icc_fill);
+    let (_, _, alpha_cell) = masked("Alpha", "/Pattern cs /P0 scn 0 0 10 10 re f");
     // Two groups, the second off, and a membership shown while any of them is off.
     let (on, any_off) = ("<< /Type /OCG /Name (On) >>".to_string(), format!("<< /Type /OCMD /OCGs [{} 0 R {} 0 R] /P /AnyOff >>", f + 1, f + 2));
     let one_off = format!("/OCProperties << /OCGs [{0} 0 R {1} 0 R] /D << /Order [{0} 0 R {1} 0 R] /OFF [{1} 0 R] >> >> ", f + 1, f + 2);
+    // Cells that each paint with the next one, the last in the profile's space: deeper than an
+    // import reads from the first, not from the last but one.
+    let deep: Vec<String> = (2..=9)
+        .map(|n| stream(&cell_dict(1, &format!("/Pattern << /P0 {} 0 R >>", f + n)), "/Pattern cs /P0 scn 0 0 3 3 re f"))
+        .chain([icc_cell.clone()])
+        .collect();
     // The art, the page's other resources, objects they name, the catalog, whether it is painted.
     let cases = [
         ("unused", device.to_string(), String::new(), vec![group.clone()], "", false),
@@ -1231,14 +1254,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), vec![group.clone()], "", true),
         ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), vec![group.clone()], "", true),
         ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading], "", true),
-        (
-            "pattern cell",
-            "/Pattern cs /P0 scn 0 0 10 10 re f".into(),
-            format!("/Pattern << /P0 {} 0 R >>", f + 1),
-            vec![stream(&cell_dict(&format!("/ColorSpace << /CS0 {space} >>")), "/CS0 cs 0 1 1 0 scn 0 0 3 3 re f")],
-            "",
-            true,
-        ),
+        ("pattern cell", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![icc_cell], "", true),
         (
             "layer that is off",
             "/OC /MC0 BDC /CS0 cs 0 1 1 0 scn 0 0 10 10 re f EMC".into(),
@@ -1255,9 +1271,32 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
             one_off.as_str(),
             true,
         ),
+        ("stencil in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_stencil, group.clone()], "", false),
+        ("path in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_path, group.clone()], "", true),
+        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", true),
+        ("stencil in a luminosity mask", mask_art, luminosity_mask, vec![luminosity_stencil, group], "", true),
+        (
+            "uncoloured cell in another colour first",
+            "/CS1 cs 0.1 0.2 0.3 0 /P0 scn 0 0 10 10 re f /CS2 cs 0 1 1 0 /P0 scn 20 0 10 10 re f".into(),
+            format!("/Pattern << /P0 {} 0 R >>", f + 1),
+            vec![stream(&cell_dict(2, ""), "0 0 3 3 re f")],
+            "",
+            true,
+        ),
+        (
+            "cell nested too deeply first",
+            "/Pattern cs /P0 scn 0 0 10 10 re f /P1 scn 20 0 10 10 re f".into(),
+            format!("/Pattern << /P0 {} 0 R /P1 {} 0 R >>", f + 1, f + 8),
+            deep,
+            "",
+            true,
+        ),
     ];
     for (what, content, resources, objects, catalog, painted) in cases {
-        let page = PdfPage { resources: format!("/ColorSpace << /CS0 {space} >> {resources}"), ..PdfPage::new(100.0, 50.0, &content) };
+        let page = PdfPage {
+            resources: format!("/ColorSpace << /CS0 {space} /CS1 [/Pattern /DeviceCMYK] /CS2 [/Pattern {space}] >> {resources}"),
+            ..PdfPage::new(100.0, 50.0, &content)
+        };
         let extra: Vec<&str> = std::iter::once(&profile).chain(&objects).map(String::as_str).collect();
         let file = pdf_with_catalog(&[page], &extra, catalog, None);
         let imported = import(&file).unwrap().color_profiles.cmyk;
