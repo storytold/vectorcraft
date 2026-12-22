@@ -12219,8 +12219,9 @@ request that leaves the anchor as it is records no undo step, and `link: true` w
 ("x and y must be finite"). `object.blend.spine.moveAnchor` takes `link` with `handle` in the
 same way for a blend's spine point; without `handle` it is refused. These rules are VectorCraft's own.
 `path.setHandle` with `proportional: true` scales both of the anchor's handles by one factor, each along its own line
-(#13281): the factor that takes the chosen handle to the point of its line nearest (x, y). Handles 40 and 60 pt long,
-the first one moved to 50, become 50 and 75. The anchor stays where it is (or where `at` puts it) and keeps its kind; on
+(#13281): the factor that takes the chosen handle to the point of its line nearest (x, y). If left out, `which` is the
+outgoing handle. Handles 40 and 60 pt long, the first one moved to 50, become 50 and 75.
+The anchor stays where it is (or where `at` puts it) and keeps its kind; on
 a corner anchor each handle keeps its own direction. An (x, y) past the anchor retracts both handles, a retracted other
 handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
 ("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or

@@ -2565,11 +2565,14 @@ impl DirectSelectionTool {
                 drag.handle = self.snap_handle(cx, (id, si, ai), p + drag.offset, ev.mods.shift, drag.pairing);
             }
         }
+        // Scaling takes the pointer itself, whatever snap the ordinary drag carries in `offset` or
+        // `handle`. Space moves the anchor as far as the pointer, so the factor stays the same.
+        let to = if drag.pairing == Some(Pairing::Scale) { p } else { drag.handle };
         drag.last = p;
         drag.space = ev.mods.space;
         let mut params = json!({
             "id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" },
-            "x": drag.handle.x, "y": drag.handle.y, "independent": drag.independent,
+            "x": to.x, "y": to.y, "independent": drag.independent,
         });
         if let Some(pairing) = drag.pairing {
             params[pairing.param()] = json!(true);

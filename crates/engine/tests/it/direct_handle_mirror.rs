@@ -932,6 +932,11 @@ fn proportional_scales_from_where_at_puts_the_anchor() {
     let p = json!({"id": id.0, "anchor": 1, "which": "in", "x": 85, "y": 130, "at": [110, 120], "proportional": true});
     run(&mut s, "path.setHandle", p);
     let d = craft_geom::Vec2::new(10.0, 20.0);
-    assert_scaled(anchor(&s, id), Anchor { p: from.p + d, h_in: from.h_in + d, h_out: from.h_out + d, ..from }, 0.5);
+    let moved = Anchor { p: from.p + d, h_in: from.h_in + d, h_out: from.h_out + d, ..from };
+    assert_scaled(anchor(&s, id), moved, 0.5);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let p = json!({"id": id.0, "anchor": 1, "x": moved.h_out.x, "y": moved.h_out.y, "proportional": true});
+    run(&mut s, "path.setHandle", p);
+    assert_scaled(anchor(&s, id), moved, 1.0);
 }

@@ -3628,6 +3628,33 @@ fn a_handle_dragged_with_cmd_to_scale_both_does_not_snap() {
     assert_eq!(to(false), (json!(121.0), Value::Null, Value::Null));
 }
 
+/// A handle that snapped to a guide keeps its distance from the pointer through Space, and a
+/// scaling drag then takes the pointer itself. Cmd/Ctrl let go, the handle is back where it was.
+#[test]
+fn a_scaling_drag_ignores_a_snap_carried_through_space() {
+    let (mut d, arch) = arch_doc();
+    // A horizontal guide snaps the vertical handle along its own line.
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 240.0));
+    let p = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = ToolContext { cmd_drag_scales_handles: true, ..cx(&d, &whole, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 250.0));
+    let none = Mods::default();
+    let (v, _) = step(&mut t, &c, (100.0, 241.0), none);
+    assert_eq!((&v["x"], &v["y"]), (&json!(100.0), &json!(240.0)));
+    let to = (110.0, 261.0);
+    step(&mut t, &c, to, Mods { space: true, ..none });
+    let (v, _) = step(&mut t, &c, to, Mods { space: true, cmd: true, ..none });
+    assert_eq!((&v["y"], &v["proportional"]), (&json!(261.0), &json!(true)));
+    assert_eq!(step(&mut t, &c, to, Mods { space: true, ..none }).0["y"], json!(260.0));
+    assert_eq!(step(&mut t, &c, to, none).0["y"], json!(260.0));
+    let (v, _) = step(&mut t, &c, to, Mods { cmd: true, ..none });
+    assert_eq!((&v["x"], &v["y"]), (&json!(110.0), &json!(261.0)));
+    assert_eq!((&v["at"], &v["proportional"]), (&json!([110.0, 320.0]), &json!(true)));
+}
+
 /// A path inside a selected group moves whole with the group, even with some of its anchors
 /// direct-selected, so a drag from a fill does not snap to its other anchors: here to the
 /// bottom-right corner (400, 400) of the path at (300, 300)–(400, 400).
