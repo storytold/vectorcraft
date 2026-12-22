@@ -115,14 +115,47 @@ fn the_mask_of_a_clipping_path_covers_its_fill_and_its_stroke() {
     let l = d.layers[0].id;
     d.insert(Some(l), 0, art).unwrap();
     let s = export(&d, &ExportOptions::default());
-    let xml = roxmltree::Document::parse_with_options(&s, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let [x, y, w, h] = mask_region(&s);
+    assert!(x <= 13.0 && y <= 13.0 && x + w >= 87.0 && y + h >= 87.0, "{:?}: {s}", [x, y, w, h]);
+}
+
+/// The `x`, `y`, `width` and `height` of the one `<mask>` in `svg`.
+fn mask_region(svg: &str) -> [f64; 4] {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
     let regions: Vec<[f64; 4]> = xml
         .descendants()
         .filter(|n| n.has_tag_name("mask"))
         .map(|n| ["x", "y", "width", "height"].map(|a| n.attribute(a).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN)))
         .collect();
-    let [[x, y, w, h]] = regions[..] else { panic!("one mask: {s}") };
-    assert!(x <= 13.0 && y <= 13.0 && x + w >= 87.0 && y + h >= 87.0, "{:?}: {s}", [x, y, w, h]);
+    let [region] = regions[..] else { panic!("one mask: {svg}") };
+    region
+}
+
+/// The region of the mask that area type and its painted frame use is a large one, since a reader
+/// can set the type wider than it measures. It also covers the frame and the type past the edge of
+/// that region: the frame's stroke paints 10 past the type's box.
+#[test]
+fn the_mask_of_area_type_covers_a_frame_far_from_the_origin() {
+    let fill = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let bounds = Rect::new(150_000.0, 20.0, 150_060.0, 80.0);
+    for (painted_frame, right) in [(true, bounds.x1 + 10.0), (false, bounds.x1)] {
+        let mut d = Document::new(200_000.0, 100.0);
+        let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+        type_.kind = TextKind::Area { frame: shapes::rectangle(bounds) };
+        type_.type_path_paint = painted_frame.then(|| Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0)));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill(Color::WHITE));
+        let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_))).with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        let content = Node::path(d.alloc_id(), shapes::rectangle(bounds), fill(Color::WHITE));
+        let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+        group.set_clips(true);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let s = export(&d, &ExportOptions::default());
+        let [x, y, w, h] = mask_region(&s);
+        let what = format!("painted frame {painted_frame}: {:?}: {s}", [x, y, w, h]);
+        assert!(x <= -100_000.0 && y <= -100_000.0 && y + h >= 100_000.0, "{what}");
+        assert!(x + w >= right, "{what}");
+    }
 }
 
 /// Mask art that reaches past the masked object comes back whole: the mask's region covers the art

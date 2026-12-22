@@ -476,8 +476,8 @@ const MAX_MASKED_ELEMENTS: usize = 2048;
 
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
-/// The region of a mask or filter over art that has no box to measure: one covering any artwork.
-const BIG: &str = "x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\"";
+/// The least region of a mask or filter over art whose painted box can't be told.
+const BIG: Rect = Rect::new(-100_000.0, -100_000.0, 100_000.0, 100_000.0);
 
 /// How deep [`Writer::paint_reach`] looks into members and symbol art.
 const MAX_REACH_DEPTH: u32 = 64;
@@ -1156,9 +1156,10 @@ impl Writer<'_> {
 
     /// The `x`, `y`, `width` and `height` of a mask or filter region over `nodes`, in the current
     /// user space: the box of everything they paint ([`Self::paint_reach`]), 2 larger on each
-    /// side for antialiasing. [`BIG`] when none of them has a box, when one holds type (a reader
-    /// sets live type in its own font, which can be wider, and type on a path is measured by its
-    /// path), or when one nests deeper than [`MAX_REACH_DEPTH`]. The art of a symbol instance
+    /// side for antialiasing. It also covers [`BIG`] when none of them has a box, when one holds
+    /// type (a reader sets live type in its own font, which can be wider, and type on a path is
+    /// measured by its path), or when one nests deeper than [`MAX_REACH_DEPTH`]; those two count
+    /// with their visual boxes, wherever they lie. The art of a symbol instance
     /// written in place keeps its strokes and effects at their own size while the instance scales
     /// its geometry, so the region also covers the geometry's box, placed, grown by the strokes'
     /// and effects' reach unscaled.
@@ -1197,16 +1198,18 @@ impl Writer<'_> {
     /// [`Self::region_attrs`] with the document's symbol boxes and the symbols' art reach so far.
     fn region_of(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, f64>, nodes: &[&Node]) -> String {
         let mut painted: Option<Rect> = None;
+        let mut measured = true;
         for n in nodes {
-            let Some(b) = self.paint_box(symbols, art_reach, n) else {
-                return BIG.to_string();
-            };
-            if let Some(both) = b {
-                painted = Some(painted.map_or(both, |p| p.union(both)));
-            }
+            let b = self.paint_box(symbols, art_reach, n).unwrap_or_else(|| {
+                measured = false;
+                n.visual_bounds_with(symbols).map(|v| self.xf.transform_rect_bbox(v))
+            });
+            painted = craft_geom::union_opt(painted, b);
         }
-        let Some(b) = painted.map(|b| b.inflate(2.0, 2.0)).filter(|b| b.is_finite()) else {
-            return BIG.to_string();
+        let b = match painted.map(|b| b.inflate(2.0, 2.0)).filter(|b| b.is_finite()) {
+            Some(b) if measured => b,
+            Some(b) => b.union(BIG),
+            None => BIG,
         };
         format!("x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", self.num(b.x0), self.num(b.y0), self.num(b.width()), self.num(b.height()))
     }
