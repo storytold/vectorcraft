@@ -2,10 +2,12 @@
 //! defaults in `data-vectorcraft-mask`, and import restores them and the original mask art (without
 //! the backdrop rectangle and inverting filter that draw the options in SVG).
 
+use std::sync::Arc;
+
 use craft_geom::{Affine, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, OpacityMask, StrokeAlign, Symbol};
+use vectorcraft_doc::{Appearance, Document, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeKind, OpacityMask, StrokeAlign, Symbol};
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, editing, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -232,6 +234,56 @@ fn knockout_groups_come_back_in_clip_groups_and_symbols() {
     assert_same_picture(&d, &back, &svg);
 }
 
+/// A knockout layer comes back as one. The objects of a page knockout group come back in one
+/// knockout group.
+#[test]
+fn knockout_layers_and_page_knockout_groups_come_back() {
+    for (page_knockout, want) in [(false, "On[o o]"), (true, "Neutral[On[o o]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let l = d.layers[0].id;
+        for n in [glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])] {
+            d.insert(Some(l), usize::MAX, n).unwrap();
+        }
+        d.page_knockout = page_knockout;
+        if !page_knockout {
+            Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+        }
+        let (svg, back) = round_trip(&d);
+        assert_eq!(back.layers.iter().map(|l| outline(l)).collect::<Vec<_>>(), [want], "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A translucent sublayer is an element of the knockout layer around it; with its own knockout
+/// off, its members come back as they are. A guide paints nothing, and comes back in the sublayer
+/// that holds it alone.
+#[test]
+fn guides_in_a_knockout_layer_come_back_in_their_sublayer() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let mut sublayer = Node::layer(d.alloc_id(), "Glass", LayerColor::Preset(0));
+    sublayer.opacity = 0.5;
+    sublayer.knockout = Knockout::Off;
+    let sublayer = d.insert(Some(l), usize::MAX, sublayer).unwrap();
+    let mut below = glass(&mut d, 0.0, [255, 0, 0]);
+    below.opacity = 1.0;
+    d.insert(Some(sublayer), usize::MAX, below).unwrap();
+    let guides = Node::layer(d.alloc_id(), "Guides", LayerColor::Preset(0));
+    let guides = d.insert(Some(sublayer), usize::MAX, guides).unwrap();
+    let above = glass(&mut d, 15.0, [0, 0, 255]);
+    d.insert(Some(l), usize::MAX, above).unwrap();
+    d.add_ruler_guide(&Guide { layer: Some(guides), ..Guide::new(true, 20.0) });
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+
+    let svg = export(&d, &ExportOptions { preserve_editing: true, ..Default::default() });
+    let (back, _) = import_with_report(&svg).unwrap();
+    assert_eq!(outline(&back.layers[0]), "On[Off[o Neutral[o]] o]", "{svg}");
+    let [guide] = &back.ruler_guides()[..] else { panic!("one guide: {svg}") };
+    let holder = guide.layer.and_then(|id| back.node(id)).unwrap();
+    assert_eq!(holder.name.as_deref(), Some("Guides"), "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
 /// Where the elements alone don't say what they knock out, the masks come back as opacity masks:
 /// an element whose opacity defines its knockout shape, one with an opacity mask of its own, a
 /// generated stroke mask, filled clipping path, inner opacity that can fold into an object, and
@@ -354,7 +406,7 @@ fn knockout_groups_come_back_with_unique_ids_and_editing_data() {
     let group = knockout_group(&mut d, children);
     let d = page(d, group);
     for object_ids in [ObjectIds::Unique, ObjectIds::default()] {
-        for styling in [Styling::PresentationAttributes, Styling::InternalCss, Styling::StyleEntities] {
+        for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
             let opts = ExportOptions { object_ids, styling, metadata: true, preserve_editing: true, ..Default::default() };
             let svg = export_full(&d, &opts, Some(b"native")).svg;
             assert!(editing(&svg).is_some_and(|e| e.intact), "{svg}");

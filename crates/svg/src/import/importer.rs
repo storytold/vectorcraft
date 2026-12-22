@@ -66,7 +66,12 @@ impl Importer {
     /// The group `n` when its mask is marked `knockout`.
     fn knockout_masked<'g>(&self, n: &'g usvg::Node) -> Option<&'g usvg::Group> {
         let usvg::Node::Group(g) = n else { return None };
-        self.mask_flags.get(g.mask()?.id()).is_some_and(|f| f.knockout).then_some(g)
+        self.has_knockout_mask(g).then_some(&**g)
+    }
+
+    /// Whether the mask of `g` is marked `knockout`.
+    fn has_knockout_mask(&self, g: &usvg::Group) -> bool {
+        g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
     /// The objects the children of `g` make. When `g` is a knockout group
@@ -190,7 +195,7 @@ impl Importer {
         }
         if !(g.id().is_empty() || made_up(g.id()))
             || g.clip_path().is_some()
-            || g.mask().is_some()
+            || g.mask().is_some() && !self.has_knockout_mask(g)
             || self.text_slot(g).is_some()
             || self.data.contains_key(g.id())
             || self.events.contains_key(g.id())

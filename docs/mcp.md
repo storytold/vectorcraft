@@ -6985,11 +6985,12 @@ saved with the document and undoable, and `transparency.info` reports them. PDF 
 knockout group, which PDF import reads back as one. Where an element knocks out less than the area it paints
 (`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws each element through one soft mask of
 the overlapping elements above it, as SVG does for every knockout group of translucent art. SVG import reads a group
-VectorCraft wrote through such masks back as a knockout group without them for paths and compound paths with plain,
-gradient and pattern fills and centered or inside strokes, placed raster images, and groups of them, without effects or
-opacity masks of their own. The masks come back as opacity masks when an element is outside this set, a knockout clip
-group has a filled clipping path, an element has `knockoutShape: true` with opacity, a group has a single translucent
-member, or another app changed the file. A group whose masks would
+VectorCraft wrote through such masks back as a knockout group without them for paths, compound paths, placed raster
+images, and groups of them, without effects or opacity masks of their own. Fills and strokes can have solid colors,
+patterns, and the linear and radial gradients that SVG writes without an image. Strokes can be centered or inside, and
+have no brush, arrowheads or gradient along or across them. The masks come back as opacity masks when an element is
+outside this set, a knockout clip group has a filled clipping path, an element has `knockoutShape: true` with opacity, a
+group has a single translucent member, or another app changed the file. A group whose masks would
 hold more than 65,536 objects (PDF) or shapes (SVG), or that has more than 2,048 elements, is written as a PDF knockout
 group or a plain SVG group instead, and the export reports a warning.
 

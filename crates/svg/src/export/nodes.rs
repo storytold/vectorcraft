@@ -1937,7 +1937,8 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
         };
         bounds.is_some_and(|b| b.width() > min_extent && b.height() > min_extent)
     };
-    if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    // Hidden objects, template layers and guides paint nothing.
+    if !n.visible || n.is_guide() || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return (true, false);
     }
     // Object opacity is written with three decimal places.

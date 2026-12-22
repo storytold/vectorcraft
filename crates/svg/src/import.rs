@@ -365,15 +365,14 @@ pub(crate) fn import_finding(
         }
     } else {
         // An export of a one-layer document names the layer on the root element, its art (groups
-        // among it) loose inside: the one layer takes that name.
+        // among it) loose inside: the one layer takes that name. The elements of a page knockout
+        // group are in a group of their own, never loose.
         let children = im.children(top, base);
         if let Some(err) = im.error.clone() {
             return Err(err);
         }
-        let knockout = im.knockout_of(top);
         if let Some(l) = im.doc.layers.first_mut() {
             let l = Arc::make_mut(l);
-            l.knockout = knockout;
             if let Some(ch) = l.children_mut() {
                 *ch = children;
             }
