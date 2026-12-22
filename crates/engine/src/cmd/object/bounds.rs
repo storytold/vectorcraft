@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::hit::placed_within;
+use vectorcraft_doc::hit::{drawn_document, placed_within};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -14,7 +14,7 @@ use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
     effects, f64_or, json, point_param, selected_roots_to_transform, snaps_after_edit,
 };
-use crate::cmd::oncanvas::measured_doc;
+use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
@@ -315,26 +315,38 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let sizing = given(p, "width") || given(p, "height");
     let shown = measured_doc(st, p, &ids);
     let d = &*shown;
-    let anchor_bounds = || {
-        if sizing && origin.is_none() {
-            effects::preview::checked_anchor_bounds_with(&st.selection, d, how).map_err(|_| symbol_geometry_limit())
-        } else {
-            Ok(effects::preview::anchor_page_readout_with(&st.selection, d, how).map(|readout| readout.rect))
+    let anchor_bounds = || -> Result<_> {
+        if st.selection.anchors.is_empty() {
+            return Ok(None);
         }
+        let drawn = is_drawn(p);
+        let whole = st.selection.whole();
+        let whole = if drawn { crate::cmd::outermost(&st.doc, whole) } else { whole };
+        let objects = if sizing && origin.is_none() {
+            effects::preview::checked_bounds_of_with(d, &whole, how).map_err(|_| symbol_geometry_limit())?
+        } else {
+            effects::preview::page_bounds_readout_with(d, &whole, how).map(|readout| readout.rect)
+        };
+        let anchors = if drawn {
+            let shown = drawn_document(&st.doc, st.selection.anchors.keys().copied());
+            st.selection.anchors_box(&shown)
+        } else {
+            st.selection.anchors_box(d)
+        };
+        Ok(craft_geom::union_opt(objects, anchors).map(|bounds| (bounds, anchors, whole)))
     };
     if anchors
         && transforms_objects(p)
         && !bool_or(p, "copy", false)
-        && let Some(bounds) = anchor_bounds()?
+        && let Some((bounds, anchors, whole)) = anchor_bounds()?
     {
         if origin.is_some() {
             return Err(bad("object.setBounds", "origin cannot be given with anchor points selected"));
         }
-        let whole = st.selection.whole();
         let (xf, fit) = if page
             && sizing
             && !whole.is_empty()
-            && let Some(anchors) = st.selection.anchors_box(d)
+            && let Some(anchors) = anchors
         {
             fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?
         } else {

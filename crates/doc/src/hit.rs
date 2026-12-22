@@ -2192,7 +2192,18 @@ impl AncestorClips {
 
 /// Whether the clipping ancestors of `id` permit a point in document coordinates.
 pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
-    AncestorClips::new(doc, id, opt).contains(p)
+    let Some(nodes) = lineage(doc, id) else { return true };
+    let Some((_, holders)) = nodes.split_last() else { return true };
+    if holders.iter().all(|n| !n.clips()) {
+        return true;
+    }
+    if holders.iter().any(|n| places_keys(n)) {
+        let placed = placed_chain(&nodes);
+        let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
+        AncestorClips::of_lineage(&shown, opt).contains(p)
+    } else {
+        AncestorClips::of_lineage(&nodes, opt).contains(p)
+    }
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry
