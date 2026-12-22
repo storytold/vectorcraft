@@ -2119,10 +2119,32 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
             last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token)
         };
         if current {
-            *last = if load.canceled { None } else { Some((load.folder.clone(), load.store.clone(), report.clone(), token, retry)) };
+            *last = if load.canceled {
+                None
+            } else {
+                let mut recorded = report.clone();
+                if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
+                    sanitize_folder_failures(rows);
+                }
+                Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
+            };
         }
     }
     report
+}
+
+/// A folder failure can be shown to another control session. Keep the denial without the
+/// details of the automation or script scope that performed the load.
+fn sanitize_folder_failures(rows: &mut [Value]) {
+    for row in rows {
+        if let Some(why) = row.get("error").and_then(Value::as_str) {
+            if why.starts_with("automation path rejected:") || why.starts_with("automation filesystem access is not granted:") {
+                row["error"] = json!("Automation file access denied.");
+            } else if why.starts_with("Script file access denied:") {
+                row["error"] = json!("Script file access denied.");
+            }
+        }
+    }
 }
 
 /// Loads the plug-ins in `folder` and installs them, waiting for every module → the report, which is
@@ -2394,7 +2416,9 @@ fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String,
     {
         if let Some(rows) = r.get_mut("failed").and_then(Value::as_array_mut) {
             rows.retain(|row| row.get("file").and_then(Value::as_str) != Some(file));
+            let added = rows.len();
             rows.extend(failed.iter().cloned());
+            sanitize_folder_failures(&mut rows[added..]);
         }
         if let Some(ids) = r.get_mut("loaded").and_then(Value::as_array_mut) {
             for id in &loaded {
