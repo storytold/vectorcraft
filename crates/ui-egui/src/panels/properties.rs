@@ -383,6 +383,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::icons::ToolIcons::of(&app.session.prefs).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     app.session.tool_wants_text().hash(&mut h);
     app.session.tool_composing().hash(&mut h);
