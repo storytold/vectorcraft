@@ -557,6 +557,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // envelope charges each baked or separated node before it maps it.
     let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
     let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
+    let clip_appearance = |node: &Node| charge(0).then(|| crate::live::bake_clip_appearance(node)).flatten();
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
@@ -565,6 +566,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
+        clip_appearance: Some(&clip_appearance),
         separate_clip: Some(&separate_clip),
         symbols: transfer.doc,
         reserve: Some(&charge),
