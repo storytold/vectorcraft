@@ -214,13 +214,16 @@ fn render_settings_wireframe_turns_the_mode_on_and_off_for_the_selection() {
 fn render_settings_shows_for_a_mixed_selection_in_either_order() {
     let mut app = app();
     let a = app.session.active().unwrap().selection.objects[0].0;
-    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233"}})).unwrap();
     let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
     app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
     let p = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
     for ids in [[a, c], [c, a], [a, p], [p, a]] {
         app.run("select.set", json!({ "ids": ids })).unwrap();
         assert!(painted_text(&mut app, show).contains("Render Settings"), "{ids:?}");
+        let mut fields = DialogFields::default();
+        super::mark_mixed(&app, &mut fields);
+        assert!(!fields.is_mixed("lightColor"), "{ids:?}");
     }
 }
 
@@ -1290,6 +1293,376 @@ fn lighting(params: Value) -> (Rc<RefCell<VectorcraftApp>>, Fixture) {
     (app, fixture)
 }
 
+/// The panel on its page `page` with the app's dialogs over it, for a test that answers the Color Picker.
+fn with_dialogs(mut app: VectorcraftApp, page: &str) -> crate::tests::panel_harness::Panel {
+    app.three_d.page = page.into();
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, |app, ui| {
+        show(app, ui);
+        crate::tests::picks::dialogs(app, ui);
+    });
+    panel.room(egui::vec2(1000.0, 1600.0));
+    panel
+}
+
+/// Presses the color well `name`, which opens the Color Picker, and returns the picker.
+fn press_well(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> craft::ui::dialog::DialogId {
+    panel.click_role(name, craft::ui::contract::Role::COLOR_WELL);
+    panel.frame();
+    let app = panel.app();
+    app.color_dialogs.pickers.last().map(|open| open.id).unwrap_or_else(|| panic!("{name} opened no Color Picker"))
+}
+
+/// Closes `picker` with OK on `color`, or with Cancel after `color` was entered when `keep` is false.
+fn close_picker(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::dialog::DialogId, color: &str, keep: bool) {
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    dialogs.with(|h| h.set_json_field(&ctx, picker, "color", json!(color))).unwrap();
+    panel.frame();
+    assert!(dialogs.with(|h| if keep { h.confirm_by_id(&ctx, picker) } else { h.cancel_by_id(&ctx, picker) }));
+    panel.frame();
+    panel.frame();
+    assert!(panel.app().color_dialogs.pickers.is_empty(), "the picker closed");
+}
+
+/// Setting `key` of the first selected effect and the number of undo steps.
+fn setting(panel: &crate::tests::panel_harness::Panel, key: &str) -> (Value, usize) {
+    let app = panel.app();
+    (effect(&app).1[key].clone(), undo_len(&app))
+}
+
+/// Checks that `picker` refuses an OK with `reason`: `ui.dialog.confirm` says it and leaves the picker open, and the OK
+/// button closes it with the reason in the status bar and no undo step.
+fn refuses(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::dialog::DialogId, reason: &str) {
+    let history = undo_len(&panel.app());
+    let dialogs = panel.app().dialogs().unwrap();
+    let params = json!({"dialog": picker.value().to_string()});
+    let refused = dialogs.with(|h| crate::dialogs::color_picker::check_confirm(&panel.app(), h, &params));
+    assert_eq!(refused, Err(reason.to_owned()));
+    close_picker(panel, picker, "#00ff00", true);
+    let app = panel.app();
+    assert_eq!((app.ui.status.as_str(), undo_len(&app)), (reason, history));
+}
+
+const EFFECT_CHANGED: &str = "The 3D effect changed while the Color Picker was open. Open it again to continue.";
+
+/// The light's Color Picker records one undo step for a changed color. Cancel and OK on the opening color record none.
+/// OK refuses a changed effect, including a same-type replacement that differs only in depth.
+#[test]
+fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233", "depth": 40.0}})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", false);
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#112233", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#112233"), history));
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#ff8040"), history + 1));
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#ff8040", "depth": 80.0}})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#ff8040"));
+    assert_eq!(setting(&panel, "depth").0.as_f64(), Some(80.0));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "threeDType": "revolve"})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#ff8040"), "the effect that replaced the first keeps its color");
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#abcdef"}})).unwrap();
+    refuses(&mut panel, picker, EFFECT_CHANGED);
+    assert_eq!(setting(&panel, "lightColor").0, json!("#abcdef"), "a color set under the open picker stays");
+}
+
+/// In a list of lights the picker colors the light selected when it opened and leaves the others. A list that changed
+/// under the open picker, or one that replaced the single light, takes no answer. A light with no color of its own
+/// shows and opens on white, whatever the single light's color is. An oversized list falls back to the single light.
+#[test]
+fn the_lights_color_swatch_sets_the_selected_light_of_a_list() {
+    let mut app = app();
+    let two = json!([{"color": "#112233", "rotation": 20.0}, {"color": "#445566", "rotation": -35.0}]);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": two}})).unwrap();
+    app.three_d.light = 1;
+    let mut panel = with_dialogs(app, "lighting");
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    assert!(panel.shows_role("Color", craft::ui::contract::Role::DIALOG));
+    close_picker(&mut panel, picker, "#ff8040", true);
+    let want = json!([{"color": "#112233", "rotation": 20.0}, {"color": "#ff8040", "rotation": -35.0}]);
+    assert_eq!(setting(&panel, "lights"), (want, history + 1));
+
+    let plain = json!({"lightColor": "#ff8040", "lights": [{"color": "#112233"}, {"rotation": 20.0}]});
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": plain})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ffffff"));
+    let before = setting(&panel, "lights");
+    let picker = press_well(&mut panel, "Color");
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+    panel.frame();
+    panel.frame();
+    assert_eq!(setting(&panel, "lights"), before, "OK on the color the picker opened with changes nothing");
+
+    for before in [json!([{"color": "#00ff00"}, {"color": "#0000ff"}]), Value::Null] {
+        let set = |panel: &crate::tests::panel_harness::Panel, lights: &Value| {
+            panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lights": lights}})).unwrap();
+        };
+        set(&panel, &before);
+        panel.frame();
+        let picker = press_well(&mut panel, "Color");
+        let other = json!([{"color": "#abcdef"}]);
+        set(&panel, &other);
+        refuses(&mut panel, picker, EFFECT_CHANGED);
+        assert_eq!(setting(&panel, "lights").0, other, "{before}");
+    }
+
+    {
+        let mut app = panel.app();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = Value::Array(vec![json!({"color": "#112233"}); vectorcraft_three_d::MAX_LIGHTS + 1]);
+    }
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ff8040");
+    close_picker(&mut panel, picker, "#ff8040", false);
+}
+
+/// Objects whose lists of lights differ only in colors all take the picked color in the selected light, as one undo step,
+/// and keep their other lights. The swatch shows as mixed for the light they disagree on and not for the one they share.
+/// An object whose lights differ in another setting keeps its list.
+#[test]
+fn the_lights_color_picker_reaches_lists_that_differ_only_in_colors() {
+    let mut app = app();
+    let lights = |first: &str, second: &str, rotation: f64| json!([{"color": first}, {"color": second, "rotation": rotation}]);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": lights("#112233", "#ff0000", 20.0)}})).unwrap();
+    let mut ids = vec![app.session.active().unwrap().selection.objects[0].0];
+    for (first, second, rotation) in [("#112233", "#0000ff", 20.0), ("#112233", "#445566", 70.0)] {
+        let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": lights(first, second, rotation)}})).unwrap();
+        ids.push(id);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    let well = |panel: &crate::tests::panel_harness::Panel| panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL);
+    assert_eq!(well(&panel).as_deref(), Some("#112233"), "the light the objects share");
+    panel.app().three_d.light = 1;
+    panel.frame();
+    assert_eq!(well(&panel).as_deref(), Some("Mixed"));
+
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#00ff00", true);
+    let stored = |panel: &crate::tests::panel_harness::Panel, id: u64| {
+        let app = panel.app();
+        app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["lights"].clone()
+    };
+    let picked = lights("#112233", "#00ff00", 20.0);
+    assert_eq!([ids[0], ids[1]].map(|id| stored(&panel, id)), [picked.clone(), picked]);
+    assert_eq!(stored(&panel, ids[2]), lights("#112233", "#445566", 70.0));
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(well(&panel).as_deref(), Some("#00ff00"), "the object the pick leaves out does not show as mixed");
+}
+
+/// Lists that write the same settings in another form (`20` and `20.0`, a default left out or written) all take the
+/// picked color. A list whose other light holds a value that is not a color is left out, so it does not stop the pick
+/// for the rest.
+#[test]
+fn the_lights_color_picker_matches_lists_by_value_and_leaves_out_unreadable_ones() {
+    let mut app = app();
+    let lists = [
+        json!([{"color": "#112233"}, {"color": "#ff0000", "rotation": 20}]),
+        json!([{"color": "#445566", "softness": 0}, {"color": "#0000ff", "rotation": 20.0}]),
+        json!([{"color": 42}, {"color": "#0000ff", "rotation": 20}]),
+        json!([{"color": "ff0000 "}, {"color": "#0000ff", "rotation": 20}]),
+    ];
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let mut ids = vec![app.session.active().unwrap().selection.objects[0].0];
+    for _ in 1..lists.len() {
+        ids.push(app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap());
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    }
+    let st = app.session.active_mut().unwrap();
+    for (id, lights) in ids.iter().zip(&lists) {
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(vectorcraft_doc::NodeId(*id)).unwrap();
+        node.appearance.effects[0].params["lights"] = lights.clone();
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.three_d.light = 1;
+    let mut panel = with_dialogs(app, "lighting");
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#00ff00", true);
+    let app = panel.app();
+    let color = |id: u64| {
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        node.appearance.effects[0].params["lights"][1]["color"].clone()
+    };
+    let colors: Vec<Value> = ids.iter().map(|id| color(*id)).collect();
+    assert_eq!(json!(colors), json!(["#00ff00", "#00ff00", "#0000ff", "#0000ff"]));
+}
+
+/// A saved light whose color is not a color shows and opens on white, and OK replaces the stored value, also with white.
+/// Both confirmation paths refuse a saved light entry that is not an object and preserve the entry.
+#[test]
+fn the_lights_color_picker_replaces_a_stored_value_that_is_not_a_color() {
+    for stored in [json!(42), json!("ff0000 ")] {
+        let mut app = app();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lights": [{"color": "#112233"}]}})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        let id = st.selection.objects[0];
+        let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["lights"] = json!([{"color": stored}]);
+        let mut panel = with_dialogs(app, "lighting");
+        assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ffffff"), "{stored}");
+        let history = undo_len(&panel.app());
+        let picker = press_well(&mut panel, "Color");
+        assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#ffffff", "{stored}");
+        let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+        assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+        panel.frame();
+        panel.frame();
+        assert_eq!(setting(&panel, "lights"), (json!([{"color": "#ffffff"}]), history + 1), "{stored}");
+    }
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["lights"] = json!([false]);
+    let mut panel = with_dialogs(app, "lighting");
+    let picker = press_well(&mut panel, "Color");
+    refuses(&mut panel, picker, "This light can't take a color.");
+    assert_eq!(setting(&panel, "lights").0, json!([false]));
+}
+
+/// The picker writes to the objects selected when it opened, whatever is selected at its OK, and gives them all the
+/// first object's color when OK leaves the opening color as it is. An object with a list of lights keeps the
+/// single light's color it stores unused. A classic effect keeps its list when the picker colors a modern light.
+#[test]
+fn the_lights_color_picker_writes_to_the_objects_it_opened_for() {
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"lightColor": "#112233"}})).unwrap();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let add = |app: &mut VectorcraftApp, effect: &str, params: Value| {
+        let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": effect, "item": null, "params": params})).unwrap();
+        id
+    };
+    let b = add(&mut app, "threeD.extrude", json!({"lightColor": "#445566"}));
+    let c = add(&mut app, "threeD.extrude", json!({"lightColor": "#778899"}));
+    let lights = json!([{"color": "#0000ff"}]);
+    let listed = add(&mut app, "threeD.extrude", json!({"lightColor": "#aabbcc", "lights": lights}));
+    let classic = add(&mut app, "threeD.classicExtrude", json!({"lights": lights}));
+    app.run("select.set", json!({"ids": [a, b, listed]})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("Mixed"));
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("select.set", json!({"ids": [c]})).unwrap();
+    let history = undo_len(&panel.app());
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    assert!(dialogs.with(|h| h.confirm_by_id(&ctx, picker)));
+    panel.frame();
+    panel.frame();
+    let param = |panel: &crate::tests::panel_harness::Panel, id: u64, key: &str| {
+        let app = panel.app();
+        let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        node.appearance.effects[0].params[key].clone()
+    };
+    assert_eq!([a, b, c, listed].map(|id| param(&panel, id, "lightColor")), ["#112233", "#112233", "#778899", "#aabbcc"].map(|hex| json!(hex)));
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#112233"));
+
+    assert_eq!(param(&panel, listed, "lights"), lights);
+    assert_eq!(param(&panel, classic, "lights"), lights);
+    panel.app().run("select.set", json!({"ids": [listed, classic]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(param(&panel, listed, "lights"), json!([{"color": "#ff8040"}]));
+    assert_eq!(param(&panel, classic, "lights"), lights);
+}
+
+/// The custom shading color of a classic effect opens the picker in the panel too, and an OK after another document
+/// came to the front changes neither document.
+#[test]
+fn the_custom_shading_color_swatch_opens_the_color_picker() {
+    let mut app = app();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#336699"});
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["shadingCustom"] = json!("ff0000 ");
+    let mut panel = with_dialogs(app, "lighting");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#000000"));
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), "#000000");
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
+
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    refuses(&mut panel, picker, "The active document changed while the Color Picker was open");
+    panel.app().run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(effect(&panel.app()).1["shadingCustom"], json!("#ff8040"));
+
+    let other = panel.app().run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#FF8040"});
+    panel.app().run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, other]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL).as_deref(), Some("#ff8040"));
+
+    let modern = panel.app().run("shape.rectangle", json!({"x": 50, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 40.0}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [id.0, modern]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"ids": [modern], "index": 0, "item": null, "params": {"depth": 80.0}})).unwrap();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, "#00ff00", true);
+    assert_eq!(setting(&panel, "shadingCustom"), (json!("#00ff00"), history + 1));
+}
+
+/// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the
+/// material was replaced by another of its name, or deleted, changes nothing.
+#[test]
+fn a_materials_base_color_swatch_opens_the_color_picker() {
+    let mut app = app();
+    let surface = json!({"roughness": 0.5, "metallic": 0.2, "baseColor": [1.0, 1.0, 1.0, 0.5]});
+    app.run("material.new", json!({"name": "Paint", "surface": surface})).unwrap();
+    super::material_library::select_imported(&mut app, "Paint");
+    let mut panel = with_dialogs(app, "materials");
+    let base = |panel: &crate::tests::panel_harness::Panel| panel.app().session.doc().unwrap().doc.material("Paint").unwrap().surface.base_color;
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Base Color");
+    close_picker(&mut panel, picker, "#ffffff", true);
+    assert_eq!(undo_len(&panel.app()), history, "the color it already has records no undo step");
+    let picker = press_well(&mut panel, "Base Color");
+    close_picker(&mut panel, picker, "#ff0000", true);
+    assert_eq!((base(&panel), undo_len(&panel.app())), (Some([1.0, 0.0, 0.0, 0.5]), history + 1));
+
+    let changed = "The material changed while the Color Picker was open. Open it again to continue.";
+    let picker = press_well(&mut panel, "Base Color");
+    panel.app().run("material.delete", json!({"name": "Paint"})).unwrap();
+    panel.app().run("material.new", json!({"name": "Paint", "surface": {"roughness": 0.9, "metallic": 0.0}})).unwrap();
+    refuses(&mut panel, picker, changed);
+    assert_eq!(base(&panel), None, "the new material keeps the artwork's color");
+    let picker = press_well(&mut panel, "Base Color");
+    panel.app().run("material.delete", json!({"name": "Paint"})).unwrap();
+    refuses(&mut panel, picker, changed);
+}
+
 /// The lighting widget's part for light `n` (from 1): its screen-reader name and the control to press.
 fn light(fixture: &Fixture, n: usize) -> (String, craft::ui::testing::Target) {
     let tree = fixture.tree();
@@ -1383,6 +1756,51 @@ fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
     fixture.click(&to_front);
     assert_eq!(behind(), [json!(false), json!(false)]);
     assert_eq!(undo_len(&app.borrow()), history + 2);
+}
+
+/// The reset dot beside a light's Intensity sets the default the effect draws with, for the single light and for the
+/// selected light of a list, each click one undo step.
+#[test]
+fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": {"lightIntensity": 35.0}})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    let reset = |panel: &mut Panel| {
+        let shapes = panel.clipped_shapes();
+        let dot = panel.part_rect_role("Intensity", Role::LABEL, craft::behavior::PartKey::new("reset")).expect("the Intensity reset dot");
+        let filled = |shape: &egui::Shape| matches!(shape, egui::Shape::Circle(mark) if dot.contains(mark.center) && mark.fill.a() > 0);
+        assert!(shapes.iter().any(|(_, shape)| filled(shape)), "the reset dot is painted filled");
+        panel.click_at(dot.center());
+    };
+    let merged = |panel: &Panel| {
+        let (id, params) = effect(&panel.app());
+        vectorcraft_effects::merged_params(&id, &params)
+    };
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let default = vectorcraft_effects::default_params("threeD.revolve").unwrap()["lightIntensity"].as_f64();
+    assert_eq!(merged(&panel)["lightIntensity"].as_f64(), default, "the single light's default");
+    assert!(merged(&panel)["lights"].is_null());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+
+    panel.type_into("Intensity", "35");
+    panel.click("Add Light");
+    panel.type_into("Intensity", "45");
+    let before = merged(&panel)["lights"].clone();
+    assert_eq!(before.as_array().map(Vec::len), Some(2));
+    assert_eq!(before[0]["intensity"].as_f64(), Some(35.0));
+    assert_eq!(before[1]["intensity"].as_f64(), Some(45.0), "the added light is selected");
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let after = merged(&panel)["lights"].clone();
+    let default = vectorcraft_three_d::Light::default().intensity * 100.0;
+    assert_eq!(after[1]["intensity"].as_f64(), Some(default), "the default of a light in a list");
+    assert_eq!(after[0], before[0], "the other light stays as it is");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 /// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;

@@ -56,6 +56,7 @@ impl Document {
             para_styles,
             composite_fonts,
             kinsoku_sets,
+            mojikumi_sets,
             text_threads,
             symbols,
             graph_designs,
@@ -84,6 +85,7 @@ impl Document {
             transparency_grid,
             layers_open,
             color_profiles,
+            profile_owners: _,
             export_settings,
             extra,
             slices,
@@ -113,8 +115,10 @@ impl Document {
             image_preview_read_limit: _,
             placed_reads: _,
             brush_plate,
+            dimension_measurement,
         } = self;
-        *brush_plate == other.brush_plate
+        *dimension_measurement == other.dimension_measurement
+            && *brush_plate == other.brush_plate
             && *version == other.version
             && *title == other.title
             && *template == other.template
@@ -134,6 +138,7 @@ impl Document {
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
             && *kinsoku_sets == other.kinsoku_sets
+            && *mojikumi_sets == other.mojikumi_sets
             && *text_threads == other.text_threads
             && symbols.len() == other.symbols.len()
             && symbols.iter().zip(&other.symbols).all(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.art, &b.art))
@@ -274,6 +279,7 @@ impl Document {
             title: "Untitled-1".into(),
             template: false,
             units: Unit::Points,
+            dimension_measurement: None,
             ruler_origin: Point::ZERO,
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
@@ -301,6 +307,7 @@ impl Document {
             para_styles: Default::default(),
             composite_fonts: Default::default(),
             kinsoku_sets: Default::default(),
+            mojikumi_sets: Default::default(),
             text_threads: vec![],
             symbols: vec![],
             graph_designs: vec![],
@@ -329,6 +336,7 @@ impl Document {
             transparency_grid: false,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
+            profile_owners: Default::default(),
             export_settings: Default::default(),
             extra: Default::default(),
             slices: vec![],

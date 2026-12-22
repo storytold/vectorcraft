@@ -689,19 +689,25 @@ fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, we
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
-    // VectorCraft's catalog calls the editor's "Miter limit" field "Miter Limit". The words are set outside the
-    // group, whose measuring run may not set them.
-    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
-    let lang = app.ui_language();
-    let translated = crate::i18n::tr(lang, "Miter Limit");
     let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
         FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
     };
-    if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
-        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
+    // The words are set outside the group, whose measuring run may not set them.
+    if let Some(translated) = miter_limit_override(app.ui_language()) {
+        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(MITER_LIMIT, translated))), |ui| group(app, ui));
     } else {
         group(app, ui);
     }
+}
+
+/// The stroke editor's name for its miter limit field.
+pub(crate) const MITER_LIMIT: craft::i18n::Word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
+
+/// The app catalog's translation that replaces the editor's [`MITER_LIMIT`] in `lang`, where the editor's own word has
+/// none: VectorCraft's catalog calls the field "Miter Limit".
+pub(crate) fn miter_limit_override(lang: crate::i18n::Lang) -> Option<&'static str> {
+    let translated = crate::i18n::tr(lang, "Miter Limit");
+    (translated != "Miter Limit" && crate::i18n::tr_id(lang, MITER_LIMIT.id, MITER_LIMIT.english) == MITER_LIMIT.english).then_some(translated)
 }
 
 /// Keeps a group's starting key while its own gesture runs in the same targeting state.
@@ -989,22 +995,33 @@ fn profile_knots(mut points: &[(f64, f64, f64)]) -> Vec<ProfileKnot> {
         let step = width_difference(knot.incoming, knot.outgoing);
         if step > 0.0 && step.is_finite() {
             steps.push((i, step));
-        } else if let Some((before, after)) = i.checked_sub(1).and_then(|prev| knots.get(prev).zip(knots.get(i + 1))) {
+        }
+        if let Some((before, after)) = i.checked_sub(1).and_then(|prev| knots.get(prev).zip(knots.get(i + 1))) {
             let t = (knot.t - before.t) / (after.t - before.t);
             let interpolate = |a: f64, b: f64| (1.0 - t) * a + t * b;
             let line = (interpolate(before.outgoing.0, after.incoming.0), interpolate(before.outgoing.1, after.incoming.1));
-            let bend = width_difference(knot.incoming, line);
+            let bend = width_difference(knot.incoming, line).max(width_difference(knot.outgoing, line));
             if bend > 0.0 && bend.is_finite() {
                 bends.push((i, bend));
             }
         }
     }
-    let mut keep = vec![false; knots.len()];
-    for candidates in [&mut steps, &mut bends] {
+    let choose = |candidates: &mut Vec<(usize, f64)>| {
         if candidates.len() > MAX_KNOTS {
             candidates.select_nth_unstable_by(MAX_KNOTS, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            candidates.truncate(MAX_KNOTS);
         }
-        for &(i, _) in candidates.iter().take(MAX_KNOTS) {
+    };
+    let mut keep = vec![false; knots.len()];
+    choose(&mut steps);
+    for &(i, _) in &steps {
+        keep[i] = true;
+    }
+    // Steps already selected need no bend slot. An unselected step may still be a large bend.
+    bends.retain(|&(i, _)| !keep[i]);
+    choose(&mut bends);
+    for candidates in [&steps, &bends] {
+        for &(i, _) in candidates {
             let first = i.saturating_sub(1);
             let last = (i + 1).min(knots.len() - 1);
             keep[first..=last].fill(true);
@@ -1131,7 +1148,7 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     if bucket || (st.selection.objects.is_empty() && st.selection.subjects().is_empty()) {
         let s = shown?;
         let name = s.brush.as_deref()?;
-        return super::brushes::document_brushes(st).iter().any(|b| b.name == name).then_some(s.profile.is_some());
+        return super::brushes::document_brushes(st).iter().find(|b| b.name == name).filter(|b| !b.takes_width_profile).map(|_| s.profile.is_some());
     }
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.brushed
@@ -1146,14 +1163,14 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 
 /// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
 /// shown stroke, the listed profiles, the brush state and the commands that are on.
-pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
     let shown = current_stroke(app);
     let brushed = brush_keeps_size(app, shown.as_ref());
     let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
     (
         shown,
         brushed,
-        crate::dock::inputs::stroke_profiles(app),
+        crate::dock::inputs::stroke_profiles(app, ctx),
         crate::menus::control_enabled(app, "stroke.set"),
         enabled.map(|id| crate::menus::enabled(app, id)),
         (app.ui.stroke_panel.profile_orphaned, app.ui.stroke_panel.profile_generation),
@@ -1898,6 +1915,45 @@ mod tests {
         let (top, _) = profile_outline(r, 1.0, Some(&noisy));
         let peak_x = r.left() + 0.48 * r.width();
         assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < r.top() + 2.0), "the later peak survives the earlier small turns");
+    }
+
+    #[test]
+    fn width_profile_thumbnails_keep_a_sharp_peak_with_a_small_step() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(80.0, 16.0));
+        let mut noisy = Vec::new();
+        // Fill both candidate budgets with small, frequent turns and steps.
+        for i in 0..514 {
+            let t = f64::from(i * 3) / 10000.0;
+            noisy.extend([(t, 1.0, 1.0), (t, 1.1, 1.1), (t + 0.0001, 1.0, 1.0), (t + 0.0002, 1.0, 1.0)]);
+        }
+        // A later steep peak between regular samples, with a nearly invisible step at its tip.
+        noisy.extend([
+            (0.47399, 1.0, 1.0),
+            (0.474, 1.0, 1.0),
+            (0.48, 10.0, 10.0),
+            (0.48, 10.000001, 10.000001),
+            (0.486, 1.0, 1.0),
+            (0.48601, 1.0, 1.0),
+            (1.0, 1.0, 1.0),
+        ]);
+        let (top, _) = profile_outline(r, 1.0, Some(&noisy));
+        let peak_x = r.left() + 0.48 * r.width();
+        assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < r.top() + 2.0), "a small step must not hide the large bend");
+    }
+
+    #[test]
+    fn width_profile_thumbnails_keep_continuous_peaks_after_selected_steps() {
+        let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(80.0, 16.0));
+        let mut profile = Vec::new();
+        for i in 0..514 {
+            let t = f64::from(i * 3 + 1) / 10000.0;
+            let (before, after) = if i % 2 == 0 { (1.0, 3.0) } else { (3.0, 1.0) };
+            profile.extend([(t - 0.0001, before, before), (t, before, before), (t, after, after), (t + 0.0001, after, after)]);
+        }
+        profile.extend([(0.474, 1.0, 1.0), (0.48, 1.8, 1.8), (0.486, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+        let (top, _) = profile_outline(r, 1.0, Some(&profile));
+        let peak_x = r.left() + 0.48 * r.width();
+        assert!(top.iter().any(|p| (p.x - peak_x).abs() < 1e-3 && p.y < top[0].y - 0.5), "selected steps must not crowd out the continuous peak");
     }
 
     #[test]

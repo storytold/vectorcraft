@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
-use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
+use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
@@ -68,6 +68,8 @@ pub struct HitOptions {
     pub outline: bool,
     /// "Object Selection by Path Only" preference.
     pub path_only: bool,
+    /// Select blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Find painted fills, passing over strokes, outlines and object bounds.
     pub fill_only: bool,
     /// For [`hit_test_covering_art`], skip zero-opacity objects and fill rows. Include image
@@ -107,6 +109,7 @@ impl Default for HitOptions {
             tol: 3.0,
             outline: false,
             path_only: false,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -150,13 +153,16 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
-/// Converts text into its painted glyph paths for hits beyond its geometric box.
+/// Places the art of an inline graphic's symbol by a transform. `None` leaves the graphic out.
+pub type PlaceInline<'a> = &'a dyn Fn(&Node, Affine) -> Option<Arc<Node>>;
+
+/// Converts text into its painted glyph paths, with the inline graphics that [`PlaceInline`] places.
 /// Text shaping and outlining are supplied by the effects crate.
-pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool) -> Option<Node>;
+pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool, PlaceInline<'_>) -> Option<Node>;
 
 static TEXT_OUTLINE: OnceLock<TextOutline> = OnceLock::new();
 
-/// Register the text outliner used to test character strokes outside a symbol's box.
+/// Register the text outliner used to test type where it paints.
 pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
@@ -1350,6 +1356,7 @@ fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>,
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         let whole = if isolated.is_container() {
             let Some(isolated) = placed_node(doc, scope) else { return Ok(hits) };
+            let _art_only = LiveArtOnly::for_isolated(&isolated, opt);
             leaves_in(&isolated, p, opt, &symbols, &on_locked, &mut chain, &mut hits)
         } else {
             // A single object isolated: only it hits, among its siblings.
@@ -1425,7 +1432,10 @@ fn leaves_in(
             // as the blend.
             NodeKind::Blend { .. } => {
                 let placed = placed_keys(c);
-                let whole = leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits);
+                let whole = {
+                    let _art_only = LiveArtOnly::set(opt);
+                    leaves_in(placed.as_deref().unwrap_or(c), p, opt, symbols, skip, chain, hits)
+                };
                 if whole && hits.len() < MAX_LEAVES_AT {
                     leaf(hits, chain);
                 }
@@ -1470,6 +1480,7 @@ pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeI
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         let Some(placed) = placed_node(doc, scope) else { return out };
         if isolated.is_container() {
+            let _art_only = LiveArtOnly::for_isolated(&placed, opt);
             locked_children(&placed, p, opt, &symbols, &mut out);
         } else if isolated.visible && isolated.locked && locked_hit(&placed, p, opt, &symbols) {
             out.push(isolated.id);
@@ -1540,7 +1551,10 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
             NodeKind::Layer { preview: false, .. } if !opt.ignore_layer_preview => {
                 locked_children(c, p, HitOptions { outline: true, ..opt }, symbols, out)
             }
-            NodeKind::Blend { .. } => locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out),
+            NodeKind::Blend { .. } => {
+                let _art_only = LiveArtOnly::set(opt);
+                locked_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, out);
+            }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => {
                 locked_children(c, p, opt, symbols, out)
             }
@@ -1561,7 +1575,13 @@ fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editab
     let inside = |n: &Node| hit_children(n, p, opt, symbols, &|_| false, &mut Vec::new(), editable_only).is_some();
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Intertwine { .. } | NodeKind::Envelope { editing: true, .. } => inside(n),
-        NodeKind::Blend { .. } => inside(placed_keys(n).as_deref().unwrap_or(n)) || hit_leaf(n, p, opt, symbols).is_some(),
+        NodeKind::Blend { .. } => {
+            let key_hit = {
+                let _art_only = LiveArtOnly::set(opt);
+                inside(placed_keys(n).as_deref().unwrap_or(n))
+            };
+            key_hit || hit_leaf(n, p, opt, symbols).is_some()
+        }
         _ => hit_leaf(n, p, opt, symbols).is_some(),
     }
 }
@@ -1686,8 +1706,10 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
     lineage(doc, id).map_or(craft_geom::Affine::IDENTITY, |nodes| lineage_transform(&nodes))
 }
 
-/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it.
-fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
+/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it, outermost
+/// first. For an object in the art of an opacity mask they start at the art, and the transform is
+/// the one inside it.
+pub fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
     if !nodes.iter().any(|n| places_keys(n)) {
         return craft_geom::Affine::IDENTITY;
     }
@@ -1868,6 +1890,7 @@ fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId
         // Inside a blend's key, or a blend itself, where the blend draws its keys.
         if isolated.is_container() {
             let isolated = placed_node(doc, scope)?;
+            let _art_only = LiveArtOnly::for_isolated(&isolated, opt);
             return hit_children(&isolated, p, opt, &symbols, skip, &mut chain, editable_only).map(finish);
         }
         // A single object isolated (a path, an image…): only it hits, among its siblings.
@@ -2207,11 +2230,11 @@ pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOpti
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry
-/// effects of the clipping path and of what it clips by applied, as one path and fill rule
-/// (`Some(None)` when nothing is left to clip by). `None` when nothing in the clipping path has a
-/// live geometry effect or member overlap to evaluate: its plain parts ([`clip_plain_parts`]) must
-/// all contain the point then. Geometry is evaluated above this crate, so the engine registers it
-/// with [`set_clip_region`].
+/// and Pathfinder effects and the compound shapes of the clipping path and of what it clips by
+/// applied, as one path and fill rule (`Some(None)` when nothing is left to clip by). `None` when
+/// nothing in the clipping path has a live geometry effect, a Pathfinder operation or member overlap
+/// to evaluate: its plain parts ([`clip_plain_parts`]) must all contain the point then. Geometry is
+/// evaluated above this crate, so the engine registers it with [`set_clip_region`].
 pub type ClipRegion = fn(&Node) -> Option<Option<(BezPath, FillRule)>>;
 
 static CLIP_REGION: OnceLock<ClipRegion> = OnceLock::new();
@@ -2232,9 +2255,14 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 /// Does contributing clipping geometry have a visible effect of its own or on a fill or stroke?
 /// Hidden group members and the artwork of nested clip groups do not contribute.
 fn has_effects(clip: &Node) -> bool {
+    any_clipping(clip, has_own_effects)
+}
+
+/// Does `test` hold for `clip` or an object it clips by? Stops at the first one it holds for.
+fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
     let mut nodes = vec![clip];
     while let Some(n) = nodes.pop() {
-        if has_own_effects(n) {
+        if test(n) {
             return true;
         }
         match &n.kind {
@@ -2250,10 +2278,10 @@ fn has_effects(clip: &Node) -> bool {
 }
 
 /// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
-/// ([`has_effects`]), or members whose overlap it clips to ([`Node::clips_by_overlap`]), which
-/// takes booleans to measure?
+/// ([`has_effects`]), a compound shape, or members whose overlap it clips to
+/// ([`Node::clips_by_overlap`]), which take booleans to measure?
 fn needs_region(clip: &Node) -> bool {
-    clip.clips_by_overlap() || has_effects(clip)
+    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
@@ -2439,6 +2467,7 @@ fn may_hit(parent: &Node, i: usize, c: &Node, p: Point, opt: HitOptions, symbols
     edits_contents(c)
         || c.extras().shaper.is_some() && source_of(c, opt.scope)
         || click_reach(c, symbols, opt).is_none_or(|b| b.inflate(opt.tol, opt.tol).contains(p))
+        || inlines_pass_reach(c, opt, symbols)
 }
 
 /// Most symbol admission classifications retained per thread.
@@ -2835,8 +2864,15 @@ fn hit_children(
             NodeKind::Envelope { editing: true, .. } => hit_children(c, p, opt, symbols, skip, chain, editable_only),
             // A blend's key objects first, where it draws them ([`placed_keys`]): Direct and
             // Group Selection pick them. Its steps hit as the blend.
-            NodeKind::Blend { .. } => hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
-                .or_else(|| hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })),
+            NodeKind::Blend { .. } => {
+                let key_hit = {
+                    let _art_only = LiveArtOnly::set(opt);
+                    hit_children(placed_keys(c).as_deref().unwrap_or(c), p, opt, symbols, skip, chain, editable_only)
+                };
+                key_hit.or_else(|| {
+                    hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })
+                })
+            }
             _ => hit_leaf(c, p, opt, symbols).map(|kind| Hit { leaf: c.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 }),
         });
         if hit.is_some() {
@@ -2975,7 +3011,11 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
     // its clipping path ([`click_reach`]).
     let outline = opt.outline || !opt.ignore_layer_preview && previews_off(n);
     let reach = if outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)) };
-    if !edits_contents(n) && n.extras().shaper.is_none() && reach.is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
+    if !edits_contents(n)
+        && n.extras().shaper.is_none()
+        && reach.is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p))
+        && !inlines_pass_reach(n, HitOptions { outline, ..opt }, symbols)
+    {
         return false;
     }
     match &n.kind {
@@ -3234,37 +3274,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             }
             hit_painted(n, p, opt, symbols)
         }
-        NodeKind::Text(_) | NodeKind::PlacedDocument(_) => {
-            if !opt.outline
-                && let Some(shape) = n.type_path_shape()
-                && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
-            {
-                // The type path uses the same effect-aware tests as other painted paths.
-                if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
-                    return Some(hit);
-                }
-            }
-            if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
-                // In a symbol's art, the character strokes can paint beyond the text's box.
-                // Test the painted glyph paths there rather than accepting the whole reach box.
-                if ArtOnly::on()
-                    && !opt.outline
-                    && !opt.fill_only
-                    && n.projection().is_none()
-                    && let NodeKind::Text(t) = &n.kind
-                    && t.char_stroke_reach() > 0.0
-                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))
-                {
-                    return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
-                }
-                return None;
-            }
-            match &n.kind {
-                NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
-                NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
-                _ => Some(HitKind::Bounds),
-            }
-        }
+        NodeKind::Text(_) | NodeKind::PlacedDocument(_) => hit_type_or_placed_document(n, p, opt, symbols),
         // A symbol instance is hit within its bounds, and outside them where its art paints
         // ([`instance_art_hit`]) or where the geometry effects of its active fill or stroke reshape
         // the art it draws ([`image_paint`]) except in outline mode. In the art of another instance
@@ -3281,13 +3291,16 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // art paints: a blend's keys and steps on a spine can reach past the keys and the spine,
         // and the strokes of an envelope's distorted contents past its bounds.
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } => {
-            if !opt.fill_only
+            if !opt.painted_live_art_only
+                && !opt.fill_only
                 && !opt.path_only
                 && !opt.outline
                 && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p))
             {
                 return Some(HitKind::Bounds);
             }
+            let _charge = opt.painted_live_art_only.then(ArtWalk::charge);
+            let _art_only = LiveArtOnly::set(opt);
             hit_live_art(n, &live_art(symbols.document(), n, opt.outline), p, opt, symbols)
         }
         NodeKind::Repeat(_) if opt.outline => hit_live_art(n, &live_art(symbols.document(), n, true), p, opt, symbols),
@@ -3307,10 +3320,121 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
     }
 }
 
+/// What a click at `p` hits of `n`, type or a placed document: the painted path of area type or type
+/// on a path, then its bounds. Type is hit only where its characters and inline graphics paint while
+/// [`LiveArtOnly`] is on.
+fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    if !opt.outline
+        && let Some(shape) = n.type_path_shape()
+        && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
+    {
+        // The type path uses the same effect-aware tests as other painted paths.
+        if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
+            return Some(hit);
+        }
+    }
+    if LiveArtOnly::on() && !opt.outline && matches!(n.kind, NodeKind::Text(_)) {
+        return hit_outlined_type(n, p, opt, symbols, true);
+    }
+    if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+        // In a symbol's art, the character strokes can paint beyond the text's box.
+        // Test the painted glyph paths there rather than accepting the whole reach box.
+        if ArtOnly::on()
+            && !opt.outline
+            && !opt.fill_only
+            && n.projection().is_none()
+            && let NodeKind::Text(t) = &n.kind
+            && t.char_stroke_reach() > 0.0
+        {
+            return hit_outlined_type(n, p, opt, symbols, false);
+        }
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
+        NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
+        _ => Some(HitKind::Bounds),
+    }
+}
+
+/// What a click at `p` hits of type `n` outlined ([`set_text_outline`]), with `inlines` also of the
+/// art of its inline graphics, nested as deep as the canvas draws them
+/// ([`crate::MAX_INLINE_DEPTH`]). The outlines and the copies of that art take their objects from
+/// the [`ArtWalk`] limit; a graphic that cannot reach `p` is not copied and takes none.
+fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, inlines: bool) -> Option<HitKind> {
+    let outline = TEXT_OUTLINE.get()?;
+    let depth = InlineDepth::enter();
+    let inlines = inlines && depth.around < crate::MAX_INLINE_DEPTH;
+    let place = |art: &Node, xf| {
+        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, xf, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
+            return None;
+        }
+        let mut placed = art.clone();
+        placed.visible = true;
+        placed.transform(xf, true);
+        Some(Arc::new(placed))
+    };
+    let art = outline(symbols, n, &|count| ArtWalk::take(count as u64), &place)?;
+    hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols)
+}
+
+/// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
+/// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
+/// transform that stretches one axis more than the other scales strokes by neither axis alone, and
+/// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
+/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or of one in an inline
+/// graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]), which is taken to
+/// reach any point.
+fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let Some(reach) = click_reach(art, symbols, opt) else { return true };
+    let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
+        [b.x0 - reach.x0, b.y0 - reach.y0, reach.x1 - b.x1, reach.y1 - b.y1].into_iter().fold(0.0, f64::max)
+    });
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
+    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
+        || symbols.lays_out_repeats_again(art, xf)
+        || symbols.shows_turned_repeats_inline(art, xf)
+}
+
+/// Can the inline graphics of type in `n` paint outside the box of `n`'s reach, where they take
+/// clicks while [`LiveArtOnly`] is on ([`SymbolBoxes::shows_turned_repeats_inline`])?
+fn inlines_pass_reach(n: &Node, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    LiveArtOnly::on() && !opt.outline && symbols.shows_turned_repeats_inline(n, Affine::IDENTITY)
+}
+
+thread_local! {
+    /// How many outlined type objects are being tested, one inside another ([`InlineDepth`]).
+    static INLINE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While a guard lives, the outlines of a type object are tested ([`hit_outlined_type`]): type met
+/// then is in the art of its inline graphics.
+struct InlineDepth {
+    /// How many type objects were being tested around this one.
+    around: u32,
+}
+
+impl InlineDepth {
+    fn enter() -> Self {
+        let around = INLINE_DEPTH.get();
+        INLINE_DEPTH.set(around + 1);
+        Self { around }
+    }
+}
+
+impl Drop for InlineDepth {
+    fn drop(&mut self) {
+        INLINE_DEPTH.set(self.around);
+    }
+}
+
 /// Is path or compound path `n`, which has no visible fill, hit inside its closed subpaths
-/// ([`HitOptions::unfilled_interiors`])? Not a clipping path ([`InMask`]) or a guide.
+/// ([`HitOptions::unfilled_interiors`])? Not a clipping path ([`InMask`]), a guide, or the art of a
+/// blend or an envelope hit only where it paints ([`LiveArtOnly`]).
 fn takes_interior(n: &Node, opt: HitOptions) -> bool {
     opt.unfilled_interiors
+        && !LiveArtOnly::on()
         && !opt.outline
         && !opt.path_only
         && !IN_MASK.get()
@@ -3474,7 +3598,11 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     let reach = || {
         if opt.outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, drawn_reach(symbols, n, n.reach_bounds_with(symbols))) }
     };
-    if !edits_contents(n) && n.extras().shaper.is_none() && reach().is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
+    if !edits_contents(n)
+        && n.extras().shaper.is_none()
+        && reach().is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p))
+        && !inlines_pass_reach(n, opt, symbols)
+    {
         return None;
     }
     // A group whose own geometry effects reshape its members hits where that art is drawn.
@@ -3771,10 +3899,14 @@ impl FindPart<'_> {
 /// symbol that holds an instance of itself or nests too deep ([`SymbolBoxes::art`]), and of art past
 /// the 9-slice object limit ([`InstanceArt::of`]), when `p` is outside the instance's reach
 /// ([`Node::reach_bounds_with`], with the layers of its art whose Preview is off: [`with_outlined`])
-/// in Preview, and once the click has visited as many objects of symbol art as [`ArtWalk`] allows.
+/// in Preview and its art cannot paint past it ([`inlines_pass_reach`]), and once the click has
+/// visited as many objects of symbol art as [`ArtWalk`] allows.
 fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let in_reach = || with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p));
+    let in_reach = || {
+        with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p))
+            || inlines_pass_reach(n, opt, symbols)
+    };
     let shows = || symbols.art(symbol).is_some() || symbols.outlines_a_layer(symbol);
     if !symbols.places_art(symbol) || !opt.outline && !(shows() && in_reach()) {
         return None;
@@ -3893,6 +4025,42 @@ impl ArtOnly {
 impl Drop for ArtOnly {
     fn drop(&mut self) {
         ART_ONLY.set(self.was);
+    }
+}
+
+thread_local! {
+    /// Whether the keys or the art of a blend or an envelope are being tested where they paint
+    /// ([`LiveArtOnly`]).
+    static LIVE_ART_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The [`ArtOnly`] guard for the keys of a blend and the art of a blend or an envelope with
+/// [`HitOptions::painted_live_art_only`]. While it lives, type is also hit only where its characters
+/// and inline graphics paint, and an unfilled path is not hit by its interior.
+struct LiveArtOnly {
+    _art_only: ArtOnly,
+    was: bool,
+}
+
+impl LiveArtOnly {
+    /// The guard, or `None` without the option.
+    fn set(opt: HitOptions) -> Option<Self> {
+        opt.painted_live_art_only.then(|| Self { _art_only: ArtOnly::set(), was: LIVE_ART_ONLY.replace(true) })
+    }
+
+    /// [`Self::set`] for what isolated container `n` holds, when it is a blend.
+    fn for_isolated(n: &Node, opt: HitOptions) -> Option<Self> {
+        matches!(n.kind, NodeKind::Blend { .. }).then(|| Self::set(opt)).flatten()
+    }
+
+    fn on() -> bool {
+        LIVE_ART_ONLY.get()
+    }
+}
+
+impl Drop for LiveArtOnly {
+    fn drop(&mut self) {
+        LIVE_ART_ONLY.set(self.was);
     }
 }
 

@@ -344,13 +344,13 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
-/// The dock grid of the rail panel `owner`: a cell for each tool slot and a custom toolbar's Edit Toolbar button.
+/// The dock grid of the rail panel `owner`: a cell for each tool slot, command button and a custom toolbar's Edit Toolbar button.
 /// The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
         Owner::Tools => groups_of(app, owner).len(),
-        Owner::Toolbar(_) => groups_of(app, owner).len() + 1,
+        Owner::Toolbar(id) => groups_of(app, owner).len() + 1 + bar_of(&app.ui, *id).map_or(0, |bar| bar.commands.len()),
     };
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
@@ -1026,7 +1026,7 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Trim at Crossings Tool's Control bar: Join (the stretches a trimmed path keeps side by side
 /// stay one path), set through `tool.setOption`.
-fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.tool_options()["join"].as_bool().unwrap_or(true);
     let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
     if let Some(value) = picked.filter(|value| *value != on) {
@@ -1052,7 +1052,7 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Circle tool's Control bar: From Center (the first point is the circle's center and the
 /// outline passes through the second), with it on the size typed on the canvas (the Radius or the
 /// Diameter), and Round Sizes, set through `tool.setOption`.
-fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = app.session.tool_options();
     let mut set = None;
     let mut switch = |ui: &mut Ui, key: &'static str, label: &'static str| {
@@ -1230,7 +1230,8 @@ const CHIP_COMMANDS: [&str; 3] = ["paint.lastColor", "paint.lastGradient", "pain
 /// What the rail's Color, Gradient and None chips show: the last solid color and the last gradient.
 #[derive(MemoProps)]
 struct ColorChips<'a> {
-    /// The last solid color and the last gradient as `Debug` writes them, which differ whenever those differ.
+    /// The last solid color and the last gradient, as the document shows it, as `Debug` writes them, which differ
+    /// whenever those differ.
     paints: String,
     #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
     last_solid: vectorcraft_color::Color,
@@ -1251,12 +1252,13 @@ impl<'a> ColorChips<'a> {
     fn of(app: &VectorcraftApp, clicked: &'a mut Vec<(&'static str, bool)>) -> ColorChips<'a> {
         let cmyk = crate::panels::color::cmyk_document(app);
         let last_solid = app.session.last_solid;
+        let last_gradient = crate::panels::color::indicator_gradient(app, &app.session.last_gradient);
         ColorChips {
-            paints: format!("{cmyk}\n{last_solid:?}\n{:?}", app.session.last_gradient),
+            paints: format!("{cmyk}\n{last_solid:?}\n{last_gradient:?}"),
             // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
             // command still applies the unmodified last solid colour.
             last_solid: crate::panels::color::indicator_color(app, last_solid),
-            last_gradient: crate::panels::color::indicator_gradient(app, &app.session.last_gradient),
+            last_gradient,
             color: crate::panels::color_key(),
             enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
             lang: crate::i18n::current(),

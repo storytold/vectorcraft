@@ -22,6 +22,21 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
+#[test]
+fn plug_in_host_capabilities_are_available_before_opening_a_document() {
+    let mut s = Session::new();
+    let caps = run(&mut s, "plugin.capabilities", json!({}));
+    assert_eq!(caps["apiLevels"], json!({"min": 1, "max": vectorcraft_plugins::permissions::API_LEVEL}));
+    assert_eq!(caps["wasmAbiVersion"], vectorcraft_plugins::ABI_VERSION);
+    assert!(caps["kinds"].as_array().unwrap().contains(&json!("filter")));
+    assert!(caps["events"]["names"].as_array().unwrap().contains(&json!("selection.changed")));
+    let imports = caps["wasmHostImports"]["functions"].as_array().unwrap();
+    assert!(imports.iter().any(|entry| entry["name"] == "vc_progress" && entry["permission"] == "progress"));
+    assert_eq!(run(&mut s, "plugin.capabilities", Value::Null), caps);
+    assert!(s.execute("plugin.capabilities", &json!({"id": "example"})).is_err());
+    assert!(s.execute("plugin.capabilities", &json!([])).is_err());
+}
+
 /// Installs `wasm`, in place of any module installed with its id (`replace: true`).
 fn install(s: &mut Session, wasm: &[u8]) -> Value {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "replace": true}))
@@ -1800,6 +1815,27 @@ fn deferred_stages_are_listed_at_their_effects_places() {
     assert_eq!(places, [(a.0, None, 1), (a.0, None, 2), (b.0, Some(0), 1), (b.0, Some(0), 2)]);
 }
 
+#[test]
+fn sampling_a_plate_preserves_normal_preview_deferrals() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    let out = json!({"objects": [{"path": square_at(110.0)}]}).to_string();
+    install_wat(&mut s, &tpl::returning(&tpl::manifest("test.engine.deferred.plate", "effect", "{}"), &out));
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "effect": "plugin.test.engine.deferred.plate"}));
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3_000));
+    let fx = vectorcraft_plugins::deferred::Deferrals::with_clock(stepping_clock(&step));
+    s.doc_mut().unwrap().plugin_effects = fx.clone();
+    fx.view(|| drawn(&s));
+    fx.first_view_done();
+    let before = fx.list();
+    assert_eq!(before.len(), 1);
+
+    step.store(0, std::sync::atomic::Ordering::Relaxed);
+    let sample = run(&mut s, "color.samplePlate", json!({"x": 15.0, "y": 10.0, "plate": "Magenta"}));
+    assert!(sample["percent"].is_number());
+    assert_eq!(fx.list(), before);
+}
+
 /// A refresh that does not draw a stage (its object, or a group holding it, is hidden) leaves it
 /// deferred, and a stage whose effect has been removed or hidden, or whose object has been removed,
 /// is no longer listed and does not enable Effect › Refresh Deferred Effects.
@@ -2283,13 +2319,16 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
 
 /// A plug-in file a load has opened is checked by its real path in the scope the load began in,
 /// also on another thread: inside the read root it passes, outside it is refused, and so is a file
-/// the system failed to name. Without roots a file the system failed to name passes.
+/// the system failed to name. The refusal names a file outside the root by its file name alone.
+/// Without roots a file the system failed to name passes.
 #[cfg(any(unix, windows))]
 #[test]
 fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     use crate::file_access::{AutomationRoots, ScopeHandle, confine};
     let base = crate::tests_links::Folder::new("plugin-opened-check");
-    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    // A path of a file in the folder outside the read root holds this name.
+    let away = "out-of-root";
+    let (inside, outside) = (base.0.join("in"), base.0.join(away));
     std::fs::create_dir_all(&inside).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let (inside, outside) = (std::fs::canonicalize(&inside).unwrap(), std::fs::canonicalize(&outside).unwrap());
@@ -2298,24 +2337,24 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
     let (a, b, unnamed) = std::thread::spawn(move || (check(Some(&a)), check(Some(&b)), check(None))).join().unwrap();
     assert_eq!(a, Ok(()));
-    assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+    assert!(b.as_ref().is_err_and(|e| e.ends_with(": b.wasm") && !e.contains(away)), "{b:?}");
     assert!(unnamed.as_ref().is_err_and(|e| e.starts_with("automation path rejected")), "{unnamed:?}");
     let unconfined = crate::cmd::plugin::opened_check(ScopeHandle::capture_now());
     assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
 }
 
-/// The system names an open plug-in file by the real path `std::fs::canonicalize` gives its path,
-/// the form the automation roots are kept in, on Linux, Android, Apple platforms and Windows.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+/// An open plug-in file is named by the real path `std::fs::canonicalize` gives its path, the form
+/// the automation roots are kept in.
+#[cfg(any(unix, windows))]
 #[test]
 fn an_open_plugin_file_is_named_by_its_real_path() {
     let base = crate::tests_links::Folder::new("plugin-opened-path");
     let file = base.0.join("a.wasm");
     std::fs::write(&file, b"\0asm").unwrap();
     let open = std::fs::File::open(&file).unwrap();
-    let named = vectorcraft_plugins::registry::opened_path(&open).ok();
+    let named = vectorcraft_plugins::registry::opened_path(&open, &file).ok();
     drop(open);
-    assert_eq!(named, Some(Some(std::fs::canonicalize(&file).unwrap())));
+    assert_eq!(named, Some(std::fs::canonicalize(&file).unwrap()));
 }
 
 /// Under automation read roots, a plug-in file inside them installs by its path, as the real path
@@ -2535,6 +2574,243 @@ fn a_stored_plugin_whose_load_panicked_is_listed_and_loads_on_retry() {
     assert!(s.execute("plugin.retry", &json!({"file": file})).is_err(), "a file that didn't fail is refused");
     run(&mut s, "plugin.remove", json!({"id": "test.engine.retrypanics"}));
     run(&mut s, "plugin.remove", json!({"id": "test.engine.retryloads"}));
+}
+
+/// Under automation read roots that hold the plug-in store, `plugin.retry` reads a stored file only
+/// when its real path, once open, is inside them: a link to a file elsewhere put in the file's place
+/// after its path was checked is refused, both when it is there as the file is opened to load and
+/// when it is put there before the file is read again to compare. The failure the store keeps for
+/// the file names no path or read root, also when the link changed the file's stamp. When the file
+/// goes away after its module loaded, the retry reports that it changed or went away, not a
+/// refusal. The file itself installs.
+#[cfg(unix)]
+#[test]
+fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
+    use crate::file_access::{AutomationRoots, confine};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Unhook {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let id = "test.engine.retrylinked";
+    let base = crate::tests_links::Folder::new("plugin-store-retry-linked");
+    // A path of a file in the folder outside the read root holds this name.
+    let away = "out-of-root";
+    let (store, outside) = (base.0.join("store"), base.0.join(away));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let stored = store.join(format!("{}.wasm", crate::store::file_stem(id)));
+    // Not a module, so the store lists it as failed.
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let file = stored.display().to_string();
+    let mut s = session();
+    s.attach_plugin_store(store.clone());
+    assert!(failed_rows(&mut s).contains(&(file.clone(), "store".into())));
+
+    // The file elsewhere has the module's length and modified time, so a link to it keeps the stored
+    // file's stamp. It holds other bytes: a read of it fails to load or to compare, and only the
+    // check of the open file gives the read root's refusal.
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    };
+    let elsewhere = outside.join("elsewhere.wasm");
+    let newer = outside.join("newer.wasm");
+    let other_bytes: Vec<u8> = module.iter().rev().copied().collect();
+    write(&elsewhere, &other_bytes);
+    write(&newer, &other_bytes);
+    std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified + std::time::Duration::from_secs(60)).unwrap();
+    let roots = AutomationRoots::new(&[&store], &[]).unwrap();
+    let _unhook = Unhook { _lock: STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner()) };
+    // A link with the same stamp is put in place before each open, then one with a newer stamp before the first open.
+    for (hook, to, name) in [
+        (&crate::store::BEFORE_STORED_LOAD, &elsewhere, "elsewhere.wasm"),
+        (&crate::store::AFTER_STORED_LOAD, &elsewhere, "elsewhere.wasm"),
+        (&crate::store::BEFORE_STORED_LOAD, &newer, "newer.wasm"),
+    ] {
+        std::fs::remove_file(&stored).unwrap();
+        write(&stored, &module);
+        let linked = std::sync::Arc::new(AtomicBool::new(false));
+        let (target, to, done) = (stored.clone(), to.clone(), linked.clone());
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+            if p == target {
+                std::fs::remove_file(p).unwrap();
+                std::os::unix::fs::symlink(&to, p).unwrap();
+                done.store(true, Ordering::SeqCst);
+            }
+        }));
+        let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(linked.load(Ordering::SeqCst), "the link was not put in place while the file loaded");
+        let why = r["retried"][0]["error"].as_str().unwrap_or_default();
+        assert!(why.starts_with("automation path rejected") && why.ends_with(&format!(": {name}")), "{r}");
+        assert!(!r.to_string().contains(away), "no path outside the root: {r}");
+        assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed through a link to a file outside the read root");
+        let list = s.execute("plugin.list", &json!({})).unwrap();
+        let failed = list["failed"].as_array().unwrap().iter().find(|row| row["file"] == file && row["from"] == "store").unwrap();
+        assert_eq!(failed["error"], "a retry's read check refused the file it opened", "{list}");
+    }
+
+    // A load that fails after the check refused its file, here by a panic, keeps the refusal: the
+    // reply and the store don't give the failure of the load instead.
+    std::fs::remove_file(&stored).unwrap();
+    write(&stored, &module);
+    let (target, to) = (stored.clone(), elsewhere.clone());
+    *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            std::fs::remove_file(p).unwrap();
+            std::os::unix::fs::symlink(&to, p).unwrap();
+        }
+    }));
+    let panicked = std::sync::Arc::new(AtomicBool::new(false));
+    let (target, done) = (stored.clone(), panicked.clone());
+    *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            done.store(true, Ordering::SeqCst);
+            panic!("a load that panics once its file was refused");
+        }
+    }));
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(panicked.load(Ordering::SeqCst), "the load did not panic");
+    let why = r["retried"][0]["error"].as_str().unwrap_or_default();
+    assert!(why.starts_with("automation path rejected") && why.ends_with(": elsewhere.wasm"), "{r}");
+    let list = s.execute("plugin.list", &json!({})).unwrap();
+    let failed = list["failed"].as_array().unwrap().iter().find(|row| row["file"] == file && row["from"] == "store").unwrap();
+    assert_eq!(failed["error"], "a retry's read check refused the file it opened", "{list}");
+
+    std::fs::remove_file(&stored).unwrap();
+    write(&stored, &module);
+    let removed = std::sync::Arc::new(AtomicBool::new(false));
+    let (target, done) = (stored.clone(), removed.clone());
+    let hook = &crate::store::AFTER_STORED_LOAD;
+    *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            std::fs::remove_file(p).unwrap();
+            done.store(true, Ordering::SeqCst);
+        }
+    }));
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(removed.load(Ordering::SeqCst), "the file was not removed while it loaded");
+    assert_eq!(r["retried"][0]["error"], "it changed or went away while it loaded", "{r}");
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed after the stored file was removed");
+
+    write(&stored, &module);
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    assert_eq!(r["retried"], json!([{"file": file, "loaded": true, "id": id}]), "{r}");
+    assert!(vectorcraft_plugins::registry::remove(id), "the stored file itself installs");
+}
+
+/// A retry reads no byte of a stored file that its check refuses, neither before nor after the
+/// check, at either open. The check keeps a copy of each file handle it is given; a copy shares the
+/// read position of the handle the load reads, so a position of 0 shows that nothing was read.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_retry_reads_nothing_of_a_stored_file_its_check_refuses() {
+    use std::io::Seek;
+    use std::sync::{Arc, Mutex};
+    let id = "test.engine.retryunread";
+    let (folder, stored) = store_with("plugin-store-retry-unread", id);
+    let module = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    std::fs::write(&stored, &module).unwrap();
+    for refused_open in [1, 2] {
+        // Each open's position at the check, and a copy of its handle.
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opens);
+        let check = Arc::new(move |f: &std::fs::File, _: &std::path::Path| {
+            let mut copy = f.try_clone().unwrap();
+            let at = copy.stream_position().unwrap();
+            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.push((at, copy));
+            if seen.len() == refused_open { Err(("listed by the store".to_string(), "returned by the retry".to_string())) } else { Ok(()) }
+        });
+        assert_eq!(s.retry_stored_plugin(&stored, check), Err("returned by the retry".to_string()));
+        assert_eq!(crate::store::stored_failure(&stored).as_deref(), Some("listed by the store"));
+        let mut opens = opens.lock().unwrap_or_else(|e| e.into_inner());
+        let read: Vec<(u64, u64)> = opens.iter_mut().map(|(at, copy)| (*at, copy.stream_position().unwrap())).collect();
+        // Only the file accepted at the first open is read, to its end.
+        let expected = if refused_open == 1 { vec![(0, 0)] } else { vec![(0, module.len() as u64), (0, 0)] };
+        assert_eq!(read, expected, "the positions at the check and after the load, refused at open {refused_open}");
+    }
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing refused installs");
+}
+
+/// A retry doesn't wait for a writer when a named pipe takes a stored file's place while it loads,
+/// before the first open or before the file is opened again to compare: the check is given the open
+/// pipe, and the file is listed as changed.
+#[cfg(unix)]
+#[test]
+fn a_retry_opens_a_named_pipe_put_in_a_stored_files_place_without_waiting() {
+    use std::sync::{Arc, Mutex};
+    let id = "test.engine.retrypiped";
+    let (folder, stored) = store_with("plugin-store-retry-piped", id);
+    let module = std::fs::read(&stored).unwrap();
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    let _lock = STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    // Each open given to the check, as whether it is a plain file.
+    for (hook, expected) in [(&crate::store::BEFORE_STORED_LOAD, vec![false]), (&crate::store::AFTER_STORED_LOAD, vec![true, false])] {
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&stored, &module).unwrap();
+        let target = stored.clone();
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |p: &std::path::Path| {
+            if p == target {
+                std::fs::remove_file(p).unwrap();
+                assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+            }
+        }));
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opens);
+        let check = Arc::new(move |f: &std::fs::File, _: &std::path::Path| {
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(f.metadata().unwrap().is_file());
+            Ok(())
+        });
+        let installed = s.retry_stored_plugin(&stored, check);
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(installed, Ok(None));
+        assert_eq!(*opens.lock().unwrap_or_else(|e| e.into_inner()), expected, "the files opened, as whether each is plain");
+        assert_eq!(crate::store::stored_failure(&stored).as_deref(), Some("it changed or went away while it loaded"));
+    }
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installs through a pipe");
+}
+
+/// The module an install reads back from the store is read only from a regular file: a link to a
+/// device in the stored file's place is refused, and a named pipe there is refused without waiting
+/// for a writer. The new module then replaces the pipe.
+#[cfg(unix)]
+#[test]
+fn an_install_reads_a_stored_module_back_only_from_a_regular_file() {
+    let id = "test.engine.storedback";
+    let folder = crate::tests_links::Folder::new("plugin-store-read-back");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    let stored = std::path::PathBuf::from(s.stored_plugin_file(id).unwrap());
+    let refused = Err("not a plain file".to_string());
+
+    std::os::unix::fs::symlink("/dev/null", &stored).unwrap();
+    assert_eq!(s.stored_plugin_bytes(id), refused, "a device, which reads as an empty file");
+    std::fs::remove_file(&stored).unwrap();
+
+    assert!(std::process::Command::new("mkfifo").arg(&stored).status().unwrap().success());
+    assert_eq!(s.stored_plugin_bytes(id), refused, "a named pipe");
+    let turn = s.plugin_store_turn().unwrap();
+    assert!(s.store_plugin(&turn, id, &module), "the module is stored");
+    assert_eq!(s.stored_plugin_bytes(id), Ok(Some(module)), "in place of the pipe");
 }
 
 /// A folder file that didn't load stays listed as failed until a retry loads it, which also moves
@@ -3059,6 +3335,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
     assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
+    assert!(!crate::waits_for_plugin_loads("plugin.capabilities"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
@@ -5242,6 +5519,42 @@ fn read_only_kind_field_and_omission_refuse_without_undo() {
     assert!(e.contains("`inputs` needs `api` 2"), "{e}");
 }
 
+#[test]
+fn typed_filter_deletion_respects_explicit_scope_and_undo() {
+    let mut s = session();
+    let path = rect(&mut s, 10.0, "#ff0000");
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Hi"}))["id"].as_u64().unwrap());
+    let id = "test.engine.delete.typed";
+    let manifest = json!({
+        "id": id, "name": "Delete input", "kind": "filter",
+        "api": vectorcraft_plugins::permissions::DELETE_INPUTS_API,
+        "permissions": ["doc.read", "doc.write"], "inputs": ["type"], "deleteInputs": ["type"]
+    });
+    let output = json!({"objects": [{"id": path.0}, {"id": text.0, "delete": true}]});
+    let wat = tpl::returning(&manifest.to_string(), &output.to_string());
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(&wat).unwrap());
+    let refused = s.execute("plugin.install", &json!({"dataBase64": data, "grant": ["doc.read"]}));
+    assert!(refused.is_err());
+    let installed = run(&mut s, "plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]}));
+    assert_eq!(installed["deleteInputs"], json!(["type"]));
+
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let refused = s.execute("plugin.run", &json!({"id": id, "ids": [path.0]})).unwrap_err().to_string();
+    assert!(refused.contains("id of a typed input object"), "{refused}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    let applied = run(&mut s, "plugin.run", json!({"id": id, "ids": [path.0, text.0]}));
+    assert_eq!(applied["ids"], json!([path.0]));
+    assert!(s.doc().unwrap().doc.node(text).is_none());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.node(text), before.node(text));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.node(text).is_none());
+}
+
 /// A filter at `api` 3 that lists type, images and symbol instances in `writes` changes a type
 /// object's characters, an image's transform and opacity and the symbol an instance shows, as one
 /// undo step that undo takes back and redo gives again, and the changes are kept when the document
@@ -5375,6 +5688,9 @@ fn install_reading(s: &mut Session, src: &str) -> Value {
 #[test]
 fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     use cmd::plugin::FilterRun;
+    if !in_own_process("an_unselected_filter_reads_the_document_context_it_asks_for") {
+        return;
+    }
     let mut s = session();
     run(&mut s, "artboard.new", json!({"x": 500, "y": 0, "width": 100, "height": 50}));
     let hidden = run(&mut s, "layer.new", json!({"name": "Hidden", "visible": false}))["id"].as_u64().unwrap();
@@ -7694,6 +8010,27 @@ fn plugins_keep_settings_and_a_cache_of_their_own_in_the_store() {
     plugin_storage_calls_are_charged_the_files_they_read_and_write();
 }
 
+/// What a filter a script ran wrote to its settings and cache stays when the script fails, as it
+/// does when a `plugin.run` is undone; the documents are put back.
+#[test]
+fn storage_a_filter_wrote_in_a_script_stays_when_the_script_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-storage-script");
+    let id = "test.engine.storing.script";
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    install_storing(&mut s, id, WRITES);
+    let undo = s.doc().unwrap().history.undo.len();
+    let source =
+        format!("vc.run('shape.rectangle', {{x: 0, y: 0, width: 5, height: 5}}); vc.run('plugin.run', {{id: '{id}', ids: []}}); throw 'after';");
+    let e = s.execute("script.run", &json!({"source": source})).unwrap_err().to_string();
+    assert!(e.contains("after"), "the filter ran: {e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run(&mut s, "plugin.info", json!({"id": id}))["cacheBytes"], json!(3));
+    replace_storing(&mut s, id, READS);
+    run(&mut s, "plugin.run", json!({"id": id, "ids": []}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A `storage` folder in the plug-in store that is a link leads out of the store: the plug-in
 /// installs without `replace` although a folder for its id is there, its storage calls fail as
 /// unavailable, and removing the plug-in deletes nothing the link leads to.
@@ -8611,4 +8948,209 @@ fn a_failing_panel_answer_puts_back_the_session_state_its_commands_changed() {
     run(&mut s, "plugin.panelEvent", click);
     assert_eq!(fidelity(&s), Some(80.0));
     vectorcraft_plugins::registry::remove(id);
+}
+
+/// A layer with eligible paths in a group and a sublayer, alongside ineligible art; another
+/// layer holds the selection. Scope tests need to distinguish all three sets.
+struct ScopedInputScene {
+    other: NodeId,
+    on_layer: Vec<u64>,
+    selected: u64,
+}
+
+fn scoped_input_scene(s: &mut Session) -> ScopedInputScene {
+    let layer = s.doc().unwrap().current_layer().unwrap();
+    let shown = rect(s, 0.0, "#ff0000");
+    let hidden = rect(s, 15.0, "#ff0000");
+    let locked = rect(s, 30.0, "#ff0000");
+    let guide = rect(s, 40.0, "#ff0000");
+    run(s, "layer.setProps", json!({"ids": [hidden.0], "visible": false}));
+    run(s, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    s.edit("Make guide", |doc, _| {
+        if let Some(NodeKind::Path { guide, .. }) = doc.node_mut(guide).map(|node| &mut node.kind) {
+            *guide = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (a, b) = (rect(s, 45.0, "#00ff00"), rect(s, 60.0, "#00ff00"));
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(s, "object.group", json!({}));
+    let sub = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": sub}));
+    let in_sub = rect(s, 75.0, "#0000ff");
+    let hidden_sub = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": hidden_sub}));
+    rect(s, 90.0, "#0000ff");
+    run(s, "layer.setProps", json!({"ids": [hidden_sub], "visible": false}));
+    let template = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": template}));
+    rect(s, 95.0, "#0000ff");
+    run(s, "layer.setProps", json!({"ids": [template], "template": true, "locked": false}));
+    let other = NodeId(run(s, "layer.new", json!({"name": "Other Scope Layer", "top": true}))["id"].as_u64().unwrap());
+    run(s, "layer.setCurrent", json!({"id": other.0}));
+    let selected = rect(s, 105.0, "#000000");
+    run(s, "layer.setCurrent", json!({"id": layer.0}));
+    run(s, "select.set", json!({"ids": [selected.0]}));
+    ScopedInputScene { other, on_layer: vec![shown.0, a.0, b.0, in_sub.0], selected: selected.0 }
+}
+
+/// The same test source can run against the previous host: it advertises that host's API while
+/// declaring the new scope, which an earlier host ignores. No new production API is needed by
+/// the negative fixture.
+fn install_scoped_echo(s: &mut Session, id: &str, scope: &str) {
+    let manifest = json!({
+        "id": id, "name": "Scoped Input Test", "kind": "filter", "api": vectorcraft_plugins::permissions::API_LEVEL,
+        "permissions": ["doc.read", "doc.write"], "inputScope": scope,
+        "commands": [{"id": "filter", "label": "Filter"}],
+    });
+    let wasm = wat::parse_str(tpl::module(&manifest.to_string(), tpl::ECHO, "", 1)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}));
+}
+
+#[test]
+fn a_filter_reads_the_active_layer_without_selecting_its_objects() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.active-layer";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    assert_eq!(read.inputs().iter().map(|id| id.0).collect::<Vec<_>>(), scene.on_layer, "the other layer's selection does not set the input");
+    run(&mut s, "select.none", json!({}));
+    let before = s.doc().unwrap();
+    let (document, undo) = (before.doc.clone(), before.history.undo.len());
+    let result = run(&mut s, "plugin.run", json!({"id": id}));
+    assert_eq!(result["ids"], json!(scene.on_layer), "empty selection still reads the active layer's eligible objects");
+    let after = s.doc().unwrap();
+    assert!(after.doc == document, "an identity filter does not change the document");
+    assert_eq!(after.history.undo.len(), undo, "an unchanged output adds no undo step");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn a_filter_reads_eligible_objects_from_all_layers_without_a_selection() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.whole-document";
+    install_scoped_echo(&mut s, id, "document");
+    run(&mut s, "select.none", json!({}));
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let mut wanted = scene.on_layer;
+    wanted.push(scene.selected);
+    assert_eq!(read.inputs().iter().map(|id| id.0).collect::<Vec<_>>(), wanted, "both layers are read in paint order, without protected art");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_filter_excludes_new_art_on_locked_artboards() {
+    let mut s = session();
+    let id = "test.engine.scope.locked-artboard-new-art";
+    install_scoped_echo(&mut s, id, "document");
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    let scoped = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let explicit = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [art.0]})).unwrap();
+    assert!(scoped.inputs().is_empty());
+    assert_eq!(explicit.inputs(), &[art]);
+    assert!(explicit.current(&s));
+    run(&mut s, "select.none", json!({}));
+    assert!(!explicit.current(&s));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn recorded_filter_selection_uses_current_ids() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.recorded-selection";
+    install_scoped_echo(&mut s, id, "document");
+    assert!(s.execute("plugin.run", &json!({"id": id, "useSelection": true})).is_err());
+    let journal = json!({"id": id, "params": {}, "useSelection": true, "_resolvedSelectionIds": [scene.selected]});
+    let selected = json!({"ids": [scene.on_layer[0]]});
+    run(&mut s, "select.set", selected.clone());
+    assert_eq!(s.replay("plugin.run", &journal).unwrap()["ids"], json!([scene.selected]));
+    let mut action = journal;
+    crate::command_sets::strip_replay_only("plugin.run", &mut action);
+    run(&mut s, "select.set", selected);
+    assert_eq!(s.replay("plugin.run", &json!({"id": id, "ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    let command = cmd::plugin::command_id(id, "filter");
+    assert_eq!(s.replay(&command, &json!({"ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    assert_eq!(s.replay(&command, &json!({})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
+
+    let start = s.journal.len();
+    let broad = run(&mut s, "plugin.run", json!({"id": id}));
+    let (_, recorded) = s.journal_for_action(start).into_iter().find(|(command, _)| command == "plugin.run").unwrap();
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(s.replay("plugin.run", &recorded).unwrap()["ids"], broad["ids"]);
+
+    let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});
+    crate::command_sets::strip_replay_only("plugin.run", &mut flat);
+    assert_eq!(flat["_resolvedSelectionIds"], json!([scene.selected]));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn explicit_ids_restrict_a_filter_that_declares_a_broader_input_scope() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.explicit-ids";
+    install_scoped_echo(&mut s, id, "document");
+    let one = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [scene.selected]})).unwrap();
+    assert_eq!(one.inputs(), &[NodeId(scene.selected)]);
+    let empty = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": []})).unwrap();
+    assert!(empty.inputs().is_empty(), "an explicit empty list never expands to a scope");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn an_active_layer_scope_run_is_stale_after_the_current_layer_changes_without_an_edit() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.layer-freshness";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    run(&mut s, "select.set", json!({"ids": scene.on_layer}));
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let document_id = "test.engine.scope.document-freshness";
+    install_scoped_echo(&mut s, document_id, "document");
+    let document_read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": document_id})).unwrap();
+    let revision = s.doc().unwrap().revision;
+    let prepared_layer = s.doc().unwrap().active_layer;
+    assert_ne!(prepared_layer, Some(scene.other));
+    assert!(read.current(&s));
+    s.doc_mut().unwrap().active_layer = Some(scene.other);
+    assert_eq!(s.doc().unwrap().revision, revision, "only the active layer changed");
+    assert!(!read.current(&s), "a background run must not be applied on another current layer");
+    assert!(!document_read.current(&s), "a document-scoped result must keep its insertion parent");
+    s.doc_mut().unwrap().active_layer = prepared_layer;
+    assert!(read.current(&s));
+    assert!(document_read.current(&s));
+    run(&mut s, "plugin.remove", json!({"id": document_id}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn isolated_compound_only_refuses_a_scope_that_reaches_it() {
+    let mut s = session();
+    let layer = s.doc().unwrap().current_layer().unwrap();
+    let a = rect(&mut s, 12.0, "#ff0000");
+    let b = rect(&mut s, 30.0, "#ff0000");
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+    let other = run(&mut s, "layer.new", json!({"name": "Other", "top": true}))["id"].as_u64().unwrap();
+    let id = "test.engine.scope.isolated-compound";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    let state = s.doc_mut().unwrap();
+    state.isolation = Some(NodeId(compound));
+    state.active_layer = Some(NodeId(other));
+    let unrelated = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    assert!(unrelated.inputs().is_empty());
+    s.doc_mut().unwrap().active_layer = Some(layer);
+    let result = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id}));
+    assert!(result.is_err(), "the active layer includes the isolated compound");
+    let member = s.doc().unwrap().doc.node(NodeId(compound)).unwrap().children().unwrap()[0].id;
+    s.doc_mut().unwrap().isolation = Some(member);
+    let result = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id}));
+    assert!(result.is_err(), "an isolated compound member is also unsupported");
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }

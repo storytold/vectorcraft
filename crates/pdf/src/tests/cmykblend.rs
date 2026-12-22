@@ -466,16 +466,25 @@ fn blending_of_symbol_art_kept_in_a_translucent_group_leaves_the_page_group_isol
     assert!(t.contains("/CS/DeviceCMYK") && !t.contains("/S/Alpha"), "the page's group is not isolated: {t}");
 }
 
-/// The file of the page at `artboard` of `d`, exported alone, as text with spaces removed.
-fn page_text(d: &Document, artboard: usize) -> String {
-    let bytes = export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap();
-    String::from_utf8_lossy(&bytes).replace(' ', "")
+/// The page at `artboard` of `d`, exported alone.
+fn page_file(d: &Document, artboard: usize) -> Vec<u8> {
+    export(d, &PdfOptions { artboards: Some(vec![artboard]), ..PdfOptions::uncompressed() }).unwrap()
+}
+
+/// A written file as text with spaces removed.
+fn spaceless(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace(' ', "")
 }
 
 /// The group the page at `artboard` of `d` is written in, exported alone: "none", "isolated" or
 /// "open" (non-isolated). Groups that art or color glyphs open of their own count as the page's.
 fn page_group(d: &Document, artboard: usize) -> &'static str {
-    let t = page_text(d, artboard);
+    group_in(&page_file(d, artboard))
+}
+
+/// [`page_group`] of a written file.
+fn group_in(bytes: &[u8]) -> &'static str {
+    let t = spaceless(bytes);
     match (t.contains("/CS/DeviceCMYK"), t.contains("/S/Alpha")) {
         (false, _) => "none",
         (true, false) => "isolated",
@@ -571,6 +580,110 @@ fn each_page_counts_only_the_symbol_or_repeat_art_drawn_on_it() {
     }
 }
 
+/// The group of a page of `d` with `copies` copies, when the export may draw `limit` symbol objects.
+fn page_group_within(d: &Document, limit: u64, copies: usize) -> &'static str {
+    let set = PdfSettings { compression: CompressionSettings { compress_text: false, ..Default::default() }, ..Default::default() };
+    let mut w = crate::export::Writer::new(d, &set, "Limit", None, d.color_mode == ColorMode::Cmyk).unwrap();
+    let mut ex = crate::export::Exporter::new(d, &set);
+    ex.symbol_limit = limit;
+    let moves: Vec<_> = (0..copies).map(|i| craft_geom::Vec2::new(100.0 * i as f64, 0.0)).collect();
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: Affine::IDENTITY,
+        window: None,
+        place: Affine::IDENTITY,
+        copies: &moves,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    w.absorb(ex);
+    group_in(&w.finish(&mut std::collections::HashSet::new(), false).unwrap().0)
+}
+
+#[test]
+fn symbol_art_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // A group of three squares, one of them multiplied: 4 objects.
+    let multiply = || filled(1.0, BlendMode::Multiply);
+    let art = Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ())), Arc::new(multiply())]);
+    let mut d = magenta(ColorMode::Cmyk);
+    let instance = symbol(&mut d, "Art", art);
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(3, 1, "none"), (4, 1, "open"), (7, 2, "none"), (8, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // Inline graphics are drawn whatever the limit.
+    let style = CharStyle { size: 40.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Art"), style)];
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+    assert_eq!(page_group_within(&d, 3, 1), "open");
+
+    // The 9-slice guides cut the square into nine clip groups of a clipping path and a copy: 29
+    // objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut sliced = multiply();
+    let fill = sliced.appearance.fill_mut().unwrap();
+    fill.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
+    }
+}
+
+#[test]
+fn the_blend_mode_of_an_instance_past_the_object_limit_does_not_count_for_the_cmyk_page_group() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+
+    // An instance of a group of two opaque squares: 3 objects.
+    let mut d = magenta(ColorMode::Cmyk);
+    let mut instance = symbol(&mut d, "Art", Node::group(NodeId(0), vec![Arc::new(square(|_| ())), Arc::new(square(|_| ()))]));
+    instance.blend = BlendMode::Multiply;
+    // Another symbol draws it in a group: 2 objects more.
+    let mut nested = d.clone();
+    let outer = symbol(&mut nested, "Outer", Node::group(NodeId(0), vec![Arc::new(instance.clone())]));
+    add(&mut nested, outer);
+    for (limit, expected) in [(2, "none"), (5, "open")] {
+        assert_eq!(page_group_within(&nested, limit, 1), expected, "nested, within {limit} objects");
+    }
+    add(&mut d, instance);
+    // Two copies on the page share the limit.
+    for (limit, copies, expected) in [(2, 1, "none"), (3, 1, "open"), (5, 2, "none"), (6, 2, "open")] {
+        assert_eq!(page_group_within(&d, limit, copies), expected, "{copies} copies within {limit} objects");
+    }
+
+    // The 9-slice guides cut the square with a gradient into nine clip groups of a clipping path
+    // and a copy: 29 objects with the square's group and the art's.
+    let mut d = magenta(ColorMode::Cmyk);
+    let sliced = square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    let mut instance = symbol(&mut d, "Sliced", Node::group(NodeId(0), vec![Arc::new(sliced)]));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    instance.blend = BlendMode::Multiply;
+    if let NodeKind::SymbolInstance { xf, .. } = &mut instance.kind {
+        *xf = Affine::scale_non_uniform(1.2, 1.1);
+    }
+    add(&mut d, instance);
+    for (limit, expected) in [(28, "none"), (29, "open")] {
+        assert_eq!(page_group_within(&d, limit, 1), expected, "9-slice art within {limit} objects");
+    }
+}
+
 #[test]
 fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
@@ -595,6 +708,118 @@ fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
             add(&mut d, n);
             assert_eq!(page_group(&d, 0), group, "{painted}, {blend:?} at {opacity}");
         }
+    }
+}
+
+#[test]
+fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::PatternDef;
+    // A placement past the PDF number limits is written as tile instances, which a translucent
+    // paint isolates. A flat placement draws no tiles.
+    for (transform, opaque, translucent) in [
+        (Affine::IDENTITY, "open", "open"),
+        (Affine::translate((2e9, 0.0)), "open", "isolated"),
+        (Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "none", "isolated"),
+    ] {
+        let paint = |name: &str, xf: Affine| Paint::Pattern { pattern: name.into(), xf };
+        for (opacity, group) in [(1.0, opaque), (0.5, translucent)] {
+            let tiled = || {
+                square(|n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    (fill.paint, fill.opacity) = (paint("Tile", transform), opacity);
+                })
+            };
+            for painted in ["fill", "stroke", "nested pattern", "symbol art"] {
+                let mut d = magenta(ColorMode::Cmyk);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+                let n = match painted {
+                    "fill" => tiled(),
+                    "stroke" => {
+                        let mut look = Appearance::basic(Paint::None, paint("Tile", transform), 10.0);
+                        look.stroke_mut().unwrap().opacity = opacity;
+                        square(|n| n.appearance = look.into())
+                    }
+                    "nested pattern" => {
+                        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(tiled())]));
+                        square(|n| n.appearance.set_fill(paint("Outer", Affine::IDENTITY)))
+                    }
+                    _ => symbol(&mut d, "Art", tiled()),
+                };
+                add(&mut d, n);
+                assert_eq!(page_group(&d, 0), group, "{painted} at {opacity}, placed by {transform:?}");
+            }
+        }
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        let style = CharStyle { size: 40.0, fill: paint("Tile", transform), ..Default::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "A", style)))));
+        assert_eq!(page_group(&d, 0), opaque, "characters placed by {transform:?}");
+    }
+}
+
+#[test]
+fn a_pattern_written_as_its_tiles_counts_apart_from_its_tiling() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // In its tiling, the innermost paint of the first pattern is past the nesting limit, so its
+    // blending is isolated. In its tile instances, that paint is one level higher and is a tiling.
+    let placed = |xf: Affine| square(|n| n.appearance.set_fill(Paint::Pattern { pattern: "Level 1".into(), xf }));
+    let (tiling, tiles) = (placed(Affine::IDENTITY), placed(Affine::translate((2e9, 0.0))));
+    for (name, objects, group) in [
+        ("tiling", vec![&tiling], "isolated"),
+        ("tiles", vec![&tiles], "open"),
+        ("tiling, then tiles", vec![&tiling, &tiles], "open"),
+        ("tiles, then tiling", vec![&tiles, &tiling], "open"),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 5", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..5 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 4 { 0.5 } else { 1.0 });
+            });
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        for in_symbol in [false, true] {
+            let mut d = d.clone();
+            for (i, n) in objects.iter().enumerate() {
+                let n = if in_symbol { symbol(&mut d, &format!("Art {i}"), (*n).clone()) } else { (*n).clone() };
+                add(&mut d, n);
+            }
+            assert_eq!(page_group(&d, 0), group, "{name}, in symbols: {in_symbol}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_pattern_paint_in_tile_instances_keeps_its_transform_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let far = |pattern: &str| Paint::Pattern { pattern: pattern.into(), xf: Affine::translate((2e9, 0.0)) };
+    // Both patterns are written as tile instances, and the inner paint isolates its blending.
+    let mut d = magenta(ColorMode::Cmyk);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+    let inner = square(|n| {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.paint, fill.opacity) = (far("Tile"), 0.5);
+    });
+    d.patterns.push(PatternDef::new("Outer", vec![Arc::new(inner)]));
+    add(&mut d, square(|n| n.appearance.set_fill(far("Outer"))));
+    assert_eq!(page_group(&d, 0), "isolated", "two patterns placed far away");
+
+    // The outer paint draws tile instances, and the next four paints draw tilings. The innermost
+    // paint reaches the nesting limit and isolates its blending.
+    for in_symbol in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 6", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..6 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 5 { 0.5 } else { 1.0 });
+            });
+            let inner = if in_symbol && level == 1 { symbol(&mut d, "Art", inner) } else { inner };
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        add(&mut d, square(|n| n.appearance.set_fill(far("Level 1"))));
+        assert_eq!(page_group(&d, 0), "isolated", "six nested patterns, in symbol: {in_symbol}");
     }
 }
 
@@ -942,7 +1167,7 @@ fn see_through_color_layers_of_glyphs_put_a_cmyk_page_in_a_group() {
     // groups of the glyph's layers, and the second page adds its own.
     fonts.add_font(colr_font(true).unwrap());
     let d = color_glyph_doc(colr_family(true));
-    let files = [page_text(&d, 0), page_text(&d, 1)];
+    let files = [0, 1].map(|artboard| spaceless(&page_file(&d, artboard)));
     let [first, second] = files.each_ref().map(|t| t.matches("/CS/DeviceCMYK").count());
     assert!(first > 0, "the glyph's layers are written in groups");
     assert_eq!(second, first + 1, "the page's group");

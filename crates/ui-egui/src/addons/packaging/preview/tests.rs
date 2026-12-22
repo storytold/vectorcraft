@@ -279,6 +279,39 @@ fn a_short_wide_window_keeps_its_proportions() {
     assert!((image - window).abs() / window < 0.02, "image {image}, window {window}");
 }
 
+/// The print leaves template sublayers out of a layer's own fill, as a printed page does.
+#[test]
+fn the_print_leaves_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{NodeId, NodeKind};
+
+    let shown = |template: bool| {
+        let (mut app, red) = app();
+        // The layer has the red square in a sublayer, and a green fill of its own.
+        app.session
+            .edit("Sublayer", |d, _| {
+                let mut square = d.remove(NodeId(red))?;
+                Arc::make_mut(&mut square).appearance.set_fill(Paint::None);
+                let mut notes = vectorcraft_doc::Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+                if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+                    *is_template = template;
+                    children.push(square);
+                }
+                let mut art = vectorcraft_doc::Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(0));
+                art.appearance.set_fill(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+                art.children_mut().expect("a layer").push(Arc::new(notes));
+                d.layers.insert(0, Arc::new(art));
+                Ok(())
+            })
+            .unwrap();
+        app.run("ui.foldPreview", json!({"amount": 0, "view": "front"})).unwrap();
+        let [r, g, b, _] = middle(&drawn(&mut app).image);
+        (r > 200 && g > 200 && b > 200, g > 150 && r < 40 && b < 40)
+    };
+    assert_eq!(shown(true), (true, false), "the board is white over a template");
+    assert_eq!(shown(false), (false, true), "the fill paints an ordinary sublayer's square");
+}
+
 #[test]
 fn the_print_leaves_out_the_fold_lines_unless_they_are_shown() {
     let (mut app, red) = app();

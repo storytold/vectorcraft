@@ -55,6 +55,11 @@ pub struct Hooks<'a> {
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
     /// separate art, before an envelope maps it (`None` when it has no such clip).
     pub separate_clip: Outliner<'a>,
+    /// Mark the groups that hold the copies of distorted Repeaters
+    /// ([`crate::NodeExtras::repeater_copies`]).
+    pub mark_repeater_copies: bool,
+    /// A placed document's art evaluated in its file's coordinates, then placed.
+    pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -95,7 +100,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
-const MAX_HOOK_DEPTH: u32 = 16;
+pub const MAX_HOOK_DEPTH: u32 = 16;
 
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
@@ -679,10 +684,13 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 && let [group] = art.as_mut_slice()
             {
                 group.id = n.id;
+                if hooks.mark_repeater_copies {
+                    group.extras_mut().repeater_copies = true;
+                }
             }
             art
         }
-        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
+        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
         }
@@ -908,6 +916,15 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How often [`Generating::charge`] has refused objects on this thread.
+    static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often live evaluation on this thread has left art out because it would make more objects
+/// than its budget takes. A caller compares the count before and after an evaluation to learn
+/// whether the art is complete.
+pub fn generation_refusals() -> u64 {
+    GENERATION_REFUSALS.get()
 }
 
 std::thread_local! {
@@ -997,20 +1014,21 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        if !PlacementBudget::reserve(n) {
-            return false;
-        }
-        match GENERATED_LEFT.get() {
-            None => true,
-            Some(left) => {
-                GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                if n > left {
-                    PlacementBudget::refuse();
-                    return false;
+        let fits = PlacementBudget::reserve(n)
+            && match GENERATED_LEFT.get() {
+                None => true,
+                Some(left) => {
+                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+                    if n > left {
+                        PlacementBudget::refuse();
+                    }
+                    n <= left
                 }
-                true
-            }
+            };
+        if !fits {
+            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
+        fits
     }
 }
 
@@ -1042,7 +1060,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
+/// ([`crate::symbols::ArtBox::reach`]), those only their overrides show included
+/// ([`crate::SymbolBoxes::shown_art`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
@@ -1059,9 +1078,14 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
             if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
             {
-                let k = c.art_stroke_scale();
-                let reach = if s.art_strokes() { art.placed_reach(s.placed_stretch(symbol, *xf), k) } else { 0.0 };
-                o = o.max(reach + s.scaled_brush_pad(symbol, k));
+                let reach = if s.art_strokes() {
+                    let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
+                    let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                    art.placed_reach(stretch, k).max(shown)
+                } else {
+                    0.0
+                };
+                o = o.max(reach + s.scaled_brush_pad(c, symbol));
             }
         });
     }
@@ -1074,7 +1098,10 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
 pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
         NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
-        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |art| art.char_reach * symbols.placed_stretch(symbol, *xf)),
+        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
+            let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
+            own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
+        }),
         NodeKind::Repeat(r) => {
             let reach: Vec<f64> = r.repeated().iter().map(|n| max_char_reach(n, symbols)).collect();
             r.reach_of_copies(symbols, &reach)

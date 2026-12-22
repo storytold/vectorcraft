@@ -12,6 +12,9 @@ use craft::ui::style::Span;
 /// The key of the bottom slot that holds the hint bar.
 pub const HINT_SLOT: craft::ui::runtime::env::SlotKey = "hints";
 
+/// The hint of the Selection tool while a selected Repeater shows its handles.
+const REPEATER_HANDLES_HINT: &str = "selection.repeater";
+
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
 /// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
@@ -30,6 +33,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
         "selection" => &[
             ("Click", true),
             (" the object to select  |  ", false),
+            ("Shift+Click", true),
+            (" to select multiple objects  |  ", false),
+            ("Alt+Drag", true),
+            (" the object to duplicate", false),
+        ],
+        REPEATER_HANDLES_HINT => &[
+            ("Click", true),
+            (" the object to select  |  ", false),
+            ("Shift+Drag", true),
+            (" the spacing handle to change the horizontal and vertical spacing by the same distance  |  ", false),
             ("Shift+Click", true),
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
@@ -344,7 +357,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
-        "scissors" => &[("Click", true), (" a path to split it there  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)],
+        "scissors" => &[
+            ("Click", true),
+            (" a path to split it there  |  ", false),
+            ("Alt+Click", true),
+            (" a path to add an anchor point  |  ", false),
+            ("Shift+Alt+Click", true),
+            (" to also cut the width profile", false),
+        ],
         "knife" => &[
             ("Drag", true),
             (" across shapes to cut them  |  ", false),
@@ -534,9 +554,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
         ],
         "symbolStyler" => &[
             ("Click or drag", true),
-            (" over symbols to apply a graphic style's fill  |  ", false),
+            (" over symbols to apply the fill of the style selected in the Graphic Styles panel  |  ", false),
             ("Alt+Drag", true),
-            (" to remove their fill and stroke overrides  |  ", false),
+            (" to reduce the style  |  ", false),
             ("[ or ]", true),
             (" to size the brush", false),
         ],
@@ -767,7 +787,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
-    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT]) {
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
@@ -792,8 +812,8 @@ fn lone_modifier(text: &str) -> Option<String> {
 }
 
 /// Returns the hint bar's segments for `tool`, with keys named as the menus name them (Alt and Ctrl on
-/// Windows and Linux, ⌥ and ⌘ on macOS). Every tool in the catalog and the Zoom tool's animated variant
-/// has a hint of its own. Other identifiers, such as the place cursor, have no tool hint and point to Search Commands.
+/// Windows and Linux, ⌥ and ⌘ on macOS). Every tool in the catalog, the Zoom tool's animated variant and
+/// the Selection tool's variant with a Repeater's handles have a hint of their own. Other identifiers, such as the place cursor, have no tool hint and point to Search Commands.
 pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'static, str>, bool)> {
     if let Some(segments) = hint_for(tool) {
         return shown_segments(segments);
@@ -809,7 +829,8 @@ pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'stati
 }
 
 /// Returns the hint bar's segments for `tool` as [`hint_segments`] shows them, using the Zoom tool's animated
-/// variant when `animated_zoom` is on. Every tool in the catalog and the Zoom tool's animated variant has a hint.
+/// variant when `animated_zoom` is on. Every tool in the catalog has a hint, and so do the two variants: the Zoom
+/// tool's animated one and the Selection tool's with a Repeater's handles.
 /// Returns `None` for any other identifier, such as the place cursor.
 pub(crate) fn tool_hint(tool: &str, animated_zoom: bool) -> Option<Vec<(Cow<'static, str>, bool)>> {
     let tool = if tool == "zoom" && animated_zoom { ANIMATED_ZOOM_HINT } else { tool };
@@ -830,9 +851,12 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             }
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
-                    let pretty = crate::keymap::chord_text(text);
-                    let shown = pretty.strip_suffix(key).map_or(pretty.clone(), |m| format!("{m}{}", tl!(key)));
-                    (Cow::Owned(shown), bold)
+                    let mut pretty = crate::keymap::chord_text(text);
+                    if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
+                        pretty.truncate(prefix_len);
+                        pretty.push_str(tl!(key));
+                    }
+                    (Cow::Owned(pretty), bold)
                 }
                 _ => (Cow::Owned(crate::keymap::chord_text(tl!(text))), bold),
             }
@@ -844,10 +868,16 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {
-            // While Cmd is held, the hints of the selection tool it lends.
+            // While Cmd is held, the hints of the selection tool it lends. A Repeater's handles take no press with
+            // Cmd, Ctrl or Alt held, so the Selection tool then keeps its own hint.
             let held = crate::canvas::held_mods(ctx);
             let tool = app.session.shown_tool_id(&held);
-            let hint = if tool == "zoom" && crate::canvas::animated_zoom(&app.session.prefs) { ANIMATED_ZOOM_HINT } else { tool };
+            let modified = held.cmd || held.ctrl || held.alt;
+            let hint = match tool {
+                "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
+                "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
+                _ => tool,
+            };
             hint_segments(app, hint)
         }
     }

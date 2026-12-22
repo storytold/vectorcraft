@@ -45,7 +45,7 @@ use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in the units of the document they came from, as Save As SVG writes them. Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -101,6 +101,8 @@ fn process_tag() -> u64 {
 pub struct Clipboard {
     /// The copied objects in paint order (document coordinates).
     pub nodes: Vec<Node>,
+    /// Complete ordered text threads whose frames are all in the copied nodes.
+    pub text_threads: Vec<Vec<NodeId>>,
     /// Blobs of the images the objects show, by key.
     pub images: BTreeMap<String, ImageBlob>,
     /// Symbols the objects place (also inside other symbols and patterns).
@@ -122,6 +124,8 @@ pub struct Clipboard {
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
+    /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
+    pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
     /// The artboard the objects were copied from (none when they lie on no artboard; the first of
     /// [`Self::artboards`] when there are any): Paste on All Artboards keeps their offset to it.
     pub source_artboard: Option<Rect>,
@@ -141,14 +145,19 @@ pub struct Clipboard {
     /// [`Self::nodes`]: a pasted set packs from it.
     pub set_densities: BTreeMap<NodeId, Value>,
     /// The RGB and CMYK profiles the objects' colors showed through in the document they were
-    /// copied from (its assigned profiles, else the working spaces then), by name; none for objects
-    /// from outside an open document. Paste compares them with the destination's
+    /// copied from (its assigned profiles, else the working spaces then), by name. Shared copies
+    /// that have already been converted carry the profiles their colors were decoded into.
+    /// Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
+    /// The objects' type was reset to the default character style for this paste (Paste without
+    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// [`Self::composite_fonts`].
+    pub unformatted: bool,
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
@@ -320,7 +329,12 @@ impl Clipboard {
     /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
     /// there are no characters to copy.
     pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
-        let text = |id: NodeId| match &st.doc.node(id)?.kind {
+        Self::of_type_in(&st.doc, st.uid, id, range)
+    }
+
+    /// Copies type and its resources from the supplied document snapshot.
+    pub fn of_type_in(doc: &Document, uid: u64, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+        let text = |id: NodeId| match &doc.node(id)?.kind {
             NodeKind::Text(t) => Some(t),
             _ => None,
         };
@@ -329,7 +343,7 @@ impl Clipboard {
             Some(r) => copy(text(id)?, r.start, r.end),
             None => {
                 let mut all = TypeFragment::default();
-                for t in st.doc.story_of(id).into_iter().filter_map(text) {
+                for t in doc.story_of(id).into_iter().filter_map(text) {
                     all.append(copy(t, 0, usize::MAX));
                 }
                 all
@@ -342,9 +356,10 @@ impl Clipboard {
         t.runs = fragment.runs.clone();
         t.ruby = fragment.ruby.clone();
         t.set_paragraph_styles(fragment.paras.clone());
-        let mut clip = Self::gather(&st.doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-        clip.source_doc = Some(st.uid);
-        clip.source_profiles = Some(super::colormgmt::effective_profiles(&st.doc));
+        t.keep_type_values_in_range();
+        let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
+        clip.source_doc = Some(uid);
+        clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -460,6 +475,7 @@ impl Clipboard {
         d.char_styles = self.char_styles.clone().into();
         d.para_styles = self.para_styles.clone().into();
         d.graph_designs = self.graph_designs.clone();
+        d.composite_fonts = self.composite_fonts.clone().into();
         if !self.brushes.is_empty() {
             let mut lib = vectorcraft_brush::library(&d);
             // Each brush's place in the library by name: finding it by scanning the growing list
@@ -490,7 +506,13 @@ impl Clipboard {
             *ch = self.nodes.iter().cloned().map(Arc::new).collect();
         }
         d.layers = vec![Arc::new(layer)];
+        d.text_threads = self.text_threads.clone();
         d.fix_next_id();
+        // Symbol instances and inline graphics are placed with their symbols' natural sizes and
+        // 9-slice guides.
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
         // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
         // standard one, which older versions read.
         if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
@@ -518,6 +540,7 @@ impl Clipboard {
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self {
             nodes,
+            text_threads: d.text_threads.clone(),
             symbols: d.symbols.clone(),
             patterns: d.patterns.clone(),
             swatches: d.swatches.to_vec(),
@@ -526,6 +549,7 @@ impl Clipboard {
             para_styles: d.para_styles.to_vec(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
+            composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
             source_artboard: self.source_artboard,
@@ -536,6 +560,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
+            unformatted: self.unformatted,
             units: self.units,
             type_range: self.type_range.clone(),
         }
@@ -576,10 +601,11 @@ impl Clipboard {
         // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+        let d = &*d.without_template_sublayers();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(&d);
+        let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(&d),
+            flat.as_ref().unwrap_or(d),
             &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
         ))
     }

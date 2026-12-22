@@ -64,11 +64,13 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("", "$ %vcPaletteEvent File Folder ScriptUI ScriptUIGraphics UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
     ("%vcPaletteEvent.", "length"),
-    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement graphics hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
+    ("ScriptUI.", "FontStyle newFont"),
+    ("ScriptUIGraphics.", "BrushType PenType"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
     ("localize.", "length"),
@@ -328,11 +330,16 @@ const INSIDE: &[(&str, &str)] = &[
          PDFOverprint PDFPrintAllowedEnum PDFTrimMarkWeight PDFXStandard PageMarksTypes SVGCSSPropertyLocation SVGDTDVersion \
          SVGDocumentEncoding SVGFontSubsetting SVGFontType SaveOptions UserInteractionLevel",
     ),
-    ("", "AutoCADColors AutoCADCompatibility AutoCADExportFileFormat AutoCADExportOption AutoCADRasterFormat AutoCADUnit"),
+    (
+        "",
+        "AutoCADColors AutoCADCompatibility AutoCADExportFileFormat AutoCADExportOption AutoCADGlobalScaleOption \
+         AutoCADRasterFormat AutoCADUnit",
+    ),
     ("AutoCADColors.", "Max16Colors Max256Colors Max8Colors TrueColors"),
     ("AutoCADCompatibility.", "AutoCADRelease13 AutoCADRelease14 AutoCADRelease15 AutoCADRelease18 AutoCADRelease21 AutoCADRelease24"),
     ("AutoCADExportFileFormat.", "DWG DXF"),
     ("AutoCADExportOption.", "MaximizeEditability PreserveAppearance"),
+    ("AutoCADGlobalScaleOption.", "FitArtboard OriginalSize ScaleByValue"),
     ("AutoCADRasterFormat.", "JPEG PNG"),
     ("AutoCADUnit.", "Centimeters Inches Millimeters Picas Pixels Points"),
     ("ColorConversion.", "COLORCONVERSIONREPURPOSE COLORCONVERSIONTODEST None"),
@@ -618,12 +625,12 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// that have no members of their own, the color classes, and the save, export, rasterize and image
-/// capture option classes.
+/// that have no members of their own, the color classes, and the save, export, open, rasterize and
+/// image capture option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
      MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor cmykColor \
      EPSSaveOptions ExportOptionsAutoCAD ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions \
-     ImageCaptureOptions RasterizeOptions \
+     OpenOptionsAutoCAD ImageCaptureOptions RasterizeOptions \
      ExportForScreensItemToExport ExportForScreensOptionsJPEG ExportForScreensOptionsPNG24 \
      ExportForScreensOptionsPNG8 ExportForScreensOptionsWebOptimizedSVG ExportForScreensPDFOptions";
 
