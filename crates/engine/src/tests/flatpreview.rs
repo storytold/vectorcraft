@@ -62,6 +62,32 @@ fn type_under_a_transparent_rectangle_counts_as_affected() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// A layer given by id stands for the art in its sublayers too: that art flattens in the sublayer
+/// that holds it, and locked art there stays. A report on the whole document counts the sublayer.
+#[test]
+fn a_layer_flattens_the_art_in_its_sublayers() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let mut held = layer;
+    for _ in 0..2 {
+        held = NodeId(run(&mut s, "layer.newSublayer", json!({"parent": held.0}))["id"].as_u64().unwrap());
+    }
+    run(&mut s, "layer.setCurrent", json!({"id": held.0}));
+    let (shown, locked) = (rect(&mut s, 10.0, 10.0, 40.0, 40.0, "#ff0000"), rect(&mut s, 100.0, 100.0, 40.0, 40.0, "#0000ff"));
+    run(&mut s, "transparency.set", json!({"ids": [shown, locked], "opacity": 50}));
+    run(&mut s, "object.lock", json!({"ids": [locked]}));
+
+    let sublayer = s.doc().unwrap().doc.children(Some(layer)).unwrap()[0].id.0;
+    assert_eq!(ids(&preview(&mut s, json!({"highlight": "transparentObjects"}))), [sublayer]);
+    assert_eq!(ids(&preview(&mut s, json!({"ids": [layer.0], "highlight": "transparentObjects"}))), [shown]);
+
+    run(&mut s, "object.flattenTransparency", json!({"ids": [layer.0]}));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(NodeId(shown)).is_none(), "the square became flat art");
+    assert_eq!(d.node(NodeId(locked)).map(|n| n.opacity), Some(0.5), "the locked square stays");
+    assert_eq!(d.children(Some(held)).map(|c| c.len()), Some(2), "the flat art is in the sublayer");
+}
+
 #[test]
 fn an_opaque_document_reports_nothing() {
     let mut s = session();

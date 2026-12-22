@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -11,29 +12,49 @@ use super::{
 use crate::cmd::{named_ids, switch_or};
 
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
-/// contents; hidden and locked objects and clipping paths are left alone.
+/// contents, those of their sublayers included; hidden and locked objects and clipping paths are
+/// left alone.
 pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    // Ruler guides are not art: they stay where they are.
+    fn objects(n: &Node, layers: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
+        if n.is_layer() {
+            if layers.insert(n.id) {
+                n.children().into_iter().flatten().for_each(|c| objects(c, layers, out));
+            }
+        } else if !n.is_ruler_guide() {
+            out.push(n.id);
+        }
+    }
     let d = &s.doc()?.doc;
-    let mut ids = vec![];
+    let (mut layers, mut ids) = (HashSet::new(), vec![]);
     for id in targets(s, p)? {
-        match d.node(id) {
-            // Ruler guides are not art: they stay where they are.
-            Some(n) if n.is_layer() => ids.extend(n.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).map(|c| c.id)),
-            Some(n) if n.is_ruler_guide() => {}
-            Some(_) => ids.push(id),
-            None => {}
+        if let Some(n) = d.node(id) {
+            objects(n, &mut layers, &mut ids);
         }
     }
     let mut keyed: Vec<(Vec<usize>, NodeId)> = ids.into_iter().filter_map(|id| d.index_path(id).map(|p| (p, id))).collect();
     keyed.sort();
     keyed.dedup();
-    let roots = roots_of(d, keyed.into_iter().map(|(_, id)| id).collect());
-    // A clipping path stays where it clips.
+    Ok(flattenable(d, roots_of(d, keyed.into_iter().map(|(_, id)| id).collect())))
+}
+
+/// What a report on the whole of `d` flattens, in paint order: the objects and sublayers directly
+/// in its layers, each sublayer one object, as an export flattens them. Hidden and locked ones and
+/// clipping paths are left out.
+fn document_roots(d: &Document) -> Vec<NodeId> {
+    let held = d.layers.iter().flat_map(|l| l.children().into_iter().flatten());
+    flattenable(d, held.filter(|c| !c.is_ruler_guide()).map(|c| c.id).collect())
+}
+
+/// `roots` of `d` without the hidden and locked ones, and without clipping paths, which stay where
+/// they clip.
+fn flattenable(d: &Document, mut roots: Vec<NodeId>) -> Vec<NodeId> {
     let clipping = |id: NodeId| {
         d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
     };
     let editable = d.editable();
-    Ok(roots.into_iter().filter(|id| d.is_visible(*id) && editable(*id) && !clipping(*id)).collect())
+    roots.retain(|id| d.is_visible(*id) && editable(*id) && !clipping(*id));
+    roots
 }
 
 // ---------- preview ----------
@@ -331,8 +352,7 @@ impl Session {
         let (roots, art) = if named_ids(p)?.is_some() {
             (target_roots(self, p)?, Cow::Borrowed(doc))
         } else {
-            let layers: Vec<u64> = doc.layers.iter().map(|l| l.id.0).collect();
-            let mut roots = target_roots(self, &json!({ "ids": layers }))?;
+            let mut roots = document_roots(doc);
             let art = doc.without_template_layers();
             if matches!(art, Cow::Owned(_)) {
                 // A layer or group whose art is all in template layers has nothing left to flatten.
