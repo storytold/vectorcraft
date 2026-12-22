@@ -815,12 +815,15 @@ impl Gradient {
             let (l0, l1) = (lightness(s.color.to_rgb()), lightness(n.color.to_rgb()));
             let mixed_lightness = |w: f32| lightness(s.color.lerp_display(&n.color, w));
             // The mix position itself when the lightness doesn't tell the mixes apart.
-            let by_position = (l1 - l0).abs() < MIN_INK_LIGHTNESS_SPAN
-                || !(0..=INK_MIX_STEPS)
-                    .map(|k| mixed_lightness(k as f32 / INK_MIX_STEPS as f32))
-                    .collect::<Vec<_>>()
-                    .windows(2)
-                    .all(|w| (w[1] - w[0]) * (l1 - l0) >= 0.0);
+            let by_position = (l1 - l0).abs() < MIN_INK_LIGHTNESS_SPAN || {
+                let mut previous = mixed_lightness(0.0);
+                !(1..=INK_MIX_STEPS).all(|k| {
+                    let current = mixed_lightness(k as f32 / INK_MIX_STEPS as f32);
+                    let monotonic = (current - previous) * (l1 - l0) >= 0.0;
+                    previous = current;
+                    monotonic
+                })
+            };
             for v in perceptual_mixes(self.method, s, n) {
                 let weight = if by_position {
                     v

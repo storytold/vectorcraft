@@ -1154,6 +1154,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         }
         super::switch_or(params, "includeClipGroups", false, id)?;
     }
+    // Release's switch is checked before a batch's first step.
+    if id == "object.repeat.release" {
+        super::switch_or(params, "selectShapesOnly", false, id)?;
+    }
     if UNCHECKED.contains(&id) {
         return Ok(());
     }

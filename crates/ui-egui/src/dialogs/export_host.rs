@@ -82,6 +82,13 @@ pub(crate) struct Open {
 pub(crate) struct ExportDialogs(Vec<Open>, pub(super) Option<hpgl_options::Asked>);
 
 impl ExportDialogs {
+    pub(super) fn raster_owners(&self) -> impl Iterator<Item = (DialogId, u64)> + '_ {
+        self.0.iter().filter_map(|open| match (&open.kind, open.document) {
+            (Export::Raster { .. }, Some((document, _))) => Some((open.id, document)),
+            _ => None,
+        })
+    }
+
     fn find(&self, id: DialogId) -> Option<&Open> {
         self.0.iter().find(|o| o.id == id)
     }
