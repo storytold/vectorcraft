@@ -10499,10 +10499,12 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
 they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
 their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
-save to stop before writing, as does one whose tile strokes use a brush the document doesn't have. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+(category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
+image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
+swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed
+file, in the tile's Shaper edits too. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a
-gradient mesh, for example), or uses a symbol, a pattern or another brush. A document loaded as a library leaves
+gradient mesh, for example), or uses a symbol or image in a 3D effect, a pattern or another brush. A document loaded as a library leaves
 such a brush out, and adding its style gives the missing brush warning when the document has no brush of that name.
 `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic

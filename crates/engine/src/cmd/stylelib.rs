@@ -11,7 +11,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::swatches::{graph_paints, node_paints};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
 use super::menucmds::squash;
 use super::swatchlib::{
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with, the brushes their pattern tiles' strokes use included, with brush art unlinked from swatches and graphic styles and pattern brush tiles detached from their source swatches); refuses to save a style whose pattern tile contains an image or placed document or strokes with a brush the document doesn't have, or whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with, the brushes their pattern tiles' strokes use included, with brush art unlinked from swatches and graphic styles and pattern brush tiles detached from their source swatches); refuses to save a style whose pattern tile or brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses another pattern, or a symbol or image in a 3D effect, Shaper edits included; whose pattern tile uses a swatch, or strokes with a brush the document doesn't have or a placed file's brush; or whose brush art uses another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -402,7 +403,24 @@ fn styles_unread(warnings: &[String]) -> bool {
     warnings.iter().any(|w| w == vectorcraft_eps::STYLES_UNREAD)
 }
 
-/// A style library stores vector tiles without separate artwork and paint resources.
+/// Does `paint` name a swatch or a pattern?
+fn names_paint(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid { swatch, .. } => swatch.is_some(),
+        Paint::Gradient(gradient) => gradient.swatch.is_some() || gradient.gradient.stops.iter().any(|stop| stop.swatch.is_some()),
+        Paint::Pattern { .. } => true,
+        Paint::None => false,
+    }
+}
+
+/// Does `look` use a brush of a placed file, or a symbol or image in its effects?
+fn look_needs_document(look: &Appearance) -> bool {
+    brushes::effects_need_document(look)
+        || look.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some() && stroke.brush_placement.is_some()))
+}
+
+/// A style library stores vector tiles without separate artwork and paint resources. The tiles'
+/// objects, their Shaper recipe looks and the paints their graphs keep are all checked for them.
 /// The imported document still owns those resources; refuse a library that would lose them.
 fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<()> {
     // A tile stroke can use a brush the library holds.
@@ -419,16 +437,9 @@ fn check_library_tiles(lib: &StyleLibrary, cmd: &str, recovery: &str) -> Result<
         for node in &tile.art {
             vectorcraft_doc::swatches::walk_with_masks(node, &mut |part| {
                 unsupported |= !matches!(part.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
-                    || vectorcraft_doc::swatches::node_paints(part).any(|paint| match paint {
-                        Paint::Solid { swatch, .. } => swatch.is_some(),
-                        Paint::Gradient(gradient) => gradient.swatch.is_some() || gradient.gradient.stops.iter().any(|stop| stop.swatch.is_some()),
-                        Paint::Pattern { .. } => true,
-                        Paint::None => false,
-                    })
-                    || part.appearance.items.iter().any(|item| {
-                        matches!(item, AppearanceItem::Stroke(stroke)
-                            if stroke.brush.is_some() && stroke.brush_placement.is_some())
-                    });
+                    || node_paints(part).chain(graph_paints(part)).any(names_paint)
+                    || look_needs_document(&part.appearance)
+                    || brushes::recipe_looks(part).any(|look| look.items.iter().any(|item| names_paint(item.paint())) || look_needs_document(look));
             });
         }
         if unsupported {

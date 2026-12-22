@@ -19,7 +19,7 @@ use crate::cmd::unique_name;
 /// detached from their source swatches. The art keeps its ids, which seed the random settings of
 /// its effects. `None` when the brush art holds an object
 /// other than a path, compound path or group (an image, type or a gradient mesh, for example), or
-/// uses a symbol, a pattern or another brush.
+/// uses a symbol, an image, a pattern or another brush.
 fn standalone(b: &Brush) -> Option<Brush> {
     if !b.art().into_iter().all(stands_alone) {
         return None;
@@ -45,7 +45,7 @@ fn standalone(b: &Brush) -> Option<Brush> {
 }
 
 /// The looks a Shaper group's recipe gives its faces and strokes.
-fn recipe_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
+pub(super) fn recipe_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
     n.extras().shaper.iter().flat_map(|spec| spec.looks())
 }
 
@@ -64,23 +64,28 @@ fn unlink_recipe_paints(n: &mut Node) {
     }
 }
 
-/// Is `art` made only of vector objects that name no pattern, brush or symbol?
+/// Is `art` made only of vector objects that name no pattern, brush, symbol or image?
 fn stands_alone(art: &Node) -> bool {
     let mut alone = true;
     walk_with_masks(art, &mut |n| {
         alone &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
             && !n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some()))
             && !node_paints(n).chain(graph_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }))
-            && vectorcraft_render::effects::appearance_graphic_symbols(&n.appearance).is_empty()
+            && !effects_need_document(&n.appearance)
             && recipe_looks(n).all(|look| {
                 !look
                     .items
                     .iter()
                     .any(|it| matches!(it.paint(), Paint::Pattern { .. }) || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some()))
-                    && vectorcraft_render::effects::appearance_graphic_symbols(look).is_empty()
+                    && !effects_need_document(look)
             });
     });
     alone
+}
+
+/// Do the 3D effects of `look` show a symbol, or a material with images the document stores?
+pub(super) fn effects_need_document(look: &Appearance) -> bool {
+    look.material_texture_keys().next().is_some() || !vectorcraft_render::effects::appearance_graphic_symbols(look).is_empty()
 }
 
 /// Unlink `n` and its subtree, opacity masks included, from the graphic styles of its document.

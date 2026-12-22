@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, DOC_KEY};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::shaper::EdgeEdit;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, OpacityMask, PatternDef, StrokeLayer};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::shaper::{EdgeEdit, FaceEdit, FaceSelector, ShaperSpec};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, GraphSpec, Node, NodeId, OpacityMask, PatternDef, SeriesPaint, StrokeLayer};
 
 use crate::*;
 
@@ -783,4 +783,101 @@ fn a_pattern_tile_brush_a_library_cannot_hold_stops_the_save() {
     tiled_style(&mut source, "Lettered", "Letters", "Absent Nib");
     let error = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Lettered"]})).unwrap_err().to_string();
     assert!(error.contains("`Lettered` uses pattern tile `Letters` with missing brush `Absent Nib`"), "{error}");
+}
+
+/// A 3D effect that shows symbol `Mark`, and one whose material uses a stored image.
+fn effects_with_resources() -> [Effect; 2] {
+    let effect = |params| Effect { id: "threeD.extrude".into(), params, visible: true };
+    let textured = json!({"render": {"mode": "rendered"}, "material": {"maps": {"baseColor": {"key": "grain.png"}}}});
+    [effect(json!({"graphics": [{"symbol": "Mark"}]})), effect(textured)]
+}
+
+/// A swatch, a pattern, a placed file's brush, a symbol or an image that a tile's object, its Shaper
+/// recipe or its graph uses stops the save, which names the style and the tile.
+#[test]
+fn a_pattern_tile_that_uses_other_resources_stops_the_save() {
+    let stroke = |paint: Paint| StrokeLayer::new(paint, 1.0);
+    let look = |stroke: StrokeLayer| Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let linked = Paint::Solid { color: Color::BLACK, swatch: Some("Tone".into()), tint: 1.0 };
+    let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop { swatch: Some("Tone".into()), ..GradientStop::new(1.0, Color::BLACK) }];
+    let faded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let patterned = Paint::Pattern { pattern: "Dots".into(), xf: Default::default() };
+    let mut placed = stroke(Paint::solid(Color::BLACK));
+    (placed.brush, placed.brush_placement) = (Some("Nib".into()), Some("placed.ai".into()));
+
+    let mut looks = vec![
+        ("a swatch", look(stroke(linked.clone()))),
+        ("a gradient stop's swatch", look(stroke(faded))),
+        ("a pattern", look(stroke(patterned))),
+        ("a placed file's brush", look(placed)),
+    ];
+    for (used, effect) in ["a symbol", "an image"].into_iter().zip(effects_with_resources()) {
+        looks.push((used, Appearance { effects: vec![effect], ..look(stroke(Paint::solid(Color::BLACK))) }));
+    }
+    let face = |paint| FaceEdit {
+        selector: FaceSelector { sources: vec![0], anchor: Point::ZERO },
+        erase: false,
+        erase_edges: false,
+        paint_source: None,
+        merge: None,
+        paint: Some(paint),
+    };
+    let edge = |paint| EdgeEdit { source: 0, sides: [vec![], vec![]], anchor: Point::ZERO, erase: false, paint: Some(paint) };
+    let save = |change: &dyn Fn(&mut Node)| {
+        let mut s = session();
+        nib(&mut s, "Nib", 28.0);
+        tiled_style(&mut s, "Hatched", "Hatch", "Nib");
+        s.edit("Tile", |d, _| {
+            change(Arc::make_mut(&mut d.pattern_mut("Hatch").unwrap().art[0]));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("graphicStyle.saveLibrary", &json!({"names": ["Hatched"]})).map_err(|e| e.to_string())
+    };
+    let refused = |used: &str, place: &str, change: &dyn Fn(&mut Node)| {
+        let error = save(change).expect_err(&format!("{used} in {place}"));
+        assert!(error.contains("`Hatched` uses pattern tile `Hatch` with artwork the library cannot keep"), "{used} in {place}: {error}");
+    };
+    let recipe = |faces, edges| Some(Box::new(ShaperSpec { faces, edges }));
+    for (used, look) in &looks {
+        refused(used, "an object", &|n| *n.appearance = look.clone());
+        refused(used, "a face edit", &|n| n.extras_mut().shaper = recipe(vec![face(look.clone())], vec![]));
+        refused(used, "an edge edit", &|n| n.extras_mut().shaper = recipe(vec![], vec![edge(look.clone())]));
+    }
+    let graph = |fill: Paint| {
+        let series_paints = vec![SeriesPaint { fill: Some(fill), ..Default::default() }];
+        Some(Box::new(GraphSpec { series_paints, ..Default::default() }))
+    };
+    refused("a swatch", "a graph series", &|n| n.extras_mut().graph = graph(linked.clone()));
+
+    // The same places keep a plain look and a brush the library holds.
+    let mut brushed = stroke(Paint::solid(Color::BLACK));
+    brushed.brush = Some("Nib".into());
+    save(&|n| {
+        let mut extras = n.extras_mut();
+        extras.shaper = recipe(vec![face(look(brushed.clone()))], vec![edge(look(brushed.clone()))]);
+        extras.graph = graph(Paint::solid(Color::BLACK));
+    })
+    .unwrap();
+}
+
+/// Brush art whose 3D effect shows a symbol or an image can't be held, and stops the save.
+#[test]
+fn a_brush_whose_effects_use_other_resources_stops_the_save() {
+    for effect in effects_with_resources() {
+        let mut s = session();
+        let art = rect(&mut s);
+        run(&mut s, "brush.new", json!({"type": "art", "name": "Slab", "ids": [art.0]}));
+        brushed_style(&mut s, "Slabbed", "Slab");
+        saved(&mut s, &["Slabbed"]);
+        s.edit("Brush", |d, _| {
+            let mut brushes = vectorcraft_brush::library(d);
+            brushes.iter_mut().find(|b| b.name == "Slab").unwrap().art_mut()[0].appearance.effects.push(effect.clone());
+            vectorcraft_brush::store(d, &brushes);
+            Ok(())
+        })
+        .unwrap();
+        let error = s.execute("graphicStyle.saveLibrary", &json!({"names": ["Slabbed"]})).unwrap_err().to_string();
+        assert!(error.contains("`Slabbed` uses brush `Slab`"), "{}: {error}", effect.params);
+    }
 }
