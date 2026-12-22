@@ -13087,7 +13087,8 @@ side where the document's bleed has one is written as asked and comes back with 
 box grown to hold the marks (the art is clipped to the bleed box). Trim marks, registration targets and the page
 information (title, artboard, export date in UTC) are drawn in Registration (`/Separation /All`) outside the bleed;
 the colour bars are process, spot and black-tint patches. Layers whose Print option is off (`layer.setProps
-{printable: false}`) are left out unless `includeNonPrinting` (or `createLayers`) is on.
+{printable: false}`) are left out unless `includeNonPrinting` (or `createLayers`) is on, and template layers always are.
+A layer's own fills, strokes and effects are drawn without the sublayers that the PDF leaves out.
 
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
 objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
