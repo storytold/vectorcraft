@@ -862,8 +862,8 @@ fn autocad_open_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::re
             if name == "globalScalePercent" && !(0.0..=100.0).contains(n) {
                 return Err(HostError::Range(format!("{what} must be from 0 to 100")));
             }
-            if name == "unitScaleRatio" && !vectorcraft_cad::SCALE_RANGE.contains(n) {
-                return Err(HostError::Range(format!("{what} must be a positive ratio supported by the CAD reader")));
+            if name == "unitScaleRatio" && !n.is_finite() {
+                return Err(HostError::Range(format!("{what} must be finite")));
             }
             (name, json!(n))
         }
