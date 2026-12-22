@@ -13993,6 +13993,34 @@ fn a_large_canvas_path_keeps_its_stroke_weight_and_dashes_read_alone() {
     assert!((dash.offset - 3.0).abs() < 1e-6, "{dash:?}");
 }
 
+/// An ordinary mask's link flag does not change its artwork's original size.
+#[test]
+fn opacity_masks_keep_their_size_when_large_canvas_editing_data_is_read_alone() {
+    let bounds = Rect::new(12.0, 16.0, 40.0, 36.0);
+    for large in [false, true] {
+        for linked in [true, false] {
+            let mut doc = Document::new(200.0, 100.0);
+            if large {
+                doc = on_large_canvas(doc);
+            }
+            let mut owner = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 80.0), Color::BLACK);
+            let mask = rect_mask(doc.alloc_id().0, bounds, solid(Color::WHITE), true, false, linked);
+            owner.extras_mut().mask = Some(Box::new(mask));
+            put(&mut doc, owner);
+
+            let back = read_back(&doc);
+            let object = &back.layers[0].children().unwrap()[0];
+            let mask = object.extras().mask.as_deref().unwrap();
+            let got = mask.art.visual_bounds().unwrap();
+            assert_eq!(mask.linked, linked);
+            assert!(
+                [got.x0 - bounds.x0, got.y0 - bounds.y0, got.x1 - bounds.x1, got.y1 - bounds.y1].into_iter().all(|d| d.abs() < 1e-4),
+                "large canvas: {large}, linked: {linked}, mask bounds: {got:?}",
+            );
+        }
+    }
+}
+
 /// The record is written in the order the reader reads it: on `%_` lines the group holding the
 /// grid, its dictionary with the options, the contents' block and the kind, then the distorted art
 /// on plain lines and the plugin's `XP`. While the contents are edited, the group holds them and
