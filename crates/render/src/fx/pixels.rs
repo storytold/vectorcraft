@@ -417,12 +417,12 @@ impl Renderer {
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
         // where its pixels are right ([`PixelEntry::valid`]).
-        let band_pixels_left = frame_banded_pixel_budget().saturating_sub(self.banded_pixels);
+        let work = self.work_state(content);
         let exact = |e: &PixelEntry| {
             e.linear == linear
                 && in_place(e, exact_pans)
                 && e.band_request == band_request
-                && e.banded_pixels <= band_pixels_left
+                && e.charge.repeats_in(&work)
                 && e.valid.is_none_or(|v| f.opts.dragging && holds(v, shown(full, screen, f.view * e.anchor, e.k)))
                 && e.node.is(content.node)
                 && Some(&e.inputs) == inputs.as_ref()
@@ -443,16 +443,16 @@ impl Renderer {
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
-            let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
+            let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge);
             crate::paint::add_decode_failures(e.failed);
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
             add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-            self.banded_pixels += e.banded_pixels;
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
+            self.repeat_raster_work(content, &charge);
             self.note_ink_pan_reuse(f, key, fractional, false);
             self.draw_kept(ctx, f, key, screen, (image, at, k));
             return;
@@ -480,7 +480,7 @@ impl Renderer {
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
         let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
         let band_fallbacks = rasterize_band_fallbacks();
-        let banded_pixels_before = self.banded_pixels;
+        let work = self.start_raster_work(content);
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
@@ -491,7 +491,9 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        let ((mut pm, grid), lobe_fallback) = with_lobe_fallback(|| self.pixel_source(&draw, content, &chain, paint));
+        let ((mut pm, grid), lobe_fallback) =
+            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.coverage_opacity, |r| r.pixel_source(&draw, content, &chain, paint)));
+        let charge = self.end_raster_work(content, work);
         let failed = crate::paint::decode_failures() - decoded;
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
@@ -568,7 +570,7 @@ impl Renderer {
                 lobe_fallback,
                 rasterize_band_fallbacks: band_fallbacks,
                 band_request,
-                banded_pixels: self.banded_pixels - banded_pixels_before,
+                charge,
                 image_left_out,
                 contour_fallbacks,
                 stamp,
@@ -614,6 +616,9 @@ impl Renderer {
         else {
             return false;
         };
+        if let Some(kept) = content.kept {
+            self.charge_kept_image(kept, f.opts.coverage_opacity);
+        }
         note_band_work_fallback(work_fallback);
         crate::pattern::note_still_in_draft(showed_still);
         self.stats.contour_fallbacks += contour_fallbacks;
@@ -706,6 +711,9 @@ impl Renderer {
         if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
             content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
         {
+            if let Some(kept) = content.kept {
+                self.charge_kept_image(kept, f.opts.coverage_opacity);
+            }
             note_band_work_fallback(work_fallback);
             crate::paint::add_decode_failures(failed);
             if lobe_fallback {
@@ -897,7 +905,11 @@ impl Renderer {
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
         let fallbacks = self.stats.contour_fallbacks;
+        let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &frame));
+        // The frame charges the content once: when it draws the moved raster, or draws the content.
+        let charge = self.end_raster_work(content, work);
+        self.undo_raster_work(content, &charge);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         self.stats.contour_fallbacks = fallbacks;
         off.flush();
@@ -909,7 +921,7 @@ impl Renderer {
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
-            e.contour_fallbacks = contour_fallbacks;
+            (e.contour_fallbacks, e.charge) = (contour_fallbacks, charge);
             self.pixel_fx.insert(key, e);
         }
     }
@@ -1064,7 +1076,14 @@ impl Renderer {
         };
         let address = |a: &Arc<Node>| Arc::as_ptr(a) as usize;
         let patterns = hash(&mut |h| doc.patterns.iter().for_each(|p| crate::pattern::hash_tiling(p, h)));
-        let symbols = hash(&mut |h| doc.symbols.iter().for_each(|s| (&s.name, address(&s.art)).hash(h)));
+        let symbols = hash(&mut |h| {
+            for s in &doc.symbols {
+                (&s.name, address(&s.art)).hash(h);
+                // The 9-slice guides and natural size that place the art.
+                doc.symbol_nine_slice(&s.name).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
+                doc.symbol_natural_xf(&s.name).as_coeffs().map(f64::to_bits).hash(h);
+            }
+        });
         let images = hash(&mut |h| {
             for (key, blob) in &doc.images {
                 (key, Arc::as_ptr(&blob.bytes) as usize, blob.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize)).hash(h);
@@ -1472,6 +1491,9 @@ impl Renderer {
         }
         // The frame reserves the full plan even when the draw discards its bands.
         self.banded_pixels += band_pixels;
+        if !bands.is_empty() {
+            self.note_bands_admitted(self.band_extra_symbol_nodes + 1);
+        }
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
         let composed = self.rasterize_bands(f, r, rect, &bands, (pm.data_as_u8_slice_mut(), w, space), paint);
         composed.then_some((pm, SourceGrid::Composed))
@@ -1536,6 +1558,8 @@ impl Renderer {
             let extra_stacks = u128::from(self.band_extra_stack_work) + total_charge.1 - u128::from(largest_charge.1);
             if extra_symbols > u128::from(vectorcraft_doc::MAX_SYMBOL_NODES) || extra_stacks > u128::from(self.stack_budget) {
                 self.rasterize_band = Some(WorkDenied);
+            } else if let Ok(symbols) = u64::try_from(extra_symbols) {
+                self.note_bands_admitted(symbols);
             }
             if !matches!(self.rasterize_band, Some(Drawing)) {
                 break;
@@ -1793,6 +1817,7 @@ impl Renderer {
                 outline: outline.as_ref().map(|g| (g, orule)),
                 bounds,
                 kept: None,
+                split: None,
             };
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
