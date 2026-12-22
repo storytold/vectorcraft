@@ -334,8 +334,9 @@ pub struct VectorcraftApp {
     pub(crate) three_d_dialog: Option<dialogs::three_d::Session>,
     /// The 3D and Materials panel's model.
     pub(crate) three_d: panels::three_d::Model,
-    /// The open export option dialogs and what runs after each.
+    /// The Use Artboards choice of the Export As run in progress; `None` outside Export As.
     pub(crate) export_as_scope: Option<bool>,
+    /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
     /// The open Cut dialog's last preview, while the dialog is open.
     pub(crate) cut_dialog: Option<dialogs::cut::Open>,

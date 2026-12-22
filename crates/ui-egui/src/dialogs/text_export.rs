@@ -80,13 +80,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, source: Option<&Sel
     } else {
         "document.export"
     };
-    let scope = app.export_as_scope;
-    io::save_command_output(app, id, "txt", params, move |app, _| {
-        if scope.is_some() {
-            super::export_as::remember(app, scope, "txt", super::export_as::write_sequence());
-        }
-        Ok(Value::Null)
-    })?;
+    io::save_command_output(app, id, "txt", params, |_, _| Ok(Value::Null))?;
     Ok(None)
 }
 
@@ -126,6 +120,30 @@ mod tests {
             let contents = std::str::from_utf8(&output[0].1).unwrap();
             assert!(contents.contains("First text"));
             assert!(!contents.contains("Second text"));
+        }
+    }
+
+    #[test]
+    fn a_written_text_file_becomes_the_export_as_default() {
+        for fails in [true, false] {
+            let (mut app, written) = app_saving(1, |_| "/output/copy.txt".into());
+            app.run("text.create", json!({"x": 5, "y": 10, "text": "Copy"})).unwrap();
+            if fails {
+                app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
+            }
+            app.run("file.exportAs", json!({"format": "txt", "useArtboards": true})).unwrap();
+            try_confirm(&mut app).unwrap();
+            assert_eq!(kind(&app).as_deref(), Some("txtOptions"));
+            let exported = try_confirm(&mut app);
+            let last = app.ui.export_as_last.as_ref().map(|last| (last.format.as_str(), last.use_artboards));
+            if fails {
+                assert_eq!(exported, Err("disk full".into()));
+                assert_eq!(last, None);
+            } else {
+                assert_eq!(exported, Ok(()));
+                assert_eq!(written.borrow().len(), 1);
+                assert_eq!(last, Some(("txt", true)));
+            }
         }
     }
 }

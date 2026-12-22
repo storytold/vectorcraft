@@ -551,10 +551,15 @@ pub(crate) fn write_output(
     {
         *params = fileio::expand_export_presets(&app.session, id, f, params).map_err(|e| e.to_string())?.into_owned();
     }
+    let export_as_scope = app.export_as_scope;
+    let written_format = format.unwrap_or(ext).to_string();
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
-        write_reporting(app, &path, &bytes)?;
+        let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
+        if let Some(written) = written {
+            crate::dialogs::export_as::remember(app, export_as_scope, &written_format, written);
+        }
         let r = then(app, path, v);
         // After the status `then` sets: a recording whose steps no longer fit names its limit there.
         if let Some(step) = step {

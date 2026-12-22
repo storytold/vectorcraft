@@ -695,3 +695,16 @@ fn export_as_remembers_only_successful_choices_and_resets_the_numbered_range() {
     cancel(&mut app);
     assert_eq!(app.ui.export_as_last.as_ref().unwrap().format, "jpg");
 }
+
+#[test]
+fn an_export_started_while_another_writes_is_the_one_remembered() {
+    use super::export_as::{record_write, remember};
+    let (mut app, _) = app(1);
+    // The second write runs to its end inside the first one, which it must not wait for.
+    let (inner, outer) = record_write(Some(true), || record_write(Some(false), || Ok::<_, String>(()))).unwrap();
+    let (first, second) = (outer.unwrap(), inner.1.unwrap());
+    remember(&mut app, Some(false), "txt", second);
+    remember(&mut app, Some(true), "svg", first);
+    let last = app.ui.export_as_last.as_ref().unwrap();
+    assert_eq!((last.format.as_str(), last.use_artboards), ("txt", false));
+}

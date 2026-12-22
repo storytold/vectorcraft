@@ -42,16 +42,13 @@ pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl
     result.unwrap_or_else(|error| std::panic::resume_unwind(error))
 }
 
-/// Write and order Export As completions under one lock shared by the foreground and background paths.
+/// Run `write`, and number it when it belongs to Export As (`scope`). The number is taken as the write starts, on the
+/// thread that writes, so the successful write that started last is the one [`remember`] keeps and no write waits for another.
 pub(crate) fn record_write<T, E>(scope: Option<bool>, write: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E> {
-    static SEQUENCE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-    if scope.is_none() {
-        return write().map(|written| (written, None));
-    }
-    let mut sequence = SEQUENCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let written = write()?;
-    *sequence += 1;
-    Ok((written, Some(*sequence)))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = scope.map(|_| NEXT.fetch_add(1, Ordering::Relaxed));
+    write().map(|written| (written, sequence))
 }
 
 pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) {
