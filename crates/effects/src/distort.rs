@@ -191,7 +191,7 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
 
 /// Largest scale (%) and move (pt) the Transform effect takes.
 pub(crate) const MAX_SCALE: f64 = 100_000.0;
-const MAX_MOVE: f64 = 1.0e7;
+pub(crate) const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
 const MAX_REACH: f64 = 1.0e9;
 /// Most anchors a Transform effect's copies make of a path, the original included: 1000 copies of
@@ -294,14 +294,42 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     // The share (0..1) of value `k` applied.
     let share = |k: u64| if random { (noise(seed, k, 0, 0) + 1.0) / 2.0 } else { 1.0 };
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
-    let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
     let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let m = move_values(p);
+    let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
+    if let Some(map) = move_map(p) {
+        let to = map * moved.to_point();
+        moved = Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH));
+    }
+    let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
-    Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
+    Affine::translate(moved + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
-        * Affine::scale_non_uniform(scale("scaleH", 0) * reflect("reflectX"), scale("scaleV", 1) * reflect("reflectY"))
+        * Affine::scale_non_uniform(scale("scaleH", h) * reflect("reflectX"), scale("scaleV", v) * reflect("reflectY"))
         * Affine::translate(-o)
+}
+
+/// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
+/// move goes through once Random has taken its shares ([`crate::placed`]).
+pub(crate) const MOVE_MAP: &str = "moveMap";
+/// The parameter of a Transform effect in placed art whose horizontal and vertical scales have
+/// changed places: with Random on, their shares do too.
+pub(crate) const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
+
+/// The move of the Transform effect with params `p`, within the largest it takes, before its
+/// [`MOVE_MAP`].
+pub(crate) fn move_values(p: &Value) -> Vec2 {
+    Vec2::new(num(p, "moveH", 0.0).clamp(-MAX_MOVE, MAX_MOVE), num(p, "moveV", 0.0).clamp(-MAX_MOVE, MAX_MOVE))
+}
+
+/// The [`MOVE_MAP`] of params `p`, its coefficients small enough that what it gives of a move
+/// within [`MAX_MOVE`] is finite. `None` when there is none or it is not four numbers.
+pub(crate) fn move_map(p: &Value) -> Option<Affine> {
+    const LARGEST: f64 = 1.0e290;
+    let [a, b, c, d] = p.get(MOVE_MAP)?.as_array()?.as_slice() else { return None };
+    let within = |v: &Value| Some(v.as_f64()?.clamp(-LARGEST, LARGEST));
+    Some(Affine::new([within(a)?, within(b)?, within(c)?, within(d)?, 0.0, 0.0]))
 }
 
 /// Tweak: random displacement of anchors and/or control points.
