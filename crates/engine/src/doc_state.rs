@@ -155,6 +155,8 @@ pub struct DocState {
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
+    /// Marked dimensions for resize snapping in this open document.
+    pub(crate) snap_size_reference: Option<[f64; 2]>,
     /// Process-unique id of this open document (tab indices shift when tabs close).
     pub uid: u64,
     /// When the document last became the current one: a larger value is more recent
@@ -677,6 +679,7 @@ impl DocState {
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
+            snap_size_reference: None,
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
