@@ -1282,6 +1282,13 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
     result
 }
 
+fn has_type_path_paint(s: &Session, rows: &std::collections::HashMap<NodeId, Option<usize>>, fill: bool) -> bool {
+    let Ok(state) = s.doc() else { return false };
+    rows.iter().any(|(&id, &index)| {
+        state.doc.node(id).and_then(super::typepath::shape_of).is_some_and(|shape| shape.appearance.paint_at(index, fill).is_some())
+    })
+}
+
 /// [`apply_paint`] with `paint` optional, which also sets the `opacity` (0..1) of the fill (or
 /// stroke) item each target takes it on, in the same undo step: the picked gradient mesh points'
 /// own opacity for a fill (with no paint or a solid color), nothing on a target without that item.
@@ -1306,6 +1313,13 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object during replay, as `given_nodes` reads it.
     let recorded_rows = recorded.as_ref().map(|ids| super::typepath::row_items(s, p, ids, fill, cmd)).transpose()?;
+    if let Some(rows) = &recorded_rows
+        && opacity.is_some()
+        && paint.is_none()
+        && !has_type_path_paint(s, rows, fill)
+    {
+        return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
+    }
     if recorded.is_some() && super::edit::typing_in_progress(s) {
         s.set_tool_option("commitTyping", &Value::Bool(true));
         super::edit::settle_interaction(s)?;
@@ -1413,11 +1427,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             // An implicit row was resolved by its literal index across all frames.
             s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
         }
-        let has_item = |n: &Node| {
-            let Some(&index) = rows.get(&n.id) else { return false };
-            super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some())
-        };
-        if opacity.is_some() && paint.is_none() && !type_paths.iter().any(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(has_item)) {
+        if opacity.is_some() && paint.is_none() && !has_type_path_paint(s, &rows, fill) {
             return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
         }
         let paint = match paint {
@@ -2675,6 +2685,10 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
                 row[key] = value.clone();
             }
+        }
+        if recorded && super::edit::typing_in_progress(s) {
+            s.set_tool_option("commitTyping", &Value::Bool(true));
+            super::edit::settle_interaction(s)?;
         }
         return super::appearance::set_item(s, &row);
     }
