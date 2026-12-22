@@ -980,7 +980,8 @@ answering, ends only once the system answers.
   filter, and each dialog starts without files. When the plug-in is removed or replaced while its dialog is open, the
   dialog closes and drops them. While its run goes on, the read it is making finishes and every later one returns `-1`.
 - **Only a person chooses them, and only a person's OK runs the plug-in with them.** `plugin.run`, plug-in commands,
-  actions, scripts and MCP take only `[]` for the parameter, so a run they start reads no file. In the dialog,
+  actions, scripts and MCP take only `[]` for the parameter, so a run they start reads no file. An action that recorded
+  a run with chosen files stops at that step with an error that asks for the files to be chosen again. In the dialog,
   `ui.dialog.set` takes only `[]`, which clears the row. Choose File… and, while a row that is shown has files, OK are refused for
   `ui.dialog.confirm`, MCP's `answer_dialog` and injected input (`ui.key`, `ui.click`), and the dialog stays open.
 - **What can't be chosen.** A folder, a link, a device, and VectorCraft's own data: its settings folder, its plug-in

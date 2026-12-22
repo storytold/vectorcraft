@@ -120,6 +120,33 @@ fn a_failed_run_spends_its_files_and_no_parameter_names_one() {
     registry::remove(id);
 }
 
+/// An action that recorded a run with picked files stops at that step, which says why and leaves the
+/// selected art alone: played without the files, the filter would return nothing and delete it. A
+/// run without files plays again.
+#[test]
+fn a_recorded_run_that_read_files_does_not_play_without_them() {
+    let id = "test.engine.files.recorded";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    for (command, params) in [("plugin.run".to_string(), json!({"id": id})), (command_id(id, "load"), json!({}))] {
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        s.execute(&command, &params).unwrap();
+        let (recorded, step) = s.journal_for_action(0).pop().unwrap();
+        assert_eq!(recorded, command);
+        assert!(!step.to_string().contains(&*file.0.file_name().unwrap().to_string_lossy()), "the step does not name the file: {step}");
+        let before = steps(&s);
+        let e = s.replay(&command, &step).unwrap_err().to_string();
+        assert!(e.contains("choose the files again"), "{e}");
+        assert_eq!(steps(&s), before, "{command}");
+
+        s.execute(&command, &params).unwrap();
+        assert_eq!(steps(&s), before + 1, "{command}: without a file it deletes the selected triangle");
+        let (_, step) = s.journal_for_action(0).pop().unwrap();
+        s.replay(&command, &step).unwrap();
+    }
+    registry::remove(id);
+}
+
 /// A run made away from the session keeps its files, and its output, handed in, is applied without
 /// running the plug-in again: the file has changed since, and what was read before is what applies.
 #[test]

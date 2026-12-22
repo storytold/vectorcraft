@@ -188,6 +188,10 @@ pub fn describe(p: &Plugin) -> Value {
 /// The selection IDs of a completed background filter in the replay journal.
 pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
 const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
+/// Marks the recorded step of a run that was given picked files ([`Session::hand_plugin_files`]).
+/// The files were for that run only, so the step fails when it runs again instead of running
+/// without them.
+const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.
@@ -328,6 +332,9 @@ impl FilterRun {
             for key in own.file_params() {
                 params[key] = files.param(key);
             }
+        } else if p.get(RECORDED_PICKED_FILES).and_then(Value::as_bool) == Some(true) {
+            let why = "this step read files that a person chose for one run: run the plug-in from its menu and choose the files again";
+            return Err(EngineError::Other(why.into()));
         }
         let may = m.permissions();
         let st = s.doc()?;
@@ -698,6 +705,9 @@ impl FilterRun {
         }
         if !self.scope.is_selection() {
             s.note_journal(RECORDED_DECLARED_SCOPE, json!(true));
+        }
+        if self.files.is_some() {
+            s.note_journal(RECORDED_PICKED_FILES, json!(true));
         }
         let mut out = json!({"plugin": m.id, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
         if let Some(cmd) = &self.command {
