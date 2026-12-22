@@ -332,8 +332,9 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
 /// group stays as it is.
 fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
-    if n.is_template() {
-        if !read || (!n.visible && children.is_empty()) {
+    // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
+    if n.is_template() && read {
+        if !n.visible && children.is_empty() {
             return None;
         }
         let mut empty = Node { visible: false, ..Node::new(n.id, n.kind.clone()) };
