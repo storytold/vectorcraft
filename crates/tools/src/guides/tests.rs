@@ -2699,6 +2699,30 @@ fn drawn_points_land_on_the_corners_and_side_middles_of_turned_objects() {
     }
 }
 
+/// The corners of turned objects are capped on their own, so a path behind many of them still pulls
+/// a drawn point and still gives its parallel edge guide.
+#[test]
+fn many_turned_objects_leave_the_paths_behind_them_as_targets() {
+    let (objects, _) = turned_objects();
+    let (_, mut d) = objects.into_iter().find(|(name, _)| *name == "image").unwrap();
+    let kind = d.layers[0].children().unwrap()[0].kind.clone();
+    let children: Vec<Arc<Node>> = (0..targets::BUDGET / 4).map(|_| Arc::new(Node::new(d.alloc_id(), kind.clone()))).collect();
+    let (l, group) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), usize::MAX, Node::new(group, NodeKind::Group { children, clip: false })).unwrap();
+    let (a, b) = (Point::new(100.0, 400.0), Point::new(200.0, 340.0));
+    let mut line = BezPath::new();
+    line.move_to(a);
+    line.line_to(b);
+    angle_guide_path(&mut d, &line, false);
+    let (s, p) = (Selection::default(), paint());
+    let context = cx(&d, &s, &p);
+    let t = Targets::for_drawing(&d, &[], None, None);
+    assert_eq!(t.points.iter().filter(|(_, k)| *k == Kind::Corner).count(), targets::BUDGET, "the corners stay capped");
+    assert_eq!(labels(&t.snap_point(a.lerp(b, 0.7) + Vec2::new(0.0, 1.0), 4.0).1), ["path"]);
+    let up = Vec2::new(0.0, -200.0);
+    assert!(Targets::for_angle_guides(&context, &[]).parallel_edge(&context, a + up, b + up).is_some());
+}
+
 /// A curve that runs along a straight line and doubles back on it has its middle halfway along the
 /// way it runs, not halfway between its ends.
 #[test]

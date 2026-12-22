@@ -1099,9 +1099,9 @@ impl Targets {
         }
     }
 
-    /// The sides of the box with `corners` as targets for their middles, at most `most` of them.
-    fn push_box_sides(&mut self, corners: [Point; 4], most: usize) {
-        self.sides.extend(box_sides(corners).into_iter().take(most).map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l))));
+    /// The sides of the box with `corners` as targets for their middles.
+    fn push_box_sides(&mut self, corners: [Point; 4]) {
+        self.sides.extend(box_sides(corners).map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l))));
     }
 
     fn collect_inner(
@@ -1133,9 +1133,10 @@ impl Targets {
                 add_rect(&mut t, doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
-        // The anchors and segments left to gather, of the art and of the guide objects: each has its
-        // own budget, so guides that are hidden use up none of the art's.
-        let (mut art_budgets, mut guide_budgets) = ((BUDGET, BUDGET), (BUDGET, BUDGET));
+        // The anchors, segments and corners of turned boxes left to gather, of the art and of the guide
+        // objects: each has its own budget, so guides that are hidden use up none of the art's, and
+        // turned boxes none of the paths'.
+        let (mut art_budgets, mut guide_budgets) = ((BUDGET, BUDGET, BUDGET), (BUDGET, BUDGET, BUDGET));
         // Where the targets of each guide object lie in the points, xs, ys, segments and sides.
         let mut from_guides: Vec<[Range<usize>; 5]> = vec![];
         let symbols = doc.symbol_boxes();
@@ -1144,12 +1145,13 @@ impl Targets {
         // their anchors, edges and centre (#8531).
         walk_but_topmost_first(&doc.layers, None, &art.skipping(exclude), &mut |visited| {
             let n = visited.node;
-            let (budget, segment_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
+            let (budget, segment_budget, corner_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
             if *budget == 0 || n.is_container() || !n.visible || above.contains(&n.id) {
                 return;
             }
             let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
-            let corners = box_corners(n, &symbols).filter(|c| turned(*c));
+            let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
+            let corners = boxes.then(|| box_corners(n, &symbols)).flatten().filter(|c| turned(*c));
             if let Some(v) = visible {
                 let reach = with_corners(b, corners);
                 if reach.intersect(v).area() <= 0.0 && !v.contains(reach.center()) {
@@ -1198,11 +1200,9 @@ impl Targets {
                         t.ys.push((c.y, c, Kind::Corner));
                     }
                 }
-                *budget = budget.saturating_sub(corners.len());
+                *corner_budget = corner_budget.saturating_sub(corners.len());
                 if matches!(gather, Gather::Midpoints | Gather::Segments | Gather::Drawing) {
-                    let from = t.sides.len();
-                    t.push_box_sides(corners, *segment_budget);
-                    *segment_budget -= t.sides.len() - from;
+                    t.push_box_sides(corners);
                 }
             }
             add_rect(&mut t, b, Kind::Edge);
@@ -1416,7 +1416,7 @@ impl Targets {
             } else if let Some(corners) = corners {
                 t.points.extend(corners.map(|c| (c, Kind::Corner)));
                 if segments {
-                    t.push_box_sides(corners, corners.len());
+                    t.push_box_sides(corners);
                 }
             }
             t.points.push((b.center(), Kind::Center));
