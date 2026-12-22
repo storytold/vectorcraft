@@ -275,10 +275,11 @@ fn state_colors(doc: &Document) -> Arc<vectorcraft_color::cms::Cms> {
     vectorcraft_color::cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref())
 }
 
-/// The part of `doc` a bookmark's picture shows: its artboards, or the art where it has none.
+/// The part of `doc` a bookmark's picture shows: its artboards, or where it has none, the art
+/// without the template layers the picture leaves out.
 fn picture_region(doc: &Document) -> DRect {
     let artboards = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
-    artboards.or_else(|| doc.art_bounds()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
+    artboards.or_else(|| doc.art_bounds_without_template_layers()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
 }
 
 /// The picture of `doc` with its longest side `side` pixels: the artboards and the art inside
@@ -287,10 +288,10 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     thread_local! {
         static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
     }
-    let doc = doc.without_template_sublayers();
-    let region = picture_region(&doc);
+    let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
     let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
+    let doc = doc.without_template_sublayers();
     RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
@@ -1702,13 +1703,23 @@ mod tests {
         assert!(ink(false) > blank, "an ordinary sublayer is drawn");
     }
 
-    /// The picture of a state without artboards is as large as the art it draws, without the template
-    /// sublayers it leaves out.
+    /// The bookmark picture of a document without artboards fits the art it draws, not the template
+    /// layers it leaves out. A document whose only art is in a template sublayer gets the picture size
+    /// of an empty one.
     #[test]
-    fn a_bookmarks_picture_without_artboards_is_not_measured_by_template_sublayers() {
-        let size = |mut doc: Document| {
+    fn a_bookmarks_picture_without_artboards_is_measured_without_template_layers() {
+        let picture = |mut doc: Document| {
             doc.artboards.clear();
-            let picture = render_state(&doc, 64);
+            render_state(&doc, 64)
+        };
+        let filled = |template| {
+            let picture = picture(crate::testing::art_with_far_layers(template));
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count() * 10 > picture.pixels.len() * 9
+        };
+        assert!(filled(true), "the square fills the picture");
+        assert!(!filled(false), "ordinary layers are measured");
+        let size = |doc| {
+            let picture = picture(doc);
             (picture.width, picture.height)
         };
         let blank = size(Document::new(100.0, 100.0));

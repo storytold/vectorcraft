@@ -1161,6 +1161,44 @@ fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearanc
     }
 }
 
+/// The art's bounds without template layers leave out the art of template layers and the instances of
+/// symbols that hold only template art, also inside other symbols, wherever their origins are.
+#[test]
+fn art_bounds_without_template_layers_leave_out_what_draws_nothing() {
+    let square = |d: &mut Document, at: f64| {
+        let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+        Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+    };
+    for template in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is_template, children, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(square(&mut d, 500.0));
+        }
+        let mut instance = |symbol: &str, x: f64| {
+            let xf = Affine::translate((x, 0.0));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+        };
+        let (inner, notes_shown, outer_shown) = (instance("Notes", 300.0), instance("Notes", 700.0), instance("Outer", 20.0));
+        let outer = Node::group(d.alloc_id(), vec![square(&mut d, 0.0), inner]);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+        for (name, art) in [("Notes", art), ("Outer", outer)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        for n in [notes_shown, outer_shown] {
+            d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+        }
+        let bounds = d.art_bounds_without_template_layers().unwrap();
+        if template {
+            assert_eq!(bounds, Rect::new(20.0, 0.0, 30.0, 10.0), "only the square in the outer symbol draws");
+        } else {
+            assert_eq!(Some(bounds), d.art_bounds());
+        }
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]
