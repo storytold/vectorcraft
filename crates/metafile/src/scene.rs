@@ -104,6 +104,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Does the outline that the clipping path `clip` clips to reach `region`?
+fn clip_reaches(clip: &Node, region: Rect) -> bool {
+    vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+}
+
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
@@ -130,9 +135,10 @@ fn q(v: f32) -> u8 {
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
-    /// leaves out objects outside the region ([`SymbolBoxes::quick`],
-    /// [`SymbolBoxes::with_brush_art`]).
+    /// leaves out objects outside the region ([`SymbolBoxes::quick`]).
     symbols: SymbolBoxes<'a>,
+    /// `symbols` with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    brushed_symbols: SymbolBoxes<'a>,
     region: Rect,
     /// The format clips (EMF).
     clips: bool,
@@ -163,7 +169,8 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, region: Rect, clips: bool) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: doc.symbol_boxes().quick(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(),
             region,
             clips,
             outline_pen: false,
@@ -249,25 +256,24 @@ impl<'a> Scene<'a> {
                 Some(b) if !overlaps(b, self.region) => {
                     // Off the region, an object is still written when its type, or the brush art along
                     // its strokes or those of the objects in it, can paint past its box onto the region.
-                    let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
-                    if !overlaps(b.inflate(reach, reach), self.region) {
+                    off = true;
+                    let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+                    if !overlaps(b.inflate(reach, reach), self.region) && !self.brush_art_reaches_region(n) {
                         return;
                     }
-                    off = true;
                 }
                 None if !n.is_container() => return,
                 _ => {}
             }
         }
         if !off {
-            stroke::note_baked_lobe_fallback(n);
             self.note_losses(n);
         }
         let first = self.ops.len();
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip, off),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -277,7 +283,6 @@ impl<'a> Scene<'a> {
                 let mut bp = BezPath::new();
                 for child in children {
                     if let Some(path) = child.path_data() {
-                        stroke::note_baked_lobe_fallback(child);
                         bp.extend(path.to_bezpath());
                     }
                 }
@@ -341,9 +346,17 @@ impl<'a> Scene<'a> {
         self.opacity = opacity;
         // Art near the region that painted nothing loses nothing.
         if off && self.painted_since(first) {
-            stroke::note_baked_lobe_fallback(n);
             self.note_losses(n);
         }
+    }
+
+    /// Can the brush art along the strokes in `n` reach the region
+    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
+    /// again one by one.
+    fn brush_art_reaches_region(&self, n: &Node) -> bool {
+        let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.region))
     }
 
     /// Do the operations from the `first` on paint (clips alone do not)?
@@ -352,8 +365,10 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
-    /// below them, its stroke over them); without clipping they are written whole.
-    fn children(&mut self, children: &[Arc<Node>], clip: bool) {
+    /// below them, its stroke over them); without clipping they are written whole. If the group's
+    /// visual box is off the region (`off`), its fill and clipped art are written only if the
+    /// clipping outline reaches the region.
+    fn children(&mut self, children: &[Arc<Node>], clip: bool, off: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
             return;
@@ -367,33 +382,39 @@ impl<'a> Scene<'a> {
             let Some((path, rule)) = vectorcraft_effects::clip_outline_for_output(first) else { return };
             Some((path, rule))
         } else {
-            self.warn(CLIPPING);
             None
         };
-        let clipped = outline.is_some();
-        let outer_crop = self.crop;
-        if let Some((path, rule)) = outline {
-            if let Some(c) = self.crop {
-                let b = path.bounding_box();
-                self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
+        if !off || clip_reaches(first, self.region) {
+            let clipped = outline.is_some();
+            let outer_crop = self.crop;
+            if let Some((path, rule)) = outline {
+                if let Some(c) = self.crop {
+                    let b = path.bounding_box();
+                    self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
+                }
+                self.ops.push(Op::Clip { path, rule });
+            } else {
+                self.warn(CLIPPING);
             }
-            self.ops.push(Op::Clip { path, rule });
-        }
-        if let Some(f) = &paint.fill {
-            self.node(f, false);
-        }
-        rest.iter().for_each(|c| self.node(c, false));
-        self.crop = outer_crop;
-        if clipped {
-            self.ops.push(Op::Unclip);
+            if let Some(f) = &paint.fill {
+                self.node(f, false);
+            }
+            rest.iter().for_each(|c| self.node(c, false));
+            self.crop = outer_crop;
+            if clipped {
+                self.ops.push(Op::Unclip);
+            }
         }
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
     }
 
-    /// Warn about what a metafile can't hold in `n`'s look.
+    /// Warn about what a metafile can't hold in `n`'s look, and report the stroke lobes baked into it
+    /// and into the paths of a compound path.
     fn note_losses(&mut self, n: &Node) {
+        stroke::note_baked_lobe_fallback(n);
+        stroke::note_baked_compound_lobe_fallback(n);
         if n.blend != BlendMode::Normal {
             self.warn(BLENDING);
         }

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
@@ -518,6 +518,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Does the outline that the clipping path `clip` clips to reach `region`?
+fn clip_reaches(clip: &Node, region: Rect) -> bool {
+    vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+}
+
 /// The layer flags art inherits from the layers around it.
 #[derive(Clone, Copy)]
 struct LayerFlags {
@@ -529,9 +534,10 @@ struct LayerFlags {
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
-    /// crops to the region ([`SymbolBoxes::quick`]), with the brush art that is written
-    /// ([`SymbolBoxes::with_brush_art`]).
+    /// crops to the region ([`SymbolBoxes::quick`]).
     symbols: SymbolBoxes<'a>,
+    /// `symbols` with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    brushed_symbols: SymbolBoxes<'a>,
     o: &'a DxfOptions,
     /// Document space → drawing units (y up, origin at the region's bottom-left).
     to_dxf: Affine,
@@ -576,10 +582,10 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a DxfOptions) -> Self {
         let k = o.scale / o.unit.points();
         let r = o.region;
-        let symbols = doc.symbol_boxes().quick();
         Self {
             doc,
-            symbols: if o.preserve == Preserve::Appearance { symbols.with_brush_art() } else { symbols },
+            symbols: doc.symbol_boxes().quick(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
@@ -698,17 +704,16 @@ impl<'a> Scene<'a> {
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.o.region) => {
-                    if !self.paints_past_onto_region(n, b) {
+                    off = true;
+                    if !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
                         return;
                     }
-                    off = true;
                 }
                 None if !n.is_container() => return,
                 _ => {}
             }
         }
         if !off {
-            stroke::note_baked_lobe_fallback(n);
             self.note_losses(n);
         }
         let first = self.next;
@@ -720,11 +725,11 @@ impl<'a> Scene<'a> {
                 self.flags =
                     LayerFlags { off: self.flags.off || !n.visible, locked: self.flags.locked || n.locked, plot: self.flags.plot && *printable };
                 self.layer = self.add_layer(n);
-                self.children(children, *clip);
+                self.children(children, *clip, off);
                 (self.layer, self.flags) = outer;
             }
-            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip),
-            NodeKind::Group { children, clip } => self.children(children, *clip),
+            NodeKind::Group { children, clip } if self.o.group_blocks => self.group_block(n, children, *clip, off),
+            NodeKind::Group { children, clip } => self.children(children, *clip, off),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
                     self.shape(n, &path.to_bezpath(), *rule, off);
@@ -734,7 +739,6 @@ impl<'a> Scene<'a> {
                 let mut bp = BezPath::new();
                 for child in children {
                     if let Some(path) = child.path_data() {
-                        stroke::note_baked_lobe_fallback(child);
                         bp.extend(path.to_bezpath());
                     }
                 }
@@ -807,26 +811,35 @@ impl<'a> Scene<'a> {
         self.opacity = opacity;
         // Art near the region that wrote no entity loses nothing.
         if off && self.next > first {
-            stroke::note_baked_lobe_fallback(n);
             self.note_losses(n);
         }
     }
 
-    /// Can the type in `n` ([`vectorcraft_effects::type_reach_within`]) or the brush art along its
-    /// strokes ([`vectorcraft_brush::reach_within`]) paint onto the region past the visual box `b`
-    /// of `n`, which is off it? The pieces of outlined type and of brush art are tested again one by
-    /// one. Type written as text entities counts its glyphs alone, as a text entity has no stroke,
-    /// and brush art counts only where it is written ([`Preserve::Appearance`]).
-    fn paints_past_onto_region(&self, n: &Node, b: Rect) -> bool {
+    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
+    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
+    /// again one by one. Type written as text entities counts its glyphs alone, as a text entity
+    /// has no stroke.
+    fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && !self.outlines_type(t)
         {
             let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
             return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
         }
-        let brush = if self.o.preserve == Preserve::Appearance { vectorcraft_brush::reach_within(n) } else { 0.0 };
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n).max(brush);
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+    }
+
+    /// Can the brush art along the strokes in `n` reach the region
+    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
+    /// again one by one. Only [`Preserve::Appearance`] writes brush art.
+    fn brush_art_reaches_region(&self, n: &Node) -> bool {
+        if self.o.preserve != Preserve::Appearance {
+            return false;
+        }
+        let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 
     /// Is type `t` written as glyph outlines (Preserve Appearance, Outline Text, type on a path)
@@ -836,21 +849,25 @@ impl<'a> Scene<'a> {
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
-    /// paints its fills below the others and its strokes over them.
-    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool) {
+    /// paints its fills below the others and its strokes over them. If the group's visual box is
+    /// off the region (`off`), its fills and clipped art are written only if the clipping outline
+    /// reaches the region.
+    fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        self.warn(CLIPPING);
         let paint = first.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if let Some(f) = &paint.fill {
-            self.node(f, false);
+        if !off || clip_reaches(first, self.o.region) {
+            self.warn(CLIPPING);
+            if let Some(f) = &paint.fill {
+                self.node(f, false);
+            }
+            rest.iter().for_each(|c| self.node(c, false));
         }
-        rest.iter().for_each(|c| self.node(c, false));
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
@@ -859,12 +876,12 @@ impl<'a> Scene<'a> {
     /// Group `n` as a block of its children's entities and an INSERT that places it on the current
     /// layer ([`DxfOptions::group_blocks`]). The block's base point is the drawing's origin, so its
     /// entities keep their coordinates. A group that writes no entity writes no block.
-    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
+    fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool, off: bool) {
         let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
         let after = self.next;
         let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
         let owner = std::mem::replace(&mut self.owner, record);
-        self.children(children, clip);
+        self.children(children, clip, off);
         let entities = std::mem::replace(&mut self.e, outer).into_string();
         self.owner = owner;
         if entities.is_empty() {
@@ -883,8 +900,11 @@ impl<'a> Scene<'a> {
         self.blocks.push(Block { name, record, begin, end, entities });
     }
 
-    /// Warn about what DXF can't hold in `n`'s look.
+    /// Warn about what DXF can't hold in `n`'s look, and report the stroke lobes baked into it and
+    /// into the paths of a compound path.
     fn note_losses(&mut self, n: &Node) {
+        stroke::note_baked_lobe_fallback(n);
+        stroke::note_baked_compound_lobe_fallback(n);
         if n.blend != vectorcraft_color::BlendMode::Normal {
             self.warn("blending modes are left out");
         }
